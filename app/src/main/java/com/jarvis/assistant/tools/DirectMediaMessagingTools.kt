@@ -5,13 +5,16 @@ import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.services.JarvisAccessibilityService
+import com.jarvis.assistant.services.ScreenSnapshot
 import com.jarvis.assistant.services.ScreenTreeSerializer
+import com.jarvis.assistant.services.UiNodeSnapshot
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
@@ -185,10 +188,14 @@ class PlayMusicTool(
         }
 
         // Direct Android Media Play-From-Search intent (supported natively by Spotify, YT Music & YouTube)
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val wasPlayingBefore = audioManager?.isMusicActive == true
+
         val mediaIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
             putExtra(SearchManager.QUERY, query)
+            putExtra(MediaStore.EXTRA_MEDIA_TITLE, query)
             if (targetPkg != null && hasPkg(targetPkg)) {
                 setPackage(targetPkg)
             }
@@ -219,11 +226,69 @@ class PlayMusicTool(
             PKG_YOUTUBE -> "YouTube"
             else -> "media player"
         }
-        return if (ok) {
-            ToolExecutionOutput(true, "Playing '$query' in $appLabel.")
-        } else {
-            ToolExecutionOutput(false, "Unable to start playback for '$query' in $appLabel.")
+        if (!ok) {
+            return ToolExecutionOutput(false, "Unable to start playback for '$query' in $appLabel.")
         }
+
+        // Spotify & YouTube often land on search results without auto-playing; use Accessibility pilot to tap the top result!
+        val a11y = JarvisAccessibilityService.instance
+        if (a11y != null && (targetPkg == PKG_SPOTIFY || targetPkg == PKG_YOUTUBE || targetPkg == PKG_YT_MUSIC)) {
+            var snap: ScreenSnapshot? = null
+            // Wait up to ~2.5s for search results to populate (or playback to auto-start)
+            repeat(9) { attempt ->
+                delay(if (attempt == 0) 750L else 250L)
+                if (!wasPlayingBefore && audioManager?.isMusicActive == true) {
+                    return ToolExecutionOutput(true, "Started playing '$query' in $appLabel.")
+                }
+                val current = a11y.captureScreenSnapshot()
+                if (current != null && (targetPkg == null || current.packageName == targetPkg)) {
+                    snap = current
+                    if (targetPkg == PKG_SPOTIFY && findBestSpotifyResultRow(current.nodes, query) != null) {
+                        return@repeat
+                    }
+                }
+            }
+
+            if (targetPkg == PKG_SPOTIFY && snap != null) {
+                val bestRow = findBestSpotifyResultRow(snap!!.nodes, query)
+                if (bestRow != null) {
+                    val (rowNode, titleLabel) = bestRow
+                    val (tapped, _) = a11y.tapElement(rowNode.index, null)
+                    if (tapped) {
+                        delay(850L)
+                        // If tapping opened a playlist/artist/album page, auto-tap its Play button!
+                        val postSnap = a11y.captureScreenSnapshot()
+                        if (audioManager?.isMusicActive != true && postSnap != null && postSnap.packageName == PKG_SPOTIFY) {
+                            val playBtn = findPlayButtonNode(postSnap.nodes)
+                            if (playBtn != null) {
+                                a11y.tapElement(playBtn.index, null)
+                                delay(650L)
+                            }
+                        }
+                        if (audioManager?.isMusicActive == true) {
+                            val playedName = titleLabel.ifBlank { query }
+                            return ToolExecutionOutput(true, "Playing '$playedName' in Spotify.")
+                        }
+                        val latest = a11y.captureScreenSnapshot()
+                        val screenStr = latest?.let { "\n\nCURRENT SCREEN:\n${ScreenTreeSerializer.formatForLlm(it)}" }.orEmpty()
+                        return ToolExecutionOutput(
+                            true,
+                            "Opened '${titleLabel.ifBlank { query }}' in Spotify, but playback wasn't confirmed yet — tap Play or the desired track from CURRENT SCREEN.$screenStr"
+                        )
+                    }
+                }
+            }
+
+            // Playback did not auto-start (e.g. YouTube video list or Spotify slow load): return CURRENT SCREEN so Gemini can tap it!
+            val latest = a11y.captureScreenSnapshot()
+            val screenStr = latest?.let { "\n\nCURRENT SCREEN:\n${ScreenTreeSerializer.formatForLlm(it)}" }.orEmpty()
+            return ToolExecutionOutput(
+                true,
+                "Opened search for '$query' in $appLabel. Playback has not started yet — tap the best matching result from CURRENT SCREEN.$screenStr"
+            )
+        }
+
+        return ToolExecutionOutput(true, "Opened '$query' in $appLabel.")
     }
 
     private fun hasPkg(pkg: String): Boolean = runCatching {
@@ -235,5 +300,78 @@ class PlayMusicTool(
         private const val PKG_SPOTIFY = "com.spotify.music"
         private const val PKG_YT_MUSIC = "com.google.android.apps.youtube.music"
         private const val PKG_YOUTUBE = "com.google.android.youtube"
+
+        /**
+         * Inspects a Spotify search-results UiNodeSnapshot list and picks the best clickable
+         * result row (preferring playlist/album/artist if explicitly requested, otherwise top song/result).
+         */
+        internal fun findBestSpotifyResultRow(
+            nodes: List<UiNodeSnapshot>,
+            query: String
+        ): Pair<UiNodeSnapshot, String>? {
+            data class RowCandidate(
+                val row: UiNodeSnapshot,
+                val title: String,
+                val subtitle: String
+            )
+
+            val candidates = ArrayList<RowCandidate>()
+            for (i in nodes.indices) {
+                val n = nodes[i]
+                val vid = n.viewId.substringAfterLast('/')
+                if (!n.clickable) continue
+                if (vid != "row_root" && !vid.contains("search_result", ignoreCase = true)) continue
+
+                // Collect child title & subtitle nodes right after row_root
+                var title = ""
+                var subtitle = ""
+                var j = i + 1
+                while (j < nodes.size && j <= i + 6) {
+                    val next = nodes[j]
+                    val nextVid = next.viewId.substringAfterLast('/')
+                    if (next.clickable && nextVid == "row_root") break
+                    if (nextVid == "title" && title.isBlank()) title = next.text
+                    else if (nextVid == "subtitle" && subtitle.isBlank()) subtitle = next.text
+                    j++
+                }
+                candidates.add(RowCandidate(n, title, subtitle))
+            }
+            if (candidates.isEmpty()) return null
+
+            val qLower = query.lowercase()
+            val wantsPlaylist = qLower.contains("playlist") || qLower.contains("mix")
+            val wantsAlbum = qLower.contains("album")
+            val wantsArtist = qLower.contains("artist") || qLower.contains("künstler")
+
+            val preferred = when {
+                wantsPlaylist -> candidates.firstOrNull { it.subtitle.contains("playlist", ignoreCase = true) }
+                wantsAlbum -> candidates.firstOrNull { it.subtitle.contains("album", ignoreCase = true) }
+                wantsArtist -> candidates.firstOrNull {
+                    it.subtitle.contains("artist", ignoreCase = true) || it.subtitle.contains("künstler", ignoreCase = true)
+                }
+                else -> candidates.firstOrNull {
+                    it.subtitle.startsWith("Song", ignoreCase = true) ||
+                        it.subtitle.startsWith("Titel", ignoreCase = true) ||
+                        it.subtitle.startsWith("Track", ignoreCase = true)
+                }
+            } ?: candidates.first()
+
+            return preferred.row to preferred.title
+        }
+
+        internal fun findPlayButtonNode(nodes: List<UiNodeSnapshot>): UiNodeSnapshot? {
+            return nodes.firstOrNull { n ->
+                if (!n.clickable) return@firstOrNull false
+                val vid = n.viewId.substringAfterLast('/').lowercase()
+                val label = n.primaryLabel.trim().lowercase()
+                vid.contains("button_play") ||
+                    vid == "play_button" ||
+                    vid.contains("play_and_pause") ||
+                    label == "play" ||
+                    label == "abspielen" ||
+                    label.startsWith("play ") ||
+                    label.startsWith("abspielen")
+            }
+        }
     }
 }

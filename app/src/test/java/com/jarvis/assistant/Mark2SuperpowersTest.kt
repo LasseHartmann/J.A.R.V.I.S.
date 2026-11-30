@@ -11,6 +11,7 @@ import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.assist.AmbientPillStateResolver
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.DeviceTelemetry
+import com.jarvis.assistant.services.UiNodeSnapshot
 import com.jarvis.assistant.tools.AlexaHelper
 import com.jarvis.assistant.tools.CreateProtocolTool
 import com.jarvis.assistant.tools.DeleteProtocolTool
@@ -18,6 +19,7 @@ import com.jarvis.assistant.tools.FetchWebpageTool
 import com.jarvis.assistant.tools.GetWeatherTool
 import com.jarvis.assistant.tools.IrProtocolEncoder
 import com.jarvis.assistant.tools.ListRemindersTool
+import com.jarvis.assistant.tools.PlayMusicTool
 import com.jarvis.assistant.tools.SendWhatsAppTool
 import com.jarvis.assistant.tools.TransitParser
 import com.jarvis.assistant.voice.SpeakerVoiceprintEngine
@@ -265,6 +267,32 @@ class Mark2SuperpowersTest {
         assertTrue(badge.contains("PC"))
         assertEquals("Say \"Computer\"", JarvisHudWidgetProvider.formatWakeLine(s))
         assertTrue(JarvisHudWidgetProvider.formatReminderOrTelemetryLine(null, t).contains("RAM 42%"))
+    }
+
+    @Test
+    fun spotifyResultRowMatcherSelectsSongOrPlaylistAccurately() {
+        fun node(idx: Int, text: String, viewId: String, clickable: Boolean) = UiNodeSnapshot(
+            index = idx, text = text, contentDescription = "", className = "android.view.ViewGroup",
+            viewId = "com.spotify.music:id/$viewId", left = 0, top = idx * 100, right = 1000, bottom = idx * 100 + 80,
+            clickable = clickable, editable = false, scrollable = false, checked = null, focused = false, isPassword = false
+        )
+        val nodes = listOf(
+            node(7, "", "row_root", true),
+            node(8, "Get Lucky", "title", false),
+            node(9, "Song • Daft Punk", "subtitle", false),
+            node(18, "", "row_root", true),
+            node(19, "This Is Daft Punk", "title", false),
+            node(20, "Playlist • Spotify", "subtitle", false)
+        )
+        val songPick = PlayMusicTool.findBestSpotifyResultRow(nodes, "Daft Punk Get Lucky")
+        assertNotNull(songPick)
+        assertEquals(7, songPick!!.first.index)
+        assertEquals("Get Lucky", songPick.second)
+
+        val playlistPick = PlayMusicTool.findBestSpotifyResultRow(nodes, "Daft Punk playlist")
+        assertNotNull(playlistPick)
+        assertEquals(18, playlistPick!!.first.index)
+        assertEquals("This Is Daft Punk", playlistPick.second)
     }
 
     private class InMemoryMark2Store : JarvisStore {
