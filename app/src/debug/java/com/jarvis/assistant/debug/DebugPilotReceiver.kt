@@ -334,8 +334,10 @@ class DebugPilotReceiver : BroadcastReceiver() {
 
                     "test_spotify" -> {
                         val app = context.applicationContext as? JarvisApplication
-                        val q = intent.getStringExtra("query") ?: "Daft Punk Get Lucky"
+                        val q = intent.getStringExtra("query") ?: "Never Gonna Give You Up"
                         if (app != null) {
+                            // Play EXECUTE chime right before tool call to replicate real voice execution!
+                            app.container.soundEffects.play(com.jarvis.assistant.voice.StarkCue.EXECUTE)
                             val res = app.container.toolRegistry.execute(
                                 com.jarvis.assistant.agent.ToolCall(
                                     id = "dbg_spotify",

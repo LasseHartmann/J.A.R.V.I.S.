@@ -2,16 +2,19 @@ package com.jarvis.assistant.tools
 
 import android.Manifest
 import android.app.SearchManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioManager
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.services.JarvisAccessibilityService
+import com.jarvis.assistant.services.JarvisNotificationListenerService
 import com.jarvis.assistant.services.ScreenSnapshot
 import com.jarvis.assistant.services.ScreenTreeSerializer
 import com.jarvis.assistant.services.UiNodeSnapshot
@@ -187,9 +190,8 @@ class PlayMusicTool(
             }
         }
 
-        // Direct Android Media Play-From-Search intent (supported natively by Spotify, YT Music & YouTube)
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        val wasPlayingBefore = audioManager?.isMusicActive == true
+        // Snapshot current per-app MediaSession track BEFORE launching so Jarvis chimes/TTS can NEVER cause false positives!
+        val beforeSession = queryActiveMediaSession(context, targetPkg)
 
         val mediaIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -230,56 +232,68 @@ class PlayMusicTool(
             return ToolExecutionOutput(false, "Unable to start playback for '$query' in $appLabel.")
         }
 
-        // Spotify & YouTube often land on search results without auto-playing; use Accessibility pilot to tap the top result!
+        // Spotify & YouTube land on search results without auto-playing; use Accessibility pilot to tap the result!
         val a11y = JarvisAccessibilityService.instance
         if (a11y != null && (targetPkg == PKG_SPOTIFY || targetPkg == PKG_YOUTUBE || targetPkg == PKG_YT_MUSIC)) {
             var snap: ScreenSnapshot? = null
-            // Wait up to ~2.5s for search results to populate (or playback to auto-start)
-            repeat(9) { attempt ->
-                delay(if (attempt == 0) 750L else 250L)
-                if (!wasPlayingBefore && audioManager?.isMusicActive == true) {
-                    return ToolExecutionOutput(true, "Started playing '$query' in $appLabel.")
+            // Poll up to ~3.2s until the fresh search results render (using proper break, never fooled by Jarvis TTS audio!)
+            for (attempt in 0 until 11) {
+                delay(if (attempt == 0) 850L else 240L)
+
+                // Only accept auto-play if target app's own MediaSession genuinely started a matching/new track
+                val liveSession = queryActiveMediaSession(context, targetPkg)
+                if (didNewPlaybackStart(beforeSession, liveSession, query)) {
+                    val trackName = liveSession?.title?.ifBlank { query } ?: query
+                    return ToolExecutionOutput(true, "Playing '$trackName' in $appLabel.")
                 }
+
                 val current = a11y.captureScreenSnapshot()
-                if (current != null && (targetPkg == null || current.packageName == targetPkg)) {
+                if (current != null && current.packageName == targetPkg) {
                     snap = current
-                    if (targetPkg == PKG_SPOTIFY && findBestSpotifyResultRow(current.nodes, query) != null) {
-                        return@repeat
+                    if (targetPkg == PKG_SPOTIFY) {
+                        val readyRow = findBestSpotifyResultRow(current.nodes, query)
+                        if (readyRow != null && isSearchScreenFreshForQuery(current.nodes, query, attempt)) {
+                            break
+                        }
                     }
                 }
             }
 
             if (targetPkg == PKG_SPOTIFY && snap != null) {
-                val bestRow = findBestSpotifyResultRow(snap!!.nodes, query)
+                val bestRow = findBestSpotifyResultRow(snap.nodes, query)
                 if (bestRow != null) {
                     val (rowNode, titleLabel) = bestRow
                     val (tapped, _) = a11y.tapElement(rowNode.index, null)
                     if (tapped) {
-                        delay(850L)
-                        // If tapping opened a playlist/artist/album page, auto-tap its Play button!
-                        val postSnap = a11y.captureScreenSnapshot()
-                        if (audioManager?.isMusicActive != true && postSnap != null && postSnap.packageName == PKG_SPOTIFY) {
-                            val playBtn = findPlayButtonNode(postSnap.nodes)
-                            if (playBtn != null) {
-                                a11y.tapElement(playBtn.index, null)
-                                delay(650L)
+                        delay(950L)
+                        var liveSession = queryActiveMediaSession(context, PKG_SPOTIFY)
+                        // If tapping opened an Artist/Playlist/Album page instead of playing immediately, tap Play!
+                        if (liveSession?.isPlaying != true) {
+                            val postSnap = a11y.captureScreenSnapshot()
+                            if (postSnap != null && postSnap.packageName == PKG_SPOTIFY) {
+                                val playBtn = findPlayButtonNode(postSnap.nodes)
+                                if (playBtn != null) {
+                                    a11y.tapElement(playBtn.index, null)
+                                    delay(800L)
+                                    liveSession = queryActiveMediaSession(context, PKG_SPOTIFY)
+                                }
                             }
                         }
-                        if (audioManager?.isMusicActive == true) {
-                            val playedName = titleLabel.ifBlank { query }
+                        if (liveSession?.isPlaying == true) {
+                            val playedName = liveSession.title.ifBlank { titleLabel.ifBlank { query } }
                             return ToolExecutionOutput(true, "Playing '$playedName' in Spotify.")
                         }
                         val latest = a11y.captureScreenSnapshot()
                         val screenStr = latest?.let { "\n\nCURRENT SCREEN:\n${ScreenTreeSerializer.formatForLlm(it)}" }.orEmpty()
                         return ToolExecutionOutput(
                             true,
-                            "Opened '${titleLabel.ifBlank { query }}' in Spotify, but playback wasn't confirmed yet — tap Play or the desired track from CURRENT SCREEN.$screenStr"
+                            "Tapped '${titleLabel.ifBlank { query }}' in Spotify, but playback wasn't confirmed yet — tap Play or the track from CURRENT SCREEN.$screenStr"
                         )
                     }
                 }
             }
 
-            // Playback did not auto-start (e.g. YouTube video list or Spotify slow load): return CURRENT SCREEN so Gemini can tap it!
+            // Playback did not start yet (e.g. YouTube video list or Spotify still loading): return CURRENT SCREEN!
             val latest = a11y.captureScreenSnapshot()
             val screenStr = latest?.let { "\n\nCURRENT SCREEN:\n${ScreenTreeSerializer.formatForLlm(it)}" }.orEmpty()
             return ToolExecutionOutput(
@@ -289,6 +303,62 @@ class PlayMusicTool(
         }
 
         return ToolExecutionOutput(true, "Opened '$query' in $appLabel.")
+    }
+
+    private data class MediaSessionState(
+        val isPlaying: Boolean,
+        val title: String,
+        val positionMs: Long
+    )
+
+    private fun queryActiveMediaSession(context: Context, targetPkg: String?): MediaSessionState? {
+        if (targetPkg.isNullOrBlank()) return null
+        return runCatching {
+            val mgr = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return null
+            val listener = ComponentName(context, JarvisNotificationListenerService::class.java)
+            val controllers = mgr.getActiveSessions(listener)
+            val match = controllers.firstOrNull { it.packageName == targetPkg } ?: return null
+            val state = match.playbackState
+            val isPlaying = state?.state == PlaybackState.STATE_PLAYING ||
+                state?.state == PlaybackState.STATE_BUFFERING
+            val title = match.metadata?.description?.title?.toString().orEmpty().trim()
+            MediaSessionState(isPlaying = isPlaying, title = title, positionMs = state?.position ?: 0L)
+        }.getOrNull()
+    }
+
+    private fun didNewPlaybackStart(
+        before: MediaSessionState?,
+        now: MediaSessionState?,
+        query: String
+    ): Boolean {
+        if (now == null || !now.isPlaying) return false
+        if (before == null || !before.isPlaying) {
+            // Transitioned from paused/stopped -> playing; verify title changed or matches query
+            val titleChanged = now.title.isNotBlank() && !now.title.equals(before?.title, ignoreCase = true)
+            val titleMatches = now.title.isNotBlank() && queryMatchesTitle(query, now.title)
+            return titleChanged || titleMatches
+        }
+        // Was already playing before -> only true if track title actually switched to something new
+        return now.title.isNotBlank() && !now.title.equals(before.title, ignoreCase = true)
+    }
+
+    private fun queryMatchesTitle(query: String, title: String): Boolean {
+        val tLower = title.lowercase()
+        val tokens = query.lowercase().split(Regex("\\s+")).filter { it.length >= 3 }
+        return tokens.any { tLower.contains(it) }
+    }
+
+    /**
+     * Avoids tapping stale search results from a previous query while Spotify is updating the list.
+     */
+    private fun isSearchScreenFreshForQuery(nodes: List<UiNodeSnapshot>, query: String, attempt: Int): Boolean {
+        if (attempt >= 4) return true
+        val editNode = nodes.firstOrNull { it.editable && it.text.isNotBlank() } ?: return true
+        val editText = editNode.text.trim().lowercase()
+        val qLower = query.trim().lowercase()
+        if (editText == qLower || editText.contains(qLower) || qLower.contains(editText)) return true
+        val qTokens = qLower.split(Regex("\\s+")).filter { it.length >= 3 }
+        return qTokens.isNotEmpty() && qTokens.any { editText.contains(it) }
     }
 
     private fun hasPkg(pkg: String): Boolean = runCatching {
