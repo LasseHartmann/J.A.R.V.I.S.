@@ -80,6 +80,7 @@ object AmbientPillStateResolver {
             lower.contains("public_transit") -> "Checking transit"
             lower.contains("send_whatsapp") -> "WhatsApp"
             lower.contains("play_music") -> "Starting music"
+            lower.contains("switch_spotify_device") -> "Spotify Connect"
             lower.contains("control_ir_device") -> "IR blaster"
             lower.contains("smart_home") -> "Smart home"
             lower.contains("alexa") -> "Amazon Alexa"

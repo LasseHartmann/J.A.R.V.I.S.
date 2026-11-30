@@ -50,6 +50,7 @@ class ToolRegistry(
             NavigateToTool(context, prepareScreenForPilot),
             SendWhatsAppTool(context, prepareScreenForPilot),
             PlayMusicTool(context, prepareScreenForPilot),
+            SwitchSpotifyDeviceTool(context, prepareScreenForPilot),
             OpenUrlTool(context, prepareScreenForPilot),
             WebSearchTool(context, prepareScreenForPilot),
             // Accessibility Screen Pilot

@@ -66,7 +66,7 @@ object ScreenTreeSerializer {
         }
     }
 
-    fun formatForLlm(snapshot: ScreenSnapshot, maxNodes: Int = 75): String = buildString {
+    fun formatForLlm(snapshot: ScreenSnapshot, maxNodes: Int = 95): String = buildString {
         appendLine("SCREEN_APP: ${snapshot.packageName.ifBlank { "unknown" }} (${snapshot.screenWidth}x${snapshot.screenHeight})")
         if (snapshot.isSensitiveApp) {
             appendLine("[SECURITY SHIELD ACTIVE] Sensitive financial/password app detected. Screen text is redacted; confirm with the user before interacting.")

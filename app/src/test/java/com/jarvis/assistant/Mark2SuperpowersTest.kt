@@ -21,6 +21,7 @@ import com.jarvis.assistant.tools.IrProtocolEncoder
 import com.jarvis.assistant.tools.ListRemindersTool
 import com.jarvis.assistant.tools.PlayMusicTool
 import com.jarvis.assistant.tools.SendWhatsAppTool
+import com.jarvis.assistant.tools.SwitchSpotifyDeviceTool
 import com.jarvis.assistant.tools.TransitParser
 import com.jarvis.assistant.voice.SpeakerVoiceprintEngine
 import com.jarvis.assistant.widget.JarvisHudWidgetProvider
@@ -293,6 +294,46 @@ class Mark2SuperpowersTest {
         assertNotNull(playlistPick)
         assertEquals(18, playlistPick!!.first.index)
         assertEquals("This Is Daft Punk", playlistPick.second)
+    }
+
+    @Test
+    fun spotifyConnectPickerExtractsAndMatchesRealDevices() {
+        fun n(idx: Int, text: String, desc: String = "", viewId: String = "", clickable: Boolean = false, top: Int = idx * 80) =
+            UiNodeSnapshot(
+                index = idx, text = text, contentDescription = desc, className = "android.view.View",
+                viewId = viewId, left = 0, top = top, right = 1200, bottom = top + 70,
+                clickable = clickable, editable = false, scrollable = false, checked = null, focused = false, isPassword = false
+            )
+
+        val nodes = listOf(
+            n(2, "", "Close", "com.spotify.music:id/bottom_sheet_grapple", clickable = true, top = 840),
+            n(3, "Connect", top = 950),
+            n(4, "", clickable = true, top = 1120),
+            n(5, "This phone", top = 1130),
+            n(7, "", "Playing Printer Jam by Mistabishi", top = 1170),
+            n(12, "", clickable = true, top = 1790),
+            n(13, "MYGAMINGPC", top = 1800),
+            n(14, "", "Open context menu for MYGAMINGPC", clickable = true, top = 1800),
+            n(15, "", clickable = true, top = 1970),
+            n(16, "Amazon FireTV Cube Gen 2", top = 1980),
+            n(18, "", clickable = true, top = 2150),
+            n(19, "Living Room Echo Show", top = 2160),
+            n(22, "", clickable = true, top = 2580),
+            n(23, "Start a Jam", top = 2590)
+        )
+
+        assertTrue(SwitchSpotifyDeviceTool.isConnectSheetOpen(nodes))
+        val devices = SwitchSpotifyDeviceTool.extractConnectDevices(nodes)
+        assertEquals(4, devices.size)
+        assertEquals("This phone", devices[0].name)
+        assertEquals("MYGAMINGPC", devices[1].name)
+        assertEquals("Amazon FireTV Cube Gen 2", devices[2].name)
+        assertEquals("Living Room Echo Show", devices[3].name)
+
+        assertEquals("MYGAMINGPC", SwitchSpotifyDeviceTool.matchConnectDevice(devices, "my PC")?.name)
+        assertEquals("Living Room Echo Show", SwitchSpotifyDeviceTool.matchConnectDevice(devices, "Echo Show")?.name)
+        assertEquals("Amazon FireTV Cube Gen 2", SwitchSpotifyDeviceTool.matchConnectDevice(devices, "Fire TV")?.name)
+        assertEquals("This phone", SwitchSpotifyDeviceTool.matchConnectDevice(devices, "this phone")?.name)
     }
 
     private class InMemoryMark2Store : JarvisStore {

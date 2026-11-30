@@ -73,8 +73,8 @@ class JarvisTaskCoordinator(
     val headlessSpeechActive: StateFlow<Boolean> = _headlessSpeechActive.asStateFlow()
 
     private val exitAfterTools = setOf(
-        "open_app", "navigate_to", "send_whatsapp", "play_music", "analyze_screen_vision",
-        "alexa_app_command", "open_url", "web_search", "open_system_panel",
+        "open_app", "navigate_to", "send_whatsapp", "play_music", "switch_spotify_device",
+        "analyze_screen_vision", "alexa_app_command", "open_url", "web_search", "open_system_panel",
         "make_call", "global_action", "tap_element", "tap_coordinates", "type_text", "scroll_screen"
     )
 

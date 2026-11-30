@@ -422,8 +422,8 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "JarvisPilot"
-        private const val MAX_DEPTH = 18
-        private const val MAX_NODES = 120
+        private const val MAX_DEPTH = 42
+        private const val MAX_NODES = 220
 
         @Volatile
         var instance: JarvisAccessibilityService? = null

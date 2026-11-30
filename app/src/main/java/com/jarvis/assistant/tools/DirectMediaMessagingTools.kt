@@ -166,6 +166,12 @@ class PlayMusicTool(
                 "Target media app: spotify (default for music), youtube_music, youtube, or auto.",
                 required = false,
                 enumValues = listOf("spotify", "youtube_music", "youtube", "auto")
+            ),
+            ToolParam(
+                "device",
+                "string",
+                "Optional Spotify Connect playback device to switch to (e.g. 'This phone', 'PC', 'Echo Show', 'FireTV').",
+                required = false
             )
         ),
         defaultRisk = RiskLevel.SAFE
@@ -175,6 +181,7 @@ class PlayMusicTool(
         val query = args.optString("query", "").trim()
         if (query.isBlank()) return ToolExecutionOutput(false, "Media search query is empty.")
         val appChoice = args.optString("app", "auto").trim().lowercase()
+        val targetDevice = args.optString("device", "").trim()
 
         prepareScreenForPilot()
 
@@ -281,6 +288,14 @@ class PlayMusicTool(
                         }
                         if (liveSession?.isPlaying == true) {
                             val playedName = liveSession.title.ifBlank { titleLabel.ifBlank { query } }
+                            if (targetDevice.isNotBlank()) {
+                                val switchRes = SwitchSpotifyDeviceTool(context, prepareScreenForPilot)
+                                    .switchDeviceInternal(targetDevice, skipLaunchIfAlreadyInSpotify = true)
+                                return ToolExecutionOutput(
+                                    true,
+                                    "Playing '$playedName' in Spotify. ${switchRes.message}"
+                                )
+                            }
                             return ToolExecutionOutput(true, "Playing '$playedName' in Spotify.")
                         }
                         val latest = a11y.captureScreenSnapshot()
@@ -441,6 +456,379 @@ class PlayMusicTool(
                     label == "abspielen" ||
                     label.startsWith("play ") ||
                     label.startsWith("abspielen")
+            }
+        }
+    }
+}
+
+/**
+ * Switches Spotify Connect playback output device automatically from either Spotify's Home/mini-player
+ * bar or the Full Now Playing screen (or lists all available Spotify Connect devices).
+ */
+class SwitchSpotifyDeviceTool(
+    private val context: Context,
+    private val prepareScreenForPilot: suspend () -> Unit = {}
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "switch_spotify_device",
+        description = "Switch Spotify Connect playback to another speaker, TV, Echo, PC, or back to this phone — or list all available Spotify Connect devices. Automatically taps Spotify's device/Connect button from either the Home mini-player bar or the Now Playing screen and selects the requested device.",
+        params = listOf(
+            ToolParam(
+                name = "device_name",
+                type = "string",
+                description = "Target Spotify Connect device name or type (e.g. 'This phone', 'PC', 'Echo Show', 'FireTV', 'speaker'). Omit or pass 'list' to list available devices.",
+                required = false
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val requested = args.optString("device_name", "").trim()
+        return switchDeviceInternal(requested, skipLaunchIfAlreadyInSpotify = false)
+    }
+
+    internal suspend fun switchDeviceInternal(
+        requestedDevice: String,
+        skipLaunchIfAlreadyInSpotify: Boolean
+    ): ToolExecutionOutput {
+        val a11y = JarvisAccessibilityService.instance
+            ?: return ToolExecutionOutput(
+                false,
+                "Accessibility Phone Pilot is offline. Enable it in Jarvis Phone Permissions to switch Spotify devices."
+            )
+
+        prepareScreenForPilot()
+
+        // 1. Ensure Spotify is open in the foreground
+        var snap = a11y.captureScreenSnapshot()
+        if (!skipLaunchIfAlreadyInSpotify || snap?.packageName != PKG_SPOTIFY) {
+            if (snap?.packageName != PKG_SPOTIFY) {
+                val launch = context.packageManager.getLaunchIntentForPackage(PKG_SPOTIFY)
+                    ?: return ToolExecutionOutput(false, "Spotify is not installed on this device.")
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { context.startActivity(launch) }
+                for (i in 0 until 8) {
+                    delay(350L)
+                    val cur = a11y.captureScreenSnapshot()
+                    if (cur != null && cur.packageName == PKG_SPOTIFY) {
+                        snap = cur
+                        break
+                    }
+                }
+            }
+        }
+        snap = a11y.captureScreenSnapshot()
+        if (snap == null || snap.packageName != PKG_SPOTIFY) {
+            return ToolExecutionOutput(false, "Could not bring Spotify to the foreground.")
+        }
+
+        // 2. Open the Spotify Connect device sheet if not already visible
+        if (!isConnectSheetOpen(snap.nodes)) {
+            var opened = tryOpenConnectSheet(a11y, snap)
+            if (!opened) {
+                // If on a Search / overlay page without the mini-player bar, go back to Home tab first
+                val homeTab = snap.nodes.firstOrNull { n ->
+                    n.contentDescription.startsWith("Home", ignoreCase = true) ||
+                        n.contentDescription.startsWith("Start", ignoreCase = true)
+                }
+                if (homeTab != null) {
+                    a11y.tapElement(homeTab.index, null)
+                    delay(750L)
+                    snap = a11y.captureScreenSnapshot()
+                    if (snap != null && snap.packageName == PKG_SPOTIFY) {
+                        opened = tryOpenConnectSheet(a11y, snap)
+                    }
+                }
+            }
+            if (!opened) {
+                val latest = a11y.captureScreenSnapshot()
+                val tree = latest?.let { "\n\nCURRENT SCREEN:\n${ScreenTreeSerializer.formatForLlm(it)}" }.orEmpty()
+                return ToolExecutionOutput(
+                    false,
+                    "Could not open Spotify's Connect device picker automatically. Tap the Connect icon from CURRENT SCREEN.$tree"
+                )
+            }
+        }
+
+        // 3. Give Spotify Connect ~800ms to populate available devices on LAN / other networks
+        delay(800L)
+        var pickerSnap = a11y.captureScreenSnapshot()
+        var devices = pickerSnap?.let { extractConnectDevices(it.nodes) }.orEmpty()
+        if (devices.size <= 1) {
+            delay(900L)
+            pickerSnap = a11y.captureScreenSnapshot()
+            devices = pickerSnap?.let { extractConnectDevices(it.nodes) }.orEmpty()
+        }
+
+        if (devices.isEmpty()) {
+            val tree = pickerSnap?.let { "\n\nCURRENT SCREEN:\n${ScreenTreeSerializer.formatForLlm(it)}" }.orEmpty()
+            return ToolExecutionOutput(
+                false,
+                "Spotify Connect opened, but no selectable devices were detected.$tree"
+            )
+        }
+
+        val deviceNames = devices.joinToString(", ") { it.name }
+        if (requestedDevice.isBlank() || requestedDevice.equals("list", ignoreCase = true)) {
+            return ToolExecutionOutput(true, "Available Spotify Connect devices: $deviceNames.")
+        }
+
+        val target = matchConnectDevice(devices, requestedDevice)
+        if (target == null) {
+            val tree = pickerSnap?.let { "\n\nCURRENT SCREEN:\n${ScreenTreeSerializer.formatForLlm(it)}" }.orEmpty()
+            return ToolExecutionOutput(
+                false,
+                "No Spotify Connect device matched '$requestedDevice'. Available devices: $deviceNames.$tree"
+            )
+        }
+
+        val (tapped, _) = a11y.tapElement(target.rowNode.index, null)
+        if (!tapped) {
+            return ToolExecutionOutput(false, "Found Spotify device '${target.name}' but could not tap it.")
+        }
+
+        delay(700L)
+        return ToolExecutionOutput(
+            true,
+            "Switched Spotify playback to '${target.name}'.",
+            JSONObject()
+                .put("device", target.name)
+                .put("available_devices", deviceNames)
+        )
+    }
+
+    private suspend fun tryOpenConnectSheet(
+        a11y: JarvisAccessibilityService,
+        snap: ScreenSnapshot
+    ): Boolean {
+        val btn = findConnectButtonNode(snap.nodes, snap.screenWidth, snap.screenHeight)
+        if (btn != null) {
+            a11y.tapElement(btn.index, null)
+        } else if (isFullNowPlayingScreen(snap.nodes)) {
+            // Bottom-left Connect icon on Spotify Full Now Playing screen
+            a11y.tapNormalizedCoordinates(0.11f, 0.90f, false)
+        } else {
+            // Mini-player Connect icon on Spotify Home / Library bottom bar (left of '+' and Play/Pause)
+            a11y.tapNormalizedCoordinates(0.695f, 0.883f, false)
+        }
+
+        for (attempt in 0 until 8) {
+            delay(260L)
+            val cur = a11y.captureScreenSnapshot() ?: continue
+            if (cur.packageName == PKG_SPOTIFY && isConnectSheetOpen(cur.nodes)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    data class SpotifyConnectDevice(
+        val name: String,
+        val rowNode: UiNodeSnapshot,
+        val isActive: Boolean = false
+    )
+
+    companion object {
+        private const val PKG_SPOTIFY = "com.spotify.music"
+
+        internal fun isConnectSheetOpen(nodes: List<UiNodeSnapshot>): Boolean {
+            val hasConnectHeader = nodes.any {
+                it.text.equals("Connect", ignoreCase = true) ||
+                    it.text.equals("Verbinden", ignoreCase = true) ||
+                    it.text.equals("Connect to a device", ignoreCase = true) ||
+                    it.text.equals("Mit einem Gerät verbinden", ignoreCase = true)
+            }
+            val hasSheetMarkers = nodes.any {
+                it.viewId.substringAfterLast('/') == "bottom_sheet_grapple" ||
+                    it.text.equals("This phone", ignoreCase = true) ||
+                    it.text.equals("Dieses Smartphone", ignoreCase = true) ||
+                    it.text.contains("other networks", ignoreCase = true) ||
+                    it.text.contains("anderen Netzwerken", ignoreCase = true) ||
+                    it.text.contains("Start a Jam", ignoreCase = true)
+            }
+            return hasConnectHeader && hasSheetMarkers
+        }
+
+        internal fun isFullNowPlayingScreen(nodes: List<UiNodeSnapshot>): Boolean {
+            val hasMiniTabs = nodes.any {
+                it.contentDescription.contains("Tab 1 of", ignoreCase = true) ||
+                    it.contentDescription.contains("Tab 2 of", ignoreCase = true)
+            }
+            if (hasMiniTabs) return false
+            return nodes.any { n ->
+                val d = n.primaryLabel.lowercase()
+                d.contains("playing from") || d.contains("wird abgespielt aus") ||
+                    d == "shuffle" || d == "repeat" || d == "queue" ||
+                    n.viewId.contains("now_playing_bar", ignoreCase = true).not() &&
+                    (n.viewId.contains("seekbar", ignoreCase = true) || n.viewId.contains("duration", ignoreCase = true))
+            }
+        }
+
+        internal fun findConnectButtonNode(
+            nodes: List<UiNodeSnapshot>,
+            screenW: Int,
+            screenH: Int
+        ): UiNodeSnapshot? {
+            // 1. Direct View ID match (works on Spotify Home mini-player AND Full Now Playing!)
+            val byId = nodes.firstOrNull { n ->
+                val vid = n.viewId.substringAfterLast('/').lowercase()
+                vid == "connect_destination_button" ||
+                    vid == "connect_button" ||
+                    vid.contains("connect_entry") ||
+                    vid.contains("device_picker_button") ||
+                    vid.contains("connect_icon")
+            }
+            if (byId != null) return byId
+
+            // 2. Accessibility contentDescription / text match (EN + DE)
+            val byDesc = nodes.firstOrNull { n ->
+                val d = n.contentDescription.lowercase()
+                val t = n.text.lowercase()
+                d.contains("connect to a device") ||
+                    d.contains("available devices") ||
+                    d.contains("devices available") ||
+                    d.contains("mit einem gerät verbinden") ||
+                    d.contains("verfügbare geräte") ||
+                    d.contains("gerät auswählen") ||
+                    (n.clickable && (d.contains("connect") || t == "lossless"))
+            }
+            if (byDesc != null) return byDesc
+
+            // 3. Full Now Playing bottom-left Connect button next to Lossless / active device name
+            if (screenW > 0 && screenH > 0) {
+                val bottomLeft = nodes.firstOrNull { n ->
+                    n.clickable &&
+                        n.centerX < (screenW * 0.42f) &&
+                        n.centerY in (screenH * 0.82f).toInt()..(screenH * 0.95f).toInt() &&
+                        !n.primaryLabel.contains("home", ignoreCase = true) &&
+                        !n.primaryLabel.contains("songdna", ignoreCase = true)
+                }
+                if (bottomLeft != null && isFullNowPlayingScreen(nodes)) return bottomLeft
+            }
+            return null
+        }
+
+        /**
+         * Parses all clickable device rows from Spotify's Connect bottom sheet.
+         * Matches the live Spotify Connect UI structure:
+         *   #4  [VIEW,CLICK] -> #5 [TXT] "This phone"
+         *   #12 [VIEW,CLICK] -> #13 [TXT] "MY-PC"
+         *   #15 [VIEW,CLICK] -> #16 [TXT] "Amazon FireTV Cube Gen 2"
+         *   #18 [VIEW,CLICK] -> #19 [TXT] "Living Room Echo Show"
+         */
+        internal fun extractConnectDevices(nodes: List<UiNodeSnapshot>): List<SpotifyConnectDevice> {
+            val ignoredLabels = setOf(
+                "connect", "verbinden", "close", "schließen",
+                "start a jam", "jam starten",
+                "find bluetooth devices", "bluetooth-geräte suchen",
+                "on other networks", "in anderen netzwerken",
+                "select a device", "gerät auswählen",
+                "listening on", "wiedergabe auf",
+                "auto-invite people nearby to a jam",
+                "no devices found on this network"
+            )
+            val out = ArrayList<SpotifyConnectDevice>()
+            val seen = HashSet<String>()
+
+            for (i in nodes.indices) {
+                val n = nodes[i]
+                if (!n.clickable) continue
+                if (n.viewId.substringAfterLast('/') == "bottom_sheet_grapple") continue
+                if (n.contentDescription.startsWith("Open context menu", ignoreCase = true)) continue
+                if (n.contentDescription.startsWith("Kontextmenü", ignoreCase = true)) continue
+                if (n.checked != null) continue // skip switch toggles like Auto-invite Jam
+
+                // Ignore full-screen backdrop scrim or bottom footer bar
+                if (n.bottom - n.top > 900) continue
+
+                var label = n.text.trim()
+                if (label.isBlank()) {
+                    // Find the first text child right after this clickable row within the same vertical band
+                    var j = i + 1
+                    while (j < nodes.size && j <= i + 4) {
+                        val child = nodes[j]
+                        if (child.clickable && child.centerX < 950) break
+                        val txt = child.text.trim()
+                        if (txt.isNotBlank() &&
+                            !txt.equals("Lossless", ignoreCase = true) &&
+                            child.top >= n.top - 40 && child.bottom <= n.bottom + 40
+                        ) {
+                            label = txt
+                            break
+                        }
+                        j++
+                    }
+                }
+
+                val low = label.lowercase()
+                if (label.isBlank() || low in ignoredLabels) continue
+                if (low.startsWith("auto-invite") || low.startsWith("no devices found") || low.startsWith("playing ")) continue
+                if (seen.add(low)) {
+                    val active = i + 2 < nodes.size &&
+                        nodes.subList(i, minOf(nodes.size, i + 5)).any {
+                            it.contentDescription.startsWith("Playing ", ignoreCase = true) ||
+                                it.contentDescription.startsWith("Paused", ignoreCase = true)
+                        }
+                    out.add(SpotifyConnectDevice(name = label, rowNode = n, isActive = active))
+                }
+            }
+            return out
+        }
+
+        internal fun matchConnectDevice(
+            devices: List<SpotifyConnectDevice>,
+            query: String
+        ): SpotifyConnectDevice? {
+            val q = query.trim().lowercase()
+            if (q.isBlank()) return null
+
+            // 1. Exact or direct substring match
+            devices.firstOrNull { it.name.equals(q, ignoreCase = true) }?.let { return it }
+            devices.firstOrNull { it.name.lowercase().contains(q) || q.contains(it.name.lowercase()) }?.let { return it }
+
+            // 2. Smart semantic aliases (phone, PC, Echo/Alexa, FireTV/TV)
+            val phoneAliases = listOf("this phone", "phone", "handy", "smartphone", "mobile", "xiaomi", "here", "hier", "dieses gerät")
+            if (phoneAliases.any { q.contains(it) }) {
+                devices.firstOrNull {
+                    val l = it.name.lowercase()
+                    l.contains("this phone") || l.contains("dieses smartphone") || l.contains("dieses gerät") || l.contains("xiaomi") || l.contains("phone")
+                }?.let { return it }
+            }
+
+            val pcAliases = listOf("pc", "computer", "desktop", "windows", "rechner", "laptop", "mac")
+            if (pcAliases.any { Regex("(^|\\b)${Regex.escape(it)}(\\b|$)").containsMatchIn(q) }) {
+                devices.firstOrNull {
+                    val l = it.name.lowercase()
+                    l.contains("pc") || l.contains("desktop") || l.contains("gaming") || l.contains("windows") || l.contains("laptop") || l.contains("mac")
+                }?.let { return it }
+            }
+
+            val tvAliases = listOf("tv", "firetv", "fire tv", "cube", "fernseher", "chromecast")
+            if (tvAliases.any { q.contains(it) }) {
+                devices.firstOrNull {
+                    val l = it.name.lowercase()
+                    l.contains("tv") || l.contains("fire") || l.contains("cube") || l.contains("chromecast")
+                }?.let { return it }
+            }
+
+            val echoAliases = listOf("echo", "alexa", "show", "dot", "speaker", "lautsprecher", "sonos")
+            if (echoAliases.any { q.contains(it) }) {
+                devices.firstOrNull {
+                    val l = it.name.lowercase()
+                    l.contains("echo") || l.contains("alexa") || l.contains("show") || l.contains("dot") || l.contains("sonos") || l.contains("speaker")
+                }?.let { return it }
+            }
+
+            // 3. Token overlap fallback
+            val qTokens = q.split(Regex("\\s+")).filter { it.length >= 2 }
+            return devices.maxByOrNull { dev ->
+                val dLow = dev.name.lowercase()
+                qTokens.count { dLow.contains(it) }
+            }?.takeIf { dev ->
+                val dLow = dev.name.lowercase()
+                qTokens.any { dLow.contains(it) }
             }
         }
     }

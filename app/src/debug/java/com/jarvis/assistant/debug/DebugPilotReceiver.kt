@@ -349,6 +349,21 @@ class DebugPilotReceiver : BroadcastReceiver() {
                         }
                     }
 
+                    "test_spotify_device" -> {
+                        val app = context.applicationContext as? JarvisApplication
+                        val dev = intent.getStringExtra("device") ?: "list"
+                        if (app != null) {
+                            val res = app.container.toolRegistry.execute(
+                                com.jarvis.assistant.agent.ToolCall(
+                                    id = "dbg_sp_dev",
+                                    name = "switch_spotify_device",
+                                    arguments = org.json.JSONObject().put("device_name", dev)
+                                )
+                            )
+                            Log.i(TAG, "RESULT_SPOTIFY_DEVICE: ok=${res.success} out=${res.output.take(360).replace('\n', ' ')}")
+                        }
+                    }
+
                     else -> Log.w(TAG, "RESULT: unknown action=$action")
                 }
             } finally {
