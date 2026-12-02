@@ -184,13 +184,19 @@ def test_qr_bootstrap_encryption_and_api(tmp_path: Path) -> None:
                 },
             },
         )
+        # Verify /ws/ui receives live bootstrap_imported event during /pair/bootstrap
         tok = store.current.pc_bridge_token
-        boot = client.post(
-            "/pair/bootstrap",
-            headers={"Authorization": f"Bearer {tok}"},
-            json={"iv": iv, "ciphertext": ct},
-        )
-        assert boot.status_code == 200
+        with client.websocket_connect("/ws/ui") as ui_ws:
+            init_msg = json.loads(ui_ws.receive_text())
+            assert init_msg["type"] == "init"
+            boot = client.post(
+                "/pair/bootstrap",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"iv": iv, "ciphertext": ct},
+            )
+            assert boot.status_code == 200
+            ev = json.loads(ui_ws.receive_text())
+            assert ev["type"] == "bootstrap_imported"
         assert store.current.gemini_api_key == "fake-key-from-phone"
         assert store.current.hud_color_theme == "STARK_FROST"
         assert any(m["mem_key"] == "home_station" for m in db.list_memories())

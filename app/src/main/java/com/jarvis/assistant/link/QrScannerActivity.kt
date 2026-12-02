@@ -6,8 +6,14 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -18,6 +24,7 @@ import android.media.ImageReader
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Size
 import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
@@ -33,11 +40,15 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.jarvis.assistant.JarvisApplication
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
- * Lightweight, zero-bloat Camera2 + ZXing QR Scanner Activity for 1-Scan Windows Pairing.
- * Pure black HUD framing with automatic return once a jarvis-pair://v1 QR is recognized.
+ * Lightweight, true-aspect-ratio Camera2 + ZXing QR Scanner Activity for 1-Scan Windows Pairing.
+ * Applies exact center-crop Matrix transform on TextureView so preview is never stretched,
+ * with a clean Stark HUD corner-bracket reticle matching the user's selected finish.
  */
 class QrScannerActivity : ComponentActivity() {
 
@@ -47,6 +58,8 @@ class QrScannerActivity : ComponentActivity() {
     private var imageReader: ImageReader? = null
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
+    private var previewSize: Size = Size(1280, 720)
+    private var sensorOrientation: Int = 90
     private val decodedOnce = AtomicBoolean(false)
 
     private val qrReader = MultiFormatReader().apply {
@@ -61,6 +74,10 @@ class QrScannerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val accentColor = runCatching {
+            (application as JarvisApplication).container.settingsStore.current().hudColorTheme.primaryArgb
+        }.getOrDefault(0xFFF0B44C.toInt())
+
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -74,24 +91,43 @@ class QrScannerActivity : ComponentActivity() {
             )
         )
 
-        val reticleSize = (240 * resources.displayMetrics.density).toInt()
-        val reticle = View(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            foreground = ContextCompat.getDrawable(this@QrScannerActivity, android.R.drawable.dialog_holo_light_frame)
-            alpha = 0.65f
+        // Crisp Stark corner-bracket viewfinder with dimmed outer mask
+        val overlay = StarkQrReticleView(this, accentColor)
+        root.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val d = resources.displayMetrics.density
+        val closeBtn = TextView(this).apply {
+            text = "Cancel"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding((18 * d).toInt(), (10 * d).toInt(), (18 * d).toInt(), (10 * d).toInt())
+            setBackgroundColor(Color.argb(140, 16, 17, 20))
+            setOnClickListener { finish() }
         }
         root.addView(
-            reticle,
-            FrameLayout.LayoutParams(reticleSize, reticleSize, Gravity.CENTER)
+            closeBtn,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = (46 * d).toInt()
+                marginEnd = (18 * d).toInt()
+            }
         )
 
         val label = TextView(this).apply {
             text = "Point at the QR code in J.A.R.V.I.S. for Windows"
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 14.5f
             gravity = Gravity.CENTER
-            setPadding(32, 24, 32, 24)
-            setBackgroundColor(Color.argb(170, 0, 0, 0))
+            setPadding((24 * d).toInt(), (18 * d).toInt(), (24 * d).toInt(), (42 * d).toInt())
         }
         root.addView(
             label,
@@ -118,7 +154,9 @@ class QrScannerActivity : ComponentActivity() {
             } else {
                 textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) = openCamera()
-                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                        configurePreviewTransform(w, h)
+                    }
                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
                     override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                 }
@@ -126,7 +164,9 @@ class QrScannerActivity : ComponentActivity() {
         }
     }
 
+    @Deprecated("Handled directly by QrScannerActivity camera permission prompt")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        @Suppress("DEPRECATION")
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 901 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             if (textureView.isAvailable) openCamera()
@@ -153,6 +193,46 @@ class QrScannerActivity : ComponentActivity() {
         bgHandler = null
     }
 
+    private fun chooseBestPreviewSize(choices: Array<Size>?, viewW: Int, viewH: Int): Size {
+        if (choices.isNullOrEmpty()) return Size(1280, 720)
+        val rotated = sensorOrientation == 90 || sensorOrientation == 270
+        val targetAspect = if (viewW > 0 && viewH > 0) {
+            if (rotated) viewH.toDouble() / viewW.toDouble() else viewW.toDouble() / viewH.toDouble()
+        } else {
+            16.0 / 9.0
+        }
+        val candidates = choices.filter { it.width in 720..1920 && it.height in 480..1440 }
+            .ifEmpty { choices.toList() }
+        return candidates.minByOrNull { sz ->
+            val aspectDiff = abs((sz.width.toDouble() / sz.height.toDouble()) - targetAspect)
+            val areaPenalty = abs(sz.width - 1280) / 4000.0
+            aspectDiff + areaPenalty
+        } ?: Size(1280, 720)
+    }
+
+    /**
+     * Applies uniform center-crop Matrix so TextureView renders true 1:1 square pixels
+     * with zero vertical/horizontal stretching on tall AMOLED aspect ratios (e.g. 20:9).
+     */
+    private fun configurePreviewTransform(viewW: Int, viewH: Int) {
+        if (viewW <= 0 || viewH <= 0) return
+        val rotated = sensorOrientation == 90 || sensorOrientation == 270
+        val naturalW = (if (rotated) previewSize.height else previewSize.width).toFloat()
+        val naturalH = (if (rotated) previewSize.width else previewSize.height).toFloat()
+        if (naturalW <= 0f || naturalH <= 0f) return
+
+        val scaleX = viewW.toFloat() / naturalW
+        val scaleY = viewH.toFloat() / naturalH
+        val uniform = max(scaleX, scaleY)
+
+        val matrix = Matrix().apply {
+            setScale(uniform / scaleX, uniform / scaleY, viewW / 2f, viewH / 2f)
+        }
+        runOnUiThread {
+            textureView.setTransform(matrix)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun openCamera() {
         val mgr = getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
@@ -161,6 +241,13 @@ class QrScannerActivity : ComponentActivity() {
         } ?: mgr.cameraIdList.firstOrNull() ?: return
 
         runCatching {
+            val chars = mgr.getCameraCharacteristics(backId)
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(SurfaceTexture::class.java)
+            previewSize = chooseBestPreviewSize(sizes, textureView.width, textureView.height)
+            configurePreviewTransform(textureView.width, textureView.height)
+
             mgr.openCamera(backId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
@@ -181,7 +268,8 @@ class QrScannerActivity : ComponentActivity() {
 
     private fun startPreview(camera: CameraDevice) {
         val st = textureView.surfaceTexture ?: return
-        st.setDefaultBufferSize(1280, 720)
+        st.setDefaultBufferSize(previewSize.width, previewSize.height)
+        configurePreviewTransform(textureView.width, textureView.height)
         val previewSurface = Surface(st)
 
         val reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
@@ -202,7 +290,6 @@ class QrScannerActivity : ComponentActivity() {
                 val w = img.width
                 val h = img.height
 
-                // Compact tightly if rowStride > width
                 val yData = if (rowStride == w) {
                     bytes
                 } else {
@@ -256,6 +343,56 @@ class QrScannerActivity : ComponentActivity() {
         cameraDevice = null
         runCatching { imageReader?.close() }
         imageReader = null
+    }
+
+    private class StarkQrReticleView(context: Context, accentColor: Int) : View(context) {
+        private val d = resources.displayMetrics.density
+        private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(145, 0, 0, 0)
+            style = Paint.Style.FILL
+        }
+        private val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        }
+        private val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentColor
+            style = Paint.Style.STROKE
+            strokeWidth = 3.2f * d
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val frameRect = RectF()
+
+        init {
+            setLayerType(LAYER_TYPE_SOFTWARE, null)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val box = minOf(width, height) * 0.66f
+            val left = (width - box) / 2f
+            val top = (height - box) / 2f - 18f * d
+            val right = left + box
+            val bottom = top + box
+            val r = 22f * d
+            frameRect.set(left, top, right, bottom)
+
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), maskPaint)
+            canvas.drawRoundRect(frameRect, r, r, clearPaint)
+
+            val corner = 28f * d
+            // Top-left
+            canvas.drawLine(left, top + corner, left, top + r * 0.4f, bracketPaint)
+            canvas.drawLine(left + r * 0.4f, top, left + corner, top, bracketPaint)
+            // Top-right
+            canvas.drawLine(right - corner, top, right - r * 0.4f, top, bracketPaint)
+            canvas.drawLine(right, top + r * 0.4f, right, top + corner, bracketPaint)
+            // Bottom-left
+            canvas.drawLine(left, bottom - corner, left, bottom - r * 0.4f, bracketPaint)
+            canvas.drawLine(left + r * 0.4f, bottom, left + corner, bottom, bracketPaint)
+            // Bottom-right
+            canvas.drawLine(right - corner, bottom, right - r * 0.4f, bottom, bracketPaint)
+            canvas.drawLine(right, bottom - r * 0.4f, right, bottom - corner, bracketPaint)
+        }
     }
 
     companion object {
