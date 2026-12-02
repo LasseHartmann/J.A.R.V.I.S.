@@ -47,6 +47,8 @@ interface JarvisStore {
 class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore {
 
     private val lock = Any()
+    @Volatile
+    var onSyncMutation: (() -> Unit)? = null
 
     private val _messages = MutableStateFlow(loadRecentMessages())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
@@ -83,7 +85,7 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
 
     override fun getMemoriesSnapshot(): List<JarvisMemory> = _memories.value
 
-    override fun upsertMemory(key: String, content: String, category: String) = synchronized(lock) {
+    override fun upsertMemory(key: String, content: String, category: String): Unit = synchronized(lock) {
         val normalizedKey = key.trim().lowercase().replace(Regex("\\s+"), "_")
         if (normalizedKey.isBlank()) return
         val db = dbHelper.writableDatabase
@@ -100,6 +102,8 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             SQLiteDatabase.CONFLICT_REPLACE
         )
         _memories.value = loadAllMemories()
+        onSyncMutation?.invoke()
+        Unit
     }
 
     override fun deleteMemoryByKey(key: String): Boolean = synchronized(lock) {
@@ -110,21 +114,24 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             arrayOf(normalized)
         )
         _memories.value = loadAllMemories()
+        if (rows > 0) onSyncMutation?.invoke()
         rows > 0
     }
 
-    fun deleteMemoryById(id: Long) = synchronized(lock) {
+    fun deleteMemoryById(id: Long): Unit = synchronized(lock) {
         dbHelper.writableDatabase.delete(
             JarvisDatabaseHelper.TABLE_MEMORIES,
             "id = ?",
             arrayOf(id.toString())
         )
         _memories.value = loadAllMemories()
+        onSyncMutation?.invoke()
+        Unit
     }
 
     override fun getProtocolsSnapshot(): List<JarvisProtocol> = _protocols.value
 
-    override fun addCustomProtocol(name: String, triggerPhrase: String, description: String, commandPrompt: String) = synchronized(lock) {
+    override fun addCustomProtocol(name: String, triggerPhrase: String, description: String, commandPrompt: String): Unit = synchronized(lock) {
         val values = ContentValues().apply {
             put("name", name.trim())
             put("trigger_phrase", triggerPhrase.trim().lowercase())
@@ -139,6 +146,8 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             SQLiteDatabase.CONFLICT_REPLACE
         )
         _protocols.value = loadAllProtocols()
+        onSyncMutation?.invoke()
+        Unit
     }
 
     override fun deleteProtocolByName(nameOrTrigger: String): Boolean = synchronized(lock) {
@@ -149,16 +158,19 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             arrayOf(norm, norm)
         )
         _protocols.value = loadAllProtocols()
+        if (rows > 0) onSyncMutation?.invoke()
         rows > 0
     }
 
-    fun deleteProtocol(id: Long) = synchronized(lock) {
+    fun deleteProtocol(id: Long): Unit = synchronized(lock) {
         dbHelper.writableDatabase.delete(
             JarvisDatabaseHelper.TABLE_PROTOCOLS,
             "id = ? AND is_built_in = 0",
             arrayOf(id.toString())
         )
         _protocols.value = loadAllProtocols()
+        onSyncMutation?.invoke()
+        Unit
     }
 
     override fun getRemindersSnapshot(): List<JarvisReminder> = _reminders.value
@@ -180,6 +192,7 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         }
         val id = dbHelper.writableDatabase.insert(JarvisDatabaseHelper.TABLE_REMINDERS, null, values)
         _reminders.value = loadActiveReminders()
+        onSyncMutation?.invoke()
         id
     }
 
@@ -239,6 +252,150 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
     fun clearAuditLogs() = synchronized(lock) {
         dbHelper.writableDatabase.delete(JarvisDatabaseHelper.TABLE_AUDIT, null, null)
         _auditLogs.value = emptyList()
+    }
+
+    /** Exports memories, custom protocols, and active reminders for bidirectional Windows CRDT sync. */
+    fun exportSyncSnapshot(): JSONObject = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        val memArr = JSONArray()
+        loadAllMemories().forEach { m ->
+            memArr.put(
+                JSONObject()
+                    .put("mem_key", m.key)
+                    .put("content", m.content)
+                    .put("category", m.category)
+                    .put("updated_at_ms", m.updatedAtMs)
+                    .put("deleted", 0)
+            )
+        }
+        val protoArr = JSONArray()
+        loadAllProtocols().filter { !it.isBuiltIn }.forEach { p ->
+            protoArr.put(
+                JSONObject()
+                    .put("name", p.name)
+                    .put("trigger_phrase", p.triggerPhrase)
+                    .put("description", p.description)
+                    .put("command_prompt", p.commandPrompt)
+                    .put("updated_at_ms", now)
+                    .put("deleted", 0)
+            )
+        }
+        val remArr = JSONArray()
+        loadActiveReminders().forEach { r ->
+            remArr.put(
+                JSONObject()
+                    .put("sync_uid", "phone_${r.id}")
+                    .put("title", r.title)
+                    .put("message", r.message)
+                    .put("trigger_at_ms", r.triggerAtMs)
+                    .put("repeat_daily", if (r.repeatDaily) 1 else 0)
+                    .put("is_briefing", if (r.isBriefing) 1 else 0)
+                    .put("active", if (r.active) 1 else 0)
+                    .put("updated_at_ms", now)
+                    .put("deleted", 0)
+            )
+        }
+        JSONObject()
+            .put("memories", memArr)
+            .put("protocols", protoArr)
+            .put("reminders", remArr)
+    }
+
+    /** Merges incoming memories, custom protocols, and reminders from Windows without firing sync echo. */
+    fun mergeSyncSnapshot(payload: JSONObject): Int = synchronized(lock) {
+        var changes = 0
+        val db = dbHelper.writableDatabase
+
+        val mems = payload.optJSONArray("memories")
+        if (mems != null) {
+            val existingByKey = loadAllMemories().associateBy { it.key }
+            for (i in 0 until mems.length()) {
+                val m = mems.optJSONObject(i) ?: continue
+                val key = m.optString("mem_key").ifBlank { m.optString("key") }.trim().lowercase()
+                if (key.isBlank()) continue
+                val remoteTs = m.optLong("updated_at_ms", System.currentTimeMillis())
+                val deleted = m.optInt("deleted", 0) != 0 || m.optBoolean("deleted", false)
+                val existing = existingByKey[key]
+                if (deleted) {
+                    if (existing != null && remoteTs > existing.updatedAtMs) {
+                        db.delete(JarvisDatabaseHelper.TABLE_MEMORIES, "mem_key = ?", arrayOf(key))
+                        changes++
+                    }
+                } else if (existing == null || remoteTs > existing.updatedAtMs) {
+                    val values = ContentValues().apply {
+                        put("mem_key", key)
+                        put("content", m.optString("content").trim())
+                        put("category", m.optString("category", "general").ifBlank { "general" })
+                        put("updated_at_ms", remoteTs)
+                    }
+                    db.insertWithOnConflict(JarvisDatabaseHelper.TABLE_MEMORIES, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                    changes++
+                }
+            }
+        }
+
+        val protos = payload.optJSONArray("protocols")
+        if (protos != null) {
+            val existingByTrigger = loadAllProtocols().associateBy { it.triggerPhrase.lowercase() }
+            for (i in 0 until protos.length()) {
+                val p = protos.optJSONObject(i) ?: continue
+                val trig = p.optString("trigger_phrase").trim().lowercase()
+                if (trig.isBlank()) continue
+                val deleted = p.optInt("deleted", 0) != 0 || p.optBoolean("deleted", false)
+                val existing = existingByTrigger[trig]
+                if (existing?.isBuiltIn == true) continue
+                if (deleted) {
+                    if (existing != null) {
+                        db.delete(JarvisDatabaseHelper.TABLE_PROTOCOLS, "LOWER(trigger_phrase) = ? AND is_built_in = 0", arrayOf(trig))
+                        changes++
+                    }
+                } else if (existing == null) {
+                    val values = ContentValues().apply {
+                        put("name", p.optString("name", trig).trim())
+                        put("trigger_phrase", trig)
+                        put("description", p.optString("description", "").trim())
+                        put("command_prompt", p.optString("command_prompt", "").trim())
+                        put("is_built_in", 0)
+                    }
+                    db.insertWithOnConflict(JarvisDatabaseHelper.TABLE_PROTOCOLS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+                    changes++
+                }
+            }
+        }
+
+        val rems = payload.optJSONArray("reminders")
+        if (rems != null) {
+            val existingKeys = loadActiveReminders().map { "${it.title.lowercase()}|${it.triggerAtMs}" }.toSet()
+            val now = System.currentTimeMillis()
+            for (i in 0 until rems.length()) {
+                val r = rems.optJSONObject(i) ?: continue
+                val deleted = r.optInt("deleted", 0) != 0 || r.optBoolean("deleted", false)
+                val active = r.optInt("active", 1) != 0
+                val triggerAt = r.optLong("trigger_at_ms", 0L)
+                val title = r.optString("title").trim()
+                if (deleted || !active || title.isBlank() || triggerAt <= now) continue
+                val sig = "${title.lowercase()}|$triggerAt"
+                if (sig !in existingKeys) {
+                    val values = ContentValues().apply {
+                        put("title", title)
+                        put("message", r.optString("message", title).trim())
+                        put("trigger_at_ms", triggerAt)
+                        put("repeat_daily", if (r.optInt("repeat_daily", 0) != 0) 1 else 0)
+                        put("is_briefing", if (r.optInt("is_briefing", 0) != 0) 1 else 0)
+                        put("active", 1)
+                    }
+                    db.insert(JarvisDatabaseHelper.TABLE_REMINDERS, null, values)
+                    changes++
+                }
+            }
+        }
+
+        if (changes > 0) {
+            _memories.value = loadAllMemories()
+            _protocols.value = loadAllProtocols()
+            _reminders.value = loadActiveReminders()
+        }
+        changes
     }
 
     private fun loadRecentMessages(limit: Int = 80): List<ChatMessage> {

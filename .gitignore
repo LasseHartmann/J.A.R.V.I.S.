@@ -38,6 +38,20 @@ desktop.ini
 hs_err_pid*.log
 replay_pid*.log
 
-# Python bytecode cache
+# Python bytecode cache & virtualenvs
 __pycache__/
 *.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Windows desktop app build outputs & dependencies
+windows-app/ui/node_modules/
+windows-app/ui/dist/
+windows-app/ui/dist-electron/
+windows-app/ui/release/
+windows-app/backend/build/
+windows-app/backend/dist/
+windows-app/backend/*.spec
+*.exe
+*.msi

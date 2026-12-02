@@ -20,7 +20,8 @@ class ToolRegistry(
     telemetryMonitor: DeviceTelemetryMonitor,
     store: JarvisStore,
     settingsProvider: () -> JarvisSettings = { JarvisSettings() },
-    prepareScreenForPilot: suspend () -> Unit = {}
+    prepareScreenForPilot: suspend () -> Unit = {},
+    pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl }
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
@@ -86,7 +87,7 @@ class ToolRegistry(
             AlexaTriggerRoutineTool(settingsProvider),
             AlexaAnnounceTool(settingsProvider),
             AlexaAppCommandTool(context, prepareScreenForPilot),
-            PcBridgeActionTool(settingsProvider),
+            PcBridgeActionTool(settingsProvider, pcBaseUrlProvider),
             // Memory & Stark Protocols
             RememberFactTool(store),
             RecallMemoriesTool(store),

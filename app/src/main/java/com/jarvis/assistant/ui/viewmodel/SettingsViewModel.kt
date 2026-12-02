@@ -13,6 +13,7 @@ import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.device.DeviceTelemetry
+import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.services.JarvisWakeWordService
 import com.jarvis.assistant.services.ReminderScheduler
 import com.jarvis.assistant.voice.JarvisSpeechOptions
@@ -46,6 +47,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val auditLogs: StateFlow<List<AuditLogEntry>> = container.repository.auditLogs
     val protocols: StateFlow<List<JarvisProtocol>> = container.repository.protocols
     val reminders: StateFlow<List<JarvisReminder>> = container.repository.reminders
+    val pcLinkState: StateFlow<PcLinkState> = container.pcLinkClient.state
 
     private val _voiceprintUi = MutableStateFlow(VoiceprintUiState())
     val voiceprintUi: StateFlow<VoiceprintUiState> = _voiceprintUi.asStateFlow()
@@ -70,9 +72,25 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateSettings(transform: (JarvisSettings) -> JarvisSettings) {
+        val prev = container.settingsStore.current()
         container.settingsStore.update(transform)
+        val next = container.settingsStore.current()
+        if (prev.pcBridgeUrl != next.pcBridgeUrl || prev.pcBridgeToken != next.pcBridgeToken) {
+            container.pcLinkClient.reconnectNow()
+        }
         syncWakeWordService()
         JarvisHudWidgetProvider.requestUpdate(getApplication())
+    }
+
+    fun pairWithPcQr(qrUri: String, syncSecretsAndData: Boolean) {
+        viewModelScope.launch {
+            container.pcLinkClient.pairFromQrUri(qrUri, syncSecretsAndData)
+            JarvisHudWidgetProvider.requestUpdate(getApplication())
+        }
+    }
+
+    fun reconnectPcLink() {
+        container.pcLinkClient.reconnectNow()
     }
 
     fun recordVoiceprintSample() {

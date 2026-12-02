@@ -2,6 +2,7 @@ package com.jarvis.assistant.services
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -331,6 +332,29 @@ class JarvisWakeWordService : Service() {
                                     consecutiveAbove = 0
                                     engine.reset()
                                     continue
+                                }
+
+                                // Smart <65ms Dual-Device Wake Arbitration with J.A.R.V.I.S. for Windows
+                                val pcLink = (applicationContext as? JarvisApplication)?.container?.pcLinkClient
+                                if (pcLink != null && pcLink.state.value.connected) {
+                                    val winPcm = extractLinearRingWindow(ringBuffer, ringPos, ringFilled)
+                                    val tailLen = minOf(winPcm.size, OpenWakeWordEngine.SAMPLE_RATE_HZ)
+                                    var sumSq = 0.0
+                                    for (i in (winPcm.size - tailLen) until winPcm.size) {
+                                        val s = winPcm[i].toDouble()
+                                        sumSq += s * s
+                                    }
+                                    val peakRms = if (tailLen > 0) (kotlin.math.sqrt(sumSq / tailLen) / 32768.0).toFloat() else 0f
+                                    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                                    val unlocked = screenInteractive.value && (km?.isKeyguardLocked != true)
+                                    val phoneWon = pcLink.arbitratePhoneWake(peakRms, unlocked)
+                                    if (!phoneWon) {
+                                        Log.i(TAG, "Yielded wake trigger to J.A.R.V.I.S. for Windows (arbitration)")
+                                        lastTriggerMs = now
+                                        consecutiveAbove = 0
+                                        engine.reset()
+                                        continue
+                                    }
                                 }
 
                                 lastTriggerMs = now

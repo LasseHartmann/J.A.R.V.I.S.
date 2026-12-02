@@ -1,0 +1,149 @@
+export type JarvisState =
+  | "IDLE"
+  | "LISTENING"
+  | "THINKING"
+  | "EXECUTING"
+  | "AWAITING_AUTH"
+  | "SPEAKING"
+  | "ERROR";
+
+export interface PendingConfirmation {
+  id: string;
+  tool: string;
+  summary: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface GpuInfo {
+  name: string;
+  temp_c: number;
+  load_pct: number;
+  vram_used_mb: number;
+  vram_total_mb: number;
+}
+
+export interface TelemetryData {
+  cpu_pct: number;
+  cpu_cores: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_pct: number;
+  disk_free_gb: number;
+  disk_pct: number;
+  battery_pct: number | null;
+  battery_charging: boolean | null;
+  gpu: GpuInfo | null;
+  active_window: string;
+}
+
+export interface PhoneStatus {
+  connected: boolean;
+  device_name: string;
+  battery_pct: number | null;
+  charging: boolean | null;
+  network: string | null;
+  upcoming_reminders: number;
+  app_version: string;
+  last_seen_ms: number;
+}
+
+export interface JarvisSettings {
+  gemini_api_key: string;
+  gemini_model: string;
+  safety_mode: string;
+  persona_style: string;
+  hud_color_theme: string;
+  user_title: string;
+  custom_system_notes: string;
+  tts_enabled: boolean;
+  neural_jarvis_voice: boolean;
+  voice_profile: string;
+  intercom_dsp_enabled: boolean;
+  sound_effects_enabled: boolean;
+  show_overlay_captions: boolean;
+  continuous_conversation: boolean;
+  language_mode: string;
+  wake_word_enabled: boolean;
+  wake_word_model: string;
+  voiceprint_lock_enabled: boolean;
+  voiceprint_sensitivity: string;
+  hotkey: string;
+  autostart_enabled: boolean;
+  server_port: number;
+  pc_bridge_token: string;
+  paired_phone_name: string;
+  home_assistant_url: string;
+  home_assistant_token: string;
+  alexa_voice_monkey_token: string;
+  alexa_default_device: string;
+  alexa_webhook_url: string;
+  has_gemini_key: boolean;
+  has_home_assistant: boolean;
+  has_alexa: boolean;
+  enrolled_voiceprint_count: number;
+}
+
+export interface MemoryItem {
+  id: number;
+  mem_key: string;
+  content: string;
+  category: string;
+  updated_at_ms: number;
+}
+
+export interface ProtocolItem {
+  id: number;
+  name: string;
+  trigger_phrase: string;
+  description: string;
+  command_prompt: string;
+  is_built_in: number;
+}
+
+export interface ReminderItem {
+  id: number;
+  sync_uid: string;
+  title: string;
+  message: string;
+  trigger_at_ms: number;
+  repeat_daily: number;
+  is_briefing: number;
+  active: number;
+}
+
+export interface AuditLogItem {
+  id: number;
+  timestamp_ms: number;
+  tool_name: string;
+  arguments_json: string;
+  risk_level: string;
+  approved: number;
+  success: number;
+  summary: string;
+}
+
+export interface PairingQrPayload {
+  uri: string;
+  qr_svg_data_url: string;
+  host: string;
+  port: number;
+  hostname: string;
+  token: string;
+  expires_in_sec: number;
+}
+
+declare global {
+  interface Window {
+    jarvisDesktop?: {
+      backendBaseUrl: string;
+      backendWsUrl: string;
+      windowControl: (action: "minimize" | "maximize" | "hide" | "quit") => Promise<void>;
+      setOverlayVisible: (visible: boolean, clickThrough?: boolean) => Promise<void>;
+      setHotkey: (accelerator: string) => Promise<boolean>;
+      setAutostart: (enabled: boolean) => Promise<boolean>;
+      getAutostart: () => Promise<boolean>;
+      openExternal: (url: string) => Promise<void>;
+      onOpenQr: (cb: () => void) => () => void;
+    };
+  }
+}

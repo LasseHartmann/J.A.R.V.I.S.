@@ -1,0 +1,562 @@
+"""
+Core J.A.R.V.I.S. desktop orchestrator:
+  - Handles voice turns (Direct Gemini 4 Multimodal Audio) & text directives
+  - Runs multi-step tool loop with Hard Safety Rails (voice OR 1-click confirmation)
+  - Streams spoken sentences straight into Gemini 3.8 TTS + Stark Intercom DSP
+  - Broadcasts live UI state & RMS energy to the Electron 3D Orb & HUD
+  - Runs proactive background reminder scheduler
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+
+from ..audio.capture import capture_utterance_wav
+from ..audio.sound_cues import StarkCue, StarkSoundEffects
+from ..audio.tts_dsp import GeminiTtsClient, SentenceChunker, SpeechStreamSession
+from ..config import SettingsStore
+from ..db import JarvisDatabase
+from ..tools.base import ToolContext, ToolResult
+from ..tools.registry import ToolRegistry
+from .gemini_client import GeminiClient, LlmMessage
+from .persona import build_system_prompt, detect_spoken_language
+
+log = logging.getLogger("jarvis.orchestrator")
+
+
+@dataclass
+class PendingConfirmation:
+    confirm_id: str
+    tool_name: str
+    summary: str
+    arguments: dict[str, Any]
+    future: asyncio.Future[bool]
+
+
+class JarvisOrchestrator:
+    def __init__(
+        self,
+        settings_store: SettingsStore,
+        db: JarvisDatabase,
+        registry: ToolRegistry,
+        sound_fx: StarkSoundEffects,
+        tts_client: GeminiTtsClient,
+        telemetry_provider: Callable[[], str],
+        phone_hub: Any,
+        emit_ui: Callable[[dict[str, Any]], Awaitable[None]],
+        pause_wake_word: Callable[[], None],
+        resume_wake_word: Callable[[], None],
+    ) -> None:
+        self._settings_store = settings_store
+        self._db = db
+        self._registry = registry
+        self._sound_fx = sound_fx
+        self._tts_client = tts_client
+        self._telemetry_provider = telemetry_provider
+        self._phone_hub = phone_hub
+        self._emit_ui = emit_ui
+        self._pause_wake_word = pause_wake_word
+        self._resume_wake_word = resume_wake_word
+
+        self._history: list[LlmMessage] = []
+        self._last_turn_ts = 0.0
+        self._state = "IDLE"
+        self._caption = ""
+        self._active_task: asyncio.Task | None = None
+        self._capture_cancel = threading.Event()
+        self._active_speech: SpeechStreamSession | None = None
+        self._pending_confirm: PendingConfirmation | None = None
+        self._lock = asyncio.Lock()
+        self._reminder_task: asyncio.Task | None = None
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def pending_confirmation_payload(self) -> dict[str, Any] | None:
+        pc = self._pending_confirm
+        if pc is None:
+            return None
+        return {
+            "id": pc.confirm_id,
+            "tool": pc.tool_name,
+            "summary": pc.summary,
+            "arguments": pc.arguments,
+        }
+
+    def start_background_tasks(self) -> None:
+        if self._reminder_task is None or self._reminder_task.done():
+            self._reminder_task = asyncio.create_task(self._reminder_loop())
+
+    def stop_background_tasks(self) -> None:
+        if self._reminder_task and not self._reminder_task.done():
+            self._reminder_task.cancel()
+        self.cancel_active_turn()
+
+    def build_gemini_client(self) -> GeminiClient:
+        s = self._settings_store.current
+        return GeminiClient(api_key=s.gemini_api_key, model=s.gemini_model)
+
+    async def _set_state(self, state: str, caption: str = "", overlay_visible: bool | None = None) -> None:
+        self._state = state
+        self._caption = caption
+        payload: dict[str, Any] = {
+            "type": "state",
+            "state": state,
+            "caption": caption,
+            "pendingConfirmation": self.pending_confirmation_payload,
+        }
+        if overlay_visible is not None:
+            payload["overlayVisible"] = overlay_visible
+        await self._emit_ui(payload)
+
+    def _emit_rms_threadsafe(self, loop: asyncio.AbstractEventLoop, rms: float) -> None:
+        try:
+            loop.call_soon_threadsafe(asyncio.create_task, self._emit_ui({"type": "rms", "level": round(rms, 3)}))
+        except Exception:
+            pass
+
+    def cancel_active_turn(self) -> None:
+        self._capture_cancel.set()
+        if self._active_speech is not None:
+            self._active_speech.stop()
+            self._active_speech = None
+        if self._pending_confirm is not None and not self._pending_confirm.future.done():
+            self._pending_confirm.future.set_result(False)
+            self._pending_confirm = None
+        if self._active_task and not self._active_task.done():
+            self._active_task.cancel()
+        self._resume_wake_word()
+
+    def resolve_confirmation(self, confirm_id: str | None, approved: bool) -> bool:
+        pc = self._pending_confirm
+        if pc is None or pc.future.done():
+            return False
+        if confirm_id and confirm_id != pc.confirm_id:
+            return False
+        pc.future.set_result(bool(approved))
+        return True
+
+    async def trigger_voice_session(self, source: str = "hotkey") -> None:
+        """Wakes the 3D orb, listens with VAD, and processes a spoken request."""
+        if self._active_task and not self._active_task.done():
+            # Barge-in: cancel ongoing speech/turn and start listening fresh
+            self.cancel_active_turn()
+            await asyncio.sleep(0.08)
+
+        self._active_task = asyncio.create_task(self._run_voice_session(source))
+
+    async def run_text_directive(self, text: str, speak: bool = True, show_overlay: bool = False) -> str:
+        """Processes a typed directive from the HUD, phone relay, or protocol."""
+        clean = text.strip()
+        if not clean:
+            return ""
+        async with self._lock:
+            self._pause_wake_word()
+            try:
+                if show_overlay:
+                    await self._set_state("THINKING", clean, overlay_visible=True)
+                else:
+                    await self._set_state("THINKING", clean)
+                reply = await self._execute_turn(user_text=clean, audio_wav=None, speak=speak)
+                return reply
+            finally:
+                await self._set_state("IDLE", "", overlay_visible=False if show_overlay else None)
+                self._resume_wake_word()
+
+    async def _run_voice_session(self, source: str) -> None:
+        loop = asyncio.get_running_loop()
+        self._pause_wake_word()
+        self._capture_cancel.clear()
+
+        async with self._lock:
+            try:
+                s = self._settings_store.current
+                if not s.gemini_api_key.strip():
+                    await self._set_state("ERROR", "Configure your Gemini API key in Jarvis Settings.", overlay_visible=True)
+                    self._sound_fx.play(StarkCue.ABORT)
+                    await asyncio.sleep(2.4)
+                    return
+
+                self._sound_fx.play(StarkCue.WAKE)
+                await self._set_state("LISTENING", "Listening...", overlay_visible=True)
+
+                wav_bytes = await asyncio.to_thread(
+                    capture_utterance_wav,
+                    self._capture_cancel,
+                    lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                    12.0,
+                    5.2,
+                    0.72,
+                    0.30,
+                )
+
+                if not wav_bytes or self._capture_cancel.is_set():
+                    await self._set_state("IDLE", "", overlay_visible=False)
+                    return
+
+                await self._set_state("THINKING", "Processing...", overlay_visible=True)
+                await self._execute_turn(user_text="", audio_wav=wav_bytes, speak=s.tts_enabled)
+
+                # Optional brief follow-up window if continuous_conversation is enabled
+                if s.continuous_conversation and not self._capture_cancel.is_set():
+                    await self._set_state("LISTENING", "Listening...", overlay_visible=True)
+                    follow_wav = await asyncio.to_thread(
+                        capture_utterance_wav,
+                        self._capture_cancel,
+                        lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                        10.0,
+                        3.2,
+                        0.72,
+                        0.30,
+                    )
+                    if follow_wav and not self._capture_cancel.is_set():
+                        await self._set_state("THINKING", "Processing...", overlay_visible=True)
+                        await self._execute_turn(user_text="", audio_wav=follow_wav, speak=s.tts_enabled)
+
+            except asyncio.CancelledError:
+                log.info("Voice session cancelled (%s)", source)
+            except Exception as exc:
+                log.exception("Voice session error: %s", exc)
+                self._sound_fx.play(StarkCue.ABORT)
+                await self._set_state("ERROR", str(exc)[:180], overlay_visible=True)
+                await asyncio.sleep(2.4)
+            finally:
+                await self._set_state("IDLE", "", overlay_visible=False)
+                self._resume_wake_word()
+
+    async def _execute_turn(self, user_text: str, audio_wav: bytes | None, speak: bool) -> str:
+        s = self._settings_store.current
+        if not s.gemini_api_key.strip():
+            return "Gemini API key is not configured. Open Jarvis Settings or scan the QR code from your phone."
+
+        # Expire stale conversational context after 3 minutes of silence
+        now = time.monotonic()
+        if now - self._last_turn_ts > 180.0:
+            self._history.clear()
+        self._last_turn_ts = now
+
+        # Check custom/built-in Stark protocol shortcuts for typed directives
+        effective_text = user_text
+        if effective_text:
+            lowered = effective_text.lower()
+            for proto in self._db.list_protocols():
+                trig = str(proto.get("trigger_phrase", "")).lower().strip()
+                if trig and trig in lowered:
+                    effective_text = (
+                        f"Execute Stark Protocol '{proto.get('name')}': {proto.get('command_prompt')}\n"
+                        f"(Original request: {user_text})"
+                    )
+                    break
+
+        if audio_wav is not None:
+            user_msg = LlmMessage(
+                role="user",
+                content=(
+                    "Listen carefully to the user's spoken request in this audio (English or German). "
+                    "Execute any needed tools or respond directly in the exact same language they spoke. "
+                    "If the audio is empty noise or unintelligible, reply briefly asking them to repeat."
+                ),
+                audio_wav=audio_wav,
+            )
+        else:
+            user_msg = LlmMessage(role="user", content=effective_text)
+
+        self._history.append(user_msg)
+        # Keep conversation window compact (drop heavy audio_wav bytes from prior turns)
+        if len(self._history) > 12:
+            self._history = self._history[-12:]
+
+        gemini = self.build_gemini_client()
+        memories = self._db.list_memories()
+        protocols = self._db.list_protocols()
+        phone_ctx = self._phone_hub.phone_status_summary() if self._phone_hub else "Phone not linked."
+        system_prompt = build_system_prompt(s, self._telemetry_provider(), phone_ctx, memories, protocols)
+        tool_specs = self._registry.specs()
+        tool_ctx = ToolContext(
+            settings_store=self._settings_store,
+            db=self._db,
+            gemini_factory=self.build_gemini_client,
+            phone_hub=self._phone_hub,
+            notify_ui=self._emit_ui,
+        )
+
+        loop = asyncio.get_running_loop()
+        final_reply = ""
+        speech_session: SpeechStreamSession | None = None
+        chunker = SentenceChunker()
+        detected_lang = detect_spoken_language(user_text, s.language_mode)
+
+        try:
+            for step in range(8):
+                streamed_any_sentence = False
+
+                def _on_delta(delta: str) -> None:
+                    nonlocal speech_session, streamed_any_sentence, detected_lang
+                    if not speak:
+                        return
+                    for sent in chunker.push(delta):
+                        if not streamed_any_sentence:
+                            detected_lang = detect_spoken_language(sent, s.language_mode)
+                            speech_session = SpeechStreamSession(
+                                tts_client=self._tts_client,
+                                api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                                voice_name=s.voice_profile,
+                                language=detected_lang,
+                                dsp_enabled=s.intercom_dsp_enabled,
+                                on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                            )
+                            self._active_speech = speech_session
+                            speech_session.start()
+                            streamed_any_sentence = True
+                            loop.create_task(self._set_state("SPEAKING", sent))
+                        if speech_session is not None:
+                            loop.create_task(speech_session.enqueue(sent))
+
+                resp = await gemini.complete_streaming(system_prompt, self._history, tool_specs, _on_delta)
+
+                # Strip raw audio_wav from history once processed so subsequent tool steps stay tiny & fast
+                if user_msg.audio_wav is not None:
+                    user_msg.audio_wav = None
+                    user_msg.content = "[User spoke a voice command]"
+
+                self._history.append(
+                    LlmMessage(
+                        role="assistant",
+                        content=resp.text,
+                        tool_calls=resp.tool_calls,
+                        raw_gemini_parts=resp.raw_gemini_parts,
+                    )
+                )
+
+                if not resp.tool_calls:
+                    final_reply = resp.text.strip()
+                    tail = chunker.flush()
+                    if speak and tail:
+                        if speech_session is None:
+                            detected_lang = detect_spoken_language(final_reply or tail, s.language_mode)
+                            speech_session = SpeechStreamSession(
+                                tts_client=self._tts_client,
+                                api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                                voice_name=s.voice_profile,
+                                language=detected_lang,
+                                dsp_enabled=s.intercom_dsp_enabled,
+                                on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                            )
+                            self._active_speech = speech_session
+                            speech_session.start()
+                        await self._set_state("SPEAKING", final_reply)
+                        await speech_session.enqueue(tail)
+                    break
+
+                # Execute requested tools sequentially
+                for tc in resp.tool_calls:
+                    tool = self._registry.get(tc.name)
+                    if tool is None:
+                        result = ToolResult.fail(f"Unknown tool '{tc.name}'.")
+                        self._history.append(
+                            LlmMessage(role="tool", tool_name=tc.name, tool_call_id=tc.id, content=result.output)
+                        )
+                        continue
+
+                    needs_confirm, confirm_summary = tool.requires_confirmation(tc.arguments, s.safety_mode)
+                    approved = True
+                    if needs_confirm:
+                        approved = await self._request_confirmation(
+                            tool_name=tc.name,
+                            summary=confirm_summary,
+                            arguments=tc.arguments,
+                            speak=speak,
+                            language=detected_lang,
+                        )
+                    if not approved:
+                        self._sound_fx.play(StarkCue.ABORT)
+                        self._db.log_audit(
+                            tc.name,
+                            json.dumps(tc.arguments, ensure_ascii=False),
+                            tool.spec.risk_level.value,
+                            approved=False,
+                            success=False,
+                            summary="Cancelled by user.",
+                        )
+                        self._history.append(
+                            LlmMessage(
+                                role="tool",
+                                tool_name=tc.name,
+                                tool_call_id=tc.id,
+                                content="Action cancelled by the user.",
+                            )
+                        )
+                        continue
+
+                    self._sound_fx.play(StarkCue.EXECUTE)
+                    await self._set_state("EXECUTING", f"{tc.name}...")
+                    try:
+                        result = await tool.execute(tc.arguments, tool_ctx)
+                    except Exception as exc:
+                        log.exception("Tool %s failed: %s", tc.name, exc)
+                        result = ToolResult.fail(f"Tool '{tc.name}' error: {exc}")
+
+                    self._db.log_audit(
+                        tc.name,
+                        json.dumps(tc.arguments, ensure_ascii=False),
+                        tool.spec.risk_level.value,
+                        approved=True,
+                        success=result.success,
+                        summary=result.output[:300],
+                    )
+                    self._history.append(
+                        LlmMessage(
+                            role="tool",
+                            tool_name=tc.name,
+                            tool_call_id=tc.id,
+                            content=result.output,
+                        )
+                    )
+                    await self._set_state("THINKING", "Analyzing result...")
+
+            if speech_session is not None:
+                await speech_session.finish()
+                self._active_speech = None
+                self._sound_fx.play(StarkCue.DONE)
+
+            await self._emit_ui({"type": "transcript", "user": user_text, "assistant": final_reply})
+            return final_reply
+        finally:
+            if self._active_speech is not None:
+                self._active_speech.stop()
+                self._active_speech = None
+
+    async def _request_confirmation(
+        self,
+        tool_name: str,
+        summary: str,
+        arguments: dict[str, Any],
+        speak: bool,
+        language: str,
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        cid = f"cnf_{uuid.uuid4().hex[:8]}"
+        self._pending_confirm = PendingConfirmation(
+            confirm_id=cid, tool_name=tool_name, summary=summary, arguments=arguments, future=fut
+        )
+
+        self._sound_fx.play(StarkCue.AUTH_ALERT)
+        await self._set_state("AWAITING_AUTH", summary, overlay_visible=True)
+
+        # Speak confirmation prompt via Gemini Neural TTS (matching Android v2.1.0!)
+        s = self._settings_store.current
+        if speak and s.tts_enabled:
+            prompt_text = (
+                f"Bestätigung erforderlich: {summary}. Soll ich fortfahren?"
+                if language == "de"
+                else f"Authorization required: {summary}. Shall I proceed?"
+            )
+            sp = SpeechStreamSession(
+                tts_client=self._tts_client,
+                api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                voice_name=s.voice_profile,
+                language=language,
+                dsp_enabled=s.intercom_dsp_enabled,
+                on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+            )
+            self._active_speech = sp
+            await sp.enqueue(prompt_text)
+            await sp.finish()
+            self._active_speech = None
+
+        # Simultaneously listen for a spoken "yes / no" reply while waiting on UI button click
+        voice_cancel = threading.Event()
+
+        async def _voice_listen() -> None:
+            if not s.gemini_api_key.strip():
+                return
+            wav = await asyncio.to_thread(
+                capture_utterance_wav,
+                voice_cancel,
+                lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                5.5,
+                4.5,
+                0.60,
+                0.20,
+            )
+            if wav and not fut.done():
+                verdict = await self.build_gemini_client().classify_voice_confirmation(wav)
+                if not fut.done():
+                    if verdict == "APPROVE":
+                        fut.set_result(True)
+                    elif verdict == "REJECT":
+                        fut.set_result(False)
+
+        vtask = asyncio.create_task(_voice_listen())
+        try:
+            return await asyncio.wait_for(fut, timeout=22.0)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            voice_cancel.set()
+            if not vtask.done():
+                vtask.cancel()
+            self._pending_confirm = None
+
+    async def _reminder_loop(self) -> None:
+        """Proactive spoken reminder & Morning Briefing scheduler."""
+        while True:
+            try:
+                await asyncio.sleep(15.0)
+                now_ms = int(time.time() * 1000)
+                for rem in self._db.list_reminders(active_only=True):
+                    trig = int(rem.get("trigger_at_ms") or 0)
+                    if trig <= 0 or trig > now_ms:
+                        continue
+                    rid = int(rem["id"])
+                    if rem.get("repeat_daily"):
+                        self._db.update_reminder_trigger(rid, trig + 86_400_000)
+                    else:
+                        self._db.deactivate_reminder(rid)
+                    if self._phone_hub:
+                        await self._phone_hub.push_sync_snapshot()
+
+                    title = str(rem.get("title") or "Reminder")
+                    msg = str(rem.get("message") or title)
+                    if rem.get("is_briefing"):
+                        await self.run_text_directive(
+                            f"Deliver a concise spoken briefing for '{title}': {msg}",
+                            speak=True,
+                            show_overlay=True,
+                        )
+                    else:
+                        await self._speak_proactive(f"Reminder, {self._settings_store.current.user_title}: {msg}")
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log.warning("Reminder scheduler error: %s", exc)
+
+    async def _speak_proactive(self, text: str) -> None:
+        s = self._settings_store.current
+        loop = asyncio.get_running_loop()
+        self._sound_fx.play(StarkCue.WAKE)
+        await self._set_state("SPEAKING", text, overlay_visible=True)
+        try:
+            if s.tts_enabled:
+                sp = SpeechStreamSession(
+                    tts_client=self._tts_client,
+                    api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                    voice_name=s.voice_profile,
+                    language=detect_spoken_language(text, s.language_mode),
+                    dsp_enabled=s.intercom_dsp_enabled,
+                    on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                )
+                await sp.enqueue(text)
+                await sp.finish()
+        finally:
+            await self._set_state("IDLE", "", overlay_visible=False)

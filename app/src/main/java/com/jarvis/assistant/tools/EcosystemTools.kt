@@ -252,12 +252,13 @@ class SmartHomeControlTool(
 }
 
 class PcBridgeActionTool(
-    private val settingsProvider: () -> JarvisSettings
+    private val settingsProvider: () -> JarvisSettings,
+    private val pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl }
 ) : JarvisTool {
 
     override val spec = ToolSpec(
         name = "pc_bridge_action",
-        description = "Controls the user's Windows PC over local Wi-Fi via the Jarvis PC Bridge companion: open a URL in the PC browser, copy text to PC clipboard, lock the workstation, control PC media playback/volume, send a desktop notification, or check PC bridge status.",
+        description = "Controls the user's Windows laptop over Wi-Fi/Tailscale via J.A.R.V.I.S. for Windows: open URLs, launch apps, manage windows, check CPU/RTX GPU telemetry, analyze the desktop screen with Vision, adjust brightness/volume/media, copy clipboard, lock PC, or run any natural-language PC directive.",
         params = listOf(
             ToolParam(
                 name = "action",
@@ -265,20 +266,26 @@ class PcBridgeActionTool(
                 description = "Action to run on the user's Windows PC.",
                 required = true,
                 enumValues = listOf(
-                    "status", "open_url", "set_clipboard", "lock_pc",
-                    "media_play_pause", "media_next", "media_prev",
+                    "status", "telemetry", "open_url", "launch_app", "window_control",
+                    "analyze_screen", "run_directive", "set_clipboard", "lock_pc",
+                    "brightness", "media_play_pause", "media_next", "media_prev",
                     "volume_mute", "volume_up", "volume_down", "notify"
                 )
             ),
             ToolParam(
                 name = "value",
                 type = "string",
-                description = "URL for open_url, text for set_clipboard, or message body for notify."
+                description = "URL for open_url, app name for launch_app, question for analyze_screen, directive for run_directive, text for set_clipboard, brightness %, or message body for notify."
             ),
             ToolParam(
                 name = "title",
                 type = "string",
-                description = "Optional desktop notification title for notify."
+                description = "Optional desktop notification title or window title for window_control."
+            ),
+            ToolParam(
+                name = "command",
+                type = "string",
+                description = "Optional window_control action (focus, minimize, maximize, snap_left, snap_right, close)."
             ),
             ToolParam(
                 name = "steps",
@@ -291,12 +298,12 @@ class PcBridgeActionTool(
 
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
         val settings = settingsProvider()
-        val baseUrl = settings.pcBridgeUrl.trim().trimEnd('/')
+        val baseUrl = pcBaseUrlProvider().trim().ifBlank { settings.pcBridgeUrl.trim() }.trimEnd('/')
         val token = settings.pcBridgeToken.trim()
         if (baseUrl.isBlank() || token.isBlank()) {
             return ToolExecutionOutput(
                 false,
-                "Windows PC Bridge is not configured yet. Start pc-bridge/start_jarvis_bridge.ps1 on your PC and paste the printed URL and token into Jarvis Settings -> Ecosystem & integrations."
+                "J.A.R.V.I.S. for Windows is not linked yet. Open Jarvis Settings -> Ecosystem & integrations and scan the QR code from your laptop."
             )
         }
 
@@ -308,6 +315,7 @@ class PcBridgeActionTool(
         val payload = JSONObject().put("action", action)
         args.optString("value").trim().takeIf { it.isNotEmpty() }?.let { payload.put("value", it) }
         args.optString("title").trim().takeIf { it.isNotEmpty() }?.let { payload.put("title", it) }
+        args.optString("command").trim().takeIf { it.isNotEmpty() }?.let { payload.put("command", it) }
         if (args.has("steps") && !args.isNull("steps")) {
             payload.put("steps", args.optInt("steps", 4).coerceIn(1, 15))
         }

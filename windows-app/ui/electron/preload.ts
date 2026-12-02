@@ -1,0 +1,19 @@
+import { contextBridge, ipcRenderer } from "electron";
+
+contextBridge.exposeInMainWorld("jarvisDesktop", {
+  backendBaseUrl: "http://127.0.0.1:8765",
+  backendWsUrl: "ws://127.0.0.1:8765/ws/ui",
+  windowControl: (action: "minimize" | "maximize" | "hide" | "quit") =>
+    ipcRenderer.invoke("window:control", action),
+  setOverlayVisible: (visible: boolean, clickThrough?: boolean) =>
+    ipcRenderer.invoke("overlay:visibility", { visible, clickThrough: Boolean(clickThrough) }),
+  setHotkey: (accelerator: string) => ipcRenderer.invoke("desktop:setHotkey", accelerator),
+  setAutostart: (enabled: boolean) => ipcRenderer.invoke("desktop:setAutostart", enabled),
+  getAutostart: () => ipcRenderer.invoke("desktop:getAutostart"),
+  openExternal: (url: string) => ipcRenderer.invoke("desktop:openExternal", url),
+  onOpenQr: (cb: () => void) => {
+    const handler = () => cb();
+    ipcRenderer.on("hud:openQr", handler);
+    return () => ipcRenderer.removeListener("hud:openQr", handler);
+  },
+});

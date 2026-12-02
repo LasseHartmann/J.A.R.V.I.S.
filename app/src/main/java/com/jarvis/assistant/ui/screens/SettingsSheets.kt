@@ -1,5 +1,9 @@
 package com.jarvis.assistant.ui.screens
 
+import android.app.Activity
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -71,6 +75,8 @@ import com.jarvis.assistant.agent.VoiceprintSensitivity
 import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.device.DeviceTelemetry
 import com.jarvis.assistant.device.HyperOsSetupHelper
+import com.jarvis.assistant.link.PcLinkState
+import com.jarvis.assistant.link.QrScannerActivity
 import com.jarvis.assistant.ui.components.JarvisIcons
 import com.jarvis.assistant.ui.theme.JarvisPalette
 import com.jarvis.assistant.ui.viewmodel.VoiceprintUiState
@@ -103,6 +109,7 @@ fun JarvisSheetHost(
     protocols: List<JarvisProtocol> = emptyList(),
     reminders: List<JarvisReminder> = emptyList(),
     voiceprintUi: VoiceprintUiState = VoiceprintUiState(),
+    pcLinkState: PcLinkState = PcLinkState(),
     accent: Color,
     onDismiss: () -> Unit,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
@@ -111,6 +118,8 @@ fun JarvisSheetHost(
     onRecordVoiceprintSample: () -> Unit = {},
     onTestVoiceprint: () -> Unit = {},
     onClearVoiceprints: () -> Unit = {},
+    onPairPcQr: (String, Boolean) -> Unit = { _, _ -> },
+    onReconnectPc: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
@@ -147,7 +156,15 @@ fun JarvisSheetHost(
                     onClearVoiceprints = onClearVoiceprints
                 )
                 ActiveSettingsSheet.SAFETY -> SafetySheetContent(settings, accent, onUpdateSettings)
-                ActiveSettingsSheet.ECOSYSTEM -> EcosystemSheetContent(settings, accent, onUpdateSettings, onDismiss)
+                ActiveSettingsSheet.ECOSYSTEM -> EcosystemSheetContent(
+                    settings = settings,
+                    pcLinkState = pcLinkState,
+                    accent = accent,
+                    onUpdateSettings = onUpdateSettings,
+                    onPairPcQr = onPairPcQr,
+                    onReconnectPc = onReconnectPc,
+                    onDone = onDismiss
+                )
                 ActiveSettingsSheet.ROUTINES -> RoutinesSheetContent(protocols, reminders, onDeleteProtocol, onCancelReminder)
                 ActiveSettingsSheet.PERMISSIONS -> PermissionsSheetContent(telemetry, accent, onRequestRuntimePermissions)
                 ActiveSettingsSheet.MEMORY -> MemorySheetContent(memories, onDeleteMemory)
@@ -749,17 +766,116 @@ private fun SafetySheetContent(
 @Composable
 private fun EcosystemSheetContent(
     settings: JarvisSettings,
+    pcLinkState: PcLinkState,
     accent: Color,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onPairPcQr: (String, Boolean) -> Unit,
+    onReconnectPc: () -> Unit,
     onDone: () -> Unit
 ) {
+    val context = LocalContext.current
     var revealHa by remember { mutableStateOf(false) }
     var revealAlexa by remember { mutableStateOf(false) }
     var revealPc by remember { mutableStateOf(false) }
+    var syncBootstrapOnScan by remember { mutableStateOf(true) }
 
-    SheetHeading("Ecosystem & integrations", "Connect Amazon Alexa, Home Assistant, your Windows PC, and IR hardware.")
+    val qrLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uri = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR_URI).orEmpty()
+            if (uri.isNotBlank()) {
+                onPairPcQr(uri, syncBootstrapOnScan)
+            }
+        }
+    }
+
+    SheetHeading("Ecosystem & integrations", "Connect your Windows PC, Amazon Alexa, Home Assistant, and IR hardware.")
     Spacer(Modifier.height(16.dp))
 
+    // J.A.R.V.I.S. for Windows 1-Scan QR Link Card
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("J.A.R.V.I.S. for Windows", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+        Text(
+            text = if (pcLinkState.connected) "LINKED · ${pcLinkState.pcName.ifBlank { "PC" }}" else "OFFLINE",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (pcLinkState.connected) JarvisPalette.Success else JarvisPalette.TextSecondary
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = "Scan the QR code in J.A.R.V.I.S. for Windows to enable instant two-way commands, real-time memory/reminder sync, and <65ms smart wake arbitration.",
+                fontSize = 12.5.sp,
+                color = JarvisPalette.TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            SheetToggleRow(
+                title = "Sync keys & voiceprint to PC",
+                subtitle = "Encrypted AES-256-GCM transfer of Gemini key, Alexa/HA, theme & SpeakerNet voiceprint",
+                checked = syncBootstrapOnScan,
+                accent = accent,
+                onCheckedChange = { syncBootstrapOnScan = it }
+            )
+            if (pcLinkState.pairingStatus.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = pcLinkState.pairingStatus,
+                    fontSize = 12.sp,
+                    color = accent
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = { qrLauncher.launch(Intent(context, QrScannerActivity::class.java)) },
+                    enabled = !pcLinkState.isPairing,
+                    colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                ) {
+                    Text(if (pcLinkState.isPairing) "Linking..." else "Scan QR to link PC", fontWeight = FontWeight.Medium, fontSize = 13.5.sp)
+                }
+                if (settings.pcBridgeToken.isNotBlank()) {
+                    TextButton(onClick = onReconnectPc) {
+                        Text("Reconnect", color = accent, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    MinimalTextField(
+        value = settings.pcBridgeUrl,
+        onValueChange = { v -> onUpdateSettings { it.copy(pcBridgeUrl = v) } },
+        label = "PC Link / Tailscale Fallback URL",
+        placeholder = "http://192.168.1.50:8765"
+    )
+    Spacer(Modifier.height(10.dp))
+    MinimalTextField(
+        value = settings.pcBridgeToken,
+        onValueChange = { v -> onUpdateSettings { it.copy(pcBridgeToken = v) } },
+        label = "PC Link Auth Token",
+        placeholder = "Auto-filled via QR scan",
+        secret = !revealPc,
+        trailing = {
+            IconButton(onClick = { revealPc = !revealPc }) {
+                Icon(
+                    if (revealPc) JarvisIcons.EyeOff else JarvisIcons.Eye,
+                    contentDescription = "Toggle visibility",
+                    tint = JarvisPalette.TextSecondary
+                )
+            }
+        }
+    )
+
+    Spacer(Modifier.height(18.dp))
     Text("Amazon Alexa", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
     Spacer(Modifier.height(4.dp))
     Text(
@@ -819,39 +935,6 @@ private fun EcosystemSheetContent(
             IconButton(onClick = { revealHa = !revealHa }) {
                 Icon(
                     if (revealHa) JarvisIcons.EyeOff else JarvisIcons.Eye,
-                    contentDescription = "Toggle visibility",
-                    tint = JarvisPalette.TextSecondary
-                )
-            }
-        }
-    )
-
-    Spacer(Modifier.height(18.dp))
-    Text("Windows PC Bridge", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
-    Spacer(Modifier.height(4.dp))
-    Text(
-        text = "Run pc-bridge/start_jarvis_bridge.ps1 on your PC and paste the printed LAN URL and token.",
-        fontSize = 12.sp,
-        color = JarvisPalette.TextSecondary
-    )
-    Spacer(Modifier.height(8.dp))
-    MinimalTextField(
-        value = settings.pcBridgeUrl,
-        onValueChange = { v -> onUpdateSettings { it.copy(pcBridgeUrl = v) } },
-        label = "PC Bridge URL",
-        placeholder = "http://192.168.1.50:8765"
-    )
-    Spacer(Modifier.height(10.dp))
-    MinimalTextField(
-        value = settings.pcBridgeToken,
-        onValueChange = { v -> onUpdateSettings { it.copy(pcBridgeToken = v) } },
-        label = "PC Bridge Token",
-        placeholder = "Paste bearer token",
-        secret = !revealPc,
-        trailing = {
-            IconButton(onClick = { revealPc = !revealPc }) {
-                Icon(
-                    if (revealPc) JarvisIcons.EyeOff else JarvisIcons.Eye,
                     contentDescription = "Toggle visibility",
                     tint = JarvisPalette.TextSecondary
                 )

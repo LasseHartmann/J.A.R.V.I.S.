@@ -1,0 +1,28 @@
+appId: com.jarvis.windows
+productName: J.A.R.V.I.S.
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - assets/**/*
+extraResources:
+  - from: ../backend/dist/jarvis-backend
+    to: backend
+    filter:
+      - "**/*"
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+  icon: assets/jarvis.ico
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: J.A.R.V.I.S.
+portable:
+  artifactName: Jarvis-Windows-Portable-${version}.exe

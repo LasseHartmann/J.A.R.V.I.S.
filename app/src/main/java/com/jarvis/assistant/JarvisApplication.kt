@@ -16,6 +16,7 @@ import com.jarvis.assistant.data.JarvisRepository
 import com.jarvis.assistant.data.SecureSettingsStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.device.InstalledAppsRepository
+import com.jarvis.assistant.link.JarvisPcLinkClient
 import com.jarvis.assistant.services.ReminderScheduler
 import com.jarvis.assistant.tools.ToolRegistry
 import com.jarvis.assistant.voice.JarvisVoiceEngine
@@ -38,6 +39,9 @@ class JarvisAppContainer(context: Context) {
     lateinit var ambientIndicator: JarvisAmbientIndicator
         private set
 
+    lateinit var pcLinkClient: JarvisPcLinkClient
+        private set
+
     val toolRegistry = ToolRegistry(
         context = appContext,
         appsRepo = installedAppsRepository,
@@ -48,6 +52,10 @@ class JarvisAppContainer(context: Context) {
             if (::taskCoordinator.isInitialized) {
                 taskCoordinator.dismissOverlayForScreenPilot()
             }
+        },
+        pcBaseUrlProvider = {
+            if (::pcLinkClient.isInitialized) pcLinkClient.resolveActiveBaseUrl()
+            else settingsStore.current().pcBridgeUrl
         }
     )
 
@@ -80,6 +88,14 @@ class JarvisAppContainer(context: Context) {
             settingsStore = settingsStore,
             taskCoordinator = taskCoordinator
         )
+        pcLinkClient = JarvisPcLinkClient(
+            context = appContext,
+            settingsStore = settingsStore,
+            repository = repository,
+            telemetryMonitor = telemetryMonitor,
+            orchestratorProvider = { orchestrator }
+        )
+        repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
     }
 
     private fun createLlmClient(settings: JarvisSettings): LlmClient? = when (settings.provider) {
@@ -111,12 +127,14 @@ class JarvisApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = JarvisAppContainer(this)
+        container.pcLinkClient.start()
         runCatching {
             ReminderScheduler.rescheduleAllActive(this, container.repository)
         }
     }
 
     override fun onTerminate() {
+        container.pcLinkClient.shutdown()
         container.voiceEngine.shutdown()
         super.onTerminate()
     }

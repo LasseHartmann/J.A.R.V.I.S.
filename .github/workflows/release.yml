@@ -127,3 +127,53 @@ jobs:
               --notes-file release-notes.md \
               --latest
           fi
+
+  release-windows:
+    needs: release-apk
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Python backend deps & run pytest
+        shell: pwsh
+        run: |
+          cd windows-app\backend
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
+          .\.venv\Scripts\python.exe -m pytest -v
+
+      - name: Install Electron UI deps
+        shell: pwsh
+        run: |
+          cd windows-app\ui
+          npm install
+          node node_modules/esbuild/install.js
+          node node_modules/electron/install.js
+
+      - name: Build standalone Windows Portable & Installer (.exe)
+        shell: pwsh
+        run: .\windows-app\scripts\build_windows.ps1
+
+      - name: Upload Windows .exe artifacts to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $exes = Get-ChildItem "windows-app\ui\release" -Filter "*.exe" | Select-Object -ExpandProperty FullName
+          if ($exes) {
+            gh release upload "$tag" @exes --clobber
+          }

@@ -100,6 +100,13 @@
             </intent-filter>
         </activity>
 
+        <!-- 1-Scan QR Code Pairing Camera Activity for J.A.R.V.I.S. for Windows -->
+        <activity
+            android:name=".link.QrScannerActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.Jarvis" />
+
         <!-- Pure Voice-Only Transparent Iron Man HUD Overlay Activity (Assist / QS Tile / Test Summon) -->
         <activity
             android:name=".assist.JarvisAssistActivity"

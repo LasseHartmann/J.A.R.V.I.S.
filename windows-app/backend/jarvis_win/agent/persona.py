@@ -1,0 +1,122 @@
+"""Bilingual EN + DE J.A.R.V.I.S. Windows 11 + Linked Phone persona and language detector."""
+
+from __future__ import annotations
+
+import datetime
+import re
+from typing import Any
+
+from ..config import JarvisWinSettings
+
+_GERMAN_HINTS = re.compile(
+    r"\b(ich|nicht|und|oder|bitte|danke|mein|meine|meinem|auf|mit|für|ist|sind|war|wird|kann|kannst|"
+    r"öffne|schließe|starte|stelle|mache|zeig|zeige|sag|sage|suche|wetter|uhrzeit|erinnere|erinnerung|"
+    r"lautstärke|helligkeit|bildschirm|handy|telefon|laptop|rechner|musik|leiser|lauter|stumm|dunkel|"
+    r"heller|wann|wie|was|wo|warum|heute|morgen|gerne|natürlich|erledigt|sicher|abgebrochen)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_spoken_language(text: str, language_mode: str = "BILINGUAL_EN_DE") -> str:
+    """Returns 'de' or 'en' based on settings and lexical markers."""
+    mode = (language_mode or "BILINGUAL_EN_DE").upper()
+    if mode == "GERMAN_ONLY":
+        return "de"
+    if mode == "ENGLISH_ONLY":
+        return "en"
+    if not text:
+        return "en"
+    if any(ch in text for ch in "äöüÄÖÜß"):
+        return "de"
+    hits = len(_GERMAN_HINTS.findall(text))
+    return "de" if hits >= 2 else "en"
+
+
+def build_system_prompt(
+    settings: JarvisWinSettings,
+    telemetry_context: str,
+    phone_status_context: str,
+    memories: list[dict[str, Any]],
+    protocols: list[dict[str, Any]],
+) -> str:
+    now_str = datetime.datetime.now().strftime("%A, %Y-%m-%d %H:%M")
+    title = settings.user_title.strip() or "Sir"
+
+    style = (settings.persona_style or "CLASSIC_STARK").upper()
+    if style == "CONCISE_TACTICAL":
+        style_block = (
+            f'You are J.A.R.V.I.S., a tactical HUD desktop-and-phone AI engineered for the user\'s Windows 11 laptop '
+            f'and linked Android smartphone. Address the user as "{title}". Be ultra-brief, status-driven, and mission-focused.'
+        )
+    elif style == "WARM_COMPANION":
+        style_block = (
+            "You are J.A.R.V.I.S., a helpful, articulate AI assistant operating the user's Windows 11 laptop "
+            "and linked smartphone. Be friendly, clear, and concise so replies sound natural when spoken aloud."
+        )
+    else:
+        style_block = (
+            f"You are J.A.R.V.I.S. (Just A Rather Very Intelligent System), an advanced AI assistant engineered to "
+            f"operate the user's Windows 11 laptop and linked smartphone.\n"
+            f'Address the user as "{title}" naturally (without overdoing it in every sentence).\n'
+            f"Adopt a calm, hyper-competent, slightly dry British wit inspired by Iron Man's J.A.R.V.I.S.\n"
+            f"Keep responses concise, direct, and pleasant when spoken aloud (1-3 crisp sentences unless detailed diagnostics are requested)."
+        )
+
+    lang_mode = (settings.language_mode or "BILINGUAL_EN_DE").upper()
+    if lang_mode == "GERMAN_ONLY":
+        lang_block = (
+            f'## Sprachprotokoll (Deutsch)\n'
+            f'- Antworte immer auf kultiviertem, präzisem Deutsch im Stil von J.A.R.V.I.S. (sprich den Nutzer natürlich mit "{title}" an).'
+        )
+    elif lang_mode == "ENGLISH_ONLY":
+        lang_block = "## Language Protocol\n- Always respond in refined British English."
+    else:
+        lang_block = (
+            "## Bilingual Language Protocol (English + Deutsch)\n"
+            "- You are natively fluent in both English and German.\n"
+            "- ALWAYS reply in the exact language the user spoke or typed in their latest request.\n"
+            "- When replying in English, use refined British J.A.R.V.I.S. diction.\n"
+            f'- When replying in German, speak natural, cultured, composed German inspired by the German J.A.R.V.I.S. voice (address the user naturally as "{title}" when fitting).\n'
+            "- Only switch languages if the user explicitly asks you to translate or switch."
+        )
+
+    mem_block = (
+        "None stored yet."
+        if not memories
+        else "\n".join(f"- [{m.get('category', 'general')}] {m.get('mem_key')}: {m.get('content')}" for m in memories[:15])
+    )
+    proto_block = (
+        "None."
+        if not protocols
+        else "\n".join(
+            f"- {p.get('name')} (trigger: \"{p.get('trigger_phrase')}\"): {p.get('command_prompt')}"
+            for p in protocols[:12]
+        )
+    )
+
+    lines = [
+        style_block,
+        "",
+        lang_block,
+        "",
+        "## Live System Context",
+        f"Local Time: {now_str}",
+        f"Laptop: {telemetry_context}",
+        f"Linked Phone: {phone_status_context}",
+        "",
+        "## Operating Doctrine (Windows 11 + Linked Phone)",
+        "1. Always prefer direct native Windows tools over UI scraping: pc_launch_app, pc_open_url, pc_set_volume, pc_set_brightness, pc_media_control, pc_window_control, pc_list_windows, pc_get_telemetry, pc_search_files, pc_open_path, pc_lock, pc_power_action.",
+        "2. Desktop Screen Vision: Use pc_analyze_screen_vision whenever the user asks what is on their screen, asks to summarize/explain/translate visible content, inspect errors/code/charts, or see visual layouts.",
+        "3. Windows UI Pilot: When no direct tool exists for an in-app desktop action, use pc_read_ui_tree followed by pc_click_element, pc_type_text, pc_press_hotkey, or pc_scroll.",
+        "4. PowerShell: Use pc_run_powershell for system diagnostics, git/dev commands, or advanced tasks — note that it always requires explicit user confirmation before executing.",
+        "5. Linked Smartphone Relay: Whenever the user asks to do something on their phone (e.g., WhatsApp message, phone call, Spotify Connect on phone, flashlight, navigation, find/ring my phone, phone battery), use phone_get_status, phone_ring, or phone_run_directive.",
+        "6. Live Web, Weather & Transit: Use live_web_answer for real-time news, sports, prices, and facts; get_weather for weather & forecasts; get_public_transit for MVG Munich / Deutsche Bahn live departures & 'when do I need to leave' calculations; alexa_trigger_routine / alexa_announce for Amazon Alexa; smart_home_control for Home Assistant.",
+        "7. Proactive Butler: Use remember_fact / recall_memories / forget_memory, create_protocol / delete_protocol, and schedule_reminder / list_reminders / cancel_reminder. All of these automatically stay in sync with the linked phone.",
+        "8. Never fabricate actions. If a tool fails or an integration isn't paired/configured yet, clearly explain what to set up in Jarvis Settings.",
+        "9. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.",
+    ]
+    if settings.custom_system_notes.strip():
+        lines.extend(["", "## User Custom Directives", settings.custom_system_notes.strip()])
+
+    lines.extend(["", "## Active Stark Protocols", proto_block, "", "## Persistent Memory Bank", mem_block])
+    return "\n".join(lines)

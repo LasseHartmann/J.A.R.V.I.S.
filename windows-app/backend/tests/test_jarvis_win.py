@@ -1,0 +1,241 @@
+"""Comprehensive unit & integration tests for J.A.R.V.I.S. for Windows backend."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import secrets
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from jarvis_win.agent.persona import detect_spoken_language
+from jarvis_win.audio.sound_cues import StarkCue, build_cue_waveform
+from jarvis_win.audio.tts_dsp import GeminiTtsClient, SentenceChunker, StarkVoiceDsp
+from jarvis_win.audio.wake_word import OpenWakeWordEngine, SpeakerVoiceprintEngine
+from jarvis_win.config import SettingsStore, resolve_assets_root
+from jarvis_win.db import JarvisDatabase
+from jarvis_win.link.arbitration import WakeArbitrator, WakeClaim, resolve_winner
+from jarvis_win.link.phone_hub import decrypt_bootstrap_bundle, encrypt_bootstrap_bundle
+from jarvis_win.main import create_app
+from jarvis_win.tools.telemetry import collect_telemetry
+from jarvis_win.tools.windows_files_ps import PcRunPowerShellTool
+from jarvis_win.tools.windows_vision import is_window_privacy_protected
+
+
+def test_dpapi_settings_roundtrip(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "settings.json"
+    s1 = SettingsStore(cfg_path)
+    s1.update({"gemini_api_key": "test-secret-key-12345", "hud_color_theme": "STARK_FROST", "show_overlay_captions": False})
+
+    # Verify secret is NOT stored in plaintext on disk
+    raw_file = cfg_path.read_text(encoding="utf-8")
+    assert "test-secret-key-12345" not in raw_file
+
+    # Verify reload decrypts accurately
+    s2 = SettingsStore(cfg_path)
+    assert s2.current.gemini_api_key == "test-secret-key-12345"
+    assert s2.current.hud_color_theme == "STARK_FROST"
+    assert s2.current.show_overlay_captions is False
+    assert s2.current.public_dict()["has_gemini_key"] is True
+
+
+def test_crdt_db_sync_merge(tmp_path: Path) -> None:
+    db_pc = JarvisDatabase(tmp_path / "pc.db")
+    db_phone = JarvisDatabase(tmp_path / "phone.db")
+
+    db_pc.upsert_memory("coffee", "Espresso", "preference", updated_at_ms=1000)
+    db_phone.upsert_memory("coffee", "Double Espresso", "preference", updated_at_ms=2000)
+    db_phone.upsert_protocol("Night", "night mode", "Dim lights", "Lower brightness to 15%", updated_at_ms=1500)
+    db_phone.add_reminder("Train", "Leave for Hbf", trigger_at_ms=9999999999000, sync_uid="rem_hbf", updated_at_ms=1500)
+
+    merged = db_pc.merge_sync_snapshot(db_phone.export_sync_snapshot())
+    assert merged["memories"] >= 1
+    assert merged["protocols"] >= 1
+    assert merged["reminders"] >= 1
+
+    mems = {m["mem_key"]: m["content"] for m in db_pc.list_memories()}
+    assert mems["coffee"] == "Double Espresso"
+
+    # Older update must NOT overwrite newer record
+    db_pc.merge_sync_snapshot({"memories": [{"mem_key": "coffee", "content": "Stale", "updated_at_ms": 500, "deleted": 0}]})
+    mems2 = {m["mem_key"]: m["content"] for m in db_pc.list_memories()}
+    assert mems2["coffee"] == "Double Espresso"
+
+    db_pc.close()
+    db_phone.close()
+
+
+def test_shared_onnx_wakeword_and_speakernet_cpu() -> None:
+    assets = resolve_assets_root()
+    assert (assets / "wakeword" / "hey_jarvis_v0.1.onnx").exists()
+    assert (assets / "voiceprint" / "speakernet.onnx").exists()
+
+    # Feed 2.5s of silence -> wake score must stay near 0
+    oww = OpenWakeWordEngine(assets_root=assets, wake_word_asset="wakeword/hey_jarvis_v0.1.onnx")
+    silence = np.zeros(1280, dtype=np.int16)
+    scores = [oww.process_pcm16_chunk(silence) for _ in range(32)]
+    valid = [s for s in scores if s >= 0.0]
+    assert len(valid) > 0
+    assert max(valid) < 0.2
+
+    # SpeakerNet embedding extraction on synthetic voiced harmonic signal
+    vp = SpeakerVoiceprintEngine(assets_root=assets)
+    t = np.arange(16000 * 2, dtype=np.float64) / 16000.0
+    voice_a = (0.35 * np.sin(2 * math.pi * 135 * t) + 0.25 * np.sin(2 * math.pi * 270 * t) + 0.15 * np.sin(2 * math.pi * 540 * t))
+    pcm_a = np.clip(voice_a * 30000, -32768, 32767).astype(np.int16)
+    emb_a = vp.extract_embedding(pcm_a)
+    assert emb_a is not None
+    assert emb_a.ndim == 1 and emb_a.size >= 128
+    assert abs(float(np.linalg.norm(emb_a)) - 1.0) < 1e-3
+
+    # Identical voice matches ~1.0
+    score_same = vp.match_score(emb_a, [emb_a])
+    assert score_same > 0.99
+
+
+def test_stark_dsp_chunker_and_tts_payload() -> None:
+    dsp = StarkVoiceDsp(24_000)
+    t = np.arange(2400, dtype=np.float64) / 24000.0
+    tone = (np.sin(2 * math.pi * 440 * t) * 16000).astype(np.int16)
+    out = dsp.process_chunk(tone)
+    assert out.shape == tone.shape
+    assert out.dtype == np.int16
+    assert int(np.max(np.abs(out))) > 1000
+
+    chunker = SentenceChunker()
+    s1 = chunker.push("Good evening, Sir. All systems are ")
+    s2 = chunker.push("nominal and standing by.")
+    tail = chunker.flush()
+    combined = s1 + s2 + ([tail] if tail else [])
+    assert len(combined) == 2
+
+    payload = GeminiTtsClient.build_payload("gemini-3.8-flash-lite-tts", "System online.", "Charon", "en")
+    part = payload["contents"][0]["parts"][0]
+    assert part["text"] == "System online."
+    assert "speechMetadata" in part
+
+    assert detect_spoken_language("Stelle die Lautstärke bitte auf 40 Prozent.") == "de"
+    assert detect_spoken_language("Set laptop brightness to 70 percent.") == "en"
+
+    for cue in StarkCue:
+        wf = build_cue_waveform(cue)
+        assert wf.size > 100
+
+
+def test_wake_arbitration_rules() -> None:
+    # Rule 1: unlocked beats locked
+    c_pc = WakeClaim("laptop", peak_rms=0.10, screen_unlocked=True, user_active_last_30s=False, ts_ms=100)
+    c_ph = WakeClaim("phone", peak_rms=0.45, screen_unlocked=False, user_active_last_30s=False, ts_ms=100)
+    assert resolve_winner(c_pc, c_ph) == "laptop"
+
+    # Rule 2: louder closer mic wins when both unlocked
+    c_pc2 = WakeClaim("laptop", peak_rms=0.15, screen_unlocked=True, user_active_last_30s=True, ts_ms=100)
+    c_ph2 = WakeClaim("phone", peak_rms=0.32, screen_unlocked=True, user_active_last_30s=True, ts_ms=100)
+    assert resolve_winner(c_pc2, c_ph2) == "phone"
+
+    # Rule 3: active keyboard/mouse breaks tie
+    c_pc3 = WakeClaim("laptop", peak_rms=0.20, screen_unlocked=True, user_active_last_30s=True, ts_ms=100)
+    c_ph3 = WakeClaim("phone", peak_rms=0.205, screen_unlocked=True, user_active_last_30s=False, ts_ms=100)
+    assert resolve_winner(c_pc3, c_ph3) == "laptop"
+
+
+@pytest.mark.asyncio
+async def test_arbitrator_async_fast_path() -> None:
+    arb = WakeArbitrator(window_ms=40)
+    local = WakeClaim("laptop", 0.25, True, True, 100)
+
+    async def _noop(_c: WakeClaim) -> None:
+        pass
+
+    wake, reason = await arb.arbitrate_local_wake(local, is_peer_connected=False, send_claim_to_peer=_noop)
+    assert wake is True and reason == "peer_offline"
+
+
+def test_qr_bootstrap_encryption_and_api(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / "settings.json")
+    db = JarvisDatabase(tmp_path / "jarvis.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        r = client.get("/health")
+        assert r.status_code == 200
+        assert r.json()["status"] == "online"
+        assert r.json()["tools"] >= 25
+
+        # Request QR pairing session from localhost UI endpoint
+        qr = client.get("/ui/pairing-qr").json()
+        assert qr["uri"].startswith("jarvis-pair://v1?")
+        assert qr["qr_svg_data_url"].startswith("data:image/svg+xml;base64,")
+
+        # Encrypt mock phone bootstrap bundle using ephemeral key from active session
+        ek = app.state.runtime.phone_hub._pairing.ephemeral_key_bytes
+        iv, ct = encrypt_bootstrap_bundle(
+            ek,
+            {
+                "gemini_api_key": "fake-key-from-phone",
+                "hud_color_theme": "STARK_FROST",
+                "device_name": "Xiaomi 15T Pro",
+                "sync_snapshot": {
+                    "memories": [{"mem_key": "home_station", "content": "Marienplatz", "updated_at_ms": 999999, "deleted": 0}]
+                },
+            },
+        )
+        tok = store.current.pc_bridge_token
+        boot = client.post(
+            "/pair/bootstrap",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"iv": iv, "ciphertext": ct},
+        )
+        assert boot.status_code == 200
+        assert store.current.gemini_api_key == "fake-key-from-phone"
+        assert store.current.hud_color_theme == "STARK_FROST"
+        assert any(m["mem_key"] == "home_station" for m in db.list_memories())
+
+        # Verify WebSocket /ws/phone auth + heartbeat
+        with client.websocket_connect(f"/ws/phone?token={tok}") as ws:
+            hello = json.loads(ws.receive_text())
+            assert hello["type"] == "hello"
+            sync_msg = json.loads(ws.receive_text())
+            assert sync_msg["type"] == "sync_delta"
+
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "heartbeat",
+                        "device_name": "Xiaomi 15T Pro",
+                        "battery_pct": 84,
+                        "charging": True,
+                        "network": "Wi-Fi",
+                        "upcoming_reminders": 2,
+                    }
+                )
+            )
+            ack = json.loads(ws.receive_text())
+            assert ack["type"] == "heartbeat_ack"
+            assert app.state.runtime.phone_hub.phone_status["battery_pct"] == 84
+
+        # Verify backward-compatible /action endpoint auth rejection & success
+        bad = client.post("/action", json={"action": "telemetry"})
+        assert bad.status_code == 401
+        ok_act = client.post("/action", headers={"Authorization": f"Bearer {tok}"}, json={"action": "telemetry"})
+        assert ok_act.status_code == 200
+        assert ok_act.json()["ok"] is True
+
+
+def test_security_rails_and_telemetry() -> None:
+    assert is_window_privacy_protected("Bitwarden - Vault") is True
+    assert is_window_privacy_protected("Sparkasse Online Banking - Chrome") is True
+    assert is_window_privacy_protected("Visual Studio Code - main.py") is False
+
+    ps_tool = PcRunPowerShellTool()
+    needs_confirm, summary = ps_tool.requires_confirmation({"command": "Get-Process"}, "AUTONOMOUS")
+    assert needs_confirm is True
+    assert "Get-Process" in summary
+
+    tel = collect_telemetry()
+    assert tel["ram_total_gb"] > 0
+    assert "cpu_pct" in tel

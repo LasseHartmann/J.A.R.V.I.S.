@@ -1,0 +1,1165 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  Bell,
+  Cpu,
+  Home,
+  Laptop,
+  Mic,
+  Minus,
+  QrCode,
+  Send,
+  Settings,
+  Shield,
+  Smartphone,
+  Sparkles,
+  Square,
+  Trash2,
+  Volume2,
+  X,
+} from "lucide-react";
+import { FibonacciOrb } from "../components/FibonacciOrb";
+import { HudThemeKey, resolveFinish, STARK_FINISHES } from "../theme/starkTheme";
+import {
+  AuditLogItem,
+  JarvisSettings,
+  JarvisState,
+  MemoryItem,
+  PairingQrPayload,
+  PendingConfirmation,
+  PhoneStatus,
+  ProtocolItem,
+  ReminderItem,
+  TelemetryData,
+} from "../types";
+
+type NavTab = "overview" | "core" | "security" | "ecosystem" | "routines";
+
+const BASE = window.jarvisDesktop?.backendBaseUrl || "http://127.0.0.1:8765";
+const WS_URL = window.jarvisDesktop?.backendWsUrl || "ws://127.0.0.1:8765/ws/ui";
+
+async function api<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  return res.json();
+}
+
+export const HudView: React.FC = () => {
+  const [tab, setTab] = useState<NavTab>("overview");
+  const [state, setState] = useState<JarvisState>("IDLE");
+  const [rms, setRms] = useState(0);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
+  const [settings, setSettings] = useState<JarvisSettings | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
+  const [phone, setPhone] = useState<PhoneStatus | null>(null);
+  const [wakeRunning, setWakeRunning] = useState(false);
+  const [wakeError, setWakeError] = useState("");
+  const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [protocols, setProtocols] = useState<ProtocolItem[]>([]);
+  const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [directiveText, setDirectiveText] = useState("");
+  const [lastReply, setLastReply] = useState("");
+  const [sendingDirective, setSendingDirective] = useState(false);
+
+  // QR Modal
+  const [qrModal, setQrModal] = useState<PairingQrPayload | null>(null);
+  const [toastMsg, setToastMsg] = useState("");
+
+  // Voiceprint wizard state
+  const [vpBusy, setVpBusy] = useState(false);
+  const [vpResult, setVpResult] = useState("");
+
+  // Draft secrets / fields
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [haUrlDraft, setHaUrlDraft] = useState("");
+  const [haTokenDraft, setHaTokenDraft] = useState("");
+  const [alexaTokenDraft, setAlexaTokenDraft] = useState("");
+  const [alexaDeviceDraft, setAlexaDeviceDraft] = useState("");
+  const [alexaWebhookDraft, setAlexaWebhookDraft] = useState("");
+  const [hotkeyDraft, setHotkeyDraft] = useState("Alt+Space");
+  const [autostartOn, setAutostartOn] = useState(false);
+
+  // New Protocol form
+  const [protoName, setProtoName] = useState("");
+  const [protoTrigger, setProtoTrigger] = useState("");
+  const [protoPrompt, setProtoPrompt] = useState("");
+
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => setToastMsg((cur) => (cur === msg ? "" : cur)), 3600);
+  }, []);
+
+  const refreshBootstrap = useCallback(async () => {
+    try {
+      const data = await api("/ui/bootstrap");
+      setSettings(data.settings);
+      setTelemetry(data.telemetry);
+      setPhone(data.phone);
+      setWakeRunning(Boolean(data.wake_word_running));
+      setWakeError(data.wake_word_error || "");
+      setMemories(data.memories || []);
+      setProtocols(data.protocols || []);
+      setReminders(data.reminders || []);
+      setAuditLogs(data.audit_logs || []);
+      setHaUrlDraft(data.settings?.home_assistant_url || "");
+      setAlexaDeviceDraft(data.settings?.alexa_default_device || "");
+      setAlexaWebhookDraft(data.settings?.alexa_webhook_url || "");
+      setHotkeyDraft(data.settings?.hotkey || "Alt+Space");
+      if (window.jarvisDesktop?.getAutostart) {
+        setAutostartOn(await window.jarvisDesktop.getAutostart());
+      }
+    } catch {
+      // backend still starting
+    }
+  }, []);
+
+  const openQrModal = useCallback(async () => {
+    try {
+      const qr = await api<PairingQrPayload>("/ui/pairing-qr");
+      setQrModal(qr);
+    } catch {
+      showToast("Backend not ready yet.");
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    document.body.className = "hud-body";
+    void refreshBootstrap();
+    const unsubQr = window.jarvisDesktop?.onOpenQr(() => {
+      void openQrModal();
+    });
+    return () => {
+      unsubQr?.();
+    };
+  }, [refreshBootstrap, openQrModal]);
+
+  useEffect(() => {
+    const finish = resolveFinish(settings?.hud_color_theme);
+    const root = document.documentElement.style;
+    root.setProperty("--accent", finish.primary);
+    root.setProperty("--accent-secondary", finish.secondary);
+    root.setProperty(
+      "--accent-soft",
+      `rgba(${finish.rgbPrimary[0]}, ${finish.rgbPrimary[1]}, ${finish.rgbPrimary[2]}, 0.14)`
+    );
+  }, [settings?.hud_color_theme]);
+
+  useEffect(() => {
+    let closed = false;
+    let retryTimer: number | undefined;
+    const connect = () => {
+      if (closed) return;
+      const ws = new WebSocket(WS_URL);
+      wsRef.current = ws;
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "init") {
+            setState(msg.state || "IDLE");
+            setPendingConfirm(msg.pendingConfirmation || null);
+            if (msg.settings) setSettings(msg.settings);
+            if (msg.phone) setPhone(msg.phone);
+            if (msg.telemetry) setTelemetry(msg.telemetry);
+            setWakeRunning(Boolean(msg.wake_word_running));
+          } else if (msg.type === "state") {
+            setState(msg.state || "IDLE");
+            setPendingConfirm(msg.pendingConfirmation || null);
+          } else if (msg.type === "rms") {
+            setRms(Number(msg.level || 0));
+          } else if (msg.type === "telemetry") {
+            setTelemetry(msg.telemetry);
+            setWakeRunning(Boolean(msg.wake_word_running));
+          } else if (msg.type === "phone_status") {
+            setPhone(msg.status);
+          } else if (msg.type === "settings") {
+            setSettings(msg.settings);
+          } else if (msg.type === "transcript") {
+            if (msg.assistant) setLastReply(msg.assistant);
+            void refreshBootstrap();
+          } else if (msg.type === "bootstrap_imported") {
+            setQrModal(null);
+            if (msg.settings) setSettings(msg.settings);
+            showToast("Phone paired & configuration imported!");
+            void refreshBootstrap();
+          } else if (msg.type === "sync_updated") {
+            void refreshBootstrap();
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 1800);
+        }
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      wsRef.current?.close();
+    };
+  }, [refreshBootstrap, showToast]);
+
+  const patchSettings = async (patch: Partial<JarvisSettings>) => {
+    const res = await api("/ui/settings", { method: "PATCH", body: JSON.stringify(patch) });
+    if (res.settings) setSettings(res.settings);
+  };
+
+  const handleDirectiveSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const txt = directiveText.trim();
+    if (!txt || sendingDirective) return;
+    setSendingDirective(true);
+    setDirectiveText("");
+    try {
+      const res = await api<{ ok: boolean; reply: string }>("/ui/directive", {
+        method: "POST",
+        body: JSON.stringify({ text: txt, speak: true, show_overlay: false }),
+      });
+      setLastReply(res.reply || "");
+    } finally {
+      setSendingDirective(false);
+      void refreshBootstrap();
+    }
+  };
+
+  const triggerWake = async () => {
+    if (state === "IDLE") {
+      await api("/ui/wake", { method: "POST" });
+    } else {
+      await api("/ui/cancel", { method: "POST" });
+    }
+  };
+
+  const resolveConfirm = async (approved: boolean) => {
+    await api("/ui/confirm", {
+      method: "POST",
+      body: JSON.stringify({ confirm_id: pendingConfirm?.id || null, approved }),
+    });
+  };
+
+  const handleRingPhone = async () => {
+    const res = await api<{ ok: boolean; message: string }>("/ui/phone/ring", { method: "POST" });
+    showToast(res.message || (res.ok ? "Ringing phone..." : "Phone not connected."));
+  };
+
+  const handleEnrollVoiceprint = async () => {
+    setVpBusy(true);
+    setVpResult("Listening (2.4s) — say 'Hey Jarvis, check systems' clearly...");
+    try {
+      const res = await api<{ ok: boolean; count?: number; message?: string; settings?: JarvisSettings }>(
+        "/ui/voiceprint/enroll",
+        { method: "POST" }
+      );
+      if (res.ok) {
+        setVpResult(`Sample captured (${res.count}/5 enrolled).`);
+        if (res.settings) setSettings(res.settings);
+      } else {
+        setVpResult(res.message || "Enrollment failed.");
+      }
+    } finally {
+      setVpBusy(false);
+    }
+  };
+
+  const handleTestVoiceprint = async () => {
+    setVpBusy(true);
+    setVpResult("Listening (2.2s) — speak to verify your voiceprint...");
+    try {
+      const res = await api<{ ok: boolean; score?: number; threshold?: number; matched?: boolean; message?: string }>(
+        "/ui/voiceprint/test",
+        { method: "POST" }
+      );
+      if (res.ok) {
+        setVpResult(
+          `${res.matched ? "VERIFIED" : "REJECTED"} — cosine similarity ${res.score} (threshold ${res.threshold})`
+        );
+      } else {
+        setVpResult(res.message || "Test failed.");
+      }
+    } finally {
+      setVpBusy(false);
+    }
+  };
+
+  const handleClearVoiceprint = async () => {
+    const res = await api("/ui/voiceprint", { method: "DELETE" });
+    if (res.settings) setSettings(res.settings);
+    setVpResult("Enrolled voiceprints cleared.");
+  };
+
+  const handleCreateProtocol = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!protoName.trim() || !protoTrigger.trim() || !protoPrompt.trim()) return;
+    await api("/ui/protocols", {
+      method: "POST",
+      body: JSON.stringify({
+        name: protoName.trim(),
+        trigger_phrase: protoTrigger.trim(),
+        command_prompt: protoPrompt.trim(),
+      }),
+    });
+    setProtoName("");
+    setProtoTrigger("");
+    setProtoPrompt("");
+    showToast("Stark Protocol saved & synced.");
+    void refreshBootstrap();
+  };
+
+  const themeKey = settings?.hud_color_theme || "JARVIS_AMBER";
+
+  return (
+    <>
+      <div className="titlebar">
+        <div className="titlebar-left">
+          <span className="titlebar-dot" />
+          <span>J.A.R.V.I.S.</span>
+          <span style={{ fontSize: 11, letterSpacing: "0.04em", color: "var(--text-secondary)", fontWeight: 400 }}>
+            Windows Edition v3.0
+          </span>
+        </div>
+        <div className="titlebar-controls">
+          {toastMsg && (
+            <span style={{ fontSize: 12, color: "var(--accent)", marginRight: 10 }}>{toastMsg}</span>
+          )}
+          <button
+            className="win-btn"
+            title="Link Phone via QR"
+            onClick={() => void openQrModal()}
+          >
+            <QrCode size={15} />
+          </button>
+          <button
+            className="win-btn"
+            title="Minimize"
+            onClick={() => void window.jarvisDesktop?.windowControl("minimize")}
+          >
+            <Minus size={15} />
+          </button>
+          <button
+            className="win-btn"
+            title="Maximize"
+            onClick={() => void window.jarvisDesktop?.windowControl("maximize")}
+          >
+            <Square size={12} />
+          </button>
+          <button
+            className="win-btn"
+            title="Hide to System Tray"
+            onClick={() => void window.jarvisDesktop?.windowControl("hide")}
+          >
+            <X size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="hud-layout">
+        <aside className="sidebar">
+          <button
+            className={`nav-item ${tab === "overview" ? "active" : ""}`}
+            onClick={() => setTab("overview")}
+          >
+            <Laptop size={16} /> Overview & Link
+          </button>
+          <button
+            className={`nav-item ${tab === "core" ? "active" : ""}`}
+            onClick={() => setTab("core")}
+          >
+            <Settings size={16} /> AI & Voice
+          </button>
+          <button
+            className={`nav-item ${tab === "security" ? "active" : ""}`}
+            onClick={() => setTab("security")}
+          >
+            <Shield size={16} /> Wake & Voiceprint
+          </button>
+          <button
+            className={`nav-item ${tab === "ecosystem" ? "active" : ""}`}
+            onClick={() => setTab("ecosystem")}
+          >
+            <Home size={16} /> Ecosystem
+          </button>
+          <button
+            className={`nav-item ${tab === "routines" ? "active" : ""}`}
+            onClick={() => setTab("routines")}
+          >
+            <Sparkles size={16} /> Memory & Routines
+          </button>
+
+          <div className="sidebar-footer">
+            <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>HUD FINISH</div>
+            <div className="swatch-row">
+              {(Object.keys(STARK_FINISHES) as HudThemeKey[]).map((k) => {
+                const f = STARK_FINISHES[k];
+                const active = resolveFinish(themeKey).key === k;
+                return (
+                  <button
+                    key={k}
+                    className={`swatch-btn ${active ? "active" : ""}`}
+                    onClick={() => void patchSettings({ hud_color_theme: k })}
+                  >
+                    <span className="swatch-dot" style={{ background: f.primary }} />
+                    {f.label}
+                  </button>
+                );
+              })}
+            </div>
+            <button className="btn" style={{ width: "100%" }} onClick={() => void openQrModal()}>
+              <QrCode size={14} /> Link Phone (QR)
+            </button>
+          </div>
+        </aside>
+
+        <main className="main-scroll">
+          {tab === "overview" && (
+            <>
+              <section className="hero-card">
+                <FibonacciOrb
+                  size={156}
+                  state={state}
+                  rms={rms}
+                  themeKey={themeKey}
+                  onClick={() => void triggerWake()}
+                />
+                <div className="hero-status">
+                  {state === "IDLE"
+                    ? `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or press ${settings?.hotkey || "Alt+Space"}`
+                    : state}
+                </div>
+
+                {pendingConfirm && (
+                  <div className="overlay-auth-card" style={{ width: "100%", maxWidth: 520 }}>
+                    <div className="overlay-auth-summary">
+                      Confirmation required: {pendingConfirm.summary}
+                    </div>
+                    <div className="overlay-auth-actions">
+                      <button className="btn btn-primary" onClick={() => void resolveConfirm(true)}>
+                        Confirm Action
+                      </button>
+                      <button className="btn btn-danger" onClick={() => void resolveConfirm(false)}>
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <form className="directive-bar" onSubmit={(e) => void handleDirectiveSubmit(e)}>
+                  <input
+                    className="input"
+                    placeholder="Type a directive for PC or Phone (EN / DE)..."
+                    value={directiveText}
+                    onChange={(e) => setDirectiveText(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void triggerWake()}
+                    title="Voice input"
+                  >
+                    <Mic size={15} />
+                  </button>
+                  <button type="submit" className="btn btn-primary" disabled={sendingDirective}>
+                    <Send size={14} /> Send
+                  </button>
+                </form>
+
+                {lastReply && <div className="reply-bubble">{lastReply}</div>}
+              </section>
+
+              <div className="grid-2">
+                {/* Linked Smartphone Status Card */}
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">
+                      <Smartphone size={17} color="var(--accent)" />
+                      {phone?.device_name || "Linked Smartphone"}
+                    </div>
+                    <span className={`badge ${phone?.connected ? "badge-ok" : "badge-off"}`}>
+                      {phone?.connected ? "ONLINE" : "OFFLINE"}
+                    </span>
+                  </div>
+
+                  <div className="stat-grid">
+                    <div className="stat-tile">
+                      <div className="stat-label">Battery</div>
+                      <div className="stat-value">
+                        {phone?.battery_pct != null
+                          ? `${phone.battery_pct}%${phone.charging ? " ⚡" : ""}`
+                          : "—"}
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-label">Network</div>
+                      <div className="stat-value">{phone?.network || "—"}</div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-label">Reminders</div>
+                      <div className="stat-value">{phone?.upcoming_reminders ?? 0} active</div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-label">Wake Arbitration</div>
+                      <div className="stat-value">{phone?.connected ? "Armed (<65ms)" : "Standalone"}</div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      className="btn"
+                      style={{ flex: 1 }}
+                      disabled={!phone?.connected}
+                      onClick={() => void handleRingPhone()}
+                    >
+                      <Bell size={14} /> Find Phone (Ring)
+                    </button>
+                    <button className="btn btn-primary" onClick={() => void openQrModal()}>
+                      <QrCode size={14} /> Pair QR
+                    </button>
+                  </div>
+                </section>
+
+                {/* Laptop Telemetry Card (i5 + RTX 3050) */}
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">
+                      <Cpu size={17} color="var(--accent)" />
+                      Laptop Telemetry
+                    </div>
+                    <span className={`badge ${wakeRunning ? "badge-ok" : "badge-warn"}`}>
+                      {wakeRunning ? "WAKE LISTENING" : wakeError ? "MIC ERROR" : "WAKE PAUSED"}
+                    </span>
+                  </div>
+
+                  <div className="stat-grid">
+                    <div className="stat-tile">
+                      <div className="stat-label">CPU Load</div>
+                      <div className="stat-value">
+                        {telemetry ? `${telemetry.cpu_pct}% (${telemetry.cpu_cores}T)` : "—"}
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-label">Memory (RAM)</div>
+                      <div className="stat-value">
+                        {telemetry ? `${telemetry.ram_used_gb} / ${telemetry.ram_total_gb} GB` : "—"}
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-label">
+                        {telemetry?.gpu?.name?.replace("NVIDIA GeForce ", "") || "NVIDIA GPU"}
+                      </div>
+                      <div className="stat-value">
+                        {telemetry?.gpu
+                          ? `${telemetry.gpu.temp_c}°C • ${telemetry.gpu.load_pct}%`
+                          : "—"}
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-label">GPU VRAM / Battery</div>
+                      <div className="stat-value">
+                        {telemetry?.gpu
+                          ? `${telemetry.gpu.vram_used_mb} MB`
+                          : telemetry?.battery_pct != null
+                            ? `${telemetry.battery_pct}%`
+                            : "—"}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    ONNX Wake Word & SpeakerNet run strictly on CPU (0 MB GPU VRAM overhead).
+                  </div>
+                </section>
+              </div>
+            </>
+          )}
+
+          {tab === "core" && settings && (
+            <>
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <Sparkles size={16} color="var(--accent)" /> Gemini 4 Engine
+                  </div>
+                  <span className={`badge ${settings.has_gemini_key ? "badge-ok" : "badge-warn"}`}>
+                    {settings.has_gemini_key ? "KEY STORED (DPAPI)" : "API KEY REQUIRED"}
+                  </span>
+                </div>
+
+                <div className="field-col">
+                  <label className="field-label">
+                    Gemini API Key {settings.has_gemini_key ? "(leave blank to keep existing encrypted key)" : ""}
+                  </label>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      className="input"
+                      type="password"
+                      placeholder="AIza..."
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                    />
+                    <button
+                      className="btn btn-primary"
+                      onClick={() => {
+                        if (!apiKeyDraft.trim()) return;
+                        void patchSettings({ gemini_api_key: apiKeyDraft.trim() });
+                        setApiKeyDraft("");
+                        showToast("Gemini API key encrypted via Windows DPAPI.");
+                      }}
+                    >
+                      Save Key
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field-col">
+                    <label className="field-label">Gemini 4 Model</label>
+                    <select
+                      className="select"
+                      value={settings.gemini_model}
+                      onChange={(e) => void patchSettings({ gemini_model: e.target.value })}
+                    >
+                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fastest)</option>
+                      <option value="gemini-4-argon">Gemini 4 Argon (Tool Precision)</option>
+                      <option value="gemini-4-neon">Gemini 4 Neon (Balanced Frontier)</option>
+                      <option value="gemini-4-carbon">Gemini 4 Carbon (Deep Reasoning)</option>
+                    </select>
+                  </div>
+
+                  <div className="field-col">
+                    <label className="field-label">Language Mode</label>
+                    <select
+                      className="select"
+                      value={settings.language_mode}
+                      onChange={(e) => void patchSettings({ language_mode: e.target.value })}
+                    >
+                      <option value="BILINGUAL_EN_DE">Bilingual (English + Deutsch)</option>
+                      <option value="ENGLISH_ONLY">English Only</option>
+                      <option value="GERMAN_ONLY">Deutsch Only</option>
+                    </select>
+                  </div>
+
+                  <div className="field-col">
+                    <label className="field-label">Neural Voice Profile</label>
+                    <select
+                      className="select"
+                      value={settings.voice_profile}
+                      onChange={(e) => void patchSettings({ voice_profile: e.target.value })}
+                    >
+                      <option value="CHARON">Charon (Classic J.A.R.V.I.S.)</option>
+                      <option value="FENRIR">Fenrir (Deep Tactical)</option>
+                      <option value="ORUS">Orus (Measured British)</option>
+                      <option value="PUCK">Puck (Crisp Energetic)</option>
+                    </select>
+                  </div>
+
+                  <div className="field-col">
+                    <label className="field-label">Global Summon Hotkey</label>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input"
+                        value={hotkeyDraft}
+                        onChange={(e) => setHotkeyDraft(e.target.value)}
+                      />
+                      <button
+                        className="btn"
+                        onClick={async () => {
+                          const ok = await window.jarvisDesktop?.setHotkey(hotkeyDraft);
+                          if (ok) {
+                            await patchSettings({ hotkey: hotkeyDraft });
+                            showToast(`Hotkey set to ${hotkeyDraft}`);
+                          } else {
+                            showToast("Invalid or occupied hotkey.");
+                          }
+                        }}
+                      >
+                        Apply
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-title">
+                  <Volume2 size={16} color="var(--accent)" /> Overlay, Audio & Autostart
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Show live text on overlay</div>
+                    <div className="setting-desc">Off by default — display floating spoken text above the 3D orb.</div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.show_overlay_captions ? "on" : ""}`}
+                    onClick={() => void patchSettings({ show_overlay_captions: !settings.show_overlay_captions })}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Neural J.A.R.V.I.S. Voice (Gemini 3.8 TTS)</div>
+                    <div className="setting-desc">Streams British RP & cultured German voice with Stark Intercom DSP.</div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.neural_jarvis_voice ? "on" : ""}`}
+                    onClick={() => void patchSettings({ neural_jarvis_voice: !settings.neural_jarvis_voice })}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Stark Helmet Intercom DSP</div>
+                    <div className="setting-desc">High-pass clarity, 2.7 kHz presence EQ, and subtle helmet sheen.</div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.intercom_dsp_enabled ? "on" : ""}`}
+                    onClick={() => void patchSettings({ intercom_dsp_enabled: !settings.intercom_dsp_enabled })}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Acoustic Stark Sound Cues</div>
+                    <div className="setting-desc">Subtle synthesized chimes on wake, execution, confirmation, and completion.</div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.sound_effects_enabled ? "on" : ""}`}
+                    onClick={() => void patchSettings({ sound_effects_enabled: !settings.sound_effects_enabled })}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Continuous Follow-Up Listening</div>
+                    <div className="setting-desc">Briefly keep the microphone open after replying for natural follow-ups.</div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.continuous_conversation ? "on" : ""}`}
+                    onClick={() => void patchSettings({ continuous_conversation: !settings.continuous_conversation })}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Launch Minimized in Tray at Windows Login</div>
+                    <div className="setting-desc">Starts silently in the background ready for your wake word & phone link.</div>
+                  </div>
+                  <button
+                    className={`toggle ${autostartOn ? "on" : ""}`}
+                    onClick={async () => {
+                      const next = !autostartOn;
+                      if (window.jarvisDesktop?.setAutostart) {
+                        const res = await window.jarvisDesktop.setAutostart(next);
+                        setAutostartOn(Boolean(res));
+                      }
+                      await patchSettings({ autostart_enabled: next });
+                    }}
+                  />
+                </div>
+              </section>
+            </>
+          )}
+
+          {tab === "security" && settings && (
+            <>
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <Mic size={16} color="var(--accent)" /> Always-On Local Wake Word (CPU ONNX)
+                  </div>
+                  <span className={`badge ${wakeRunning ? "badge-ok" : "badge-off"}`}>
+                    {wakeRunning ? "ACTIVE" : "PAUSED"}
+                  </span>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Enable Hands-Free Wake Word</div>
+                    <div className="setting-desc">100% offline openWakeWord on i5 CPU — 0 MB RTX 3050 VRAM.</div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.wake_word_enabled ? "on" : ""}`}
+                    onClick={() => void patchSettings({ wake_word_enabled: !settings.wake_word_enabled })}
+                  />
+                </div>
+
+                <div className="field-col">
+                  <label className="field-label">Wake Phrase Model</label>
+                  <select
+                    className="select"
+                    value={settings.wake_word_model}
+                    onChange={(e) => void patchSettings({ wake_word_model: e.target.value })}
+                  >
+                    <option value="HEY_JARVIS">Hey Jarvis</option>
+                    <option value="JARVIS">Jarvis</option>
+                    <option value="HEY_FRIDAY">Hey Friday</option>
+                    <option value="COMPUTER">Computer</option>
+                  </select>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <Shield size={16} color="var(--accent)" /> Voiceprint Lock (NVIDIA SpeakerNet ONNX)
+                  </div>
+                  <span className={`badge ${settings.enrolled_voiceprint_count > 0 ? "badge-ok" : "badge-off"}`}>
+                    {settings.enrolled_voiceprint_count} SAMPLES ENROLLED
+                  </span>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Only Obey My Enrolled Voice</div>
+                    <div className="setting-desc">
+                      Verifies your biometric speaker embedding locally (~20 ms). Fully compatible with voiceprints synced from your phone.
+                    </div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.voiceprint_lock_enabled ? "on" : ""}`}
+                    disabled={settings.enrolled_voiceprint_count === 0}
+                    onClick={() => void patchSettings({ voiceprint_lock_enabled: !settings.voiceprint_lock_enabled })}
+                  />
+                </div>
+
+                <div className="field-col">
+                  <label className="field-label">Verification Sensitivity</label>
+                  <select
+                    className="select"
+                    value={settings.voiceprint_sensitivity}
+                    onChange={(e) => void patchSettings({ voiceprint_sensitivity: e.target.value })}
+                  >
+                    <option value="RELAXED">Relaxed (0.42)</option>
+                    <option value="BALANCED">Balanced (0.50 — Recommended)</option>
+                    <option value="STRICT">Strict (0.58)</option>
+                  </select>
+                </div>
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button className="btn btn-primary" disabled={vpBusy} onClick={() => void handleEnrollVoiceprint()}>
+                    <Mic size={14} /> Enroll Voice Sample (2.4s)
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={vpBusy || settings.enrolled_voiceprint_count === 0}
+                    onClick={() => void handleTestVoiceprint()}
+                  >
+                    Test My Voice
+                  </button>
+                  <button
+                    className="btn btn-danger"
+                    disabled={vpBusy || settings.enrolled_voiceprint_count === 0}
+                    onClick={() => void handleClearVoiceprint()}
+                  >
+                    Reset Samples
+                  </button>
+                </div>
+
+                {vpResult && <div className="reply-bubble">{vpResult}</div>}
+              </section>
+            </>
+          )}
+
+          {tab === "ecosystem" && settings && (
+            <>
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">Amazon Alexa (Voice Monkey / Webhook)</div>
+                  <span className={`badge ${settings.has_alexa ? "badge-ok" : "badge-off"}`}>
+                    {settings.has_alexa ? "CONFIGURED" : "NOT SET"}
+                  </span>
+                </div>
+                <div className="grid-2">
+                  <div className="field-col">
+                    <label className="field-label">Voice Monkey API Token</label>
+                    <input
+                      className="input"
+                      type="password"
+                      placeholder="Leave blank to keep stored token"
+                      value={alexaTokenDraft}
+                      onChange={(e) => setAlexaTokenDraft(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-col">
+                    <label className="field-label">Default Echo / Monkey Device ID</label>
+                    <input
+                      className="input"
+                      placeholder="e.g. living-room-echo"
+                      value={alexaDeviceDraft}
+                      onChange={(e) => setAlexaDeviceDraft(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="field-col">
+                  <label className="field-label">Custom Alexa Routine Webhook URL (optional)</label>
+                  <input
+                    className="input"
+                    placeholder="https://..."
+                    value={alexaWebhookDraft}
+                    onChange={(e) => setAlexaWebhookDraft(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      const patch: Partial<JarvisSettings> = {
+                        alexa_default_device: alexaDeviceDraft.trim(),
+                        alexa_webhook_url: alexaWebhookDraft.trim(),
+                      };
+                      if (alexaTokenDraft.trim()) patch.alexa_voice_monkey_token = alexaTokenDraft.trim();
+                      await patchSettings(patch);
+                      setAlexaTokenDraft("");
+                      showToast("Alexa settings saved.");
+                    }}
+                  >
+                    Save Alexa Config
+                  </button>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">Home Assistant</div>
+                  <span className={`badge ${settings.has_home_assistant ? "badge-ok" : "badge-off"}`}>
+                    {settings.has_home_assistant ? "CONFIGURED" : "NOT SET"}
+                  </span>
+                </div>
+                <div className="grid-2">
+                  <div className="field-col">
+                    <label className="field-label">Home Assistant Base URL</label>
+                    <input
+                      className="input"
+                      placeholder="http://homeassistant.local:8123"
+                      value={haUrlDraft}
+                      onChange={(e) => setHaUrlDraft(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-col">
+                    <label className="field-label">Long-Lived Access Token</label>
+                    <input
+                      className="input"
+                      type="password"
+                      placeholder="Leave blank to keep stored token"
+                      value={haTokenDraft}
+                      onChange={(e) => setHaTokenDraft(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      const patch: Partial<JarvisSettings> = { home_assistant_url: haUrlDraft.trim() };
+                      if (haTokenDraft.trim()) patch.home_assistant_token = haTokenDraft.trim();
+                      await patchSettings(patch);
+                      setHaTokenDraft("");
+                      showToast("Home Assistant settings saved.");
+                    }}
+                  >
+                    Save Home Assistant
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
+
+          {tab === "routines" && (
+            <>
+              <div className="grid-2">
+                <section className="card">
+                  <div className="card-title">Synced Memories ({memories.length})</div>
+                  {memories.length === 0 ? (
+                    <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                      Ask Jarvis to remember facts — they automatically sync with your phone.
+                    </div>
+                  ) : (
+                    memories.map((m) => (
+                      <div key={m.mem_key} className="list-item">
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 600 }}>{m.mem_key}</div>
+                          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{m.content}</div>
+                        </div>
+                        <button
+                          className="win-btn"
+                          onClick={async () => {
+                            await api(`/ui/memories/${encodeURIComponent(m.mem_key)}`, { method: "DELETE" });
+                            void refreshBootstrap();
+                          }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </section>
+
+                <section className="card">
+                  <div className="card-title">Spoken Reminders ({reminders.length})</div>
+                  {reminders.length === 0 ? (
+                    <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                      No scheduled reminders yet.
+                    </div>
+                  ) : (
+                    reminders.map((r) => (
+                      <div key={r.id} className="list-item">
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 600 }}>
+                            {r.title} {!r.active ? "(done)" : ""}
+                          </div>
+                          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            {new Date(r.trigger_at_ms).toLocaleString()} — {r.message}
+                          </div>
+                        </div>
+                        <button
+                          className="win-btn"
+                          onClick={async () => {
+                            await api(`/ui/reminders/${r.id}`, { method: "DELETE" });
+                            void refreshBootstrap();
+                          }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </section>
+              </div>
+
+              <section className="card">
+                <div className="card-title">Stark Voice Protocols ({protocols.length})</div>
+                <form className="grid-2" onSubmit={(e) => void handleCreateProtocol(e)}>
+                  <input
+                    className="input"
+                    placeholder="Protocol Name (e.g. Coding Mode)"
+                    value={protoName}
+                    onChange={(e) => setProtoName(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    placeholder="Trigger Phrase (e.g. coding mode)"
+                    value={protoTrigger}
+                    onChange={(e) => setProtoTrigger(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    style={{ gridColumn: "1 / -1" }}
+                    placeholder="Actions to execute (e.g. Open VS Code, snap left, set volume to 35%)"
+                    value={protoPrompt}
+                    onChange={(e) => setProtoPrompt(e.target.value)}
+                  />
+                  <div>
+                    <button type="submit" className="btn btn-primary">
+                      Add Protocol
+                    </button>
+                  </div>
+                </form>
+
+                {protocols.map((p) => (
+                  <div key={p.trigger_phrase} className="list-item">
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
+                        {p.name}{" "}
+                        <span style={{ color: "var(--accent)", fontWeight: 400 }}>
+                          ("{p.trigger_phrase}")
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{p.command_prompt}</div>
+                    </div>
+                    {!p.is_built_in && (
+                      <button
+                        className="win-btn"
+                        onClick={async () => {
+                          await api(`/ui/protocols/${encodeURIComponent(p.trigger_phrase)}`, {
+                            method: "DELETE",
+                          });
+                          void refreshBootstrap();
+                        }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <Activity size={16} color="var(--accent)" /> Action Audit Log
+                  </div>
+                  <button
+                    className="btn"
+                    onClick={async () => {
+                      await api("/ui/audit", { method: "DELETE" });
+                      void refreshBootstrap();
+                    }}
+                  >
+                    Clear Log
+                  </button>
+                </div>
+                {auditLogs.slice(0, 15).map((log) => (
+                  <div key={log.id} className="list-item">
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {log.tool_name}{" "}
+                        <span style={{ color: log.success ? "var(--success)" : "var(--danger)", fontWeight: 400 }}>
+                          • {log.success ? "OK" : "FAILED"}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {new Date(log.timestamp_ms).toLocaleTimeString()} — {log.summary}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </section>
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* 1-Scan QR Pairing Modal */}
+      {qrModal && (
+        <div className="modal-backdrop" onClick={() => setQrModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ fontSize: 18, fontWeight: 600 }}>Scan with Jarvis on Android</div>
+            <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+              Open <strong>Settings → Ecosystem &amp; integrations → Scan QR to link PC</strong> on your phone to
+              pair and optionally sync your Gemini key, Alexa/HA config &amp; Voiceprint over AES-256-GCM.
+            </div>
+            <div className="qr-frame">
+              <img src={qrModal.qr_svg_data_url} alt="Jarvis Pairing QR" />
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", userSelect: "text" }}>
+              LAN Endpoint: <strong>http://{qrModal.host}:{qrModal.port}</strong>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                className="btn"
+                onClick={() => {
+                  void navigator.clipboard.writeText(qrModal.token);
+                  showToast("Bearer token copied.");
+                }}
+              >
+                Copy Token
+              </button>
+              <button className="btn btn-primary" onClick={() => void openQrModal()}>
+                Refresh QR
+              </button>
+              <button className="btn" onClick={() => setQrModal(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};

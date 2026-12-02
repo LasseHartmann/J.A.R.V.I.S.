@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
             val protocols by viewModel.protocols.collectAsState()
             val reminders by viewModel.reminders.collectAsState()
             val voiceprintUi by viewModel.voiceprintUi.collectAsState()
+            val pcLinkState by viewModel.pcLinkState.collectAsState()
 
             StarkTheme(finish = settings.hudColorTheme) {
                 Scaffold(
@@ -55,12 +56,15 @@ class MainActivity : ComponentActivity() {
                         protocols = protocols,
                         reminders = reminders,
                         voiceprintUi = voiceprintUi,
+                        pcLinkState = pcLinkState,
                         onUpdateSettings = viewModel::updateSettings,
                         onTestVoice = viewModel::testVoiceSample,
                         onPermissionsUpdated = viewModel::refreshTelemetry,
                         onRecordVoiceprintSample = viewModel::recordVoiceprintSample,
                         onTestVoiceprint = viewModel::testVoiceprintMatch,
                         onClearVoiceprints = viewModel::clearVoiceprints,
+                        onPairPcQr = viewModel::pairWithPcQr,
+                        onReconnectPc = viewModel::reconnectPcLink,
                         onDeleteMemory = viewModel::deleteMemory,
                         onDeleteProtocol = viewModel::deleteProtocol,
                         onCancelReminder = viewModel::cancelReminder,

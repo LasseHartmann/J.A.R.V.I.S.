@@ -58,6 +58,7 @@ import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.assist.JarvisAssistActivity
 import com.jarvis.assistant.device.DeviceTelemetry
 import com.jarvis.assistant.device.HyperOsSetupHelper
+import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.ui.components.JarvisIcons
 import com.jarvis.assistant.ui.components.MiniJarvisOrb
 import com.jarvis.assistant.ui.theme.JarvisPalette
@@ -72,12 +73,15 @@ fun JarvisSettingsScreen(
     protocols: List<JarvisProtocol> = emptyList(),
     reminders: List<JarvisReminder> = emptyList(),
     voiceprintUi: VoiceprintUiState = VoiceprintUiState(),
+    pcLinkState: PcLinkState = PcLinkState(),
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
     onTestVoice: (SpokenLanguage?) -> Unit,
     onPermissionsUpdated: () -> Unit,
     onRecordVoiceprintSample: () -> Unit = {},
     onTestVoiceprint: () -> Unit = {},
     onClearVoiceprints: () -> Unit = {},
+    onPairPcQr: (String, Boolean) -> Unit = { _, _ -> },
+    onReconnectPc: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
@@ -321,7 +325,8 @@ fun JarvisSettingsScreen(
             val connectedParts = buildList {
                 if (haConfigured) add("HA")
                 if (alexaConfigured) add("Alexa")
-                if (pcConfigured) add("PC")
+                if (pcLinkState.connected) add("PC Live")
+                else if (pcConfigured) add("PC")
             }
             val ecosystemLabel = if (connectedParts.isEmpty()) "Configure" else connectedParts.joinToString(" · ")
             SettingsGroup(title = "Proactive & ecosystem") {
@@ -403,6 +408,7 @@ fun JarvisSettingsScreen(
             protocols = protocols,
             reminders = reminders,
             voiceprintUi = voiceprintUi,
+            pcLinkState = pcLinkState,
             accent = accent,
             onDismiss = { activeSheet = null },
             onUpdateSettings = onUpdateSettings,
@@ -411,6 +417,8 @@ fun JarvisSettingsScreen(
             onRecordVoiceprintSample = onRecordVoiceprintSample,
             onTestVoiceprint = onTestVoiceprint,
             onClearVoiceprints = onClearVoiceprints,
+            onPairPcQr = onPairPcQr,
+            onReconnectPc = onReconnectPc,
             onDeleteMemory = onDeleteMemory,
             onDeleteProtocol = onDeleteProtocol,
             onCancelReminder = onCancelReminder,
