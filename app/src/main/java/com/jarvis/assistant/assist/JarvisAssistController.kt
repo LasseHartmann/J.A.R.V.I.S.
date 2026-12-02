@@ -41,9 +41,25 @@ object VoiceCommandClassifier {
         "do not", "never mind", "nein", "abbrechen", "stopp", "nicht", "lass es"
     )
 
+    private val quickCancelPhrases = setOf(
+        "cancel", "stop", "abort", "cancel that", "stop that", "stop now",
+        "please cancel", "please stop", "abbrechen", "abbruch", "stopp",
+        "aufhören", "aufhoeren", "halt", "bitte abbrechen", "bitte stopp"
+    )
+
     fun isDismissCommand(spoken: String): Boolean {
         val norm = normalize(spoken)
         return norm in dismissPhrases
+    }
+
+    /**
+     * Strict standalone quick-cancel matcher (EN + DE).
+     * Matches "cancel", "stop", "jarvis cancel", "abbrechen", "stopp" instantaneously
+     * while NEVER falsely cancelling full commands like "cancel my 7am alarm".
+     */
+    fun isQuickCancelPhrase(spoken: String): Boolean {
+        val norm = normalize(spoken)
+        return norm in quickCancelPhrases
     }
 
     /** Returns true for approve, false for deny, null if ambiguous. */
@@ -222,6 +238,16 @@ class JarvisAssistController(
         scope.launch {
             container.voiceEngine.partialTranscript.collectLatest { partial ->
                 if (visible && partial.isNotBlank() && container.voiceEngine.isListening.value) {
+                    if (VoiceCommandClassifier.isQuickCancelPhrase(partial)) {
+                        if (awaitingVoiceConfirm) {
+                            awaitingVoiceConfirm = false
+                            container.voiceEngine.stopListening()
+                            container.orchestrator.resolveConfirmation(false)
+                        } else {
+                            dismissAndAbort()
+                        }
+                        return@collectLatest
+                    }
                     val sub = if (awaitingVoiceConfirm) "Say confirm or cancel" else ""
                     overlayView.updateState(
                         if (awaitingVoiceConfirm) JarvisState.AWAITING_AUTH else JarvisState.LISTENING,
@@ -308,6 +334,7 @@ class JarvisAssistController(
     ) {
         val settings = container.settingsStore.current()
         val afterSpeak = {
+            container.voiceEngine.stopCancelMonitor()
             if (visible) {
                 scope.launch {
                     if (!forceDismiss && settings.continuousConversation) {

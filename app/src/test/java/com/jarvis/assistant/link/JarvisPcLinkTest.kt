@@ -1,10 +1,25 @@
 package com.jarvis.assistant.link
 
+import com.jarvis.assistant.assist.VoiceCommandClassifier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class JarvisPcLinkTest {
+
+    @Test
+    fun quickCancelPhraseMatchesStandaloneTriggersOnly() {
+        assertTrue(VoiceCommandClassifier.isQuickCancelPhrase("cancel"))
+        assertTrue(VoiceCommandClassifier.isQuickCancelPhrase("Cancel."))
+        assertTrue(VoiceCommandClassifier.isQuickCancelPhrase("Hey Jarvis, stop!"))
+        assertTrue(VoiceCommandClassifier.isQuickCancelPhrase("abbrechen"))
+        assertTrue(VoiceCommandClassifier.isQuickCancelPhrase("Jarvis stopp"))
+        // Must NOT cancel normal full directives containing 'cancel' or 'stop'
+        assertFalse(VoiceCommandClassifier.isQuickCancelPhrase("cancel my 7am alarm"))
+        assertFalse(VoiceCommandClassifier.isQuickCancelPhrase("stop playing music on spotify"))
+    }
 
     @Test
     fun wakeArbitrationMatchesWindowsDeterministicRules() {

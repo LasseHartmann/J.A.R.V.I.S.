@@ -44,6 +44,16 @@ _RISKY_CLICK_KEYWORDS = (
 
 _ui_lock = threading.Lock()
 _last_elements: dict[int, dict[str, Any]] = {}
+_abort_event: threading.Event | None = None
+
+
+def set_abort_event(evt: threading.Event | None) -> None:
+    global _abort_event
+    _abort_event = evt
+
+
+def is_abort_requested() -> bool:
+    return _abort_event is not None and _abort_event.is_set()
 
 # --- Win32 SendInput ABI (exact 64-bit / 32-bit layout) ---
 
@@ -116,12 +126,14 @@ def _get_cursor_pos() -> tuple[int, int]:
 
 
 def _move_cursor_smooth(x: int, y: int, duration_sec: float = 0.12) -> None:
-    if sys.platform != "win32":
+    if sys.platform != "win32" or is_abort_requested():
         return
     user32 = ctypes.windll.user32
     sx, sy = _get_cursor_pos()
     steps = max(1, min(14, int(duration_sec / 0.012)))
     for i in range(1, steps + 1):
+        if is_abort_requested():
+            return
         t = i / steps
         # Smooth cubic ease-out
         ease = 1.0 - (1.0 - t) ** 3
@@ -130,7 +142,8 @@ def _move_cursor_smooth(x: int, y: int, duration_sec: float = 0.12) -> None:
         user32.SetCursorPos(cx, cy)
         if i < steps:
             time.sleep(duration_sec / steps)
-    user32.SetCursorPos(int(x), int(y))
+    if not is_abort_requested():
+        user32.SetCursorPos(int(x), int(y))
 
 
 def _mouse_button_flags(button: str) -> tuple[int, int]:
@@ -201,11 +214,17 @@ def mouse_click_sync(
 ) -> tuple[bool, str]:
     if sys.platform != "win32":
         return False, "Mouse control is only supported on Windows."
+    if is_abort_requested():
+        return False, "Cancelled by user."
     vx, vy, desc = resolve_target_xy_sync(x, y, monitor)
     _move_cursor_smooth(vx, vy)
+    if is_abort_requested():
+        return False, "Cancelled by user before click."
     down_f, up_f = _mouse_button_flags(button)
     n_clicks = max(1, min(3, int(clicks)))
     for c in range(n_clicks):
+        if is_abort_requested():
+            return False, "Cancelled by user."
         _send_inputs(
             [
                 _Input(type=_INPUT_MOUSE, union=_InputUnion(mi=_MouseInput(dwFlags=down_f))),
@@ -603,6 +622,8 @@ class PcLocateAndClickTool(JarvisTool):
         xn = float(loc.get("x_norm", 500))
         yn = float(loc.get("y_norm", 500))
 
+        if is_abort_requested():
+            return ToolResult.fail("Cancelled by user before clicking.")
         ok, msg = await asyncio.to_thread(mouse_click_sync, xn, yn, button, clicks, sel)
         return ToolResult(success=ok, output=f"{msg} Target: '{label}'.")
 

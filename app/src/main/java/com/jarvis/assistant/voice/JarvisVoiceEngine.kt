@@ -63,6 +63,12 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
     @Volatile
     private var ttsReady = false
     private var speechRecognizer: SpeechRecognizer? = null
+    private var cancelRecognizer: SpeechRecognizer? = null
+    @Volatile
+    private var cancelMonitorActive = false
+    private var cancelMonitorToken: Long = 0L
+    private var cancelRestartRunnable: Runnable? = null
+    private var onCancelDetectedCallback: ((String) -> Unit)? = null
 
     @Volatile
     private var activeAudioTrack: AudioTrack? = null
@@ -596,6 +602,7 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
         lastDetectedLanguageTag = null
 
         mainHandler.post {
+            stopCancelMonitorInternal()
             pendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
             val hadExisting = speechRecognizer != null
             destroyRecognizerQuietly()
@@ -826,10 +833,139 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * Live background on-device Cancel Monitor that stays armed during THINKING / EXECUTING / SPEAKING
+     * so saying "cancel", "stop", "abbrechen", or "stopp" halts Jarvis instantaneously (~150ms).
+     */
+    fun startCancelMonitor(
+        languageMode: JarvisLanguageMode = JarvisLanguageMode.BILINGUAL_EN_DE,
+        onCancelDetected: (String) -> Unit
+    ) {
+        mainHandler.post {
+            // Never contend with foreground voice command or confirmation listening
+            if (_isListening.value) return@post
+            stopCancelMonitorInternal()
+            cancelMonitorActive = true
+            onCancelDetectedCallback = onCancelDetected
+            val token = ++cancelMonitorToken
+            startCancelMonitorAttempt(token, languageMode, preferOnDevice = true)
+        }
+    }
+
+    fun stopCancelMonitor() {
+        mainHandler.post {
+            stopCancelMonitorInternal()
+        }
+    }
+
+    private fun stopCancelMonitorInternal() {
+        cancelMonitorActive = false
+        cancelMonitorToken++
+        cancelRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        cancelRestartRunnable = null
+        onCancelDetectedCallback = null
+        val cur = cancelRecognizer
+        cancelRecognizer = null
+        if (cur != null) {
+            runCatching { cur.cancel() }
+            runCatching { cur.destroy() }
+        }
+    }
+
+    private fun startCancelMonitorAttempt(
+        token: Long,
+        languageMode: JarvisLanguageMode,
+        preferOnDevice: Boolean
+    ) {
+        if (!cancelMonitorActive || token != cancelMonitorToken || _isListening.value) return
+        val rec = createRecognizerInstance(preferOnDevice) ?: createRecognizerInstance(false) ?: return
+        cancelRecognizer = rec
+
+        rec.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+            private fun inspectMatches(bundle: Bundle?): Boolean {
+                if (!cancelMonitorActive || token != cancelMonitorToken) return false
+                val matches = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                val hit = matches.firstOrNull {
+                    com.jarvis.assistant.assist.VoiceCommandClassifier.isQuickCancelPhrase(it)
+                }
+                if (hit != null) {
+                    Log.i(TAG, "INSTANT VOICE CANCEL heard on Android: '$hit'")
+                    val cb = onCancelDetectedCallback
+                    stopCancelMonitorInternal()
+                    cb?.invoke(hit)
+                    return true
+                }
+                return false
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                inspectMatches(partialResults)
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (inspectMatches(results)) return
+                scheduleCancelMonitorRestart(token, languageMode, preferOnDevice)
+            }
+
+            override fun onError(error: Int) {
+                if (!cancelMonitorActive || token != cancelMonitorToken) return
+                // If on-device recognizer isn't available for current locale, fall back once to external recognizer
+                val nextOnDevice = if (preferOnDevice && (error == 12 || error == 13 || error == SpeechRecognizer.ERROR_CLIENT)) {
+                    false
+                } else {
+                    preferOnDevice
+                }
+                scheduleCancelMonitorRestart(token, languageMode, nextOnDevice, delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 500L else 240L)
+            }
+        })
+
+        val intent = buildSpeechIntent(
+            callingPackage = appContext.packageName,
+            languageMode = languageMode,
+            enableLanguageSwitch = languageMode == JarvisLanguageMode.BILINGUAL_EN_DE,
+            completeSilenceMs = 700L
+        ).apply {
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        runCatching {
+            rec.startListening(intent)
+        }.onFailure {
+            scheduleCancelMonitorRestart(token, languageMode, preferOnDevice = false, delayMs = 400L)
+        }
+    }
+
+    private fun scheduleCancelMonitorRestart(
+        token: Long,
+        languageMode: JarvisLanguageMode,
+        preferOnDevice: Boolean,
+        delayMs: Long = 240L
+    ) {
+        if (!cancelMonitorActive || token != cancelMonitorToken || _isListening.value) return
+        val cur = cancelRecognizer
+        cancelRecognizer = null
+        if (cur != null) {
+            runCatching { cur.cancel() }
+            runCatching { cur.destroy() }
+        }
+        val task = Runnable {
+            startCancelMonitorAttempt(token, languageMode, preferOnDevice)
+        }
+        cancelRestartRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
     fun shutdown() {
         stopSpeaking()
         engineScope.cancel()
         mainHandler.post {
+            stopCancelMonitorInternal()
             activeListenToken++
             pendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingStartRunnable = null

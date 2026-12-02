@@ -29,6 +29,7 @@ from pydantic import BaseModel
 
 from . import __version__
 from .agent.orchestrator import JarvisOrchestrator
+from .audio.cancel_monitor import VoiceCancelMonitor
 from .audio.sound_cues import StarkCue, StarkSoundEffects
 from .audio.tts_dsp import GeminiTtsClient
 from .audio.wake_word import SpeakerVoiceprintEngine, WakeWordService, record_enrollment_clip
@@ -136,6 +137,8 @@ class JarvisRuntime:
             on_rejected_voiceprint=self._on_voiceprint_rejected_from_thread,
         )
 
+        self.cancel_monitor = VoiceCancelMonitor(on_cancel=self._on_voice_cancel_from_thread)
+
         self.orchestrator = JarvisOrchestrator(
             settings_store=self.settings_store,
             db=self.db,
@@ -147,6 +150,8 @@ class JarvisRuntime:
             emit_ui=self.broadcast_ui,
             pause_wake_word=self.wake_service.pause,
             resume_wake_word=self.wake_service.resume,
+            arm_cancel_monitor=self.cancel_monitor.arm,
+            disarm_cancel_monitor=self.cancel_monitor.disarm,
         )
 
         self._telemetry_task: asyncio.Task | None = None
@@ -175,6 +180,14 @@ class JarvisRuntime:
         self.loop.call_soon_threadsafe(
             asyncio.create_task,
             self.broadcast_ui({"type": "voiceprint_rejected", "similarity": round(sim, 3)}),
+        )
+
+    def _on_voice_cancel_from_thread(self, phrase: str) -> None:
+        if self.loop is None:
+            return
+        self.loop.call_soon_threadsafe(
+            asyncio.create_task,
+            self.orchestrator.instant_voice_cancel(phrase),
         )
 
     async def _handle_wake_with_arbitration(self, score: float, peak_rms: float) -> None:
@@ -307,6 +320,7 @@ class JarvisRuntime:
         self.loop = asyncio.get_running_loop()
         self.orchestrator.start_background_tasks()
         if enable_hardware:
+            self.cancel_monitor.start()
             self.wake_service.start()
             self.phone_hub.start_mdns(self.settings_store.current.server_port)
             self._telemetry_task = asyncio.create_task(self._telemetry_broadcast_loop())
@@ -315,6 +329,7 @@ class JarvisRuntime:
         if self._telemetry_task and not self._telemetry_task.done():
             self._telemetry_task.cancel()
         self.orchestrator.stop_background_tasks()
+        self.cancel_monitor.stop()
         self.wake_service.stop()
         self.phone_hub.stop_mdns()
         self.db.close()

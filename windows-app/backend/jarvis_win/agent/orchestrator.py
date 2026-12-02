@@ -25,6 +25,7 @@ from ..config import SettingsStore
 from ..db import JarvisDatabase
 from ..tools.base import ToolContext, ToolResult
 from ..tools.registry import ToolRegistry
+from ..tools.windows_uia import set_abort_event
 from .gemini_client import GeminiClient, LlmMessage
 from .persona import build_system_prompt, detect_spoken_language
 
@@ -53,6 +54,8 @@ class JarvisOrchestrator:
         emit_ui: Callable[[dict[str, Any]], Awaitable[None]],
         pause_wake_word: Callable[[], None],
         resume_wake_word: Callable[[], None],
+        arm_cancel_monitor: Callable[[float], None] | None = None,
+        disarm_cancel_monitor: Callable[[], None] | None = None,
     ) -> None:
         self._settings_store = settings_store
         self._db = db
@@ -64,6 +67,8 @@ class JarvisOrchestrator:
         self._emit_ui = emit_ui
         self._pause_wake_word = pause_wake_word
         self._resume_wake_word = resume_wake_word
+        self._arm_cancel_monitor = arm_cancel_monitor or (lambda _c: None)
+        self._disarm_cancel_monitor = disarm_cancel_monitor or (lambda: None)
 
         self._history: list[LlmMessage] = []
         self._last_turn_ts = 0.0
@@ -71,6 +76,7 @@ class JarvisOrchestrator:
         self._caption = ""
         self._active_task: asyncio.Task | None = None
         self._capture_cancel = threading.Event()
+        set_abort_event(self._capture_cancel)
         self._active_speech: SpeechStreamSession | None = None
         self._pending_confirm: PendingConfirmation | None = None
         self._lock = asyncio.Lock()
@@ -108,6 +114,12 @@ class JarvisOrchestrator:
     async def _set_state(self, state: str, caption: str = "", overlay_visible: bool | None = None) -> None:
         self._state = state
         self._caption = caption
+        if state in ("LISTENING", "THINKING", "EXECUTING"):
+            self._arm_cancel_monitor(0.72)
+        elif state == "SPEAKING":
+            self._arm_cancel_monitor(0.84)
+        else:
+            self._disarm_cancel_monitor()
         payload: dict[str, Any] = {
             "type": "state",
             "state": state,
@@ -125,6 +137,7 @@ class JarvisOrchestrator:
             pass
 
     def cancel_active_turn(self) -> None:
+        self._disarm_cancel_monitor()
         self._capture_cancel.set()
         if self._active_speech is not None:
             self._active_speech.stop()
@@ -135,6 +148,16 @@ class JarvisOrchestrator:
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()
         self._resume_wake_word()
+
+    async def instant_voice_cancel(self, phrase: str = "cancel") -> None:
+        """Immediate kill-switch triggered when user says 'cancel' / 'stop' / 'abbrechen'."""
+        if self._state == "IDLE":
+            self._disarm_cancel_monitor()
+            return
+        log.info("Instant voice cancel (%s) while in state=%s", phrase, self._state)
+        self.cancel_active_turn()
+        self._sound_fx.play(StarkCue.ABORT)
+        await self._set_state("IDLE", "", overlay_visible=False)
 
     def resolve_confirmation(self, confirm_id: str | None, approved: bool) -> bool:
         pc = self._pending_confirm
@@ -161,6 +184,7 @@ class JarvisOrchestrator:
             return ""
         async with self._lock:
             self._pause_wake_word()
+            self._capture_cancel.clear()
             try:
                 if show_overlay:
                     await self._set_state("THINKING", clean, overlay_visible=True)
@@ -168,6 +192,8 @@ class JarvisOrchestrator:
                     await self._set_state("THINKING", clean)
                 reply = await self._execute_turn(user_text=clean, audio_wav=None, speak=speak)
                 return reply
+            except asyncio.CancelledError:
+                return "Cancelled."
             finally:
                 await self._set_state("IDLE", "", overlay_visible=False if show_overlay else None)
                 self._resume_wake_word()
@@ -323,6 +349,8 @@ class JarvisOrchestrator:
 
         try:
             for step in range(8):
+                if self._capture_cancel.is_set():
+                    break
                 streamed_any_sentence = False
 
                 def _on_delta(delta: str) -> None:
@@ -385,6 +413,8 @@ class JarvisOrchestrator:
 
                 # Execute requested tools sequentially
                 for tc in resp.tool_calls:
+                    if self._capture_cancel.is_set():
+                        break
                     tool = self._registry.get(tc.name)
                     if tool is None:
                         result = ToolResult.fail(f"Unknown tool '{tc.name}'.")

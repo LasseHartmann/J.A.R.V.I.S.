@@ -139,6 +139,10 @@ class JarvisTaskCoordinator(
         repository.addMessage(ChatMessage(role = MessageRole.USER, content = spoken))
 
         _taskActive.value = true
+        // Arm instant voice "cancel" / "stop" / "abbrechen" kill-switch across THINKING, EXECUTING, and SPEAKING!
+        voiceEngine.startCancelMonitor(settingsSnapshot.languageMode) {
+            triggerInstantVoiceCancel()
+        }
         activeTaskJob = appScope.launch {
             val streamLock = Any()
             var streamSession: JarvisVoiceEngine.SpeechStreamSession? = null
@@ -184,6 +188,7 @@ class JarvisTaskCoordinator(
                                     },
                                     onAllFinished = {
                                         _headlessSpeechActive.value = false
+                                        voiceEngine.stopCancelMonitor()
                                         val (replySnap, exitSnap) = synchronized(streamLock) {
                                             streamFinalReply to streamExitImmediately
                                         }
@@ -212,6 +217,7 @@ class JarvisTaskCoordinator(
                 val overlay = activeOverlay
 
                 if (outcome.aborted) {
+                    voiceEngine.stopCancelMonitor()
                     synchronized(streamLock) { streamSession?.cancel() }
                     _headlessSpeechActive.value = false
                     soundEffects.play(StarkCue.ABORT)
@@ -247,21 +253,31 @@ class JarvisTaskCoordinator(
                         voiceEngine.speak(
                             text = outcome.reply,
                             options = buildSpeechOptions(settings, language = outcome.replyLanguage),
-                            onFinished = { _headlessSpeechActive.value = false }
+                            onFinished = {
+                                _headlessSpeechActive.value = false
+                                voiceEngine.stopCancelMonitor()
+                            }
                         )
+                    } else {
+                        voiceEngine.stopCancelMonitor()
                     }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
+                voiceEngine.stopCancelMonitor()
                 synchronized(streamLock) { streamSession?.cancel() }
                 _headlessSpeechActive.value = false
                 throw ce
             } finally {
                 _taskActive.value = false
+                if (!voiceEngine.isSpeaking.value && !_headlessSpeechActive.value) {
+                    voiceEngine.stopCancelMonitor()
+                }
             }
         }
     }
 
     fun abortActiveTask() {
+        voiceEngine.stopCancelMonitor()
         _taskActive.value = false
         _headlessSpeechActive.value = false
         orchestrator.abortCurrentTask()
@@ -269,7 +285,17 @@ class JarvisTaskCoordinator(
         activeTaskJob = null
     }
 
+    fun triggerInstantVoiceCancel() {
+        Log.i(TAG, "Instant voice cancel kill-switch engaged!")
+        voiceEngine.stopCancelMonitor()
+        voiceEngine.stopSpeaking()
+        abortActiveTask()
+        soundEffects.play(StarkCue.ABORT)
+        activeOverlay?.onDirectiveAborted()
+    }
+
     private fun handleConfirmationRequest(pending: PendingConfirmation) {
+        voiceEngine.stopCancelMonitor()
         val lang = lastSpokenLanguage
         val overlay = activeOverlay
         if (overlay != null && overlay.isOverlayVisible()) {

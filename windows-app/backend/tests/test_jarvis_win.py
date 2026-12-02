@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from jarvis_win.agent.persona import detect_spoken_language
+from jarvis_win.audio.cancel_monitor import is_cancel_phrase
 from jarvis_win.audio.sound_cues import StarkCue, build_cue_waveform
 from jarvis_win.audio.tts_dsp import DecodedPcm, GeminiTtsClient, SentenceChunker, SpeechStreamSession, StarkVoiceDsp
 from jarvis_win.audio.wake_word import OpenWakeWordEngine, SpeakerVoiceprintEngine
@@ -312,3 +313,26 @@ async def test_speech_stream_session_never_drops_end_sentinel() -> None:
     sess.enqueue_nowait("Testing long streaming reply.")
     await asyncio.wait_for(sess.finish(), timeout=3.0)
     assert consumed == 65
+
+
+def test_instant_voice_cancel_phrase_and_mouse_abort() -> None:
+    assert is_cancel_phrase("cancel") is True
+    assert is_cancel_phrase("Cancel.") is True
+    assert is_cancel_phrase("Hey Jarvis, stop!") is True
+    assert is_cancel_phrase("Jarvis abbrechen") is True
+    assert is_cancel_phrase("stopp") is True
+    # Must NOT kill normal commands that merely mention the word cancel
+    assert is_cancel_phrase("cancel my 7am alarm") is False
+    assert is_cancel_phrase("can you stop the music on spotify") is False
+
+    import threading
+    from jarvis_win.tools.windows_uia import mouse_click_sync, set_abort_event
+
+    evt = threading.Event()
+    evt.set()
+    set_abort_event(evt)
+    try:
+        ok, msg = mouse_click_sync(500, 500)
+        assert ok is False and "Cancelled" in msg
+    finally:
+        set_abort_event(None)
