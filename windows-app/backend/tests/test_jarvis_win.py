@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from jarvis_win.agent.persona import detect_spoken_language
 from jarvis_win.audio.sound_cues import StarkCue, build_cue_waveform
-from jarvis_win.audio.tts_dsp import GeminiTtsClient, SentenceChunker, StarkVoiceDsp
+from jarvis_win.audio.tts_dsp import DecodedPcm, GeminiTtsClient, SentenceChunker, SpeechStreamSession, StarkVoiceDsp
 from jarvis_win.audio.wake_word import OpenWakeWordEngine, SpeakerVoiceprintEngine
 from jarvis_win.config import SettingsStore, resolve_assets_root
 from jarvis_win.db import JarvisDatabase
@@ -23,6 +23,7 @@ from jarvis_win.link.phone_hub import decrypt_bootstrap_bundle, encrypt_bootstra
 from jarvis_win.main import create_app
 from jarvis_win.tools.telemetry import collect_telemetry
 from jarvis_win.tools.windows_files_ps import PcRunPowerShellTool
+from jarvis_win.tools.windows_uia import _Input, map_normalized_to_virtual_xy
 from jarvis_win.tools.windows_vision import _describe_monitors, is_window_privacy_protected
 
 
@@ -260,3 +261,54 @@ def test_security_rails_and_telemetry() -> None:
     assert described[1]["position_tag"] == "right"
     assert described[1]["is_primary_resolved"] is True
     assert "Monitor 2 (Right, Primary, 1920x1080)" == described[1]["label"]
+
+    # Verify multi-monitor mouse coordinate mapping (negative X left display + right primary)
+    lx, ly, llbl = map_normalized_to_virtual_xy(fake_monitors, "left", 500, 500)
+    assert (lx, ly) == (-960, 540) and "Left" in llbl
+    rx, ry, rlbl = map_normalized_to_virtual_xy(fake_monitors, "right", 250, 750)
+    assert (rx, ry) == (480, 810) and "Right" in rlbl
+
+    # Verify Win64 SendInput struct size (40 bytes on x64)
+    import ctypes
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(_Input) == 40
+
+
+@pytest.mark.asyncio
+async def test_speech_stream_session_never_drops_end_sentinel() -> None:
+    """Regression test: >60 streamed PCM chunks must NEVER fill _pcm_q and drop the end sentinel."""
+
+    class _FakeTts:
+        async def stream_speech(self, _key: str, _text: str, _voice: str, _lang: str):
+            for _ in range(65):
+                yield DecodedPcm(samples=np.zeros(160, dtype=np.int16), sample_rate_hz=24_000)
+
+    sess = SpeechStreamSession(
+        tts_client=_FakeTts(),  # type: ignore[arg-type]
+        api_key="fake-key",
+        dsp_enabled=False,
+    )
+    # Replace playback worker with fast consumer that simulates slight audio latency
+    import threading
+    import time
+
+    consumed = 0
+
+    def _fast_consumer() -> None:
+        nonlocal consumed
+        while True:
+            item = sess._pcm_q.get()
+            if item is None:
+                break
+            consumed += 1
+            time.sleep(0.002)
+
+    sess._started = True
+    sess._play_thread = threading.Thread(target=_fast_consumer, daemon=True)
+    sess._play_thread.start()
+    sess._synth_task = asyncio.create_task(sess._synth_worker())
+
+    sess.enqueue_nowait("Testing long streaming reply.")
+    await asyncio.wait_for(sess.finish(), timeout=3.0)
+    assert consumed == 65

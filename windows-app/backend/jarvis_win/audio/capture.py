@@ -82,13 +82,13 @@ def capture_utterance_wav(
                 if on_rms is not None:
                     on_rms(min(1.0, rms / 5500.0))
 
-                # Fast initial ambient floor calibration (~240ms)
+                # Fast initial ambient floor calibration (~240ms), capped so residual echo cannot deafen VAD
                 if not speech_started and len(calib_samples) < 6:
                     calib_samples.append(rms)
-                    noise_floor = max(180.0, float(np.median(calib_samples)) * 1.15)
+                    noise_floor = min(850.0, max(180.0, float(np.median(calib_samples)) * 1.15))
 
-                speech_thresh = max(360.0, noise_floor * 2.45)
-                cont_thresh = max(280.0, noise_floor * 1.85)
+                speech_thresh = max(340.0, min(1900.0, noise_floor * 2.25))
+                cont_thresh = max(250.0, min(1400.0, noise_floor * 1.70))
 
                 if not speech_started:
                     pre_roll.append(pcm)

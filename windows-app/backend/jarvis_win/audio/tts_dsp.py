@@ -366,11 +366,15 @@ class SpeechStreamSession:
         self._play_thread.start()
         self._synth_task = asyncio.create_task(self._synth_worker())
 
-    async def enqueue(self, sentence: str) -> None:
+    def enqueue_nowait(self, sentence: str) -> None:
         if not self._started:
             self.start()
-        if sentence.strip() and not self._cancel.is_set():
-            await self._sentence_q.put(sentence.strip())
+        clean = sentence.strip()
+        if clean and not self._cancel.is_set():
+            self._sentence_q.put_nowait(clean)
+
+    async def enqueue(self, sentence: str) -> None:
+        self.enqueue_nowait(sentence)
 
     async def finish(self) -> None:
         if not self._started:
@@ -382,7 +386,7 @@ class SpeechStreamSession:
             except asyncio.CancelledError:
                 pass
         if self._play_thread:
-            await asyncio.to_thread(self._play_thread.join, 20.0)
+            await asyncio.to_thread(self._play_thread.join, 25.0)
 
     def stop(self) -> None:
         self._cancel.set()
@@ -418,10 +422,14 @@ class SpeechStreamSession:
         except asyncio.CancelledError:
             pass
         finally:
-            try:
-                self._pcm_q.put_nowait(None)
-            except queue.Full:
-                pass
+            # Always deliver end-of-stream sentinel (blocking put avoids dropping None when queue is full!)
+            if self._cancel.is_set():
+                try:
+                    self._pcm_q.put_nowait(None)
+                except queue.Full:
+                    pass
+            else:
+                await asyncio.to_thread(self._pcm_q.put, None)
 
     def _playback_worker(self) -> None:
         stream = None

@@ -204,23 +204,47 @@ class JarvisOrchestrator:
                     return
 
                 await self._set_state("THINKING", "Processing...", overlay_visible=True)
-                await self._execute_turn(user_text="", audio_wav=wav_bytes, speak=s.tts_enabled)
+                await self._execute_turn(
+                    user_text="",
+                    audio_wav=wav_bytes,
+                    speak=s.tts_enabled,
+                    play_done_cue=not self._settings_store.current.continuous_conversation,
+                )
 
-                # Optional brief follow-up window if continuous_conversation is enabled
-                if s.continuous_conversation and not self._capture_cancel.is_set():
-                    await self._set_state("LISTENING", "Listening...", overlay_visible=True)
+                # Multi-turn follow-up loop when continuous_conversation is enabled
+                follow_turns = 0
+                while (
+                    self._settings_store.current.continuous_conversation
+                    and not self._capture_cancel.is_set()
+                    and follow_turns < 6
+                ):
+                    # Let laptop speaker tail decay cleanly before opening follow-up mic
+                    await asyncio.sleep(0.28)
+                    if self._capture_cancel.is_set():
+                        break
+                    await self._set_state("LISTENING", "Listening for follow-up...", overlay_visible=True)
                     follow_wav = await asyncio.to_thread(
                         capture_utterance_wav,
                         self._capture_cancel,
                         lambda lvl: self._emit_rms_threadsafe(loop, lvl),
-                        10.0,
-                        3.2,
+                        12.0,
+                        4.5,
                         0.72,
-                        0.30,
+                        0.28,
                     )
-                    if follow_wav and not self._capture_cancel.is_set():
-                        await self._set_state("THINKING", "Processing...", overlay_visible=True)
-                        await self._execute_turn(user_text="", audio_wav=follow_wav, speak=s.tts_enabled)
+                    if not follow_wav or self._capture_cancel.is_set():
+                        break
+                    follow_turns += 1
+                    await self._set_state("THINKING", "Processing...", overlay_visible=True)
+                    await self._execute_turn(
+                        user_text="",
+                        audio_wav=follow_wav,
+                        speak=self._settings_store.current.tts_enabled,
+                        play_done_cue=not self._settings_store.current.continuous_conversation,
+                    )
+
+                if self._settings_store.current.continuous_conversation and not self._capture_cancel.is_set():
+                    self._sound_fx.play(StarkCue.DONE)
 
             except asyncio.CancelledError:
                 log.info("Voice session cancelled (%s)", source)
@@ -233,7 +257,9 @@ class JarvisOrchestrator:
                 await self._set_state("IDLE", "", overlay_visible=False)
                 self._resume_wake_word()
 
-    async def _execute_turn(self, user_text: str, audio_wav: bytes | None, speak: bool) -> str:
+    async def _execute_turn(
+        self, user_text: str, audio_wav: bytes | None, speak: bool, play_done_cue: bool = True
+    ) -> str:
         s = self._settings_store.current
         if not s.gemini_api_key.strip():
             return "Gemini API key is not configured. Open Jarvis Settings or scan the QR code from your phone."
@@ -319,7 +345,7 @@ class JarvisOrchestrator:
                             streamed_any_sentence = True
                             loop.create_task(self._set_state("SPEAKING", sent))
                         if speech_session is not None:
-                            loop.create_task(speech_session.enqueue(sent))
+                            speech_session.enqueue_nowait(sent)
 
                 resp = await gemini.complete_streaming(system_prompt, self._history, tool_specs, _on_delta)
 
@@ -426,7 +452,8 @@ class JarvisOrchestrator:
             if speech_session is not None:
                 await speech_session.finish()
                 self._active_speech = None
-                self._sound_fx.play(StarkCue.DONE)
+                if play_done_cue:
+                    self._sound_fx.play(StarkCue.DONE)
 
             await self._emit_ui({"type": "transcript", "user": user_text, "assistant": final_reply})
             return final_reply
