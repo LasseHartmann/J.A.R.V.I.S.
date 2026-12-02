@@ -222,7 +222,7 @@ class JarvisRuntime:
         if should_wake:
             await self.orchestrator.trigger_voice_session(source="wake_word")
         else:
-            # Yielded cleanly to Xiaomi 15T Pro
+            # Yielded cleanly to linked phone
             self.wake_service.resume()
 
     async def _handle_remote_directive(self, directive: str) -> str:
@@ -632,6 +632,12 @@ def create_app(
         ok, msg = await runtime.phone_hub.relay_to_phone("ring_locator", {})
         return {"ok": ok, "message": msg}
 
+    @app.post("/ui/phone/unlink")
+    async def ui_phone_unlink(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        await runtime.phone_hub.unlink_phone()
+        return {"ok": True}
+
     @app.post("/ui/voiceprint/enroll")
     async def ui_vp_enroll(request: Request) -> dict[str, Any]:
         _require_localhost(request)
@@ -729,6 +735,13 @@ def create_app(
 
 
 def run_server() -> None:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
     store = SettingsStore()
     port = int(os.environ.get("JARVIS_PORT", store.current.server_port))
     host = os.environ.get("JARVIS_HOST", "0.0.0.0")

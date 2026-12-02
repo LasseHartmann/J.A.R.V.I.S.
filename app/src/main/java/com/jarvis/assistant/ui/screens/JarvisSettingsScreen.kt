@@ -57,7 +57,7 @@ import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.assist.JarvisAssistActivity
 import com.jarvis.assistant.device.DeviceTelemetry
-import com.jarvis.assistant.device.HyperOsSetupHelper
+import com.jarvis.assistant.device.DeviceSetupHelper
 import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.ui.components.JarvisIcons
 import com.jarvis.assistant.ui.components.MiniJarvisOrb
@@ -355,20 +355,20 @@ fun JarvisSettingsScreen(
             }
         }
 
-        // GROUP 4: XIAOMI 15T PRO
+        // GROUP 4: THIS DEVICE
         item {
-            SettingsGroup(title = "Xiaomi 15T Pro") {
+            SettingsGroup(title = telemetry.deviceModel.ifBlank { "This device" }) {
                 NavigationRow(
                     icon = JarvisIcons.Phone,
                     title = "Default assistant",
                     value = if (telemetry.isDefaultAssistant) "Active" else "Set up",
                     valueColor = if (telemetry.isDefaultAssistant) JarvisPalette.Success else accent,
-                    onClick = { HyperOsSetupHelper.openDefaultAssistantSettings(context) }
+                    onClick = { DeviceSetupHelper.openDefaultAssistantSettings(context) }
                 )
                 GroupDivider()
                 NavigationRow(
                     icon = JarvisIcons.Shield,
-                    title = "Phone permissions",
+                    title = "Device permissions",
                     value = "$readyCount of 7 ready",
                     valueColor = if (readyCount >= 6) JarvisPalette.Success else JarvisPalette.TextSecondary,
                     onClick = { activeSheet = ActiveSettingsSheet.PERMISSIONS }

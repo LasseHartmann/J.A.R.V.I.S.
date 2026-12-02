@@ -788,12 +788,21 @@ class SwitchSpotifyDeviceTool(
             devices.firstOrNull { it.name.equals(q, ignoreCase = true) }?.let { return it }
             devices.firstOrNull { it.name.lowercase().contains(q) || q.contains(it.name.lowercase()) }?.let { return it }
 
-            // 2. Smart semantic aliases (phone, PC, Echo/Alexa, FireTV/TV)
-            val phoneAliases = listOf("this phone", "phone", "handy", "smartphone", "mobile", "xiaomi", "here", "hier", "dieses gerät")
+            // 2. Smart semantic aliases (phone/this device, PC, Echo/Alexa, FireTV/TV)
+            val thisBrand = android.os.Build.MANUFACTURER.orEmpty().trim().lowercase()
+            val thisModel = android.os.Build.MODEL.orEmpty().trim().lowercase()
+            val phoneAliases = buildList {
+                addAll(listOf("this phone", "this device", "phone", "handy", "smartphone", "mobile", "here", "hier", "dieses gerät"))
+                if (thisBrand.isNotBlank()) add(thisBrand)
+                if (thisModel.isNotBlank()) add(thisModel)
+            }
             if (phoneAliases.any { q.contains(it) }) {
                 devices.firstOrNull {
                     val l = it.name.lowercase()
-                    l.contains("this phone") || l.contains("dieses smartphone") || l.contains("dieses gerät") || l.contains("xiaomi") || l.contains("phone")
+                    l.contains("this phone") || l.contains("dieses smartphone") || l.contains("dieses gerät") ||
+                        l.contains("phone") ||
+                        (thisBrand.isNotBlank() && l.contains(thisBrand)) ||
+                        (thisModel.isNotBlank() && l.contains(thisModel))
                 }?.let { return it }
             }
 

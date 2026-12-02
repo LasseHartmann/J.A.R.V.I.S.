@@ -180,9 +180,9 @@ def test_qr_bootstrap_encryption_and_api(tmp_path: Path) -> None:
             {
                 "gemini_api_key": "fake-key-from-phone",
                 "hud_color_theme": "STARK_FROST",
-                "device_name": "Xiaomi 15T Pro",
+                "device_name": "Android Phone",
                 "sync_snapshot": {
-                    "memories": [{"mem_key": "home_station", "content": "Marienplatz", "updated_at_ms": 999999, "deleted": 0}]
+                    "memories": [{"mem_key": "home_station", "content": "Central Station", "updated_at_ms": 999999, "deleted": 0}]
                 },
             },
         )
@@ -214,7 +214,7 @@ def test_qr_bootstrap_encryption_and_api(tmp_path: Path) -> None:
                 json.dumps(
                     {
                         "type": "heartbeat",
-                        "device_name": "Xiaomi 15T Pro",
+                        "device_name": "Android Phone",
                         "battery_pct": 84,
                         "charging": True,
                         "network": "Wi-Fi",
@@ -428,3 +428,19 @@ def test_cross_device_link_and_camera_tools(tmp_path: Path) -> None:
             ph_ws.send_text(json.dumps({"type": "relay_tool", "request_id": "r1", "action": "cancel_pc", "payload": {}}))
             rr = json.loads(ph_ws.receive_text())
             assert rr["type"] == "relay_result" and rr["request_id"] == "r1" and rr["success"] is True
+
+        # 6) Unlink returns cleanly to standalone mode & rotates bridge token
+        old_tok = store.current.pc_bridge_token
+        un = client.post("/ui/phone/unlink")
+        assert un.status_code == 200 and un.json()["ok"] is True
+        assert store.current.paired_phone_name == ""
+        assert store.current.pc_bridge_token != old_tok
+
+    # Verify standalone persona prompt omits linked-phone directives cleanly
+    from jarvis_win.agent.persona import build_system_prompt
+
+    prompt_standalone = build_system_prompt(store.current, "CPU 12%", "Not connected.", [], [], phone_linked=False)
+    assert "Standalone Windows PC" in prompt_standalone
+    assert "phone_camera_peek" not in prompt_standalone
+    prompt_linked = build_system_prompt(store.current, "CPU 12%", "Phone ONLINE", [], [], phone_linked=True)
+    assert "phone_camera_peek" in prompt_linked

@@ -344,9 +344,15 @@ class JarvisOrchestrator:
         gemini = self.build_gemini_client()
         memories = self._db.list_memories()
         protocols = self._db.list_protocols()
+        phone_linked = bool(
+            (self._phone_hub and self._phone_hub.is_phone_connected) or s.paired_phone_name.strip()
+        )
         phone_ctx = self._phone_hub.phone_status_summary() if self._phone_hub else "Phone not linked."
-        system_prompt = build_system_prompt(s, self._telemetry_provider(), phone_ctx, memories, protocols)
-        tool_specs = self._registry.specs()
+        system_prompt = build_system_prompt(
+            s, self._telemetry_provider(), phone_ctx, memories, protocols, phone_linked=phone_linked
+        )
+        all_specs = self._registry.specs()
+        tool_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
         tool_ctx = ToolContext(
             settings_store=self._settings_store,
             db=self._db,

@@ -82,7 +82,7 @@ class JarvisOrchestratorTest {
             toolExecutor = executor,
             store = store,
             settingsProvider = { JarvisSettings(provider = AiProvider.GEMINI, geminiApiKey = "key", localReflexFirst = false) },
-            telemetrySummaryProvider = { "Xiaomi 15T Pro | Battery 88%" },
+            telemetrySummaryProvider = { "Android Device | Battery 88%" },
             llmClientFactory = { fakeLlm },
             foregroundPackageProvider = { "com.jarvis.assistant" },
             lastScreenNodesProvider = { emptyList() }
@@ -118,7 +118,7 @@ class JarvisOrchestratorTest {
             toolExecutor = executor,
             store = store,
             settingsProvider = { JarvisSettings(provider = AiProvider.GEMINI, geminiApiKey = "key", safetyMode = SafetyMode.BALANCED, localReflexFirst = false) },
-            telemetrySummaryProvider = { "Xiaomi 15T Pro" },
+            telemetrySummaryProvider = { "Android Device" },
             llmClientFactory = { fakeLlm },
             foregroundPackageProvider = { "com.jarvis.assistant" },
             lastScreenNodesProvider = { emptyList() }

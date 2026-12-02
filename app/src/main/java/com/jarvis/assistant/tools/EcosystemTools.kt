@@ -266,7 +266,7 @@ class PcBridgeActionTool(
 
     override val spec = ToolSpec(
         name = "pc_bridge_action",
-        description = "Controls the user's Windows laptop over Wi-Fi/Tailscale via J.A.R.V.I.S. for Windows: open URLs, pull active PC browser URL, launch apps, manage windows, check CPU/RTX GPU telemetry, analyze BOTH desktop screens with Vision, list or look through ALL PC cameras, copy/pull clipboard, lock PC, cancel active PC tasks, adjust brightness/volume/media, or run any natural-language PC directive (sensitive PC confirmations automatically prompt on this phone!).",
+        description = "Controls the user's linked Windows PC over Wi-Fi/Tailscale via J.A.R.V.I.S. for Windows: open URLs, pull active PC browser URL, launch apps, manage windows, check CPU/GPU telemetry, analyze all desktop screens with Vision, list or look through all PC cameras, copy/pull clipboard, lock PC, cancel active PC tasks, adjust brightness/volume/media, or run any natural-language PC directive (sensitive PC confirmations automatically prompt on this device).",
         params = listOf(
             ToolParam(
                 name = "action",
@@ -289,7 +289,7 @@ class PcBridgeActionTool(
             ToolParam(
                 name = "camera",
                 type = "string",
-                description = "Optional PC camera selector for look_with_camera: '0', '1', '2', name substring (e.g. 'brio'), or 'all'."
+                description = "Optional PC camera selector for look_with_camera: '0', '1', '2', name substring (e.g. 'usb', 'webcam'), or 'all'."
             ),
             ToolParam(
                 name = "title",

@@ -74,7 +74,8 @@ import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.agent.VoiceprintSensitivity
 import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.device.DeviceTelemetry
-import com.jarvis.assistant.device.HyperOsSetupHelper
+import com.jarvis.assistant.device.DeviceSetupHelper
+import com.jarvis.assistant.device.OemBackgroundKind
 import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.link.QrScannerActivity
 import com.jarvis.assistant.ui.components.JarvisIcons
@@ -267,7 +268,7 @@ private fun ApiKeySheetContent(
 
         AiProvider.LOCAL_ONLY -> {
             Text(
-                text = "Offline mode runs zero cloud requests. Direct voice controls execute natively on your Xiaomi 15T Pro.",
+                text = "Offline mode runs zero cloud requests. Direct voice controls execute natively on your device.",
                 fontSize = 13.5.sp,
                 color = JarvisPalette.TextSecondary
             )
@@ -790,18 +791,29 @@ private fun EcosystemSheetContent(
         }
     }
 
-    SheetHeading("Ecosystem & integrations", "Connect your Windows PC, Amazon Alexa, Home Assistant, and IR hardware.")
+    val hasIrBlaster = remember(context) { DeviceSetupHelper.hasIrBlaster(context) }
+    val pcConfigured = settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()
+
+    SheetHeading(
+        "Ecosystem & integrations",
+        if (hasIrBlaster) "Optional Windows PC link, Amazon Alexa, Home Assistant, and IR hardware."
+        else "Optional Windows PC link, Amazon Alexa, and Home Assistant. Jarvis works fully standalone."
+    )
     Spacer(Modifier.height(16.dp))
 
-    // J.A.R.V.I.S. for Windows 1-Scan QR Link Card
+    // J.A.R.V.I.S. for Windows 1-Scan QR Link Card (Optional)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text("J.A.R.V.I.S. for Windows", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+        Text("J.A.R.V.I.S. for Windows (Optional)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
         Text(
-            text = if (pcLinkState.connected) "LINKED · ${pcLinkState.pcName.ifBlank { "PC" }}" else "OFFLINE",
+            text = when {
+                pcLinkState.connected -> "LINKED · ${pcLinkState.pcName.ifBlank { "PC" }}"
+                pcConfigured -> "OFFLINE"
+                else -> "STANDALONE"
+            },
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
             color = if (pcLinkState.connected) JarvisPalette.Success else JarvisPalette.TextSecondary
@@ -811,7 +823,7 @@ private fun EcosystemSheetContent(
     SheetGroupBox {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = "Scan the QR code in J.A.R.V.I.S. for Windows to enable instant two-way commands, real-time memory/reminder sync, and <65ms smart wake arbitration.",
+                text = "Android works 100% standalone. Optionally scan the QR code in J.A.R.V.I.S. for Windows for two-way commands, tab/route handoff, clipboard & file beam, and real-time sync.",
                 fontSize = 12.5.sp,
                 color = JarvisPalette.TextSecondary
             )
@@ -832,7 +844,7 @@ private fun EcosystemSheetContent(
                 )
             }
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { qrLauncher.launch(Intent(context, QrScannerActivity::class.java)) },
                     enabled = !pcLinkState.isPairing,
@@ -842,9 +854,17 @@ private fun EcosystemSheetContent(
                 ) {
                     Text(if (pcLinkState.isPairing) "Linking..." else "Scan QR to link PC", fontWeight = FontWeight.Medium, fontSize = 13.5.sp)
                 }
-                if (settings.pcBridgeToken.isNotBlank()) {
+                if (pcConfigured) {
                     TextButton(onClick = onReconnectPc) {
                         Text("Reconnect", color = accent, fontSize = 13.sp)
+                    }
+                    TextButton(
+                        onClick = {
+                            onUpdateSettings { it.copy(pcBridgeUrl = "", pcBridgeToken = "") }
+                            onReconnectPc()
+                        }
+                    ) {
+                        Text("Unlink", color = JarvisPalette.TextSecondary, fontSize = 13.sp)
                     }
                 }
             }
@@ -942,16 +962,18 @@ private fun EcosystemSheetContent(
         }
     )
 
-    Spacer(Modifier.height(16.dp))
-    SheetGroupBox {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Text("Xiaomi 15T Pro IR Blaster", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextPrimary)
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = "Built-in hardware IR emitter is ready automatically. Try saying \"Turn off the Samsung TV\" or \"Mute the LG TV\".",
-                fontSize = 12.sp,
-                color = JarvisPalette.TextSecondary
-            )
+    if (hasIrBlaster) {
+        Spacer(Modifier.height(16.dp))
+        SheetGroupBox {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Text("Built-in IR Blaster", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextPrimary)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "Hardware IR emitter detected and ready automatically. Try saying \"Turn off the Samsung TV\" or \"Mute the LG TV\".",
+                    fontSize = 12.sp,
+                    color = JarvisPalette.TextSecondary
+                )
+            }
         }
     }
 
@@ -1067,8 +1089,9 @@ private fun PermissionsSheetContent(
     onRequestRuntimePermissions: () -> Unit
 ) {
     val context = LocalContext.current
+    val oemKind = remember { DeviceSetupHelper.detectOemBackgroundKind() }
 
-    SheetHeading("Phone permissions", "Enable system access so Jarvis can control your Xiaomi 15T Pro.")
+    SheetHeading("Device permissions", "Enable system access so Jarvis can control your device.")
     Spacer(Modifier.height(14.dp))
 
     Button(
@@ -1100,40 +1123,44 @@ private fun PermissionsSheetContent(
     Spacer(Modifier.height(8.dp))
     SheetGroupBox {
         PermRow("Accessibility pilot", "Read screen, tap, type & gestures", telemetry.accessibilityEnabled) {
-            HyperOsSetupHelper.openAccessibilitySettings(context)
+            DeviceSetupHelper.openAccessibilitySettings(context)
         }
         SheetDivider()
         PermRow("Notifications", "Read, dismiss & reply by voice", telemetry.notificationAccessEnabled) {
-            HyperOsSetupHelper.openNotificationListenerSettings(context)
+            DeviceSetupHelper.openNotificationListenerSettings(context)
         }
         SheetDivider()
         PermRow("System settings", "Control screen brightness", telemetry.writeSettingsEnabled) {
-            HyperOsSetupHelper.openWriteSettings(context)
+            DeviceSetupHelper.openWriteSettings(context)
         }
         SheetDivider()
         PermRow("Do Not Disturb", "Silent mode & Focus protocol", telemetry.dndAccessEnabled) {
-            HyperOsSetupHelper.openDndAccessSettings(context)
+            DeviceSetupHelper.openDndAccessSettings(context)
         }
     }
 
     Spacer(Modifier.height(16.dp))
-    Text("Xiaomi HyperOS background", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Text(oemKind.sectionTitle, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
     Spacer(Modifier.height(8.dp))
     SheetGroupBox {
-        PermRow("Autostart", "Keep pilot active after reboot", null) {
-            HyperOsSetupHelper.openXiaomiAutostart(context)
+        if (oemKind != OemBackgroundKind.STANDARD) {
+            PermRow("Autostart & background apps", "Keep wake word and pilot active after reboot", null) {
+                DeviceSetupHelper.openOemAutostart(context)
+            }
+            SheetDivider()
         }
-        SheetDivider()
-        PermRow("Background pop-ups", "Allow opening apps from voice overlay", null) {
-            HyperOsSetupHelper.openXiaomiOtherPermissions(context)
+        if (oemKind == OemBackgroundKind.XIAOMI) {
+            PermRow("Background pop-ups", "Allow opening apps from voice overlay", null) {
+                DeviceSetupHelper.openOemBackgroundPermissions(context)
+            }
+            SheetDivider()
         }
-        SheetDivider()
-        PermRow("Unrestricted battery", "Prevent HyperOS from pausing Jarvis", telemetry.batteryUnrestricted) {
-            HyperOsSetupHelper.openBatteryOptimizationSettings(context)
+        PermRow("Unrestricted battery", "Prevent Android from pausing Jarvis in standby", telemetry.batteryUnrestricted) {
+            DeviceSetupHelper.openBatteryOptimizationSettings(context)
         }
         SheetDivider()
         PermRow("App info", "Allow restricted settings if needed", null) {
-            HyperOsSetupHelper.openAppDetailsSettings(context)
+            DeviceSetupHelper.openAppDetailsSettings(context)
         }
     }
 }

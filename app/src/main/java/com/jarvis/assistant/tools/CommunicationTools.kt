@@ -25,7 +25,7 @@ class FindContactTool(private val context: Context) : JarvisTool {
 
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return ToolExecutionOutput(false, "Contacts permission not granted. Grant it in the Xiaomi Cockpit tab.")
+            return ToolExecutionOutput(false, "Contacts permission not granted. Grant it in Jarvis Settings -> Device permissions.")
         }
         val query = args.optString("query", "").trim()
         if (query.isBlank()) return ToolExecutionOutput(false, "Contact search query is blank.")
@@ -161,7 +161,7 @@ class GetNotificationsTool : JarvisTool {
 
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
         val service = JarvisNotificationListenerService.instance
-            ?: return ToolExecutionOutput(false, "Notification Core is offline. Grant Notification Access in Xiaomi Cockpit.")
+            ?: return ToolExecutionOutput(false, "Notification Core is offline. Grant Notification Access in Jarvis Settings -> Device permissions.")
         val includeOngoing = args.optBoolean("include_ongoing", false)
         val items = service.getCurrentNotifications(includeOngoing).take(20)
         if (items.isEmpty()) {

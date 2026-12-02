@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds (or downloads from GitHub Releases) and deploys Jarvis to a Xiaomi 15T Pro over USB or Wireless ADB.
+    Builds (or downloads from GitHub Releases) and deploys J.A.R.V.I.S. to any Android 12+ device over USB or Wireless ADB.
 .DESCRIPTION
     - Default: Compiles local app-debug.apk and installs via ADB.
     - -Release: Compiles local minified app-release.apk and installs via ADB.
@@ -70,7 +70,7 @@ Write-Host "[Jarvis] Checking connected Android device..." -ForegroundColor Cyan
 Write-Host "[Jarvis] Installing APK (-r)..." -ForegroundColor Cyan
 & $Adb @AdbArgs install -r $ApkPath
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "Install failed. On Xiaomi HyperOS, ensure BOTH 'USB debugging' AND 'Install via USB' are enabled in Developer Options."
+    Write-Warning "Install failed. Ensure USB debugging (and 'Install via USB' if your device requires it) is enabled in Developer Options."
     exit 1
 }
 
@@ -81,14 +81,14 @@ $ErrorActionPreference = "Continue"
 & $Adb @AdbArgs shell dumpsys deviceidle whitelist +$Pkg 2>$null
 $ErrorActionPreference = "Stop"
 
-Write-Host "[Jarvis] Launching Jarvis Settings..." -ForegroundColor Green
+Write-Host "[Jarvis] Launching J.A.R.V.I.S. Settings..." -ForegroundColor Green
 & $Adb @AdbArgs shell am start -n "$Pkg/.MainActivity"
 
 if ($CleanupTempApk) {
     Remove-Item $ApkPath -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nDeployment complete! On your Xiaomi phone:" -ForegroundColor Green
-Write-Host "  1. Open Phone permissions in Jarvis and enable Accessibility Pilot, Notifications & HyperOS Autostart/Background pop-ups."
+Write-Host "`nDeployment complete! On your Android device:" -ForegroundColor Green
+Write-Host "  1. Open Device permissions in Jarvis and enable Accessibility Pilot, Notifications & Unrestricted battery."
 Write-Host "  2. Set Jarvis as your Default Digital Assistant (Settings -> Apps -> Default apps -> Digital assistant)."
-Write-Host "  3. Add your Gemini API key (or local Ollama URL) under Provider & API key."
+Write-Host "  3. Add your Gemini API key (or OpenAI / local Ollama URL) under Provider & API key."

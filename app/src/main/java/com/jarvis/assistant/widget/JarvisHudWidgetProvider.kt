@@ -19,7 +19,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Minimalist pure-black AMOLED Home Screen Stark HUD Widget.
+ * Minimalist pure-black Home Screen Stark HUD Widget.
  * Shows live battery / PC Bridge status, active wake phrase + Voiceprint Lock status,
  * next scheduled reminder/briefing, and a 1-tap glowing Voice Orb button.
  */

@@ -36,7 +36,7 @@ Write-Host "[Jarvis] Checking connected Android device..." -ForegroundColor Cyan
 Write-Host "[Jarvis] Installing Jarvis.apk via ADB (-r)..." -ForegroundColor Cyan
 & $Adb install -r $TempApk
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "Install failed. On Xiaomi HyperOS, ensure BOTH 'USB debugging' AND 'Install via USB' are enabled in Developer Options."
+    Write-Warning "Install failed. Ensure USB debugging (and 'Install via USB' if your device requires it) is enabled in Developer Options."
     exit 1
 }
 
@@ -51,4 +51,4 @@ Write-Host "[Jarvis] Launching Jarvis..." -ForegroundColor Green
 & $Adb shell am start -n "$Pkg/.MainActivity"
 Remove-Item $TempApk -Force -ErrorAction SilentlyContinue
 
-Write-Host "`nDone! Open Phone permissions in Jarvis to enable Accessibility Pilot, Notifications & HyperOS Autostart." -ForegroundColor Green
+Write-Host "`nDone! Open Device permissions in Jarvis to enable Accessibility Pilot, Notifications & Unrestricted battery." -ForegroundColor Green

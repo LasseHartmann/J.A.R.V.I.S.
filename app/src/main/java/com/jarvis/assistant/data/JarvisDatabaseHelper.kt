@@ -92,7 +92,7 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
             arrayOf(
                 "Suit Diagnostics",
                 "suit diagnostics",
-                "Full Xiaomi 15T Pro battery, thermal, RAM, storage & network telemetry report.",
+                "Full device battery, thermal, RAM, storage & network telemetry report.",
                 "Run full device diagnostics and deliver a concise Stark status report."
             ),
             arrayOf(

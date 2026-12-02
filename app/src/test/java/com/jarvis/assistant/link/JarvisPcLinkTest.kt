@@ -51,4 +51,28 @@ class JarvisPcLinkTest {
         assertEquals("screenshot.jpg", JarvisPcLinkClient.sanitizeFilename("C:\\Users\\test\\screenshot.jpg"))
         assertEquals("jarvis_beam.bin", JarvisPcLinkClient.sanitizeFilename("   "))
     }
+
+    @Test
+    fun personaAdaptsCleanlyToStandaloneAndOptionalHardware() {
+        val settings = com.jarvis.assistant.agent.JarvisSettings()
+        val standalone = com.jarvis.assistant.agent.JarvisPersona.buildSystemPrompt(
+            settings = settings,
+            telemetryContext = "Device: Generic Phone (Android 15)",
+            memories = emptyList(),
+            hasIrBlaster = false,
+            pcLinked = false
+        )
+        assertFalse(standalone.contains("control_ir_device"))
+        assertFalse(standalone.contains("pc_bridge_action"))
+
+        val linkedWithIr = com.jarvis.assistant.agent.JarvisPersona.buildSystemPrompt(
+            settings = settings,
+            telemetryContext = "Device: Generic Phone (Android 15)",
+            memories = emptyList(),
+            hasIrBlaster = true,
+            pcLinked = true
+        )
+        assertTrue(linkedWithIr.contains("control_ir_device"))
+        assertTrue(linkedWithIr.contains("pc_bridge_action"))
+    }
 }

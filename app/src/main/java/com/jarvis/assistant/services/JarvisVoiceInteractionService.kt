@@ -44,7 +44,7 @@ class JarvisVoiceInteractionService : VoiceInteractionService() {
 
         /**
          * Pops up the full-screen frosted-glass 3D J.A.R.V.I.S. overlay from anywhere
-         * (even in the background on Android 14/15 + Xiaomi HyperOS) using the privileged
+         * (even in the background on Android 12–16) using the privileged
          * Default Digital Assistant showSession() path, with clean fallback to JarvisAssistActivity.
          */
         fun triggerAssistantPopup(

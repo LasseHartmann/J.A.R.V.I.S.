@@ -16,13 +16,15 @@ export interface PendingConfirmation {
 
 export interface GpuInfo {
   name: string;
-  temp_c: number;
-  load_pct: number;
-  vram_used_mb: number;
-  vram_total_mb: number;
+  temp_c: number | null;
+  load_pct: number | null;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
 }
 
 export interface TelemetryData {
+  os?: string;
+  form_factor?: string;
   cpu_pct: number;
   cpu_cores: number;
   ram_used_gb: number;

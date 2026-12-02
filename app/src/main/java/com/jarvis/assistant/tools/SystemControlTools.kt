@@ -106,7 +106,7 @@ class SetRingerModeTool(private val context: Context) : JarvisTool {
         val mode = args.optString("mode", "normal").lowercase()
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         if (mode == "silent" && nm?.isNotificationPolicyAccessGranted == false) {
-            return ToolExecutionOutput(false, "Silent mode requires Do Not Disturb Policy Access. Enable it in the Xiaomi Cockpit.")
+            return ToolExecutionOutput(false, "Silent mode requires Do Not Disturb Policy Access. Enable it in Jarvis Settings -> Device permissions.")
         }
         val ringerVal = when (mode) {
             "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
@@ -137,7 +137,7 @@ class SetBrightnessTool(private val context: Context) : JarvisTool {
         if (!Settings.System.canWrite(context)) {
             return ToolExecutionOutput(
                 false,
-                "Modify System Settings permission is not granted. Enable it in the Xiaomi Cockpit tab."
+                "Modify System Settings permission is not granted. Enable it in Jarvis Settings -> Device permissions."
             )
         }
         return runCatching {
@@ -171,7 +171,7 @@ class SetDndTool(private val context: Context) : JarvisTool {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: return ToolExecutionOutput(false, "NotificationManager unavailable.")
         if (!nm.isNotificationPolicyAccessGranted) {
-            return ToolExecutionOutput(false, "Do Not Disturb Policy Access not granted. Enable it in Xiaomi Cockpit.")
+            return ToolExecutionOutput(false, "Do Not Disturb Policy Access not granted. Enable it in Jarvis Settings -> Device permissions.")
         }
         val enabled = args.optBoolean("enabled", true)
         return runCatching {
@@ -218,7 +218,7 @@ class MediaControlTool(private val context: Context) : JarvisTool {
 class OpenSystemPanelTool(private val context: Context) : JarvisTool {
     override val spec = ToolSpec(
         name = "open_system_panel",
-        description = "Open an Android/HyperOS quick settings panel or system settings page (wifi, internet, bluetooth, volume, nfc, battery, display, location, airplane, settings).",
+        description = "Open an Android quick settings panel or system settings page (wifi, internet, bluetooth, volume, nfc, battery, display, location, airplane, settings).",
         params = listOf(
             ToolParam(
                 "panel",

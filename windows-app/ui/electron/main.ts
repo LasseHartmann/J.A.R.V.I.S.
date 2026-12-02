@@ -186,7 +186,8 @@ function createHudWindow(): BrowserWindow {
 }
 
 function positionOverlayBottomCenter(win: BrowserWindow): void {
-  const display = screen.getPrimaryDisplay();
+  const cursorPt = screen.getCursorScreenPoint();
+  const display = screen.getDisplayNearestPoint(cursorPt) || screen.getPrimaryDisplay();
   const area = display.workArea;
   const w = 400;
   const h = 390;
@@ -374,11 +375,14 @@ app.whenReady().then(async () => {
     registerHotkey("Alt+Space");
   }
 
-  screen.on("display-metrics-changed", () => {
+  const reposition = () => {
     if (overlayWindow && !overlayWindow.isDestroyed()) {
       positionOverlayBottomCenter(overlayWindow);
     }
-  });
+  };
+  screen.on("display-metrics-changed", reposition);
+  screen.on("display-added", reposition);
+  screen.on("display-removed", reposition);
 });
 
 app.on("before-quit", () => {

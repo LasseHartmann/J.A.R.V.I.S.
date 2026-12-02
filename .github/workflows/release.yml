@@ -100,13 +100,16 @@ jobs:
           cat <<EOF > release-notes.md
           ## Jarvis on Android ${TAG}
 
-          ### Quick Install on Android
-          - **Direct on phone**: Tap **\`Jarvis.apk\`** below to download and install directly. *(On Android 15 / Xiaomi HyperOS, unlock Restricted Settings via Settings → Apps → Manage apps → J.A.R.V.I.S. → \`⋮\` → Allow restricted settings before enabling Accessibility.)*
-          - **Zero-clone PC ADB install (best for Xiaomi 15T Pro)**:
+          ### Quick Install on Android (Android 12+ · Universal Multi-ABI)
+          - **Direct on phone/tablet**: Tap **\`Jarvis.apk\`** below to download and install directly. *(On Android 13–15, if Accessibility/Notifications are restricted for sideloaded apps, open Settings → Apps → J.A.R.V.I.S. → \`⋮\` → Allow restricted settings.)*
+          - **Zero-clone PC ADB install (any Android device)**:
             \`\`\`powershell
             irm https://raw.githubusercontent.com/LasseHartmann/Jarvis-on-Android/main/scripts/install_from_github.ps1 | iex
             \`\`\`
           - **Auto-updates via Obtainium**: Add \`https://github.com/LasseHartmann/Jarvis-on-Android\` in Obtainium.
+
+          ### Quick Install on Windows 10 / 11 (Standalone or Linked)
+          - Download **\`J.A.R.V.I.S Setup *.exe\`** (Installer) or **\`Jarvis-Windows-Portable-*.exe\`** (Portable) below. Runs 100% standalone or pairs with Android via 1-scan QR code.
 
           **Signing**: ${SIGNED_MODE}
           EOF

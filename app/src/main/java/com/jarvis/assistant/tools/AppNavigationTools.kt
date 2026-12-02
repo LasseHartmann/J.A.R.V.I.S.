@@ -68,7 +68,7 @@ class OpenAppTool(
         if (!launched) {
             return ToolExecutionOutput(
                 false,
-                "Matched ${best.label}, but HyperOS blocked launching from background. Enable 'Display pop-up windows while running in background' in Jarvis permissions."
+                "Matched ${best.label}, but Android blocked launching from the background. Allow background pop-ups or unrestricted battery in Jarvis Device Permissions."
             )
         }
 
@@ -151,9 +151,9 @@ class NavigateToTool(
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "navigate_to",
-        description = "Start turn-by-turn navigation directly inside Google Maps to a specific place name, landmark, address, or coordinates. Always resolve vague references (e.g. 'tallest building in Munich' -> 'Olympiaturm, Munich') into a concrete destination name/address.",
+        description = "Start turn-by-turn navigation directly inside Google Maps to a specific place name, landmark, address, or coordinates. Always resolve vague references (e.g. 'nearest train station' -> 'Central Station') into a concrete destination name/address.",
         params = listOf(
-            ToolParam("destination", "string", "Concrete destination name, address, or lat,lng (e.g. 'Olympiaturm, Munich').", required = true),
+            ToolParam("destination", "string", "Concrete destination name, address, or lat,lng (e.g. 'Central Station').", required = true),
             ToolParam(
                 "mode",
                 "string",

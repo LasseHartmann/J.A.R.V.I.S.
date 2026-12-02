@@ -102,7 +102,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 isRecording = true,
                 statusMessage = "Listening... say \"$phrase, good evening\""
             )
-            // Temporarily release standby wake-word mic so AudioRecord has exclusive access on HyperOS
+            // Temporarily release standby wake-word mic so AudioRecord has exclusive access across Android OEMs
             runCatching { app.stopService(Intent(app, JarvisWakeWordService::class.java)) }
             delay(280L)
 
@@ -254,7 +254,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val sampleText = if (lang == SpokenLanguage.GERMAN) {
             "J.A.R.V.I.S. ist online und zu Ihren Diensten, ${s.userTitle}. Alle Systeme laufen einwandfrei."
         } else {
-            "J.A.R.V.I.S. online and at your service, ${s.userTitle}. All Xiaomi 15T Pro systems are operational."
+            "J.A.R.V.I.S. online and at your service, ${s.userTitle}. All systems are operational."
         }
         container.voiceEngine.speak(
             text = sampleText,

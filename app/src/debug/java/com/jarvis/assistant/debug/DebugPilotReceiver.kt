@@ -176,7 +176,7 @@ class DebugPilotReceiver : BroadcastReceiver() {
 
                     "test_nav" -> {
                         val app = context.applicationContext as? JarvisApplication
-                        val dest = intent.getStringExtra("dest") ?: "Olympiaturm, Munich"
+                        val dest = intent.getStringExtra("dest") ?: "Central Station"
                         val mode = intent.getStringExtra("mode") ?: "driving"
                         if (app != null) {
                             val res = app.container.toolRegistry.execute(
@@ -205,7 +205,7 @@ class DebugPilotReceiver : BroadcastReceiver() {
                                 com.jarvis.assistant.agent.ToolCall(
                                     id = "dbg_weather",
                                     name = "get_weather",
-                                    arguments = org.json.JSONObject().put("location", "Munich")
+                                    arguments = org.json.JSONObject().put("location", "London")
                                 )
                             )
                             Log.i(TAG, "MARK2_WEATHER: ok=${weather.success} out=${weather.output.replace('\n', ' ')}")
@@ -214,7 +214,7 @@ class DebugPilotReceiver : BroadcastReceiver() {
                                 com.jarvis.assistant.agent.ToolCall(
                                     id = "dbg_web",
                                     name = "live_web_answer",
-                                    arguments = org.json.JSONObject().put("query", "Who is the current mayor of Munich?")
+                                    arguments = org.json.JSONObject().put("query", "What is the current UTC time?")
                                 )
                             )
                             Log.i(TAG, "MARK2_WEB: ok=${liveWeb.success} out=${liveWeb.output.take(260).replace('\n', ' ')}")
@@ -317,14 +317,14 @@ class DebugPilotReceiver : BroadcastReceiver() {
                                     Log.e(TAG, "MARK3_VOICEPRINT ERR: ${err.message}", err)
                                 }
 
-                                // 3. Live MVG Munich Public Transit route + departures test!
+                                // 3. Live Public Transit route test!
                                 val transit = registry.execute(
                                     com.jarvis.assistant.agent.ToolCall(
                                         id = "dbg_transit",
                                         name = "get_public_transit",
                                         arguments = org.json.JSONObject()
-                                            .put("origin", "Marienplatz")
-                                            .put("destination", "Hauptbahnhof")
+                                            .put("origin", "King's Cross")
+                                            .put("destination", "Waterloo Station")
                                     )
                                 )
                                 Log.i(TAG, "MARK3_TRANSIT: tools=${registry.allSpecs().size} ok=${transit.success} out=${transit.output.take(280).replace('\n', ' ')}")

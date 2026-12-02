@@ -1,7 +1,7 @@
 """
 <65ms Deterministic Smart Dual-Device Wake Arbitration.
 
-Both laptop and Xiaomi 15T Pro run the exact same winner rule when both hear "Hey Jarvis":
+Both Windows PC and linked Android phone run the exact same winner rule when both hear "Hey Jarvis":
   Rule 1: Unlocked / actively used device beats locked device.
   Rule 2: Higher normalized voice RMS (closer microphone) wins if delta > 0.015.
   Rule 3: Laptop wins exact ties when keyboard/mouse was active in last 30s; otherwise laptop > phone deterministically.

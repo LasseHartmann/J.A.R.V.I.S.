@@ -200,20 +200,27 @@ class JarvisNotificationListenerService : NotificationListenerService() {
             "com.whatsapp.w4b",
             "org.telegram.messenger",
             "org.telegram.messenger.web",
+            "org.thoughtcrime.securesms",
             "com.google.android.apps.messaging",
+            "com.samsung.android.messaging",
             "com.android.mms",
             "com.discord",
             "com.Slack",
             "com.instagram.android",
-            "com.facebook.orca"
+            "com.facebook.orca",
+            "com.viber.voip",
+            "jp.naver.line.android"
         )
 
         private val GAMING_URGENT_PACKAGES = WHISPER_MESSAGING_PACKAGES + setOf(
             "com.android.incallui",
+            "com.android.dialer",
             "com.google.android.dialer",
+            "com.samsung.android.dialer",
+            "com.samsung.android.incallui",
+            "com.oplus.dialer",
             "com.android.contacts",
-            "com.android.server.telecom",
-            "com.miui.phone"
+            "com.android.server.telecom"
         )
 
         @Volatile

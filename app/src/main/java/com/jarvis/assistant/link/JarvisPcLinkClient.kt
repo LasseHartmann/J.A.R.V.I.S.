@@ -225,9 +225,14 @@ class JarvisPcLinkClient(
         webSocket = null
         scope.launch {
             val s = settingsStore.current()
-            val url = resolveActiveBaseUrl(s)
             val tok = s.pcBridgeToken.trim()
-            if (url.isNotBlank() && tok.isNotBlank()) {
+            if (tok.isBlank() || s.pcBridgeUrl.trim().isBlank()) {
+                discoveredBaseUrl = null
+                _state.value = PcLinkState()
+                return@launch
+            }
+            val url = resolveActiveBaseUrl(s)
+            if (url.isNotBlank()) {
                 connectWebSocket(url, tok)
             }
         }

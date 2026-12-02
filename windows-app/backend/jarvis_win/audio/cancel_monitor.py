@@ -2,7 +2,7 @@
 Zero-VRAM, <150ms local Windows Voice Cancel Kill-Switch powered by Windows's built-in
 System.Speech.Recognition constrained grammar (English + German).
 
-Stays warm in a single hidden background process (0% CPU when disarmed, 0 MB RTX GPU VRAM).
+Stays warm in a single hidden background process (0% CPU when disarmed, 0 MB GPU VRAM).
 ARM/DISARM transitions take <5 ms so saying "cancel", "stop", "abort", "abbrechen", or "stopp"
 immediately halts screen piloting, mouse movement, Gemini streaming, and TTS speech.
 """

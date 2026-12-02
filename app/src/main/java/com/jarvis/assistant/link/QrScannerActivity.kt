@@ -212,7 +212,7 @@ class QrScannerActivity : ComponentActivity() {
 
     /**
      * Applies uniform center-crop Matrix so TextureView renders true 1:1 square pixels
-     * with zero vertical/horizontal stretching on tall AMOLED aspect ratios (e.g. 20:9).
+     * with zero vertical/horizontal stretching on any aspect ratio (phones & tablets).
      */
     private fun configurePreviewTransform(viewW: Int, viewH: Int) {
         if (viewW <= 0 || viewH <= 0) return

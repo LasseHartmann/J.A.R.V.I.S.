@@ -21,7 +21,7 @@ class JarvisVoiceInteractionSessionService : VoiceInteractionSessionService() {
 
 /**
  * Native Android System Default Digital Assistant session.
- * Triggered when holding the Xiaomi 15T Pro Power Button.
+ * Triggered when holding the Power Button or using the Android Assistant gesture.
  * When screen/app piloting begins, hides cleanly while JarvisTaskCoordinator completes
  * multi-step interactions on the unobstructed underlying app.
  */

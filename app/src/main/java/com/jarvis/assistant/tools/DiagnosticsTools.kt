@@ -7,7 +7,7 @@ import org.json.JSONObject
 class GetDeviceDiagnosticsTool(private val telemetryMonitor: DeviceTelemetryMonitor) : JarvisTool {
     override val spec = ToolSpec(
         name = "get_device_diagnostics",
-        description = "Run full Xiaomi 15T Pro hardware and service diagnostics: battery percentage, charging wattage, thermal temperature, RAM, storage, network, and active J.A.R.V.I.S. subsystems.",
+        description = "Run full device hardware and service diagnostics: battery percentage, charging wattage, thermal temperature, RAM, storage, network, and active J.A.R.V.I.S. subsystems.",
         params = emptyList(),
         defaultRisk = RiskLevel.SAFE
     )
@@ -17,7 +17,7 @@ class GetDeviceDiagnosticsTool(private val telemetryMonitor: DeviceTelemetryMoni
         val json = JSONObject().apply {
             put("device", t.deviceModel)
             put("os", t.androidVersion)
-            put("hyperos_detected", t.isXiaomiHyperOs)
+            put("has_ir_blaster", t.hasIrBlaster)
             put("battery_percent", t.batteryPercent)
             put("charging", t.isCharging)
             put("charging_source", t.chargingSource)

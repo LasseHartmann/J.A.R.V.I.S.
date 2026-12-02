@@ -21,7 +21,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Compact, zero-distraction 144Hz passive status pill rendered via TYPE_ACCESSIBILITY_OVERLAY
+ * Compact, zero-distraction passive status pill rendered via TYPE_ACCESSIBILITY_OVERLAY
  * (FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE) so Jarvis stays visibly alive while listening,
  * thinking, or executing actions over any app without ever blocking touches or Accessibility.
  */

@@ -87,15 +87,15 @@ class LocalCommandRouterTest {
     @Test
     fun openUrlPreservesNavigationSchemesAndDetectsMapsLinks() {
         assertEquals(
-            "google.navigation:q=Olympiaturm",
-            com.jarvis.assistant.tools.OpenUrlTool.normalizeUriString("google.navigation:q=Olympiaturm")
+            "google.navigation:q=Central+Station",
+            com.jarvis.assistant.tools.OpenUrlTool.normalizeUriString("google.navigation:q=Central+Station")
         )
         assertEquals(
             "https://example.com",
             com.jarvis.assistant.tools.OpenUrlTool.normalizeUriString("example.com")
         )
-        assertTrue(com.jarvis.assistant.tools.OpenUrlTool.shouldRouteToGoogleMaps("google.navigation:q=Olympiaturm"))
-        assertTrue(com.jarvis.assistant.tools.OpenUrlTool.shouldRouteToGoogleMaps("https://www.google.com/maps/dir/?api=1&destination=Munich"))
+        assertTrue(com.jarvis.assistant.tools.OpenUrlTool.shouldRouteToGoogleMaps("google.navigation:q=Central+Station"))
+        assertTrue(com.jarvis.assistant.tools.OpenUrlTool.shouldRouteToGoogleMaps("https://www.google.com/maps/dir/?api=1&destination=London"))
         assertEquals(false, com.jarvis.assistant.tools.OpenUrlTool.shouldRouteToGoogleMaps("https://wikipedia.org"))
     }
 }

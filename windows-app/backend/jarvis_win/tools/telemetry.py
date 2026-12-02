@@ -1,10 +1,13 @@
-"""Live Windows 11 laptop telemetry (i5-11400H CPU, RAM, RTX 3050 GPU, battery, active window, idle state)."""
+"""Universal live Windows 10/11 PC telemetry (CPU, RAM, NVIDIA/AMD/Intel GPU, battery/AC, active window, idle state)."""
 
 from __future__ import annotations
 
 import asyncio
 import ctypes
 import ctypes.wintypes
+import json
+import os
+import platform
 import subprocess
 import sys
 import time
@@ -75,60 +78,122 @@ def get_foreground_window_title() -> str:
 
 
 _gpu_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+_wmi_gpu_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+_has_nvidia_smi: bool | None = None
 
 
-def query_nvidia_gpu(ttl_sec: float = 4.0) -> dict[str, Any] | None:
-    """Queries NVIDIA GPU (e.g. RTX 3050 Laptop GPU) via nvidia-smi with short cache."""
-    global _gpu_cache
+def _query_wmi_gpu(ttl_sec: float = 120.0) -> dict[str, Any] | None:
+    """Universal Windows GPU detector (AMD Radeon, Intel Arc/Iris/UHD, Qualcomm, NVIDIA fallback)."""
+    global _wmi_gpu_cache
+    if sys.platform != "win32":
+        return None
     now = time.monotonic()
-    if now - _gpu_cache[0] < ttl_sec:
-        return _gpu_cache[1]
+    if now - _wmi_gpu_cache[0] < ttl_sec and _wmi_gpu_cache[0] > 0.0:
+        return _wmi_gpu_cache[1]
     try:
-        startupinfo = None
-        creationflags = 0
-        if sys.platform == "win32":
-            creationflags = subprocess.CREATE_NO_WINDOW
+        ps = (
+            "$g = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Name -and $_.Name -notmatch 'Microsoft Basic|Remote Desktop|Citrix|Virtual' } | "
+            "Select-Object Name, AdapterRAM; "
+            "if ($g) { @($g) | ConvertTo-Json -Compress }"
+        )
         out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
             stderr=subprocess.DEVNULL,
-            timeout=2.5,
-            creationflags=creationflags,
-            startupinfo=startupinfo,
+            timeout=4.0,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         ).decode("utf-8", errors="ignore").strip()
-        if not out:
-            _gpu_cache = (now, None)
-            return None
-        first = out.splitlines()[0]
-        parts = [p.strip() for p in first.split(",")]
-        if len(parts) >= 5:
-            info = {
-                "name": parts[0],
-                "temp_c": int(float(parts[1])),
-                "load_pct": int(float(parts[2])),
-                "vram_used_mb": int(float(parts[3])),
-                "vram_total_mb": int(float(parts[4])),
-            }
-            _gpu_cache = (now, info)
-            return info
+        if out:
+            parsed = json.loads(out)
+            items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+            if items:
+                # Prefer discrete GPU (NVIDIA / AMD / Radeon / Arc) when multiple adapters exist
+                def _score(item: dict[str, Any]) -> tuple[int, int]:
+                    n = str(item.get("Name") or "").lower()
+                    discrete = 1 if any(k in n for k in ("nvidia", "geforce", "rtx", "gtx", "radeon", "rx ", "arc")) else 0
+                    ram = int(item.get("AdapterRAM") or 0)
+                    return (discrete, ram)
+
+                best = max(items, key=_score)
+                name = str(best.get("Name") or "GPU").strip()
+                ram_bytes = int(best.get("AdapterRAM") or 0)
+                vram_total_mb = int(ram_bytes // (1024 * 1024)) if ram_bytes > 0 else None
+                info: dict[str, Any] = {
+                    "name": name,
+                    "temp_c": None,
+                    "load_pct": None,
+                    "vram_used_mb": None,
+                    "vram_total_mb": vram_total_mb,
+                }
+                _wmi_gpu_cache = (now, info)
+                return info
     except Exception:
         pass
-    _gpu_cache = (now, None)
+    _wmi_gpu_cache = (now, None)
     return None
+
+
+def query_gpu_info(ttl_sec: float = 4.0) -> dict[str, Any] | None:
+    """Queries live GPU telemetry (NVIDIA via nvidia-smi, or AMD/Intel/other via Windows CIM)."""
+    global _gpu_cache, _has_nvidia_smi
+    now = time.monotonic()
+    if now - _gpu_cache[0] < ttl_sec and _gpu_cache[0] > 0.0:
+        return _gpu_cache[1]
+
+    if _has_nvidia_smi is not False:
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                stderr=subprocess.DEVNULL,
+                timeout=2.5,
+                creationflags=creationflags,
+            ).decode("utf-8", errors="ignore").strip()
+            if out:
+                first = out.splitlines()[0]
+                parts = [p.strip() for p in first.split(",")]
+                if len(parts) >= 5:
+                    _has_nvidia_smi = True
+                    info = {
+                        "name": parts[0],
+                        "temp_c": int(float(parts[1])),
+                        "load_pct": int(float(parts[2])),
+                        "vram_used_mb": int(float(parts[3])),
+                        "vram_total_mb": int(float(parts[4])),
+                    }
+                    _gpu_cache = (now, info)
+                    return info
+        except FileNotFoundError:
+            _has_nvidia_smi = False
+        except Exception:
+            pass
+
+    wmi_info = _query_wmi_gpu()
+    _gpu_cache = (now, wmi_info)
+    return wmi_info
+
+
+# Backward-compatible alias
+query_nvidia_gpu = query_gpu_info
 
 
 def collect_telemetry() -> dict[str, Any]:
     cpu_pct = round(psutil.cpu_percent(interval=None), 1)
     vm = psutil.virtual_memory()
-    disk = psutil.disk_usage("C:\\" if sys.platform == "win32" else "/")
+    sys_drive = (os.environ.get("SystemDrive") or "C:") + "\\" if sys.platform == "win32" else "/"
+    disk = psutil.disk_usage(sys_drive)
     batt = psutil.sensors_battery()
-    gpu = query_nvidia_gpu()
+    gpu = query_gpu_info()
     active_win = get_foreground_window_title()
+    form_factor = "laptop" if batt is not None else "desktop"
 
     return {
+        "os": f"{platform.system()} {platform.release()}",
+        "form_factor": form_factor,
         "cpu_pct": cpu_pct,
         "cpu_cores": psutil.cpu_count(logical=True) or 0,
         "ram_used_gb": round(vm.used / (1024**3), 1),
@@ -153,12 +218,17 @@ def telemetry_summary_line() -> str:
     ]
     if t.get("gpu"):
         g = t["gpu"]
-        parts.append(
-            f"{g['name']} {g['temp_c']}°C load {g['load_pct']}% VRAM {g['vram_used_mb']}/{g['vram_total_mb']} MB"
-        )
+        if g.get("temp_c") is not None and g.get("load_pct") is not None:
+            vram = f" VRAM {g['vram_used_mb']}/{g['vram_total_mb']} MB" if g.get("vram_total_mb") else ""
+            parts.append(f"{g['name']} {g['temp_c']}°C load {g['load_pct']}%{vram}")
+        else:
+            vram = f" ({g['vram_total_mb']} MB VRAM)" if g.get("vram_total_mb") else ""
+            parts.append(f"GPU {g['name']}{vram}")
     if t.get("battery_pct") is not None:
         plug = "charging" if t["battery_charging"] else "battery"
         parts.append(f"Battery {t['battery_pct']}% ({plug})")
+    else:
+        parts.append("Power: AC (Desktop)")
     if t.get("active_window"):
         parts.append(f"Active window: {t['active_window'][:60]}")
     return " | ".join(parts)
@@ -168,8 +238,8 @@ class PcGetTelemetryTool(JarvisTool):
     spec = ToolSpec(
         name="pc_get_telemetry",
         description=(
-            "Returns live Windows 11 laptop telemetry: CPU load, RAM usage, NVIDIA GPU temperature/load/VRAM, "
-            "battery percentage & charging state, C: drive free space, and current foreground window."
+            "Returns live Windows PC telemetry: CPU load, RAM usage, GPU details (NVIDIA/AMD/Intel), "
+            "battery percentage & charging state (or AC desktop power), system drive free space, and active window."
         ),
         risk_level=RiskLevel.SAFE,
         params=[],

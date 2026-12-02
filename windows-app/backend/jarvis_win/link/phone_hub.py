@@ -148,6 +148,29 @@ class PhoneLinkHub:
             parts.append(f"{st['upcoming_reminders']} active reminders")
         return " | ".join(parts)
 
+    async def unlink_phone(self) -> None:
+        """Unlinks any paired smartphone and returns Windows to pure standalone mode."""
+        ws = self._phone_ws
+        self._phone_ws = None
+        if ws is not None:
+            try:
+                await ws.close(code=1000)
+            except Exception:
+                pass
+        self._settings_store.update({"paired_phone_name": "", "pc_bridge_token": secrets.token_urlsafe(24)})
+        self._phone_status = {
+            "connected": False,
+            "device_name": "",
+            "battery_pct": None,
+            "charging": None,
+            "network": None,
+            "upcoming_reminders": 0,
+            "app_version": "",
+            "last_seen_ms": 0,
+        }
+        await self._emit_ui({"type": "phone_status", "status": self.phone_status})
+        await self._emit_ui({"type": "settings", "settings": self._settings_store.current.public_dict()})
+
     # --- mDNS Advertisement ---
 
     def start_mdns(self, port: int) -> None:

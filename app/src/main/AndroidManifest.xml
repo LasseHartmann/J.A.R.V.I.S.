@@ -156,7 +156,7 @@
             </intent-filter>
         </service>
 
-        <!-- HyperOS Control Center Quick Settings Tile -->
+        <!-- Quick Settings Tile -->
         <service
             android:name=".services.JarvisTileService"
             android:exported="true"
@@ -215,7 +215,7 @@
             android:name=".services.JarvisReminderReceiver"
             android:exported="false" />
 
-        <!-- Minimalist Pure-Black AMOLED Stark HUD Home Screen Widget -->
+        <!-- Minimalist Pure-Black Stark HUD Home Screen Widget -->
         <receiver
             android:name=".widget.JarvisHudWidgetProvider"
             android:exported="true"

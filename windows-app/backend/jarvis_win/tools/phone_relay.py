@@ -194,11 +194,11 @@ class PhoneStartNavigationTool(JarvisTool):
         name="phone_start_navigation",
         description=(
             "Instant Route Handoff ('Send this route to my phone'): launches Google Maps turn-by-turn navigation "
-            "directly on your linked Xiaomi 15T Pro."
+            "directly on your linked Android smartphone."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam("destination", "string", "Destination address or place name (e.g. 'Hauptbahnhof Munich').", required=True),
+            ToolParam("destination", "string", "Destination address or place name (e.g. 'Central Station').", required=True),
             ToolParam("travel_mode", "string", "Travel mode.", enum=["driving", "walking", "transit", "bicycling"]),
         ],
     )
@@ -338,7 +338,7 @@ class PhoneCameraPeekTool(JarvisTool):
     spec = ToolSpec(
         name="phone_camera_peek",
         description=(
-            "Remotely captures a photo through your linked Xiaomi 15T Pro's rear or front camera and analyzes "
+            "Remotely captures a photo through your linked Android smartphone's rear or front camera and analyzes "
             "what it sees using Gemini 4 Vision ('Look through my phone camera')."
         ),
         risk_level=RiskLevel.SAFE,

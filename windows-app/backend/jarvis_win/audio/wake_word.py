@@ -2,7 +2,7 @@
 100% local CPU-only ONNX wake-word (openWakeWord) + biometric Speaker Verification
 (NVIDIA NeMo SpeakerNet), bit-for-bit compatible with Jarvis Android's enrolled voiceprints.
 
-Zero GPU VRAM used — explicitly pinned to CPUExecutionProvider so RTX 3050 VRAM stays untouched.
+Zero GPU VRAM used — explicitly pinned to CPUExecutionProvider so your GPU stays untouched.
 """
 
 from __future__ import annotations
@@ -167,7 +167,7 @@ class SpeakerVoiceprintEngine:
     """
     100% local CPU NVIDIA NeMo SpeakerNet speaker embedding engine.
     Uses exact same Slaney mel filterbank + 2^-24 log guard + per-feature norm as Android
-    SpeakerVoiceprintEngine.kt so voiceprints enrolled on Xiaomi 15T Pro verify seamlessly on Windows.
+    SpeakerVoiceprintEngine.kt so voiceprints enrolled on Android verify seamlessly on Windows.
     """
 
     def __init__(self, assets_root: Path | None = None) -> None:

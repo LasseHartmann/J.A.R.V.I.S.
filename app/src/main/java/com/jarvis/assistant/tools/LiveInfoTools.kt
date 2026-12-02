@@ -213,7 +213,7 @@ class GetWeatherTool(private val context: Context) : JarvisTool {
         name = "get_weather",
         description = "Fetch real-time weather conditions and a 3-day forecast via Open-Meteo (temperature, feels-like, rain probability, wind). Omit 'location' to automatically use the user's current GPS position.",
         params = listOf(
-            ToolParam("location", "string", "Optional city or place name (e.g. 'Munich', 'Berlin'). Omit for current GPS location.", required = false)
+            ToolParam("location", "string", "Optional city or place name (e.g. 'London', 'New York', 'Tokyo'). Omit for current GPS location.", required = false)
         ),
         defaultRisk = RiskLevel.SAFE
     )

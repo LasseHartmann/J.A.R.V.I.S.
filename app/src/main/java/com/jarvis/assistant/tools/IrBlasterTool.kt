@@ -10,7 +10,7 @@ import org.json.JSONObject
 
 /**
  * Pure Kotlin IR pulse encoder supporting major TV & home-entertainment protocols
- * for Android's ConsumerIrManager (e.g., Xiaomi 15T Pro built-in IR blaster).
+ * for Android's ConsumerIrManager on devices equipped with an IR emitter.
  */
 object IrProtocolEncoder {
 
@@ -306,7 +306,7 @@ object IrProtocolEncoder {
 class ControlIrDeviceTool(private val context: Context) : JarvisTool {
     override val spec = ToolSpec(
         name = "control_ir_device",
-        description = "Transmits infrared (IR) remote control signals using the phone's built-in Xiaomi IR blaster to control TVs and home entertainment gear (Samsung, LG, Sony, Philips, Hisense, Xiaomi, or custom raw patterns).",
+        description = "Transmits infrared (IR) remote control signals using the device's built-in IR blaster to control TVs and home entertainment gear (Samsung, LG, Sony, Philips, Hisense, Xiaomi, or custom raw patterns).",
         params = listOf(
             ToolParam(
                 name = "brand",

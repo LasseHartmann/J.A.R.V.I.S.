@@ -71,9 +71,9 @@ def _set_brightness_sync(level_pct: int) -> str:
         import screen_brightness_control as sbc
 
         sbc.set_brightness(clamped)
-        return f"Laptop display brightness set to {clamped}%."
+        return f"Display brightness set to {clamped}%."
     except Exception as exc:
-        return f"Could not change display brightness: {exc}"
+        return f"Display brightness control is not supported on this monitor ({exc})."
 
 
 def _show_windows_toast_sync(title: str, message: str) -> str:
@@ -99,7 +99,7 @@ def _show_windows_toast_sync(title: str, message: str) -> str:
 class PcOpenUrlTool(JarvisTool):
     spec = ToolSpec(
         name="pc_open_url",
-        description="Opens a web URL in the default browser on this Windows laptop (e.g. youtube.com, github.com).",
+        description="Opens a web URL in the default browser on this Windows PC (e.g. youtube.com, github.com).",
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam("url", "string", "The URL or domain to open (https:// added automatically if missing).", required=True)
@@ -182,7 +182,7 @@ class PcSetVolumeTool(JarvisTool):
 class PcSetBrightnessTool(JarvisTool):
     spec = ToolSpec(
         name="pc_set_brightness",
-        description="Sets the laptop screen brightness percentage (5 to 100).",
+        description="Sets the display brightness percentage (5 to 100) on supported internal or DDC/CI monitors.",
         risk_level=RiskLevel.SAFE,
         params=[ToolParam("level", "integer", "Target display brightness from 5 to 100.", required=True)],
     )
@@ -230,7 +230,7 @@ class PcLockTool(JarvisTool):
 class PcPowerActionTool(JarvisTool):
     spec = ToolSpec(
         name="pc_power_action",
-        description="Puts the laptop to sleep, restarts, or shuts down Windows. ALWAYS requires explicit user confirmation.",
+        description="Puts the PC to sleep, restarts, or shuts down Windows. ALWAYS requires explicit user confirmation.",
         risk_level=RiskLevel.SENSITIVE,
         params=[
             ToolParam("action", "string", "Power action to perform.", required=True, enum=["sleep", "restart", "shutdown"])
@@ -239,7 +239,7 @@ class PcPowerActionTool(JarvisTool):
 
     def confirmation_summary(self, args: dict[str, Any]) -> str:
         act = str(args.get("action") or "sleep").lower()
-        return f"put your laptop to {act}" if act == "sleep" else f"{act} your Windows laptop"
+        return f"put your PC to {act}" if act == "sleep" else f"{act} your Windows PC"
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         act = str(args.get("action") or "").strip().lower()
@@ -247,7 +247,7 @@ class PcPowerActionTool(JarvisTool):
             return ToolResult.fail("Power actions only supported on Windows.")
         if act == "sleep":
             ctypes.windll.powrprof.SetSuspendState(0, 1, 0)
-            return ToolResult.ok("Putting Windows laptop to sleep.")
+            return ToolResult.ok("Putting Windows PC to sleep.")
         if act == "restart":
             subprocess.Popen(["shutdown", "/r", "/t", "5"], creationflags=subprocess.CREATE_NO_WINDOW)
             return ToolResult.ok("Restarting Windows in 5 seconds.")

@@ -1,11 +1,11 @@
 """
-Ecosystem parity tools matching Jarvis Android:
+Ecosystem parity tools (works standalone on Windows or synced with Android):
   - Live Web Search Grounding (Gemini Google Search) & Webpage Fetch
-  - Open-Meteo Weather
-  - Real-time MVG Munich v3 & Deutsche Bahn Public Transit + Auto Departure Reminders
+  - Open-Meteo Weather with automatic IP-based city detection
+  - Global Public Transit lookup (structured live European rail/metro APIs + worldwide grounded fallback)
   - Amazon Alexa (Voice Monkey / Custom Webhooks)
   - Home Assistant
-  - Memory, Stark Protocol, and Spoken Reminder CRUD (auto-synced to linked phone)
+  - Memory, Voice Protocol, and Spoken Reminder CRUD (auto-synced when a phone is linked)
 """
 
 from __future__ import annotations
@@ -109,17 +109,44 @@ class FetchWebpageTool(JarvisTool):
             return ToolResult.ok(text[:2800] or "Empty webpage content.")
 
 
+_ip_city_cache: tuple[float, str] = (0.0, "")
+
+
+async def _detect_local_city(client: httpx.AsyncClient) -> str:
+    """Detects approximate city from public IP (no API key needed) for universal local weather & transit."""
+    global _ip_city_cache
+    now = time.monotonic()
+    if _ip_city_cache[1] and (now - _ip_city_cache[0]) < 1800.0:
+        return _ip_city_cache[1]
+    for url in ("https://get.geojs.io/v1/ip/geo.json", "https://ipwho.is/"):
+        try:
+            r = await client.get(url, timeout=3.0)
+            if r.status_code == 200:
+                data = r.json() or {}
+                city = str(data.get("city") or "").strip()
+                if city:
+                    _ip_city_cache = (now, city)
+                    return city
+        except Exception:
+            continue
+    return ""
+
+
 class GetWeatherTool(JarvisTool):
     spec = ToolSpec(
         name="get_weather",
-        description="Gets live weather and 3-day forecast for any city via Open-Meteo (defaults to Munich if omitted).",
+        description="Gets live weather and 3-day forecast for any city worldwide via Open-Meteo (auto-detects local city if omitted).",
         risk_level=RiskLevel.SAFE,
-        params=[ToolParam("location", "string", "City name (e.g. 'Munich', 'Berlin', 'London').")],
+        params=[ToolParam("location", "string", "Optional city name (e.g. 'London', 'New York', 'Tokyo'). Auto-detects if omitted.")],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        loc = str(args.get("location") or "").strip() or "Munich"
+        loc = str(args.get("location") or "").strip()
         async with httpx.AsyncClient(timeout=10.0) as client:
+            if not loc:
+                loc = await _detect_local_city(client)
+            if not loc:
+                return ToolResult.fail("Please specify a city name for the weather forecast.")
             geo = await client.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
                 params={"name": loc, "count": 1, "language": "en", "format": "json"},
@@ -162,13 +189,14 @@ class GetPublicTransitTool(JarvisTool):
     spec = ToolSpec(
         name="get_public_transit",
         description=(
-            "Real-time MVG Munich & Deutsche Bahn public transit departures and route planning "
-            "('When do I need to leave for Hauptbahnhof by 18:00?'). Optionally auto-schedules a spoken departure reminder."
+            "Global live public transit departures and route planning ('When do I need to leave for Central Station by 18:00?'). "
+            "Uses structured live rail/metro APIs where available and falls back to live web search worldwide. "
+            "Optionally auto-schedules a spoken departure reminder."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam("destination", "string", "Destination station/stop (or station name for departure board).", required=True),
-            ToolParam("origin", "string", "Origin station/stop (optional; omit for live departure board of destination)."),
+            ToolParam("origin", "string", "Origin station/stop or city (optional; omit for live departure board or local auto-detect)."),
             ToolParam("arrive_by", "string", "Desired arrival time in HH:mm (24h) or ISO-8601."),
             ToolParam("depart_at", "string", "Desired departure time in HH:mm (24h) or ISO-8601."),
             ToolParam("remind_minutes_before", "integer", "Optional minutes before departure to schedule an automatic spoken reminder."),
@@ -185,8 +213,10 @@ class GetPublicTransitTool(JarvisTool):
             return ToolResult.fail("Please provide a station or destination.")
 
         async with httpx.AsyncClient(timeout=10.0) as client:
-            # 1. Resolve MVG station
-            async def _mvg_loc(q: str) -> tuple[str, str] | None:
+            # 1. Opportunistic structured regional rail/metro lookup (only when station matches)
+            async def _regional_loc(q: str) -> tuple[str, str] | None:
+                if not q:
+                    return None
                 r = await client.get(
                     "https://www.mvg.de/api/bgw-pt/v3/locations",
                     params={"query": q, "locationTypes": "STATION"},
@@ -201,14 +231,14 @@ class GetPublicTransitTool(JarvisTool):
                 name = str(arr[0].get("name") or q).strip()
                 return (gid, name) if gid else None
 
-            dest_mvg = await _mvg_loc(dest_q)
+            dest_loc = await _regional_loc(dest_q)
 
             # Departure board mode (no origin and no target time)
             if not origin_q and not arrive_raw and not depart_raw:
-                if dest_mvg:
+                if dest_loc:
                     dep = await client.get(
                         "https://www.mvg.de/api/bgw-pt/v3/departures",
-                        params={"globalId": dest_mvg[0], "limit": 8},
+                        params={"globalId": dest_loc[0], "limit": 8},
                     )
                     if dep.status_code == 200 and isinstance(dep.json(), list):
                         now_ms = int(time.time() * 1000)
@@ -221,9 +251,9 @@ class GetPublicTransitTool(JarvisTool):
                             tag = " [CANCELLED]" if d.get("cancelled") else (f" (+{delay}m)" if delay > 0 else " (on time)")
                             lines.append(f"- {d.get('label', '?')} -> {d.get('destination', '')} at {hm} (in {mins}m){tag}")
                         if lines:
-                            return ToolResult.ok(f"Live MVG departures from {dest_mvg[1]}:\n" + "\n".join(lines))
+                            return ToolResult.ok(f"Live transit departures from {dest_loc[1]}:\n" + "\n".join(lines))
 
-                # DB fallback board
+                # National rail station board fallback
                 enc = urllib.parse.quote(dest_q)
                 db_r = await client.get(f"https://dbf.finalrewind.org/{enc}.json", params={"version": 3, "limit": 8})
                 if db_r.status_code == 200:
@@ -234,16 +264,16 @@ class GetPublicTransitTool(JarvisTool):
                             f"(+{d.get('delayDeparture', 0)}m, Pl. {d.get('platform', '?')})"
                             for d in deps[:6]
                         ]
-                        return ToolResult.ok(f"Live DB departures from {dest_q}:\n" + "\n".join(lines))
+                        return ToolResult.ok(f"Live rail departures from {dest_q}:\n" + "\n".join(lines))
 
-            # Route planning mode
-            orig_mvg = await _mvg_loc(origin_q or "Marienplatz")
-            if orig_mvg and dest_mvg:
+            # Route planning mode (only use structured router when BOTH origin & destination explicitly resolve)
+            orig_loc = await _regional_loc(origin_q) if origin_q else None
+            if orig_loc and dest_loc:
                 is_arr = bool(arrive_raw)
                 target_ms = _parse_clock_or_iso_ms(arrive_raw if is_arr else depart_raw)
                 params: dict[str, Any] = {
-                    "originStationGlobalId": orig_mvg[0],
-                    "destinationStationGlobalId": dest_mvg[0],
+                    "originStationGlobalId": orig_loc[0],
+                    "destinationStationGlobalId": dest_loc[0],
                 }
                 if target_ms:
                     iso = datetime.datetime.fromtimestamp(target_ms / 1000, tz=datetime.timezone.utc).strftime(
@@ -254,7 +284,7 @@ class GetPublicTransitTool(JarvisTool):
                 rt_resp = await client.get("https://www.mvg.de/api/bgw-pt/v3/routes", params=params)
                 if rt_resp.status_code == 200 and isinstance(rt_resp.json(), list) and rt_resp.json():
                     routes = rt_resp.json()[:3]
-                    out_lines = [f"Live MVG routes ({orig_mvg[1]} -> {dest_mvg[1]}):"]
+                    out_lines = [f"Live transit routes ({orig_loc[1]} -> {dest_loc[1]}):"]
                     best_leave_ms: int | None = None
                     best_line = ""
                     for idx, route in enumerate(routes):
@@ -297,8 +327,8 @@ class GetPublicTransitTool(JarvisTool):
                             leave_hm = datetime.datetime.fromtimestamp(best_leave_ms / 1000).strftime("%H:%M")
                             alert_hm = datetime.datetime.fromtimestamp(alert_ms / 1000).strftime("%H:%M")
                             ctx.db.add_reminder(
-                                title=f"Leave for {dest_mvg[1]}",
-                                message=f"Time to leave in {remind_before} minutes for {dest_mvg[1]} ({best_line} departs at {leave_hm}).",
+                                title=f"Leave for {dest_loc[1]}",
+                                message=f"Time to leave in {remind_before} minutes for {dest_loc[1]} ({best_line} departs at {leave_hm}).",
                                 trigger_at_ms=alert_ms,
                             )
                             if ctx.phone_hub:
@@ -306,10 +336,12 @@ class GetPublicTransitTool(JarvisTool):
                             out_lines.append(f"Scheduled spoken departure reminder for {alert_hm} ({remind_before}m before {leave_hm}).")
                     return ToolResult.ok("\n".join(out_lines))
 
-        # Global grounded fallback
-        if ctx.settings_store.current.gemini_api_key.strip():
-            q = f"Live public transit from {origin_q or 'Munich'} to {dest_q} {arrive_raw or depart_raw}".strip()
-            return ToolResult.ok(await ctx.gemini_factory().grounded_web_search(q))
+            # Global grounded fallback for ANY city worldwide
+            if ctx.settings_store.current.gemini_api_key.strip():
+                effective_origin = origin_q or await _detect_local_city(client)
+                origin_clause = f" from {effective_origin}" if effective_origin else ""
+                q = f"Live public transit{origin_clause} to {dest_q} {arrive_raw or depart_raw}".strip()
+                return ToolResult.ok(await ctx.gemini_factory().grounded_web_search(q))
         return ToolResult.fail(f"Could not find live transit data for '{dest_q}'.")
 
 

@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any
 
-# Prevents the well-known 15-20s Windows MSMF hardware-transform open stall on USB webcams (e.g. Logitech Brio)
+# Prevents the 15-20s Windows MSMF hardware-transform open stall seen on many USB webcams
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 
@@ -111,7 +111,7 @@ def capture_camera_jpegs_sync(
 ) -> list[tuple[str, bytes]]:
     """
     Captures one or ALL available Windows cameras as crisp auto-exposed JPEGs.
-    Supports camera_selector='0', '1', '2', 'all', or a friendly name substring (e.g. 'brio', 'webcam').
+    Supports camera_selector='0', '1', '2', 'all', or a friendly name substring (e.g. 'usb', 'webcam').
     """
     import cv2
 
@@ -178,7 +178,7 @@ def capture_camera_jpegs_sync(
 class PcListCamerasTool(JarvisTool):
     spec = ToolSpec(
         name="pc_list_cameras",
-        description="Lists all available cameras connected to this Windows laptop (integrated webcam, Logitech/USB webcams, virtual cameras).",
+        description="Lists all available cameras connected to this Windows PC (integrated webcam, USB webcams, virtual cameras).",
         risk_level=RiskLevel.SAFE,
         params=[],
     )
@@ -195,7 +195,7 @@ class PcLookWithCameraTool(JarvisTool):
     spec = ToolSpec(
         name="pc_look_with_camera",
         description=(
-            "Captures a photo from one or ALL available cameras on this Windows laptop (integrated webcam, USB/Brio webcams, virtual cameras) "
+            "Captures a photo from one or ALL available cameras on this Windows PC (integrated webcam, external USB webcams, virtual cameras) "
             "and analyzes what it sees using Gemini 4 Vision. Pass camera='all' to inspect all connected PC cameras at once."
         ),
         risk_level=RiskLevel.SAFE,
@@ -204,7 +204,7 @@ class PcLookWithCameraTool(JarvisTool):
             ToolParam(
                 "camera",
                 "string",
-                "Camera index ('0', '1', '2'), camera name substring (e.g. 'brio', 'webcam'), or 'all' to view every camera simultaneously. Defaults to 'all'.",
+                "Camera index ('0', '1', '2'), camera name substring (e.g. 'usb', 'webcam'), or 'all' to view every camera simultaneously. Defaults to 'all'.",
             ),
         ],
     )

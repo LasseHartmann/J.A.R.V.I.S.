@@ -99,7 +99,7 @@ class GetCalendarEventsTool(private val context: Context) : JarvisTool {
 
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
-            return ToolExecutionOutput(false, "Calendar permission not granted. Grant it in the Xiaomi Cockpit tab.")
+            return ToolExecutionOutput(false, "Calendar permission not granted. Grant it in Jarvis Settings -> Device permissions.")
         }
         val days = args.optInt("days_ahead", 2).coerceIn(1, 14)
         val now = System.currentTimeMillis()

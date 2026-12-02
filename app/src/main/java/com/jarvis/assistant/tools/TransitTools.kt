@@ -211,7 +211,7 @@ class GetPublicTransitTool(
 
     override val spec = ToolSpec(
         name = "get_public_transit",
-        description = "Look up live real-time public transit routes and departure boards (MVG Munich U-Bahn/S-Bahn/Tram/Bus, Deutsche Bahn nationwide trains, Berlin VBB, or global Google Search fallback). Computes exact 'when do I need to leave?' times with live delays and platforms, and can automatically schedule a spoken departure reminder N minutes before you need to leave.",
+        description = "Look up live real-time public transit routes and departure boards worldwide (uses structured live regional rail/metro APIs where available, plus global Google Search fallback). Computes exact 'when do I need to leave?' times with live delays and platforms, and can automatically schedule a spoken departure reminder N minutes before you need to leave.",
         params = listOf(
             ToolParam(
                 name = "mode",
@@ -222,12 +222,12 @@ class GetPublicTransitTool(
             ToolParam(
                 name = "origin",
                 type = "string",
-                description = "Starting station, stop, or address (e.g. 'Marienplatz', 'München Hbf'). Omit to automatically use the user's current GPS position."
+                description = "Starting station, stop, or address (e.g. 'Central Station'). Omit to automatically use the user's current GPS position."
             ),
             ToolParam(
                 name = "destination",
                 type = "string",
-                description = "Destination station, stop, or place for route queries (e.g. 'Hauptbahnhof', 'Flughafen München')."
+                description = "Destination station, stop, or place for route queries (e.g. 'Main Station', 'Airport')."
             ),
             ToolParam(
                 name = "arrive_by",
@@ -265,13 +265,13 @@ class GetPublicTransitTool(
             if (stationQuery.isBlank()) {
                 return@withContext ToolExecutionOutput(false, "Please specify a station name for live departures.")
             }
-            // 1. Try MVG Munich live departures first
+            // 1. Try opportunistic structured regional transit departures
             val mvgLoc = queryMvgLocation(stationQuery)
             if (mvgLoc != null) {
                 val deps = fetchMvgDepartures(mvgLoc.first, mvgLoc.second)
                 if (deps != null) return@withContext ToolExecutionOutput(true, deps)
             }
-            // 2. Try Deutsche Bahn live departure board (nationwide ICE/IC/RE/S-Bahn)
+            // 2. Try national rail live departure board
             val dbDeps = fetchDbDepartures(stationQuery)
             if (dbDeps != null) return@withContext ToolExecutionOutput(true, dbDeps)
 
@@ -303,7 +303,7 @@ class GetPublicTransitTool(
             }
         }
 
-        // Try MVG Munich v3 live router
+        // Try opportunistic regional transit router when both origin/GPS & destination match
         val destMvg = queryMvgLocation(destArg)
         if (destMvg != null) {
             val routeSummary = if (originArg.isNotBlank()) {
@@ -330,7 +330,6 @@ class GetPublicTransitTool(
                         isArrival = isArrival
                     )
                 } else {
-                    // Fallback to Marienplatz if user didn't pass origin & GPS is off
                     null
                 }
             }
@@ -349,18 +348,19 @@ class GetPublicTransitTool(
             }
         }
 
-        // Global fallback via Gemini Google Search Grounding
+        // Global fallback via Gemini Google Search Grounding (works in any city worldwide)
         val fromDesc = originArg.ifBlank {
             val gps = GetCurrentLocationTool.resolveDeviceLocation(context)
-            if (gps != null) GetCurrentLocationTool.reverseGeocode(context, gps.latitude, gps.longitude).ifBlank { "current location" }
-            else "Munich"
+            if (gps != null) GetCurrentLocationTool.reverseGeocode(context, gps.latitude, gps.longitude).ifBlank { "" }
+            else ""
         }
+        val fromClause = if (fromDesc.isNotBlank()) " from $fromDesc" else ""
         val timingDesc = when {
             arriveByRaw.isNotBlank() -> "arriving by $arriveByRaw"
             departAtRaw.isNotBlank() -> "departing at $departAtRaw"
             else -> "leaving now"
         }
-        fallbackGroundedTransit("Public transit route and departure times from $fromDesc to $destArg $timingDesc")
+        fallbackGroundedTransit("Public transit route and departure times$fromClause to $destArg $timingDesc")
     }
 
     private fun maybeScheduleDepartureReminder(route: TransitRouteSummary, minutesBefore: Int): String? {

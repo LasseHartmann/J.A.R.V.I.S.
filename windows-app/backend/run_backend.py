@@ -28,8 +28,34 @@ def _ensure_stdio() -> None:
             sys.stderr = devnull  # type: ignore[assignment]
 
 
+def _enable_dpi_awareness() -> None:
+    """Enables Per-Monitor DPI Awareness v2 on Windows 10/11 so multi-monitor Vision & mouse coords match across any scaling."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    _enable_dpi_awareness()
     _ensure_stdio()
     from jarvis_win.main import run_server
 

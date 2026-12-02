@@ -19,7 +19,7 @@ class ToolRegistry(
     appsRepo: InstalledAppsRepository,
     telemetryMonitor: DeviceTelemetryMonitor,
     store: JarvisStore,
-    settingsProvider: () -> JarvisSettings = { JarvisSettings() },
+    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
     prepareScreenForPilot: suspend () -> Unit = {},
     pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl }
 ) : ToolExecutor {
@@ -99,9 +99,23 @@ class ToolRegistry(
         tools = list.associateBy { it.spec.name }
     }
 
-    override fun allSpecs(): List<ToolSpec> = tools.values.map { it.spec }
+    private val hasIrBlaster: Boolean = com.jarvis.assistant.device.DeviceSetupHelper.hasIrBlaster(context)
 
-    override fun findSpec(name: String): ToolSpec? = tools[name]?.spec
+    override fun allSpecs(): List<ToolSpec> {
+        val settings = settingsProvider()
+        val pcLinked = settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()
+        return tools.values
+            .filter { tool ->
+                when (tool.spec.name) {
+                    "control_ir_device" -> hasIrBlaster
+                    "pc_bridge_action" -> pcLinked
+                    else -> true
+                }
+            }
+            .map { it.spec }
+    }
+
+    override fun findSpec(name: String): ToolSpec? = allSpecs().firstOrNull { it.name == name } ?: tools[name]?.spec
 
     override suspend fun execute(call: ToolCall): ToolResult {
         val tool = tools[call.name]

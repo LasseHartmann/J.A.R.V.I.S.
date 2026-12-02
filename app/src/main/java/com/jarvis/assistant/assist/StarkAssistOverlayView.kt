@@ -26,9 +26,9 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Minimalist, modern 144Hz 3D Fibonacci neural core wake overlay for J.A.R.V.I.S.
+ * Minimalist, high-refresh-rate 3D Fibonacci neural core wake overlay for J.A.R.V.I.S.
  * - Organic 3D particle lattice inspired by Age of Ultron's golden neural entity
- * - Subtle right-edge power-button light bloom on Xiaomi 15T Pro wake
+ * - Subtle right-edge power-button light bloom on assistant wake
  * - Airy shadow-soft floating captions (no clunky boxes, no corner brackets, no neon borders)
  * - Sleek top floating pilot pill when click-through phone automation is active
  */
@@ -277,7 +277,7 @@ class StarkAssistOverlayView(context: Context) : View(context), Choreographer.Fr
             drawAtmosphericFade(canvas, w, h, primary, mainVis)
         }
 
-        // 2. Subtle power-button origin caustic light bloom (right bezel ~44% height on Xiaomi 15T Pro)
+        // 2. Subtle power-button origin caustic light bloom (right bezel ~44% height)
         if (wakeProgress < 0.95f && !isClosing) {
             drawPowerButtonLightFlow(canvas, w, h, primary, highlight, wakeProgress)
         }

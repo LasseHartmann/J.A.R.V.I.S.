@@ -25,9 +25,9 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 data class DeviceTelemetry(
-    val deviceModel: String = "${Build.MANUFACTURER} ${Build.MODEL}",
+    val deviceModel: String = DeviceSetupHelper.deviceDisplayName(),
     val androidVersion: String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-    val isXiaomiHyperOs: Boolean = false,
+    val hasIrBlaster: Boolean = false,
     val batteryPercent: Int = 0,
     val isCharging: Boolean = false,
     val chargingSource: String = "Battery",
@@ -71,9 +71,7 @@ data class DeviceTelemetry(
         }
 
     fun toCompactContextString(): String = buildString {
-        append("Device: $deviceModel ($androidVersion")
-        if (isXiaomiHyperOs) append(", HyperOS")
-        append(") | Battery: $batteryPercent%")
+        append("Device: $deviceModel ($androidVersion) | Battery: $batteryPercent%")
         if (isCharging) {
             append(" ($chargingSource")
             if (chargingWattsEstimate >= 1f) append(", ~${"%.1f".format(chargingWattsEstimate)}W")
@@ -110,7 +108,7 @@ class DeviceTelemetryMonitor(private val context: Context) {
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
         val plugged = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
         val chargeSrc = when (plugged) {
-            BatteryManager.BATTERY_PLUGGED_AC -> "AC HyperCharge"
+            BatteryManager.BATTERY_PLUGGED_AC -> "AC Power"
             BatteryManager.BATTERY_PLUGGED_USB -> "USB"
             BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Wireless"
             else -> if (isCharging) "Charging" else "Battery"
@@ -148,9 +146,9 @@ class DeviceTelemetryMonitor(private val context: Context) {
             currentVoiceInteractor.contains(appContext.packageName)
 
         return DeviceTelemetry(
-            deviceModel = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
+            deviceModel = DeviceSetupHelper.deviceDisplayName(),
             androidVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-            isXiaomiHyperOs = HyperOsSetupHelper.isXiaomiDevice(),
+            hasIrBlaster = DeviceSetupHelper.hasIrBlaster(appContext),
             batteryPercent = batteryPct,
             isCharging = isCharging,
             chargingSource = chargeSrc,
@@ -165,8 +163,8 @@ class DeviceTelemetryMonitor(private val context: Context) {
             networkLabel = netLabel,
             foregroundPackage = JarvisAccessibilityService.currentForegroundPackage,
             isDefaultAssistant = isDefaultAssist,
-            accessibilityEnabled = HyperOsSetupHelper.isAccessibilityServiceEnabled(appContext),
-            notificationAccessEnabled = HyperOsSetupHelper.isNotificationListenerEnabled(appContext) ||
+            accessibilityEnabled = DeviceSetupHelper.isAccessibilityServiceEnabled(appContext),
+            notificationAccessEnabled = DeviceSetupHelper.isNotificationListenerEnabled(appContext) ||
                 JarvisNotificationListenerService.isConnected,
             writeSettingsEnabled = Settings.System.canWrite(appContext),
             dndAccessEnabled = notifManager?.isNotificationPolicyAccessGranted == true,

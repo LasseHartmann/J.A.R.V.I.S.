@@ -474,62 +474,94 @@ export const HudView: React.FC = () => {
               </section>
 
               <div className="grid-2">
-                {/* Linked Smartphone Status Card */}
+                {/* Companion Smartphone Link Card (Optional — Windows works 100% standalone) */}
                 <section className="card">
                   <div className="card-header">
                     <div className="card-title">
                       <Smartphone size={17} color="var(--accent)" />
-                      {phone?.device_name || "Linked Smartphone"}
+                      {phone?.connected || settings?.paired_phone_name
+                        ? phone?.device_name || settings?.paired_phone_name || "Linked Phone"
+                        : "Android Companion (Optional)"}
                     </div>
                     <span className={`badge ${phone?.connected ? "badge-ok" : "badge-off"}`}>
-                      {phone?.connected ? "ONLINE" : "OFFLINE"}
+                      {phone?.connected
+                        ? "ONLINE"
+                        : settings?.paired_phone_name
+                          ? "OFFLINE"
+                          : "STANDALONE"}
                     </span>
                   </div>
 
-                  <div className="stat-grid">
-                    <div className="stat-tile">
-                      <div className="stat-label">Battery</div>
-                      <div className="stat-value">
-                        {phone?.battery_pct != null
-                          ? `${phone.battery_pct}%${phone.charging ? " ⚡" : ""}`
-                          : "—"}
+                  {phone?.connected || settings?.paired_phone_name ? (
+                    <>
+                      <div className="stat-grid">
+                        <div className="stat-tile">
+                          <div className="stat-label">Battery</div>
+                          <div className="stat-value">
+                            {phone?.battery_pct != null
+                              ? `${phone.battery_pct}%${phone.charging ? " ⚡" : ""}`
+                              : "—"}
+                          </div>
+                        </div>
+                        <div className="stat-tile">
+                          <div className="stat-label">Network</div>
+                          <div className="stat-value">{phone?.network || "—"}</div>
+                        </div>
+                        <div className="stat-tile">
+                          <div className="stat-label">Reminders</div>
+                          <div className="stat-value">{phone?.upcoming_reminders ?? 0} active</div>
+                        </div>
+                        <div className="stat-tile">
+                          <div className="stat-label">Wake Arbitration</div>
+                          <div className="stat-value">{phone?.connected ? "Armed (<65ms)" : "Standalone"}</div>
+                        </div>
                       </div>
-                    </div>
-                    <div className="stat-tile">
-                      <div className="stat-label">Network</div>
-                      <div className="stat-value">{phone?.network || "—"}</div>
-                    </div>
-                    <div className="stat-tile">
-                      <div className="stat-label">Reminders</div>
-                      <div className="stat-value">{phone?.upcoming_reminders ?? 0} active</div>
-                    </div>
-                    <div className="stat-tile">
-                      <div className="stat-label">Wake Arbitration</div>
-                      <div className="stat-value">{phone?.connected ? "Armed (<65ms)" : "Standalone"}</div>
-                    </div>
-                  </div>
 
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button
-                      className="btn"
-                      style={{ flex: 1 }}
-                      disabled={!phone?.connected}
-                      onClick={() => void handleRingPhone()}
-                    >
-                      <Bell size={14} /> Find Phone (Ring)
-                    </button>
-                    <button className="btn btn-primary" onClick={() => void openQrModal()}>
-                      <QrCode size={14} /> Pair QR
-                    </button>
-                  </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          className="btn"
+                          style={{ flex: 1 }}
+                          disabled={!phone?.connected}
+                          onClick={() => void handleRingPhone()}
+                        >
+                          <Bell size={14} /> Find Phone
+                        </button>
+                        <button className="btn btn-primary" onClick={() => void openQrModal()}>
+                          <QrCode size={14} /> Pair QR
+                        </button>
+                        <button
+                          className="btn btn-danger"
+                          onClick={async () => {
+                            await api("/ui/phone/unlink", { method: "POST" });
+                            showToast("Phone unlinked — running in standalone mode.");
+                            void refreshBootstrap();
+                          }}
+                        >
+                          Unlink
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                        J.A.R.V.I.S. for Windows runs completely standalone on this PC. Optionally pair any Android
+                        phone via QR code for instant tab/route handoff, clipboard &amp; file beam, and memory sync.
+                      </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button className="btn btn-primary" style={{ flex: 1 }} onClick={() => void openQrModal()}>
+                          <QrCode size={14} /> Link Android Phone (Optional)
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </section>
 
-                {/* Laptop Telemetry Card (i5 + RTX 3050) */}
+                {/* Universal Windows PC Telemetry Card */}
                 <section className="card">
                   <div className="card-header">
                     <div className="card-title">
                       <Cpu size={17} color="var(--accent)" />
-                      Laptop Telemetry
+                      System Telemetry
                     </div>
                     <span className={`badge ${wakeRunning ? "badge-ok" : "badge-warn"}`}>
                       {wakeRunning ? "WAKE LISTENING" : wakeError ? "MIC ERROR" : "WAKE PAUSED"}
@@ -551,27 +583,33 @@ export const HudView: React.FC = () => {
                     </div>
                     <div className="stat-tile">
                       <div className="stat-label">
-                        {telemetry?.gpu?.name?.replace("NVIDIA GeForce ", "") || "NVIDIA GPU"}
+                        {telemetry?.gpu?.name?.replace("NVIDIA GeForce ", "") || "Graphics (GPU)"}
                       </div>
                       <div className="stat-value">
                         {telemetry?.gpu
-                          ? `${telemetry.gpu.temp_c}°C • ${telemetry.gpu.load_pct}%`
-                          : "—"}
+                          ? telemetry.gpu.temp_c != null && telemetry.gpu.load_pct != null
+                            ? `${telemetry.gpu.temp_c}°C • ${telemetry.gpu.load_pct}%`
+                            : telemetry.gpu.vram_total_mb != null
+                              ? `${Math.round(telemetry.gpu.vram_total_mb / 1024 * 10) / 10} GB VRAM`
+                              : "Detected"
+                          : "Integrated"}
                       </div>
                     </div>
                     <div className="stat-tile">
-                      <div className="stat-label">GPU VRAM / Battery</div>
+                      <div className="stat-label">
+                        {telemetry?.battery_pct != null ? "Battery" : "VRAM / Power"}
+                      </div>
                       <div className="stat-value">
-                        {telemetry?.gpu
-                          ? `${telemetry.gpu.vram_used_mb} MB`
-                          : telemetry?.battery_pct != null
-                            ? `${telemetry.battery_pct}%`
-                            : "—"}
+                        {telemetry?.battery_pct != null
+                          ? `${telemetry.battery_pct}%${telemetry.battery_charging ? " ⚡" : ""}`
+                          : telemetry?.gpu?.vram_used_mb != null
+                            ? `${telemetry.gpu.vram_used_mb} MB`
+                            : "AC Power"}
                       </div>
                     </div>
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    ONNX Wake Word & SpeakerNet run strictly on CPU (0 MB GPU VRAM overhead).
+                    ONNX Wake Word &amp; SpeakerNet run strictly on CPU (0 MB GPU VRAM overhead).
                   </div>
                 </section>
               </div>
@@ -781,7 +819,7 @@ export const HudView: React.FC = () => {
                 <div className="setting-row">
                   <div>
                     <div className="setting-label">Enable Hands-Free Wake Word</div>
-                    <div className="setting-desc">100% offline openWakeWord on i5 CPU — 0 MB RTX 3050 VRAM.</div>
+                    <div className="setting-desc">100% offline openWakeWord on CPU — 0 MB GPU VRAM.</div>
                   </div>
                   <button
                     className={`toggle ${settings.wake_word_enabled ? "on" : ""}`}

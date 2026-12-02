@@ -48,10 +48,10 @@ class Mark2SuperpowersTest {
     fun htmlStrippingRemovesScriptsStylesAndEntities() {
         val html = """
             <html><head><style>body{color:red}</style><script>alert(1)</script></head>
-            <body><h1>Munich&nbsp;Weather</h1><p>Sunny &amp; clear &quot;today&quot;.</p></body></html>
+            <body><h1>Local&nbsp;Weather</h1><p>Sunny &amp; clear &quot;today&quot;.</p></body></html>
         """.trimIndent()
         val clean = FetchWebpageTool.stripHtmlToText(html)
-        assertEquals("Munich Weather Sunny & clear \"today\".", clean)
+        assertEquals("Local Weather Sunny & clear \"today\".", clean)
         assertFalse(clean.contains("alert"))
         assertFalse(clean.contains("color:red"))
     }
@@ -109,14 +109,14 @@ class Mark2SuperpowersTest {
         val body = """
             {
               "candidates": [{
-                "content": { "parts": [{ "text": "Dieter Reiter is Mayor of Munich." }] },
+                "content": { "parts": [{ "text": "Current weather is 20C and clear." }] },
                 "groundingMetadata": {
                   "groundingChunks": [
-                    { "web": { "title": "muenchen.de", "uri": "https://muenchen.de" } },
+                    { "web": { "title": "example.org", "uri": "https://example.org" } },
                     { "web": { "title": "Wikipedia", "uri": "https://en.wikipedia.org" } },
-                    { "web": { "title": "muenchen.de", "uri": "https://muenchen.de/2" } },
-                    { "web": { "title": "BR24", "uri": "https://br.de" } },
-                    { "web": { "title": "SZ", "uri": "https://sz.de" } }
+                    { "web": { "title": "example.org", "uri": "https://example.org/2" } },
+                    { "web": { "title": "NewsOne", "uri": "https://newsone.example" } },
+                    { "web": { "title": "NewsTwo", "uri": "https://newstwo.example" } }
                   ]
                 }
               }]
@@ -124,7 +124,7 @@ class Mark2SuperpowersTest {
         """.trimIndent()
         val client = GeminiLlmClient(apiKey = "test", model = "gemini-4-hydrogen")
         val sources = client.extractGroundingSources(body)
-        assertEquals(listOf("muenchen.de", "Wikipedia", "BR24"), sources)
+        assertEquals(listOf("example.org", "Wikipedia", "NewsOne"), sources)
     }
 
     @Test
@@ -233,20 +233,20 @@ class Mark2SuperpowersTest {
     }
 
     @Test
-    fun transitParsersFormatMvgAndDbResponsesCleanly() {
+    fun transitParsersFormatStructuredResponsesCleanly() {
         val mvgDeps = """
-            [{"plannedDepartureTime":1795811940000,"realtimeDepartureTime":1795812180000,"delayInMinutes":4,"label":"U6","destination":"Goetheplatz","platform":2,"cancelled":false}]
+            [{"plannedDepartureTime":1795811940000,"realtimeDepartureTime":1795812180000,"delayInMinutes":4,"label":"U6","destination":"West Park","platform":2,"cancelled":false}]
         """.trimIndent()
-        val depSummary = TransitParser.formatMvgDepartures("Marienplatz", mvgDeps)
-        assertTrue(depSummary.contains("U6 -> Goetheplatz"))
+        val depSummary = TransitParser.formatMvgDepartures("Central Square", mvgDeps)
+        assertTrue(depSummary.contains("U6 -> West Park"))
         assertTrue(depSummary.contains("+4m delay"))
         assertTrue(depSummary.contains("Pl. 2"))
 
         val dbDeps = """
-            {"departures":[{"train":"ICE 528","destination":"Frankfurt(Main)Hbf","scheduledDeparture":"14:15","delayDeparture":0,"platform":"18","isCancelled":0}]}
+            {"departures":[{"train":"ICE 528","destination":"North Station","scheduledDeparture":"14:15","delayDeparture":0,"platform":"18","isCancelled":0}]}
         """.trimIndent()
-        val dbSummary = TransitParser.formatDbDepartures("München Hbf", dbDeps)
-        assertTrue(dbSummary.contains("ICE 528 -> Frankfurt(Main)Hbf"))
+        val dbSummary = TransitParser.formatDbDepartures("Central Station", dbDeps)
+        assertTrue(dbSummary.contains("ICE 528 -> North Station"))
         assertTrue(dbSummary.contains("Pl. 18"))
 
         val parsedClock = TransitParser.parseClockOrIsoTimeMs("18:30", nowMs = 1_700_000_000_000L)
@@ -255,7 +255,7 @@ class Mark2SuperpowersTest {
     }
 
     @Test
-    fun amoledWidgetFormattersReflectTelemetryWakeWordAndReminders() {
+    fun widgetFormattersReflectTelemetryWakeWordAndReminders() {
         val s = JarvisSettings(
             wakeWordEnabled = true,
             wakeWordModel = WakeWordModel.COMPUTER,

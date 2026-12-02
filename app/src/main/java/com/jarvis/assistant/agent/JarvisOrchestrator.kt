@@ -130,11 +130,14 @@ class JarvisOrchestrator(
                 )
             }
 
+            val toolSpecs = toolExecutor.allSpecs()
             val systemPrompt = JarvisPersona.buildSystemPrompt(
                 settings = settings,
                 telemetryContext = telemetrySummaryProvider(),
                 memories = store.getMemoriesSnapshot(),
-                replyLanguage = userLang
+                replyLanguage = userLang,
+                hasIrBlaster = toolSpecs.any { it.name == "control_ir_device" },
+                pcLinked = toolSpecs.any { it.name == "pc_bridge_action" }
             )
             val messages = mutableListOf<LlmMessage>()
             recentHistory.takeLast(12).forEach { m ->
@@ -146,7 +149,6 @@ class JarvisOrchestrator(
             }
             messages.add(LlmMessage.User(effectiveInput))
 
-            val toolSpecs = toolExecutor.allSpecs()
             val maxSteps = settings.maxAgentSteps.coerceIn(2, 20)
 
             for (step in 1..maxSteps) {
