@@ -7,20 +7,22 @@ A minimalist, voice-controlled **Android + Windows 11** AI assistant inspired by
 
 ---
 
-## J.A.R.V.I.S. for Windows (`v3.0.0`)
+## J.A.R.V.I.S. for Windows (`v3.3.0`)
 
-Lives in [`windows-app/`](windows-app/) and pairs seamlessly with Jarvis on Android (`v2.4.0+`):
+Lives in [`windows-app/`](windows-app/) and pairs seamlessly with Jarvis on Android (`v2.5.0+`):
 
 - **Floating Transparent 3D Fibonacci Orb + System Tray**: Phone-identical 60–144Hz neural particle orb summoned by local wake word or **`Alt+Space`** global hotkey (live captions **OFF by default**, toggleable), pure-black HUD & Settings window, and optional minimized Windows login autostart.
-- **0 MB GPU VRAM Overhead**: `openWakeWord` (4 selectable wake phrases) and **NVIDIA NeMo SpeakerNet** Voiceprint Lock run strictly on CPU via `onnxruntime` (sharing the exact `.onnx` models from `app/src/main/assets/`), while voice speech goes directly to **Gemini 4 Multimodal Audio** — leaving 100% of your NVIDIA GPU VRAM free for games.
+- **0 MB GPU VRAM Overhead**: `openWakeWord` (4 selectable wake phrases), **NVIDIA NeMo SpeakerNet** Voiceprint Lock, instant bilingual **"Cancel / Stop / Abbrechen"** voice kill-switch, and multi-camera capture run strictly on CPU — leaving 100% of your NVIDIA GPU VRAM free for games.
 - **1-Scan QR Pairing & AES-256-GCM Encrypted Bootstrap**: Scan the QR code inside Jarvis Android (**Settings → Ecosystem & integrations → Scan QR to link PC**) to link over **mDNS (`_jarvis-link._tcp.local.`)** + persistent WebSocket (`/ws/phone`) and optionally copy your Gemini key, Alexa/Home Assistant config, HUD finish, memories/routines, and enrolled SpeakerNet voiceprint directly into Windows DPAPI.
-- **Bidirectional Phone ↔ Laptop Link**:
+- **Bidirectional Phone ↔ Laptop Power Link**:
   - **Smart `<65 ms` Dual-Device Wake Arbitration**: When both phone and laptop hear *"Hey Jarvis"* in the same room, they negotiate in <65 ms so only the closest / unlocked device responds.
-  - **Cross-Device Relay & Find Phone**: Ask your laptop to send a WhatsApp, switch Spotify Connect, or ring a loud Stark locator alarm on your phone — or ask your phone to launch Windows apps, inspect your desktop screen with Vision, check RTX GPU/CPU telemetry, or run desktop directives.
-  - **Real-Time CRDT Sync**: Memories, custom Stark Protocols, and spoken reminders stay automatically synchronized between laptop and phone.
-  - **Live Phone Status Card**: Displays phone battery %, charging status, Wi-Fi/5G, and upcoming reminders in the Windows HUD.
-- **40 Native Windows 11, Ecosystem & Relay Tools**:
-  - Core controls (`pc_open_url`, `pc_media_control`, WASAPI `pc_set_volume`, `pc_set_brightness`, `pc_notify`, `pc_lock`, confirmed `pc_power_action`), Start Menu App & Win32 Window Manager (`focus`/`minimize`/`maximize`/`snap_left`/`snap_right`/`close`), **Desktop Screen Vision** (`mss` + password-manager/banking Privacy Shield → Gemini 4 Vision), **Live Hardware Telemetry** (CPU, RAM, NVIDIA GPU temp/load/VRAM), **Windows UI Automation Pilot**, File Search + voice/click-confirmed **PowerShell**, plus Weather, MVG/DB Public Transit, Amazon Alexa, and Home Assistant parity.
+  - **Instant Handoff**: *"Send this page to my phone"* (auto-reads active Windows browser tab URL) or *"Send this route to my phone"* (launches Google Maps turn-by-turn navigation directly on Android).
+  - **Bidirectional Remote Confirmation Passthrough**: Sensitive phone actions triggered from your laptop (e.g. WhatsApp/calls) confirm right on your laptop; sensitive PC actions triggered from your phone (PowerShell/shutdown) confirm right on your phone.
+  - **On-Demand Clipboard, Screenshot & File Beam**: Voice-triggered one-shot PC ↔ Phone clipboard sync, desktop screenshot beam straight to `Pictures/Jarvis/`, and file transfer (up to 15 MB) straight to `Downloads/Jarvis/`.
+  - **Remote Camera Peek (Both Directions)**: Look through your phone's rear/front camera from Windows (`phone_camera_peek`), or inspect ALL connected Windows cameras from either device.
+  - **Coordinated Cross-Device Protocols & Gaming Mode Toast Relay**: Built-in `Gaming Mode` (enables quiet Windows toasts for urgent phone calls/messages + phone DND), `Focus Protocol`, `Leaving Home`, and `Morning Briefing` — plus live **Cross-Device Cancel Kill-Switch** and **Real-Time CRDT Sync** of memories, routines, and reminders.
+- **53 Native Windows 11, Vision, Multi-Camera, Mouse/UI Pilot & Relay Tools**:
+  - Core controls (`pc_open_url`, `pc_media_control`, WASAPI `pc_set_volume`, `pc_set_brightness`, `pc_notify`, `pc_lock`, confirmed `pc_power_action`), Start Menu App & Win32 Window Manager, **Multi-Monitor Screen Vision** (captures ALL screens labeled Left/Right & Primary/Secondary with Privacy Shield), **Multi-Camera Vision** (`pc_list_cameras`, `pc_look_with_camera` across ALL built-in/USB/virtual cameras), **AI Vision-Guided Mouse & Keyboard Pilot** (`pc_locate_and_click`, drag, scroll, Unicode typing, deep UIA), **Live Hardware Telemetry**, File Search + confirmed **PowerShell**, Weather, MVG/DB Public Transit, Amazon Alexa, and Home Assistant.
 
 ### Run or Build J.A.R.V.I.S. for Windows
 ```powershell
@@ -58,7 +60,7 @@ irm https://raw.githubusercontent.com/LasseHartmann/Jarvis-on-Android/main/scrip
 
 ---
 
-## Android Highlights (`v2.4.0` · 57 Native Tools)
+## Android Highlights (`v2.5.0` · 57 Native Tools)
 
 - **144Hz Minimalist 3D Neural Wake Overlay, Custom Wake Words & Voiceprint Lock**:
   - Switch between **4 local on-device openWakeWord ONNX wake phrases**: **"Hey Jarvis"**, **"Jarvis"**, **"Hey Friday"**, or **"Computer"** (zero cloud audio), or hold the **Power Button** as your Default Digital Assistant.

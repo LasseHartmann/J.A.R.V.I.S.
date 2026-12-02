@@ -79,6 +79,7 @@ class JarvisOrchestrator:
         set_abort_event(self._capture_cancel)
         self._active_speech: SpeechStreamSession | None = None
         self._pending_confirm: PendingConfirmation | None = None
+        self._from_phone_relay: bool = False
         self._lock = asyncio.Lock()
         self._reminder_task: asyncio.Task | None = None
 
@@ -149,12 +150,17 @@ class JarvisOrchestrator:
             self._active_task.cancel()
         self._resume_wake_word()
 
-    async def instant_voice_cancel(self, phrase: str = "cancel") -> None:
-        """Immediate kill-switch triggered when user says 'cancel' / 'stop' / 'abbrechen'."""
+    async def instant_voice_cancel(self, phrase: str = "cancel", propagate_remote: bool = True) -> None:
+        """Immediate kill-switch triggered when user says 'cancel' / 'stop' / 'abbrechen' (synced across PC & phone)."""
+        if propagate_remote and self._phone_hub is not None and self._phone_hub.is_phone_connected:
+            try:
+                await self._phone_hub.send_cancel_relay()
+            except Exception:
+                pass
         if self._state == "IDLE":
             self._disarm_cancel_monitor()
             return
-        log.info("Instant voice cancel (%s) while in state=%s", phrase, self._state)
+        log.info("Instant voice cancel (%s, propagate=%s) while in state=%s", phrase, propagate_remote, self._state)
         self.cancel_active_turn()
         self._sound_fx.play(StarkCue.ABORT)
         await self._set_state("IDLE", "", overlay_visible=False)
@@ -177,7 +183,13 @@ class JarvisOrchestrator:
 
         self._active_task = asyncio.create_task(self._run_voice_session(source))
 
-    async def run_text_directive(self, text: str, speak: bool = True, show_overlay: bool = False) -> str:
+    async def run_text_directive(
+        self,
+        text: str,
+        speak: bool = True,
+        show_overlay: bool = False,
+        from_phone_relay: bool = False,
+    ) -> str:
         """Processes a typed directive from the HUD, phone relay, or protocol."""
         clean = text.strip()
         if not clean:
@@ -185,6 +197,7 @@ class JarvisOrchestrator:
         async with self._lock:
             self._pause_wake_word()
             self._capture_cancel.clear()
+            self._from_phone_relay = from_phone_relay
             try:
                 if show_overlay:
                     await self._set_state("THINKING", clean, overlay_visible=True)
@@ -195,6 +208,7 @@ class JarvisOrchestrator:
             except asyncio.CancelledError:
                 return "Cancelled."
             finally:
+                self._from_phone_relay = False
                 await self._set_state("IDLE", "", overlay_visible=False if show_overlay else None)
                 self._resume_wake_word()
 
@@ -510,6 +524,14 @@ class JarvisOrchestrator:
         self._sound_fx.play(StarkCue.AUTH_ALERT)
         await self._set_state("AWAITING_AUTH", summary, overlay_visible=True)
 
+        # Cross-Device Remote Confirmation Passthrough: if triggered from the linked phone,
+        # mirror the confirmation prompt onto the phone so the user can approve from either device!
+        if self._from_phone_relay and self._phone_hub is not None and self._phone_hub.is_phone_connected:
+            try:
+                await self._phone_hub.send_confirm_prompt(cid, tool_name, summary)
+            except Exception as exc:
+                log.warning("Could not forward confirm_prompt to phone: %s", exc)
+
         # Speak confirmation prompt via Gemini Neural TTS (matching Android v2.1.0!)
         s = self._settings_store.current
         if speak and s.tts_enabled:
@@ -564,6 +586,89 @@ class JarvisOrchestrator:
             if not vtask.done():
                 vtask.cancel()
             self._pending_confirm = None
+
+    async def request_remote_confirmation(self, confirm_id: str, tool_name: str, summary: str) -> bool:
+        """
+        Handles an inbound confirmation prompt from the linked smartphone (e.g. laptop relayed a WhatsApp/call
+        directive to the phone, and the phone hit its Hard Safety Rail).
+        Runs WITHOUT acquiring self._lock because the laptop turn is actively awaiting phone_run_directive.
+        """
+        if self._capture_cancel.is_set():
+            return False
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        prev_state = self._state
+        prev_caption = self._caption
+        cid = confirm_id or f"rcnf_{uuid.uuid4().hex[:8]}"
+        self._pending_confirm = PendingConfirmation(
+            confirm_id=cid,
+            tool_name=f"phone:{tool_name}",
+            summary=summary,
+            arguments={"device": "phone"},
+            future=fut,
+        )
+
+        self._sound_fx.play(StarkCue.AUTH_ALERT)
+        await self._set_state("AWAITING_AUTH", f"Phone · {summary}", overlay_visible=True)
+
+        s = self._settings_store.current
+        lang = detect_spoken_language(summary, s.language_mode)
+        if s.tts_enabled:
+            prompt_text = (
+                f"Bestätigung für dein Handy erforderlich: {summary}. Soll ich fortfahren?"
+                if lang == "de"
+                else f"Phone authorization required: {summary}. Shall I proceed?"
+            )
+            sp = SpeechStreamSession(
+                tts_client=self._tts_client,
+                api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                voice_name=s.voice_profile,
+                language=lang,
+                dsp_enabled=s.intercom_dsp_enabled,
+                on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+            )
+            self._active_speech = sp
+            sp.start()
+            await sp.enqueue(prompt_text)
+            await sp.finish()
+            self._active_speech = None
+
+        voice_cancel = threading.Event()
+
+        async def _voice_listen() -> None:
+            if not s.gemini_api_key.strip() or self._capture_cancel.is_set():
+                return
+            wav = await asyncio.to_thread(
+                capture_utterance_wav,
+                voice_cancel,
+                lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                5.5,
+                4.5,
+                0.60,
+                0.20,
+            )
+            if wav and not fut.done() and not self._capture_cancel.is_set():
+                verdict = await self.build_gemini_client().classify_voice_confirmation(wav)
+                if not fut.done():
+                    if verdict == "APPROVE":
+                        fut.set_result(True)
+                    elif verdict == "REJECT":
+                        fut.set_result(False)
+
+        vtask = asyncio.create_task(_voice_listen())
+        try:
+            return await asyncio.wait_for(fut, timeout=24.0)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            voice_cancel.set()
+            if not vtask.done():
+                vtask.cancel()
+            self._pending_confirm = None
+            if prev_state != "IDLE" and not self._capture_cancel.is_set():
+                await self._set_state(prev_state, prev_caption)
+            else:
+                await self._set_state("IDLE", "", overlay_visible=False)
 
     async def _reminder_loop(self) -> None:
         """Proactive spoken reminder & Morning Briefing scheduler."""

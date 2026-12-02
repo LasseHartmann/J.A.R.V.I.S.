@@ -30,6 +30,8 @@ class JarvisNotificationListenerService : NotificationListenerService() {
 
     private var lastWhisperSignature: String = ""
     private var lastWhisperAtMs: Long = 0L
+    private var lastRelaySignature: String = ""
+    private var lastRelayAtMs: Long = 0L
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -47,23 +49,40 @@ class JarvisNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.isOngoing || sbn.packageName == packageName) return
-        if (sbn.packageName !in WHISPER_MESSAGING_PACKAGES) return
+        if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val app = applicationContext as? JarvisApplication ?: return
         val container = app.container
+        val extras = sbn.notification?.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (title.isBlank() && text.isBlank()) return
+
+        // 1) Opt-in Gaming Mode Urgent Toast Relay -> quiet Windows desktop toast (independent of Bluetooth)
+        if (container.pcLinkClient.isGamingToastRelayEnabled() && sbn.packageName in GAMING_URGENT_PACKAGES) {
+            val relaySig = "${sbn.packageName}|$title|$text"
+            val nowMs = System.currentTimeMillis()
+            if (relaySig != lastRelaySignature || nowMs - lastRelayAtMs >= 5_000L) {
+                lastRelaySignature = relaySig
+                lastRelayAtMs = nowMs
+                val appName = runCatching {
+                    val info = packageManager.getApplicationInfo(sbn.packageName, 0)
+                    packageManager.getApplicationLabel(info).toString()
+                }.getOrDefault(sbn.packageName.substringAfterLast('.'))
+                container.pcLinkClient.forwardUrgentNotification(appName, title.ifBlank { appName }, text.take(180))
+            }
+        }
+
+        // 2) Bluetooth Earbuds Whisper (messaging apps only)
+        if (sbn.packageName !in WHISPER_MESSAGING_PACKAGES) return
+        if (title.isBlank() || text.isBlank()) return
+
         val settings = container.settingsStore.current()
         if (!settings.bluetoothWhisperEnabled || !settings.ttsEnabled) return
 
         // Only whisper softly when Bluetooth earbuds/headphones are actively connected
         if (!isBluetoothAudioConnected()) return
         if (isCallOrJarvisBusy(container)) return
-
-        val extras = sbn.notification?.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        if (title.isBlank() || text.isBlank()) return
-        // Ignore generic WhatsApp/Android summary notifications ("3 messages from 2 chats")
-        if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val sig = "${sbn.packageName}|$title|$text"
         val now = System.currentTimeMillis()
@@ -187,6 +206,14 @@ class JarvisNotificationListenerService : NotificationListenerService() {
             "com.Slack",
             "com.instagram.android",
             "com.facebook.orca"
+        )
+
+        private val GAMING_URGENT_PACKAGES = WHISPER_MESSAGING_PACKAGES + setOf(
+            "com.android.incallui",
+            "com.google.android.dialer",
+            "com.android.contacts",
+            "com.android.server.telecom",
+            "com.miui.phone"
         )
 
         @Volatile

@@ -72,6 +72,12 @@ class JarvisTaskCoordinator(
     private val _headlessSpeechActive = MutableStateFlow(false)
     val headlessSpeechActive: StateFlow<Boolean> = _headlessSpeechActive.asStateFlow()
 
+    @Volatile
+    var onCancelPropagateToPc: (() -> Unit)? = null
+
+    @Volatile
+    var onInterceptRemoteConfirmation: ((PendingConfirmation) -> Boolean)? = null
+
     private val exitAfterTools = setOf(
         "open_app", "navigate_to", "send_whatsapp", "play_music", "switch_spotify_device",
         "analyze_screen_vision", "alexa_app_command", "open_url", "web_search", "open_system_panel",
@@ -285,16 +291,61 @@ class JarvisTaskCoordinator(
         activeTaskJob = null
     }
 
-    fun triggerInstantVoiceCancel() {
-        Log.i(TAG, "Instant voice cancel kill-switch engaged!")
+    fun triggerInstantVoiceCancel(fromRemote: Boolean = false) {
+        Log.i(TAG, "Instant voice cancel kill-switch engaged (fromRemote=$fromRemote)!")
         voiceEngine.stopCancelMonitor()
         voiceEngine.stopSpeaking()
         abortActiveTask()
         soundEffects.play(StarkCue.ABORT)
         activeOverlay?.onDirectiveAborted()
+        if (!fromRemote) {
+            onCancelPropagateToPc?.invoke()
+        }
+    }
+
+    /**
+     * Speaks a confirmation prompt on the phone for a sensitive action requested on the linked Windows PC
+     * (e.g. phone told PC to run PowerShell or shut down) and returns true if the user approves verbally.
+     */
+    suspend fun promptRemoteConfirmation(toolName: String, summary: String): Boolean {
+        val settings = settingsStore.current()
+        val lang = JarvisLanguageDetector.detect(summary, mode = settings.languageMode, fallback = lastSpokenLanguage)
+        val prompt = if (lang == SpokenLanguage.GERMAN) {
+            "PC-Bestätigung erforderlich: $summary. Soll ich fortfahren, ${settings.userTitle}?"
+        } else {
+            "PC authorization required: $summary. Shall I proceed, ${settings.userTitle}?"
+        }
+        val decision = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        soundEffects.play(StarkCue.AUTH_ALERT)
+        withContext(Dispatchers.Main.immediate) {
+            voiceEngine.stopCancelMonitor()
+            voiceEngine.speak(
+                text = prompt,
+                options = buildSpeechOptions(settings, instantLocal = false, language = lang),
+                onFinished = {
+                    if (decision.isCompleted) return@speak
+                    soundEffects.play(StarkCue.WAKE)
+                    voiceEngine.startListening(
+                        languageMode = settings.languageMode,
+                        onFinalResult = { spoken ->
+                            val approved = VoiceCommandClassifier.parseConfirmation(spoken) ?: false
+                            if (!decision.isCompleted) decision.complete(approved)
+                        },
+                        onError = {
+                            if (!decision.isCompleted) decision.complete(false)
+                        }
+                    )
+                }
+            )
+        }
+        return kotlinx.coroutines.withTimeoutOrNull(22_000L) { decision.await() } ?: false
     }
 
     private fun handleConfirmationRequest(pending: PendingConfirmation) {
+        if (onInterceptRemoteConfirmation?.invoke(pending) == true) {
+            Log.i(TAG, "Confirmation '${pending.toolCall.name}' forwarded to linked Windows laptop")
+            return
+        }
         voiceEngine.stopCancelMonitor()
         val lang = lastSpokenLanguage
         val overlay = activeOverlay

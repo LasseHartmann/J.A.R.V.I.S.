@@ -37,6 +37,7 @@ if (-not $SkipPyInstaller) {
         --collect-submodules "jarvis_win" `
         --collect-all "onnxruntime" `
         --collect-all "_sounddevice_data" `
+        --collect-all "cv2" `
         --collect-all "zeroconf" `
         --collect-all "uvicorn" `
         --hidden-import "sounddevice" `

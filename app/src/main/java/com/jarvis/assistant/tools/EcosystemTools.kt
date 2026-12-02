@@ -20,6 +20,14 @@ private val ecosystemHttpClient: OkHttpClient by lazy {
         .build()
 }
 
+private val pcBridgeHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(55, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+}
+
 private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
 class ListSmartHomeEntitiesTool(
@@ -258,7 +266,7 @@ class PcBridgeActionTool(
 
     override val spec = ToolSpec(
         name = "pc_bridge_action",
-        description = "Controls the user's Windows laptop over Wi-Fi/Tailscale via J.A.R.V.I.S. for Windows: open URLs, launch apps, manage windows, check CPU/RTX GPU telemetry, analyze the desktop screen with Vision, adjust brightness/volume/media, copy clipboard, lock PC, or run any natural-language PC directive.",
+        description = "Controls the user's Windows laptop over Wi-Fi/Tailscale via J.A.R.V.I.S. for Windows: open URLs, pull active PC browser URL, launch apps, manage windows, check CPU/RTX GPU telemetry, analyze BOTH desktop screens with Vision, list or look through ALL PC cameras, copy/pull clipboard, lock PC, cancel active PC tasks, adjust brightness/volume/media, or run any natural-language PC directive (sensitive PC confirmations automatically prompt on this phone!).",
         params = listOf(
             ToolParam(
                 name = "action",
@@ -266,8 +274,9 @@ class PcBridgeActionTool(
                 description = "Action to run on the user's Windows PC.",
                 required = true,
                 enumValues = listOf(
-                    "status", "telemetry", "open_url", "launch_app", "window_control",
-                    "analyze_screen", "run_directive", "set_clipboard", "lock_pc",
+                    "status", "telemetry", "open_url", "get_active_url", "launch_app", "window_control",
+                    "analyze_screen", "list_cameras", "look_with_camera", "run_directive",
+                    "set_clipboard", "get_clipboard", "cancel_pc", "lock_pc",
                     "brightness", "media_play_pause", "media_next", "media_prev",
                     "volume_mute", "volume_up", "volume_down", "notify"
                 )
@@ -275,7 +284,12 @@ class PcBridgeActionTool(
             ToolParam(
                 name = "value",
                 type = "string",
-                description = "URL for open_url, app name for launch_app, question for analyze_screen, directive for run_directive, text for set_clipboard, brightness %, or message body for notify."
+                description = "URL for open_url, app name for launch_app, question for analyze_screen/look_with_camera, directive for run_directive, text for set_clipboard, brightness %, or message body for notify."
+            ),
+            ToolParam(
+                name = "camera",
+                type = "string",
+                description = "Optional PC camera selector for look_with_camera: '0', '1', '2', name substring (e.g. 'brio'), or 'all'."
             ),
             ToolParam(
                 name = "title",
@@ -314,6 +328,7 @@ class PcBridgeActionTool(
 
         val payload = JSONObject().put("action", action)
         args.optString("value").trim().takeIf { it.isNotEmpty() }?.let { payload.put("value", it) }
+        args.optString("camera").trim().takeIf { it.isNotEmpty() }?.let { payload.put("camera", it) }
         args.optString("title").trim().takeIf { it.isNotEmpty() }?.let { payload.put("title", it) }
         args.optString("command").trim().takeIf { it.isNotEmpty() }?.let { payload.put("command", it) }
         if (args.has("steps") && !args.isNull("steps")) {
@@ -329,7 +344,7 @@ class PcBridgeActionTool(
                     .post(payload.toString().toRequestBody(jsonMediaType))
                     .build()
 
-                ecosystemHttpClient.newCall(request).execute().use { resp ->
+                pcBridgeHttpClient.newCall(request).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     val parsed = runCatching { JSONObject(body) }.getOrNull()
                     if (!resp.isSuccessful || parsed?.optBoolean("ok", false) == false) {

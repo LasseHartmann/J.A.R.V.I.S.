@@ -41,6 +41,14 @@ object CameraPeekHelper {
 
     @SuppressLint("MissingPermission")
     suspend fun captureRearCameraJpeg(context: Context, maxDimension: Int = 1080): Pair<ByteArray?, String> =
+        captureCameraJpeg(context, lens = "back", maxDimension = maxDimension)
+
+    @SuppressLint("MissingPermission")
+    suspend fun captureCameraJpeg(
+        context: Context,
+        lens: String = "back",
+        maxDimension: Int = 1080
+    ): Pair<ByteArray?, String> =
         withContext(Dispatchers.IO) {
             if (!hasCameraPermission(context)) {
                 return@withContext null to "Camera permission is not granted yet. Tap 'Grant permissions' in Jarvis Phone Permissions."
@@ -49,8 +57,9 @@ object CameraPeekHelper {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
                 ?: return@withContext null to "Camera service unavailable on this device."
 
-            val cameraId = findRearCameraId(manager)
-                ?: return@withContext null to "No rear camera found."
+            val wantFront = lens.trim().lowercase() in setOf("front", "selfie")
+            val cameraId = findCameraId(manager, wantFront)
+                ?: return@withContext null to "No ${if (wantFront) "front" else "rear"} camera found."
 
             val characteristics = runCatching { manager.getCameraCharacteristics(cameraId) }.getOrNull()
             val sensorOrientation = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -158,10 +167,11 @@ object CameraPeekHelper {
             }
         }
 
-    private fun findRearCameraId(manager: CameraManager): String? = runCatching {
+    private fun findCameraId(manager: CameraManager, front: Boolean): String? = runCatching {
+        val targetFacing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
         manager.cameraIdList.firstOrNull { id ->
             val facing = manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
-            facing == CameraCharacteristics.LENS_FACING_BACK
+            facing == targetFacing
         } ?: manager.cameraIdList.firstOrNull()
     }.getOrNull()
 

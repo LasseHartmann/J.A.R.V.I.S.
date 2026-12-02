@@ -95,6 +95,16 @@ class JarvisAppContainer(context: Context) {
             telemetryMonitor = telemetryMonitor,
             orchestratorProvider = { orchestrator }
         )
+        taskCoordinator.onCancelPropagateToPc = { pcLinkClient.sendCancelRelay() }
+        taskCoordinator.onInterceptRemoteConfirmation = { pending ->
+            pcLinkClient.tryForwardConfirmationToLaptop(pending)
+        }
+        pcLinkClient.onRemoteCancel = {
+            taskCoordinator.triggerInstantVoiceCancel(fromRemote = true)
+        }
+        pcLinkClient.onRemoteConfirmPrompt = { tool, summary ->
+            taskCoordinator.promptRemoteConfirmation(tool, summary)
+        }
         repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
     }
 

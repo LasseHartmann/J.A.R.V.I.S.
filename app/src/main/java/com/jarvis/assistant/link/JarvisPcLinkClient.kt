@@ -1,6 +1,13 @@
 package com.jarvis.assistant.link
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -8,13 +15,18 @@ import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.agent.JarvisOrchestrator
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.data.JarvisRepository
 import com.jarvis.assistant.data.SecureSettingsStore
+import com.jarvis.assistant.device.CameraPeekHelper
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.services.ReminderScheduler
 import kotlinx.coroutines.CompletableDeferred
@@ -39,7 +51,11 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -113,10 +129,75 @@ class JarvisPcLinkClient(
     @Volatile
     private var pendingPeerWaiter: CompletableDeferred<WakeClaim>? = null
 
+    @Volatile
+    var onRemoteCancel: (() -> Unit)? = null
+
+    @Volatile
+    var onRemoteConfirmPrompt: (suspend (tool: String, summary: String) -> Boolean)? = null
+
+    private val gamingToastRelayEnabled = AtomicBoolean(false)
+    private val activeLaptopDirectiveCount = AtomicInteger(0)
+    private val activeRemoteConfirmId = AtomicReference<String?>(null)
+
     private var reconnectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+
+    fun isGamingToastRelayEnabled(): Boolean = gamingToastRelayEnabled.get() && webSocket != null
+
+    fun setGamingToastRelayEnabled(enabled: Boolean) {
+        gamingToastRelayEnabled.set(enabled)
+    }
+
+    fun sendCancelRelay() {
+        val ws = webSocket ?: return
+        runCatching {
+            ws.send(
+                JSONObject()
+                    .put("type", "cancel_relay")
+                    .put("ts_ms", System.currentTimeMillis())
+                    .toString()
+            )
+        }
+    }
+
+    fun forwardUrgentNotification(appName: String, title: String, text: String) {
+        val ws = webSocket ?: return
+        if (!gamingToastRelayEnabled.get()) return
+        runCatching {
+            ws.send(
+                JSONObject()
+                    .put("type", "phone_notification")
+                    .put("app", appName.take(60))
+                    .put("title", title.take(120))
+                    .put("text", text.take(220))
+                    .toString()
+            )
+        }
+    }
+
+    /**
+     * When the Windows laptop triggered a phone directive that hits a sensitive Hard Safety Rail,
+     * forwards the confirmation prompt directly to the laptop so the user confirms on the PC.
+     */
+    fun tryForwardConfirmationToLaptop(pending: PendingConfirmation): Boolean {
+        val ws = webSocket ?: return false
+        if (activeLaptopDirectiveCount.get() <= 0) return false
+        val cid = "ph_cnf_${UUID.randomUUID().toString().take(8)}"
+        activeRemoteConfirmId.set(cid)
+        val summary = pending.detail.ifBlank { pending.title }
+        return runCatching {
+            ws.send(
+                JSONObject()
+                    .put("type", "confirm_prompt")
+                    .put("confirm_id", cid)
+                    .put("tool", pending.toolCall.name)
+                    .put("summary", summary)
+                    .toString()
+            )
+        }.getOrDefault(false)
+    }
 
     fun start() {
         startMdnsDiscovery()
@@ -393,43 +474,281 @@ class JarvisPcLinkClient(
                 }
             }
 
+            "confirm_reply" -> {
+                val cid = msg.optString("confirm_id")
+                val expected = activeRemoteConfirmId.get()
+                if (expected == null || cid.isBlank() || cid == expected) {
+                    activeRemoteConfirmId.set(null)
+                    val approved = msg.optBoolean("approved", false)
+                    orchestratorProvider().resolveConfirmation(approved)
+                }
+            }
+
+            "confirm_prompt" -> {
+                val cid = msg.optString("confirm_id")
+                val tool = msg.optString("tool", "pc_action")
+                val summary = msg.optString("summary", "confirm PC action")
+                scope.launch {
+                    val approved = runCatching {
+                        onRemoteConfirmPrompt?.invoke(tool, summary) ?: false
+                    }.getOrDefault(false)
+                    val reply = JSONObject()
+                        .put("type", "confirm_reply")
+                        .put("confirm_id", cid)
+                        .put("approved", approved)
+                    runCatching { ws.send(reply.toString()) }
+                }
+            }
+
+            "cancel_relay" -> {
+                Log.i(TAG, "Received cross-device cancel_relay from Windows PC!")
+                onRemoteCancel?.invoke()
+            }
+
             "relay_tool" -> {
                 val rid = msg.optString("request_id")
                 val action = msg.optString("action").lowercase()
                 val payload = msg.optJSONObject("payload") ?: JSONObject()
                 scope.launch {
-                    val (ok, out) = executeInboundLaptopRelay(action, payload)
+                    val outcome = executeInboundLaptopRelay(action, payload)
                     val reply = JSONObject()
                         .put("type", "relay_result")
                         .put("request_id", rid)
-                        .put("success", ok)
-                        .put("output", out)
+                        .put("success", outcome.success)
+                        .put("output", outcome.output)
+                    outcome.data?.let { reply.put("data", it) }
                     ws.send(reply.toString())
                 }
             }
         }
     }
 
-    private suspend fun executeInboundLaptopRelay(action: String, payload: JSONObject): Pair<Boolean, String> {
+    private data class RelayOutcome(
+        val success: Boolean,
+        val output: String,
+        val data: JSONObject? = null
+    )
+
+    private suspend fun executeInboundLaptopRelay(action: String, payload: JSONObject): RelayOutcome {
         return when (action) {
             "ring_locator" -> {
                 playPhoneLocatorAlarm()
-                true to "Ringing Stark locator beacon on ${Build.MODEL}."
+                RelayOutcome(true, "Ringing Stark locator beacon on ${Build.MODEL}.")
             }
 
             "run_directive" -> {
                 val directive = payload.optString("directive").trim()
-                if (directive.isBlank()) return false to "Empty phone directive."
-                runCatching {
+                if (directive.isBlank()) return RelayOutcome(false, "Empty phone directive.")
+                activeLaptopDirectiveCount.incrementAndGet()
+                try {
                     val orch = orchestratorProvider()
                     val outcome = orch.processUserInput(directive, emptyList())
-                    true to outcome.reply.ifBlank { "Executed on phone." }
-                }.getOrElse { err ->
-                    false to "Phone execution error: ${err.message}"
+                    RelayOutcome(true, outcome.reply.ifBlank { "Executed on phone." })
+                } catch (err: Throwable) {
+                    RelayOutcome(false, "Phone execution error: ${err.message}")
+                } finally {
+                    activeLaptopDirectiveCount.decrementAndGet()
+                    activeRemoteConfirmId.set(null)
                 }
             }
 
-            else -> false to "Unsupported phone relay action '$action'."
+            "open_url" -> {
+                val rawUrl = payload.optString("url").trim()
+                if (rawUrl.isBlank()) return RelayOutcome(false, "Missing URL for handoff.")
+                val url = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    RelayOutcome(true, "Opened $url on ${Build.MODEL}.")
+                }.getOrElse { err ->
+                    RelayOutcome(false, "Could not open URL on phone: ${err.message}")
+                }
+            }
+
+            "navigate_to" -> {
+                val dest = payload.optString("destination").trim()
+                if (dest.isBlank()) return RelayOutcome(false, "Missing navigation destination.")
+                val mode = payload.optString("travel_mode", "driving").trim().lowercase()
+                val encodedDest = Uri.encode(dest)
+                val navUri = when (mode) {
+                    "transit" -> Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$encodedDest&travelmode=transit")
+                    "walking" -> Uri.parse("google.navigation:q=$encodedDest&mode=w")
+                    "bicycling" -> Uri.parse("google.navigation:q=$encodedDest&mode=b")
+                    else -> Uri.parse("google.navigation:q=$encodedDest&mode=d")
+                }
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, navUri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (mode != "transit") setPackage("com.google.android.apps.maps")
+                    }
+                    runCatching { context.startActivity(intent) }.getOrElse {
+                        val fallback = Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$encodedDest&travelmode=$mode")
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(fallback)
+                    }
+                    RelayOutcome(true, "Started Google Maps $mode navigation to $dest on ${Build.MODEL}.")
+                }.getOrElse { err ->
+                    RelayOutcome(false, "Could not launch navigation on phone: ${err.message}")
+                }
+            }
+
+            "set_clipboard" -> {
+                val text = payload.optString("text")
+                if (text.isBlank()) return RelayOutcome(false, "Missing text for phone clipboard.")
+                withContext(Dispatchers.Main) {
+                    runCatching {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("J.A.R.V.I.S.", text))
+                        RelayOutcome(true, "Copied ${text.length} characters to your phone's clipboard.")
+                    }.getOrElse { err ->
+                        RelayOutcome(false, "Failed to set phone clipboard: ${err.message}")
+                    }
+                }
+            }
+
+            "get_clipboard" -> {
+                withContext(Dispatchers.Main) {
+                    runCatching {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip
+                        val text = if (clip != null && clip.itemCount > 0) {
+                            clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+                        } else ""
+                        if (text.isBlank()) {
+                            RelayOutcome(
+                                false,
+                                "Phone clipboard is empty (or Android blocked background clipboard read while Jarvis is not on screen)."
+                            )
+                        } else {
+                            RelayOutcome(true, text, JSONObject().put("text", text.take(8000)))
+                        }
+                    }.getOrElse { err ->
+                        RelayOutcome(false, "Could not read phone clipboard: ${err.message}")
+                    }
+                }
+            }
+
+            "receive_file" -> {
+                val filename = sanitizeFilename(payload.optString("filename", "jarvis_beam_${System.currentTimeMillis()}.bin"))
+                val mimeType = payload.optString("mime_type", "application/octet-stream").ifBlank { "application/octet-stream" }
+                val dataB64 = payload.optString("data_b64")
+                val openAfter = payload.optBoolean("open_after", false)
+                if (dataB64.isBlank()) return RelayOutcome(false, "Empty file payload.")
+                val bytes = runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull()
+                    ?: return RelayOutcome(false, "Invalid base64 file payload.")
+                if (bytes.size > 15 * 1024 * 1024) {
+                    return RelayOutcome(false, "File exceeds 15 MB Wi-Fi beam limit.")
+                }
+                saveBeamedFileAndNotify(filename, mimeType, bytes, openAfter)
+            }
+
+            "camera_peek" -> {
+                val lens = payload.optString("lens", "back").trim().lowercase()
+                val (jpeg, note) = CameraPeekHelper.captureCameraJpeg(context, lens = lens, maxDimension = 1080)
+                if (jpeg == null) {
+                    RelayOutcome(false, note)
+                } else {
+                    val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+                    RelayOutcome(true, note, JSONObject().put("jpeg_b64", b64))
+                }
+            }
+
+            "set_gaming_relay" -> {
+                val enabled = payload.optBoolean("gaming_toast_relay", false)
+                gamingToastRelayEnabled.set(enabled)
+                val dndNote = if (payload.has("enable_dnd")) {
+                    val wantDnd = payload.optBoolean("enable_dnd", false)
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    if (nm != null && nm.isNotificationPolicyAccessGranted) {
+                        nm.setInterruptionFilter(
+                            if (wantDnd) NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                            else NotificationManager.INTERRUPTION_FILTER_ALL
+                        )
+                        if (wantDnd) " Phone Do Not Disturb enabled." else " Phone Do Not Disturb disabled."
+                    } else {
+                        " (Grant Do Not Disturb access in Android settings to also auto-toggle DND.)"
+                    }
+                } else ""
+                val stateLabel = if (enabled) "enabled" else "disabled"
+                RelayOutcome(true, "Gaming Mode urgent toast relay $stateLabel on ${Build.MODEL}.$dndNote")
+            }
+
+            else -> RelayOutcome(false, "Unsupported phone relay action '$action'.")
+        }
+    }
+
+    private fun saveBeamedFileAndNotify(
+        filename: String,
+        mimeType: String,
+        bytes: ByteArray,
+        openAfter: Boolean
+    ): RelayOutcome = runCatching {
+        val isImage = mimeType.startsWith("image/", ignoreCase = true)
+        val collection = if (isImage) {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        }
+        val relPath = if (isImage) {
+            "${Environment.DIRECTORY_PICTURES}/Jarvis"
+        } else {
+            "${Environment.DIRECTORY_DOWNLOADS}/Jarvis"
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(collection, values)
+            ?: return RelayOutcome(false, "Could not create MediaStore entry for $filename.")
+        resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            ?: return RelayOutcome(false, "Could not write beamed file $filename.")
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        postBeamedFileNotification(filename, relPath, viewIntent)
+        if (openAfter) {
+            runCatching { context.startActivity(viewIntent) }
+        }
+        RelayOutcome(true, "Saved '$filename' (${bytes.size / 1024} KB) to $relPath on ${Build.MODEL}.")
+    }.getOrElse { err ->
+        RelayOutcome(false, "Failed to save beamed file '$filename': ${err.message}")
+    }
+
+    private fun postBeamedFileNotification(filename: String, folder: String, viewIntent: Intent) {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channelId = "jarvis_file_beam"
+            if (nm.getNotificationChannel(channelId) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(channelId, "J.A.R.V.I.S. File Beam", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                filename.hashCode(),
+                viewIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Received from PC")
+                .setContentText("$filename · $folder")
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify(filename.hashCode(), notif)
         }
     }
 
@@ -539,6 +858,12 @@ class JarvisPcLinkClient(
             }
             return if (local.device == "laptop" || peer.device == "laptop") "laptop"
             else minOf(local.device, peer.device)
+        }
+
+        fun sanitizeFilename(raw: String): String {
+            val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+            val cleaned = base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            return cleaned.ifBlank { "jarvis_beam.bin" }.take(120)
         }
 
         fun parsePairingUri(raw: String): ParsedPairingQr? {

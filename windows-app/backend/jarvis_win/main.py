@@ -13,6 +13,7 @@ Wires together:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import json
 import logging
@@ -20,6 +21,7 @@ import os
 import socket
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -39,7 +41,11 @@ from .link.arbitration import WakeArbitrator, WakeClaim
 from .link.phone_hub import PhoneLinkHub, detect_lan_ipv4
 from .link.sync_engine import SyncEngine
 from .tools.ecosystem import ecosystem_tools
-from .tools.phone_relay import phone_relay_tools
+from .tools.phone_relay import (
+    get_active_browser_url_sync,
+    get_windows_clipboard_sync,
+    phone_relay_tools,
+)
 from .tools.registry import ToolRegistry
 from .tools.telemetry import (
     PcGetTelemetryTool,
@@ -49,7 +55,8 @@ from .tools.telemetry import (
     telemetry_summary_line,
 )
 from .tools.windows_apps import app_window_tools
-from .tools.windows_core import core_windows_tools
+from .tools.windows_camera import camera_tools
+from .tools.windows_core import _show_windows_toast_sync, core_windows_tools
 from .tools.windows_files_ps import file_and_powershell_tools
 from .tools.windows_uia import uia_pilot_tools
 from .tools.windows_vision import PcAnalyzeScreenVisionTool
@@ -74,6 +81,10 @@ class ActionRequest(BaseModel):
     window_action: str | None = None
     question: str | None = None
     directive: str | None = None
+    camera: str | None = None
+    monitor: str | None = None
+    filename: str | None = None
+    data_b64: str | None = None
 
 
 class BootstrapRequest(BaseModel):
@@ -116,6 +127,7 @@ class JarvisRuntime:
         self.registry.register_many(app_window_tools())
         self.registry.register(PcGetTelemetryTool())
         self.registry.register(PcAnalyzeScreenVisionTool())
+        self.registry.register_many(camera_tools())
         self.registry.register_many(uia_pilot_tools())
         self.registry.register_many(file_and_powershell_tools())
         self.registry.register_many(ecosystem_tools())
@@ -129,6 +141,9 @@ class JarvisRuntime:
             handle_remote_directive=self._handle_remote_directive,
             handle_remote_action=self.execute_quick_action,
             resolve_confirm=lambda cid, ok: self.orchestrator.resolve_confirmation(cid, ok),
+            handle_remote_confirm_prompt=self._handle_remote_confirm_prompt,
+            handle_remote_cancel=self._handle_remote_cancel,
+            handle_phone_notification=self._handle_phone_notification,
         )
 
         self.wake_service = WakeWordService(
@@ -213,7 +228,20 @@ class JarvisRuntime:
     async def _handle_remote_directive(self, directive: str) -> str:
         if not directive:
             return "Empty directive."
-        return await self.orchestrator.run_text_directive(directive, speak=False, show_overlay=True)
+        return await self.orchestrator.run_text_directive(
+            directive, speak=False, show_overlay=True, from_phone_relay=True
+        )
+
+    async def _handle_remote_confirm_prompt(self, confirm_id: str, tool_name: str, summary: str) -> bool:
+        return await self.orchestrator.request_remote_confirmation(confirm_id, tool_name, summary)
+
+    async def _handle_remote_cancel(self) -> None:
+        await self.orchestrator.instant_voice_cancel("phone_cancel", propagate_remote=False)
+
+    async def _handle_phone_notification(self, app_name: str, title: str, text: str) -> None:
+        body = f"{title}: {text}" if text and text != title else title
+        await asyncio.to_thread(_show_windows_toast_sync, f"{app_name} · Phone", body)
+        await self.broadcast_ui({"type": "phone_notification", "app": app_name, "title": title, "text": text})
 
     async def execute_quick_action(self, action: str, payload: dict[str, Any]) -> tuple[bool, str]:
         """Handles backward-compatible pc-bridge /action and direct phone relay tool shortcuts."""
@@ -309,6 +337,48 @@ class JarvisRuntime:
                 ctx,
             )  # type: ignore
             return res.success, res.output
+        if act == "get_clipboard":
+            clip = await asyncio.to_thread(get_windows_clipboard_sync)
+            if not clip:
+                return True, "(Windows clipboard is empty)"
+            return True, clip[:8000]
+        if act == "get_active_url":
+            url = await asyncio.to_thread(get_active_browser_url_sync)
+            if not url:
+                return False, "No active browser URL detected on PC."
+            return True, url
+        if act == "list_cameras":
+            res = await self.registry.get("pc_list_cameras").execute({}, ctx)  # type: ignore
+            return res.success, res.output
+        if act == "look_with_camera":
+            res = await self.registry.get("pc_look_with_camera").execute(
+                {
+                    "question": payload.get("question") or payload.get("value") or payload.get("text") or "Describe what the PC camera sees.",
+                    "camera": payload.get("camera") or "all",
+                },
+                ctx,
+            )  # type: ignore
+            return res.success, res.output
+        if act == "cancel_pc":
+            await self.orchestrator.instant_voice_cancel("phone_cancel", propagate_remote=False)
+            return True, "Cancelled active PC task."
+        if act == "receive_file":
+            raw_b64 = str(payload.get("data_b64") or "")
+            fname = Path(str(payload.get("filename") or f"phone_file_{int(time.time())}.bin")).name
+            if not raw_b64:
+                return False, "Missing file data."
+            try:
+                raw_bytes = base64.b64decode(raw_b64)
+            except Exception:
+                return False, "Invalid base64 file data."
+            if len(raw_bytes) > 15 * 1024 * 1024:
+                return False, "File exceeds 15 MB Wi-Fi beam limit."
+            dest_dir = Path.home() / "Downloads" / "Jarvis"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / fname
+            await asyncio.to_thread(dest.write_bytes, raw_bytes)
+            await asyncio.to_thread(_show_windows_toast_sync, "J.A.R.V.I.S. File Beam", f"Saved {fname} to Downloads/Jarvis")
+            return True, f"Saved {fname} to {dest}."
         if act == "run_directive":
             reply = await self._handle_remote_directive(
                 str(payload.get("directive") or payload.get("value") or payload.get("text") or "")
@@ -477,7 +547,7 @@ def create_app(
                 if t == "wake":
                     await runtime.orchestrator.trigger_voice_session(source=str(msg.get("source") or "ui"))
                 elif t == "cancel":
-                    runtime.orchestrator.cancel_active_turn()
+                    await runtime.orchestrator.instant_voice_cancel("ui_cancel", propagate_remote=True)
                 elif t == "confirm":
                     runtime.orchestrator.resolve_confirmation(msg.get("confirm_id"), bool(msg.get("approved")))
                 elif t == "directive":
@@ -534,7 +604,7 @@ def create_app(
     @app.post("/ui/cancel")
     async def ui_cancel(request: Request) -> dict[str, Any]:
         _require_localhost(request)
-        runtime.orchestrator.cancel_active_turn()
+        await runtime.orchestrator.instant_voice_cancel("ui_cancel", propagate_remote=True)
         return {"ok": True}
 
     @app.post("/ui/confirm")

@@ -44,4 +44,11 @@ class JarvisPcLinkTest {
         assertNull(JarvisPcLinkClient.parsePairingUri("https://example.com"))
         assertNull(JarvisPcLinkClient.parsePairingUri(""))
     }
+
+    @Test
+    fun filenameSanitizerStripsPathTraversalAndUnsafeChars() {
+        assertEquals("report_2026.pdf", JarvisPcLinkClient.sanitizeFilename("../../report 2026.pdf"))
+        assertEquals("screenshot.jpg", JarvisPcLinkClient.sanitizeFilename("C:\\Users\\test\\screenshot.jpg"))
+        assertEquals("jarvis_beam.bin", JarvisPcLinkClient.sanitizeFilename("   "))
+    }
 }

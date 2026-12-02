@@ -93,6 +93,9 @@ class PhoneLinkHub:
         handle_remote_directive: Callable[[str], Awaitable[str]],
         handle_remote_action: Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]],
         resolve_confirm: Callable[[str | None, bool], bool],
+        handle_remote_confirm_prompt: Callable[[str, str, str], Awaitable[bool]] | None = None,
+        handle_remote_cancel: Callable[[], Awaitable[None]] | None = None,
+        handle_phone_notification: Callable[[str, str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._settings_store = settings_store
         self._sync = sync_engine
@@ -101,9 +104,12 @@ class PhoneLinkHub:
         self._handle_remote_directive = handle_remote_directive
         self._handle_remote_action = handle_remote_action
         self._resolve_confirm = resolve_confirm
+        self._handle_remote_confirm_prompt = handle_remote_confirm_prompt
+        self._handle_remote_cancel = handle_remote_cancel
+        self._handle_phone_notification = handle_phone_notification
 
         self._phone_ws: WebSocket | None = None
-        self._pending_relays: dict[str, asyncio.Future[tuple[bool, str]]] = {}
+        self._pending_relays: dict[str, asyncio.Future[tuple[bool, str, dict[str, Any] | None]]] = {}
         self._pairing: PairingSession | None = None
         self._zeroconf: Any = None
         self._zc_info: Any = None
@@ -317,7 +323,7 @@ class PhoneLinkHub:
                 await self._emit_ui({"type": "phone_status", "status": self.phone_status})
                 for rid, fut in list(self._pending_relays.items()):
                     if not fut.done():
-                        fut.set_result((False, "Phone disconnected before replying."))
+                        fut.set_result((False, "Phone disconnected before replying.", None))
                     self._pending_relays.pop(rid, None)
 
     async def _send_phone(self, payload: dict[str, Any]) -> bool:
@@ -346,24 +352,39 @@ class PhoneLinkHub:
         if self.is_phone_connected:
             await self._send_phone(self._sync.build_sync_message())
 
+    async def send_confirm_prompt(self, confirm_id: str, tool_name: str, summary: str) -> bool:
+        return await self._send_phone(
+            {"type": "confirm_prompt", "confirm_id": confirm_id, "tool": tool_name, "summary": summary}
+        )
+
+    async def send_cancel_relay(self) -> bool:
+        """Broadcasts cross-device kill-switch so any relayed task on the phone stops immediately."""
+        return await self._send_phone({"type": "cancel_relay", "ts_ms": int(time.time() * 1000)})
+
     async def relay_to_phone(self, action: str, payload: dict[str, Any], timeout_sec: float = 20.0) -> tuple[bool, str]:
+        ok, msg, _ = await self.relay_to_phone_data(action, payload, timeout_sec=timeout_sec)
+        return ok, msg
+
+    async def relay_to_phone_data(
+        self, action: str, payload: dict[str, Any], timeout_sec: float = 20.0
+    ) -> tuple[bool, str, dict[str, Any] | None]:
         if not self.is_phone_connected:
-            return False, "Smartphone is not connected."
+            return False, "Smartphone is not connected.", None
         rid = f"rel_{uuid.uuid4().hex[:10]}"
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[tuple[bool, str]] = loop.create_future()
+        fut: asyncio.Future[tuple[bool, str, dict[str, Any] | None]] = loop.create_future()
         self._pending_relays[rid] = fut
         sent = await self._send_phone(
             {"type": "relay_tool", "request_id": rid, "action": action, "payload": payload}
         )
         if not sent:
             self._pending_relays.pop(rid, None)
-            return False, "Failed to send command to smartphone."
+            return False, "Failed to send command to smartphone.", None
         try:
             return await asyncio.wait_for(fut, timeout=timeout_sec)
         except asyncio.TimeoutError:
             self._pending_relays.pop(rid, None)
-            return False, "Timed out waiting for smartphone response."
+            return False, "Timed out waiting for smartphone response.", None
 
     async def _dispatch_phone_message(self, msg: dict[str, Any]) -> None:
         mtype = str(msg.get("type") or "")
@@ -408,16 +429,45 @@ class PhoneLinkHub:
             rid = str(msg.get("request_id") or "")
             fut = self._pending_relays.pop(rid, None)
             if fut is not None and not fut.done():
-                fut.set_result((bool(msg.get("success", True)), str(msg.get("output") or "")))
+                data = msg.get("data") if isinstance(msg.get("data"), dict) else None
+                fut.set_result((bool(msg.get("success", True)), str(msg.get("output") or ""), data))
 
         elif mtype == "confirm_reply":
             self._resolve_confirm(msg.get("confirm_id"), bool(msg.get("approved", False)))
+
+        elif mtype == "confirm_prompt":
+            cid = str(msg.get("confirm_id") or "")
+            tool_name = str(msg.get("tool") or "phone_action")
+            summary = str(msg.get("summary") or "confirm phone action")
+            if self._handle_remote_confirm_prompt is not None:
+                asyncio.create_task(self._forward_confirm_prompt_to_laptop(cid, tool_name, summary))
+
+        elif mtype == "cancel_relay":
+            log.info("Received cross-device cancel_relay from phone!")
+            if self._handle_remote_cancel is not None:
+                asyncio.create_task(self._handle_remote_cancel())
+
+        elif mtype == "phone_notification":
+            if self._handle_phone_notification is not None:
+                app_name = str(msg.get("app") or "Phone")
+                title = str(msg.get("title") or app_name)
+                text = str(msg.get("text") or "")
+                asyncio.create_task(self._handle_phone_notification(app_name, title, text))
 
         elif mtype == "relay_tool":
             rid = str(msg.get("request_id") or "")
             action = str(msg.get("action") or "").strip().lower()
             payload = dict(msg.get("payload") or {})
             asyncio.create_task(self._execute_inbound_phone_relay(rid, action, payload))
+
+    async def _forward_confirm_prompt_to_laptop(self, confirm_id: str, tool_name: str, summary: str) -> None:
+        approved = False
+        try:
+            if self._handle_remote_confirm_prompt is not None:
+                approved = await self._handle_remote_confirm_prompt(confirm_id, tool_name, summary)
+        except Exception as exc:
+            log.warning("Remote confirmation passthrough error: %s", exc)
+        await self._send_phone({"type": "confirm_reply", "confirm_id": confirm_id, "approved": bool(approved)})
 
     async def _execute_inbound_phone_relay(self, request_id: str, action: str, payload: dict[str, Any]) -> None:
         try:

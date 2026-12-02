@@ -336,3 +336,95 @@ def test_instant_voice_cancel_phrase_and_mouse_abort() -> None:
         assert ok is False and "Cancelled" in msg
     finally:
         set_abort_event(None)
+
+
+def test_cross_device_link_and_camera_tools(tmp_path: Path) -> None:
+    """Tests new v3.3.0 multi-camera tools, cross-device confirm passthrough, cancel_relay, and Gaming toast relay."""
+    store = SettingsStore(tmp_path / "settings.json")
+    store.update({"tts_enabled": False})
+    db = JarvisDatabase(tmp_path / "jarvis.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        names = set(app.state.runtime.registry.names())
+        expected = {
+            "pc_list_cameras",
+            "pc_look_with_camera",
+            "phone_handoff_url",
+            "phone_start_navigation",
+            "phone_beam_clipboard",
+            "phone_beam_screenshot",
+            "phone_beam_file",
+            "phone_camera_peek",
+            "phone_set_gaming_relay",
+        }
+        assert expected.issubset(names)
+        assert len(names) >= 50
+
+        tok = store.current.pc_bridge_token
+        with client.websocket_connect("/ws/ui") as ui_ws, client.websocket_connect(f"/ws/phone?token={tok}") as ph_ws:
+            assert json.loads(ui_ws.receive_text())["type"] == "init"
+            assert json.loads(ph_ws.receive_text())["type"] == "hello"
+            assert json.loads(ph_ws.receive_text())["type"] == "sync_delta"
+
+            # 1) Phone -> PC cancel_relay cleanly handled without ping-pong
+            ph_ws.send_text(json.dumps({"type": "cancel_relay", "ts_ms": 12345}))
+
+            # 2) PC /ui/cancel -> broadcasts cancel_relay to phone
+            res = client.post("/ui/cancel")
+            assert res.status_code == 200
+            cancel_msg = json.loads(ph_ws.receive_text())
+            assert cancel_msg["type"] == "cancel_relay"
+
+            # 3) Gaming Mode phone_notification -> reaches Electron UI
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "phone_notification",
+                        "app": "WhatsApp",
+                        "title": "Mom",
+                        "text": "Dinner at 7",
+                    }
+                )
+            )
+            found_notif = False
+            for _ in range(6):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "phone_notification":
+                    assert ev["app"] == "WhatsApp" and ev["title"] == "Mom"
+                    found_notif = True
+                    break
+            assert found_notif is True
+
+            # 4) Bidirectional Remote Confirmation Passthrough (phone -> laptop -> approve -> confirm_reply to phone)
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "confirm_prompt",
+                        "confirm_id": "ph_cnf_99",
+                        "tool": "send_whatsapp",
+                        "summary": "Send WhatsApp to Mom",
+                    }
+                )
+            )
+            # Wait for AWAITING_AUTH UI broadcast then approve via /ui/confirm
+            saw_auth = False
+            for _ in range(8):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "state" and ev.get("state") == "AWAITING_AUTH":
+                    saw_auth = True
+                    break
+            assert saw_auth is True
+
+            conf = client.post("/ui/confirm", json={"confirm_id": "ph_cnf_99", "approved": True})
+            assert conf.status_code == 200 and conf.json()["ok"] is True
+
+            reply = json.loads(ph_ws.receive_text())
+            assert reply["type"] == "confirm_reply"
+            assert reply["confirm_id"] == "ph_cnf_99"
+            assert reply["approved"] is True
+
+            # 5) Phone -> PC relay_tool cancel_pc
+            ph_ws.send_text(json.dumps({"type": "relay_tool", "request_id": "r1", "action": "cancel_pc", "payload": {}}))
+            rr = json.loads(ph_ws.receive_text())
+            assert rr["type"] == "relay_result" and rr["request_id"] == "r1" and rr["success"] is True

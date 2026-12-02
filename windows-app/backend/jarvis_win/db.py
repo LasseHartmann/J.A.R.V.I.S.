@@ -15,19 +15,25 @@ BUILT_IN_PROTOCOLS = [
     (
         "Focus Protocol",
         "focus protocol",
-        "Lower volume, mute distractions, and launch a clean focus workspace.",
-        "Set PC volume to 25% and announce Focus Protocol engaged.",
+        "Lower PC volume, enable Do Not Disturb on linked phone, and enter a distraction-free workspace.",
+        "Set PC volume to 25%, turn on Do Not Disturb on the linked phone (and disable gaming notification relay), then announce Focus Protocol engaged.",
     ),
     (
         "Gaming Mode",
         "gaming mode",
-        "Check RTX 3050 & CPU temps, set audio to 70%, and silence phone notifications.",
-        "Check PC telemetry (CPU/RTX 3050 GPU), set PC volume to 70%, and if the phone is linked ask it to enable Do Not Disturb.",
+        "Check RTX 3050 & CPU temps, set audio to 70%, enable phone DND, and route urgent phone notifications to quiet Windows toasts.",
+        "Check PC telemetry (CPU/RTX 3050 GPU), set PC volume to 70%, and call phone_set_gaming_relay(enabled=true, enable_dnd=true) so the phone enters Do Not Disturb while urgent calls/messages appear as quiet Windows toasts.",
+    ),
+    (
+        "Leaving Home",
+        "leaving home",
+        "Lock laptop, turn off room/smart-home lights if configured, and push transit or navigation to your phone.",
+        "Turn off smart-home/Alexa room lights if configured, check live MVG/DB transit if a destination was mentioned (or start navigation on phone), and lock the Windows workstation.",
     ),
     (
         "Morning Briefing",
         "morning briefing",
-        "Read live weather, upcoming reminders, and system status.",
+        "Read live weather, upcoming reminders, and laptop + phone status.",
         "Give a crisp morning briefing with current weather, active reminders, and laptop + phone battery telemetry.",
     ),
 ]
