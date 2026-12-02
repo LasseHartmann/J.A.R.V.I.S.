@@ -289,7 +289,10 @@ class JarvisRuntime:
             return res.success, res.output
         if act == "analyze_screen":
             res = await self.registry.get("pc_analyze_screen_vision").execute(
-                {"question": payload.get("question") or payload.get("value") or payload.get("text") or "What is on the screen?"},
+                {
+                    "question": payload.get("question") or payload.get("value") or payload.get("text") or "What is on the screens?",
+                    "monitor": payload.get("monitor") or "all",
+                },
                 ctx,
             )  # type: ignore
             return res.success, res.output

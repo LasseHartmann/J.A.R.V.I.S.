@@ -23,7 +23,7 @@ from jarvis_win.link.phone_hub import decrypt_bootstrap_bundle, encrypt_bootstra
 from jarvis_win.main import create_app
 from jarvis_win.tools.telemetry import collect_telemetry
 from jarvis_win.tools.windows_files_ps import PcRunPowerShellTool
-from jarvis_win.tools.windows_vision import is_window_privacy_protected
+from jarvis_win.tools.windows_vision import _describe_monitors, is_window_privacy_protected
 
 
 def test_dpapi_settings_roundtrip(tmp_path: Path) -> None:
@@ -245,3 +245,18 @@ def test_security_rails_and_telemetry() -> None:
     tel = collect_telemetry()
     assert tel["ram_total_gb"] > 0
     assert "cpu_pct" in tel
+
+    # Verify spatial multi-monitor sorting & labeling (Left Secondary + Right Primary, including negative X coords)
+    fake_monitors = [
+        {"left": -1920, "top": 0, "width": 3840, "height": 1080},
+        {"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True},
+        {"left": -1920, "top": 0, "width": 1920, "height": 1080, "is_primary": False},
+    ]
+    described = _describe_monitors(fake_monitors)
+    assert len(described) == 2
+    assert described[0]["position_tag"] == "left"
+    assert described[0]["is_primary_resolved"] is False
+    assert "Monitor 1 (Left, Secondary, 1920x1080)" == described[0]["label"]
+    assert described[1]["position_tag"] == "right"
+    assert described[1]["is_primary_resolved"] is True
+    assert "Monitor 2 (Right, Primary, 1920x1080)" == described[1]["label"]

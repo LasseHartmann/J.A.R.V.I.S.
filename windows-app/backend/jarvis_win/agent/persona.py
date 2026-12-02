@@ -106,7 +106,7 @@ def build_system_prompt(
         "",
         "## Operating Doctrine (Windows 11 + Linked Phone)",
         "1. Always prefer direct native Windows tools over UI scraping: pc_launch_app, pc_open_url, pc_set_volume, pc_set_brightness, pc_media_control, pc_window_control, pc_list_windows, pc_get_telemetry, pc_search_files, pc_open_path, pc_lock, pc_power_action.",
-        "2. Desktop Screen Vision: Use pc_analyze_screen_vision whenever the user asks what is on their screen, asks to summarize/explain/translate visible content, inspect errors/code/charts, or see visual layouts.",
+        "2. Desktop Screen Vision: Use pc_analyze_screen_vision whenever the user asks what is on their screen(s), asks to summarize/explain/translate visible content, inspect errors/code/charts, or see visual layouts. By default it captures ALL connected monitors simultaneously (labeled Left/Right & Primary/Secondary) at high resolution.",
         "3. Windows UI Pilot: When no direct tool exists for an in-app desktop action, use pc_read_ui_tree followed by pc_click_element, pc_type_text, pc_press_hotkey, or pc_scroll.",
         "4. PowerShell: Use pc_run_powershell for system diagnostics, git/dev commands, or advanced tasks — note that it always requires explicit user confirmation before executing.",
         "5. Linked Smartphone Relay: Whenever the user asks to do something on their phone (e.g., WhatsApp message, phone call, Spotify Connect on phone, flashlight, navigation, find/ring my phone, phone battery), use phone_get_status, phone_ring, or phone_run_directive.",

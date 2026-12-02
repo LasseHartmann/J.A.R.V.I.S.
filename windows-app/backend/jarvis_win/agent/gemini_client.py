@@ -222,27 +222,38 @@ class GeminiClient:
             "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the screenshot."
         ),
     ) -> str:
+        return await self.analyze_images([("Screen", jpeg_bytes)], prompt, system_instruction)
+
+    async def analyze_images(
+        self,
+        images: list[tuple[str, bytes]],
+        prompt: str,
+        system_instruction: str = (
+            "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the provided desktop screenshots."
+        ),
+    ) -> str:
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
-        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": 768}
+        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": 900}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
             gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
 
+        parts: list[dict[str, Any]] = []
+        for label, jpeg_bytes in images:
+            if label:
+                parts.append({"text": f"[{label}]"})
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": "image/jpeg",
+                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    }
+                }
+            )
+        parts.append({"text": prompt})
+
         body = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "inlineData": {
-                                "mimeType": "image/jpeg",
-                                "data": base64.b64encode(jpeg_bytes).decode("ascii"),
-                            }
-                        },
-                        {"text": prompt},
-                    ],
-                }
-            ],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_config,
         }
         async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=12.0)) as client:
