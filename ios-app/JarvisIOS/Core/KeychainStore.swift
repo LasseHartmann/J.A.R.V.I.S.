@@ -16,6 +16,7 @@ final class KeychainStore: @unchecked Sendable {
     private let settingsKey = "jarvis_ios_settings_v1"
     private let defaults: UserDefaults
     private let lock = NSLock()
+    private var cachedSettings: JarvisSettings?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -24,19 +25,47 @@ final class KeychainStore: @unchecked Sendable {
     func loadSettings() -> JarvisSettings {
         lock.lock()
         defer { lock.unlock() }
+        if let cached = cachedSettings {
+            return cached
+        }
         guard let data = defaults.data(forKey: settingsKey),
               let decoded = try? JSONDecoder().decode(JarvisSettings.self, from: data) else {
-            return JarvisSettings()
+            let fresh = JarvisSettings()
+            cachedSettings = fresh
+            return fresh
         }
+        cachedSettings = decoded
         return decoded
     }
 
     func saveSettings(_ settings: JarvisSettings) {
         lock.lock()
         defer { lock.unlock() }
+        cachedSettings = settings
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: settingsKey)
         }
+    }
+
+    @discardableResult
+    func updateSettings(_ mutate: (inout JarvisSettings) -> Void) -> JarvisSettings {
+        lock.lock()
+        var current: JarvisSettings
+        if let cached = cachedSettings {
+            current = cached
+        } else if let data = defaults.data(forKey: settingsKey),
+                  let decoded = try? JSONDecoder().decode(JarvisSettings.self, from: data) {
+            current = decoded
+        } else {
+            current = JarvisSettings()
+        }
+        mutate(&current)
+        cachedSettings = current
+        if let data = try? JSONEncoder().encode(current) {
+            defaults.set(data, forKey: settingsKey)
+        }
+        lock.unlock()
+        return current
     }
 
     func getSecret(_ key: SecretKey) -> String {

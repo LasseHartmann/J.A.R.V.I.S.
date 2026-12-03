@@ -1,5 +1,6 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 
 /// Adaptive pure-black J.A.R.V.I.S. workspace tailored for iPad (Split View, Stage Manager, landscape/portrait) & iPhone.
 struct JarvisMainView: View {

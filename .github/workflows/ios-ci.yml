@@ -56,17 +56,24 @@ jobs:
       - name: Run XCTest suite on iOS Simulator
         working-directory: ios-app
         run: |
-          xcodebuild test \
+          set -o pipefail
+          if ! xcodebuild test \
             -project Jarvis.xcodeproj \
             -scheme Jarvis \
             -destination "id=${{ steps.sim.outputs.udid }}" \
             -derivedDataPath build/DerivedData \
-            ONLY_ACTIVE_ARCH=YES
+            ONLY_ACTIVE_ARCH=YES 2>&1 | tee /tmp/xcodebuild_test.log; then
+            grep -E "error:|fatal error:|FAILED|Testing failed" /tmp/xcodebuild_test.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Build unsigned Release iOS/iPadOS archive (.xcarchive)
         working-directory: ios-app
         run: |
-          xcodebuild archive \
+          set -o pipefail
+          if ! xcodebuild archive \
             -project Jarvis.xcodeproj \
             -scheme Jarvis \
             -configuration Release \
@@ -74,7 +81,12 @@ jobs:
             -archivePath build/Jarvis.xcarchive \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/xcodebuild_archive.log; then
+            grep -E "error:|fatal error:|ARCHIVE FAILED" /tmp/xcodebuild_archive.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Package sideloadable Jarvis-iOS.ipa (SideStore / AltStore)
         working-directory: ios-app

@@ -64,12 +64,15 @@ final class VoiceCaptureEngine: @unchecked Sendable {
             return nil
         }
 
-        let stateLock = NSLock()
-        var samples: [Int16] = []
-        var speechStarted = false
-        var lastVoiceTime = Date()
-        let startTime = Date()
-        var done = false
+        final class CaptureBufferState: @unchecked Sendable {
+            let lock = NSLock()
+            var samples: [Int16] = []
+            var speechStarted = false
+            var lastVoiceTime = Date()
+            let startTime = Date()
+            var done = false
+        }
+        let bufState = CaptureBufferState()
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
             let ratio = 16_000.0 / hwFormat.sampleRate
@@ -102,26 +105,26 @@ final class VoiceCaptureEngine: @unchecked Sendable {
             onRms(min(1.0, rms * 6.0))
 
             let now = Date()
-            stateLock.lock()
+            bufState.lock.lock()
             if rms > 0.018 {
-                speechStarted = true
-                lastVoiceTime = now
+                bufState.speechStarted = true
+                bufState.lastVoiceTime = now
             }
-            if speechStarted || samples.count < 8_000 {
-                samples.append(contentsOf: chunk)
-                if !speechStarted && samples.count > 8_000 {
-                    samples.removeFirst(samples.count - 8_000)
+            if bufState.speechStarted || bufState.samples.count < 8_000 {
+                bufState.samples.append(contentsOf: chunk)
+                if !bufState.speechStarted && bufState.samples.count > 8_000 {
+                    bufState.samples.removeFirst(bufState.samples.count - 8_000)
                 }
             }
-            let elapsed = now.timeIntervalSince(startTime)
-            if speechStarted && now.timeIntervalSince(lastVoiceTime) >= silenceTailSec && samples.count > 4_800 {
-                done = true
-            } else if !speechStarted && elapsed >= startTimeoutSec {
-                done = true
+            let elapsed = now.timeIntervalSince(bufState.startTime)
+            if bufState.speechStarted && now.timeIntervalSince(bufState.lastVoiceTime) >= silenceTailSec && bufState.samples.count > 4_800 {
+                bufState.done = true
+            } else if !bufState.speechStarted && elapsed >= startTimeoutSec {
+                bufState.done = true
             } else if elapsed >= maxDurationSec {
-                done = true
+                bufState.done = true
             }
-            stateLock.unlock()
+            bufState.lock.unlock()
         }
 
         lock.lock()
@@ -140,9 +143,9 @@ final class VoiceCaptureEngine: @unchecked Sendable {
             lock.lock()
             let cancelled = captureCancelled
             lock.unlock()
-            stateLock.lock()
-            let finished = done
-            stateLock.unlock()
+            bufState.lock.lock()
+            let finished = bufState.done
+            bufState.lock.unlock()
             if cancelled || finished { break }
         }
 
@@ -154,10 +157,10 @@ final class VoiceCaptureEngine: @unchecked Sendable {
         lock.unlock()
         onRms(0)
 
-        stateLock.lock()
-        let captured = samples
-        let hadSpeech = speechStarted
-        stateLock.unlock()
+        bufState.lock.lock()
+        let captured = bufState.samples
+        let hadSpeech = bufState.speechStarted
+        bufState.lock.unlock()
 
         guard !wasCancelled, hadSpeech, captured.count >= 4_000 else {
             return nil

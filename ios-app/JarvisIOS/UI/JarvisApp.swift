@@ -9,6 +9,7 @@ struct JarvisApp: App {
         WindowGroup {
             JarvisMainView(orchestrator: orchestrator)
                 .onAppear {
+                    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
                     orchestrator.requestBasePermissions()
                     orchestrator.refreshForegroundWakeMonitor()
                 }

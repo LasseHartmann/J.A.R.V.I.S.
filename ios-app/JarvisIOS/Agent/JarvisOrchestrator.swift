@@ -78,51 +78,54 @@ final class JarvisOrchestrator: ObservableObject {
             CancelReminderTool(),
             PcBridgeActionTool()
         ]
-        self.registry = ToolRegistry(list: allTools, keychain: keychain) { [weak self] in
-            self?.settings ?? JarvisSettings()
+        self.registry = ToolRegistry(list: allTools, keychain: keychain) { [keychain] in
+            keychain.loadSettings()
         }
 
-        self.pcLink = PcLinkClient(
+        let link = PcLinkClient(
             keychain: keychain,
             store: store,
-            soundFX: soundFX,
-            settingsProvider: { [weak self] in self?.settings ?? JarvisSettings() },
-            updateSettings: { [weak self] mutate in
-                Task { @MainActor [weak self] in
-                    self?.updateSettings(mutate)
-                }
-            }
+            soundFX: soundFX
         )
+        self.pcLink = link
 
-        self.store.onMutation = { [weak self] in
-            self?.pcLink.pushSyncSnapshotAsync()
+        link.onSettingsUpdated = { [weak self] updated in
+            Task { @MainActor [weak self] in
+                self?.settings = updated
+                self?.refreshForegroundWakeMonitor()
+            }
         }
-        self.pcLink.onStatusChange = { [weak self] st in
+        self.store.onMutation = {
+            link.pushSyncSnapshotAsync()
+        }
+        link.onStatusChange = { [weak self] st in
             Task { @MainActor [weak self] in
                 self?.pcLinkStatus = st
             }
         }
-        self.pcLink.onRemoteDirective = { [weak self] directive in
+        link.onRemoteDirective = { [weak self] directive in
             guard let self else { return "Unavailable." }
             return await self.runTextDirective(directive, speak: false, fromPcRelay: true)
         }
-        self.pcLink.onRemoteCancel = { [weak self] in
+        link.onRemoteCancel = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.instantVoiceCancel(propagateToPc: false)
             }
         }
-        self.pcLink.onRemoteConfirmPrompt = { [weak self] tool, summary in
+        link.onRemoteConfirmPrompt = { [weak self] tool, summary in
             guard let self else { return false }
             return await self.promptRemotePcConfirmation(toolName: tool, summary: summary)
         }
-        self.pcLink.onRemoteConfirmReply = { [weak self] approved in
+        link.onRemoteConfirmReply = { [weak self] approved in
             Task { @MainActor [weak self] in
                 self?.resolveConfirmation(approved)
             }
         }
 
         LocalReminderScheduler.syncAll(store.listReminders(activeOnly: true))
-        self.pcLink.start()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            link.start()
+        }
     }
 
     // MARK: - Settings & Lifecycle

@@ -15,8 +15,7 @@ final class PcLinkClient: @unchecked Sendable {
     private let keychain: KeychainStore
     private let store: JarvisStore
     private let soundFX: StarkSoundEffects
-    private let settingsProvider: () -> JarvisSettings
-    private let updateSettings: ((inout JarvisSettings) -> Void) -> Void
+    var onSettingsUpdated: ((JarvisSettings) -> Void)?
 
     private let lock = NSLock()
     private var wsTask: URLSessionWebSocketTask?
@@ -39,15 +38,20 @@ final class PcLinkClient: @unchecked Sendable {
     init(
         keychain: KeychainStore,
         store: JarvisStore,
-        soundFX: StarkSoundEffects,
-        settingsProvider: @escaping () -> JarvisSettings,
-        updateSettings: @escaping ((inout JarvisSettings) -> Void) -> Void
+        soundFX: StarkSoundEffects
     ) {
         self.keychain = keychain
         self.store = store
         self.soundFX = soundFX
-        self.settingsProvider = settingsProvider
-        self.updateSettings = updateSettings
+    }
+
+    private func settingsProvider() -> JarvisSettings {
+        keychain.loadSettings()
+    }
+
+    private func updateSettings(_ mutate: (inout JarvisSettings) -> Void) {
+        let updated = keychain.updateSettings(mutate)
+        onSettingsUpdated?(updated)
     }
 
     var isConnected: Bool {
