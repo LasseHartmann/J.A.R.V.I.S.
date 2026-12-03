@@ -192,7 +192,7 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
                         ch[i] = Float(processed[i]) / 32768.0
                     }
                 }
-                node.scheduleBuffer(buffer)
+                node.scheduleBuffer(buffer, completionHandler: nil)
                 scheduledBuffers += 1
                 totalDurationSec += Double(processed.count) / Double(sampleRate)
             }
