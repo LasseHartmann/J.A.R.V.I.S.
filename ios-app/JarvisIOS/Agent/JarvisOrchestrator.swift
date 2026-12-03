@@ -3,7 +3,232 @@ import Speech
 import UIKit
 import UserNotifications
 
-/// Main @MainActor coordinator driving voice turns, tool loops, streaming Gemini TTS,
+/// Thread-safe bridge incrementally streaming Gemini 4 text deltas through `SentenceChunker`
+/// into a pipelined `SpeechStreamSession` without capturing `@MainActor` state off-main.
+private final class TurnSpeechBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private let chunker = SentenceChunker()
+    private var session: SpeechStreamSession?
+    private var accumulatedText = ""
+    private var started = false
+    private var cancelled = false
+
+    private let speak: Bool
+    private let apiKey: String
+    private let neuralEnabled: Bool
+    private let voiceProfile: VoiceProfile
+    private let languageMode: LanguageMode
+    private let dspEnabled: Bool
+    private let tts: GeminiTTSClient
+    private let voiceCapture: VoiceCaptureEngine
+    private let onSpeakingStarted: @Sendable (SpeechStreamSession, String) -> Void
+    private let onCaptionUpdate: @Sendable (String) -> Void
+    private let onRms: @Sendable (Float) -> Void
+
+    init(
+        speak: Bool,
+        apiKey: String,
+        neuralEnabled: Bool,
+        voiceProfile: VoiceProfile,
+        languageMode: LanguageMode,
+        dspEnabled: Bool,
+        tts: GeminiTTSClient,
+        voiceCapture: VoiceCaptureEngine,
+        onSpeakingStarted: @escaping @Sendable (SpeechStreamSession, String) -> Void,
+        onCaptionUpdate: @escaping @Sendable (String) -> Void,
+        onRms: @escaping @Sendable (Float) -> Void
+    ) {
+        self.speak = speak
+        self.apiKey = apiKey
+        self.neuralEnabled = neuralEnabled
+        self.voiceProfile = voiceProfile
+        self.languageMode = languageMode
+        self.dspEnabled = dspEnabled
+        self.tts = tts
+        self.voiceCapture = voiceCapture
+        self.onSpeakingStarted = onSpeakingStarted
+        self.onCaptionUpdate = onCaptionUpdate
+        self.onRms = onRms
+    }
+
+    func pushDelta(_ delta: String) {
+        guard speak, !delta.isEmpty else { return }
+
+        var toEnqueue: [(String, SpokenLanguage)] = []
+        var shouldCreateSession = false
+        var firstLang: SpokenLanguage = .english
+        var captionPreview = ""
+
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        accumulatedText.append(delta)
+        let sentences = chunker.push(delta)
+        if !sentences.isEmpty {
+            let lang = LanguageDetector.detect(text: accumulatedText, mode: languageMode)
+            firstLang = lang
+            toEnqueue = sentences.map { ($0, lang) }
+            captionPreview = SentenceChunker.sanitizeForSpeech(accumulatedText)
+            if session == nil {
+                shouldCreateSession = true
+            }
+        }
+        let existingSession = session
+        lock.unlock()
+
+        guard !toEnqueue.isEmpty else { return }
+
+        let activeSession: SpeechStreamSession
+        if shouldCreateSession {
+            // Pause mic monitor cleanly before starting neural playback so AVAudioEngine
+            // never contends with an active input tap or triggers speaker-echo self-cancels.
+            voiceCapture.stopMonitor()
+            let created = tts.createStreamSession(
+                apiKey: apiKey,
+                neuralEnabled: neuralEnabled,
+                voiceProfile: voiceProfile,
+                language: firstLang,
+                dspEnabled: dspEnabled,
+                onRms: onRms
+            )
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                created.stop()
+                return
+            }
+            session = created
+            started = true
+            lock.unlock()
+            activeSession = created
+            onSpeakingStarted(created, captionPreview)
+        } else if let existing = existingSession {
+            activeSession = existing
+            if !captionPreview.isEmpty {
+                onCaptionUpdate(captionPreview)
+            }
+        } else {
+            return
+        }
+
+        for (sentence, lang) in toEnqueue {
+            activeSession.enqueue(sentence, language: lang)
+        }
+    }
+
+    func flushFinal(fallbackText: String) {
+        guard speak else { return }
+
+        var tailToSpeak: String?
+        var lang: SpokenLanguage = .english
+        var shouldCreateSession = false
+        var existingSession: SpeechStreamSession?
+
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        let flushed = chunker.flush()
+        let basis = !fallbackText.isEmpty ? fallbackText : accumulatedText
+        lang = LanguageDetector.detect(text: basis, mode: languageMode)
+        if let flushed, !flushed.isEmpty {
+            tailToSpeak = flushed
+        } else if !started {
+            let clean = SentenceChunker.sanitizeForSpeech(fallbackText)
+            if !clean.isEmpty {
+                tailToSpeak = clean
+            }
+        }
+        existingSession = session
+        if tailToSpeak != nil && existingSession == nil {
+            shouldCreateSession = true
+        }
+        lock.unlock()
+
+        guard let textToEnqueue = tailToSpeak else {
+            if existingSession != nil && !fallbackText.isEmpty {
+                onCaptionUpdate(fallbackText)
+            }
+            return
+        }
+
+        let activeSession: SpeechStreamSession
+        if shouldCreateSession {
+            voiceCapture.stopMonitor()
+            let created = tts.createStreamSession(
+                apiKey: apiKey,
+                neuralEnabled: neuralEnabled,
+                voiceProfile: voiceProfile,
+                language: lang,
+                dspEnabled: dspEnabled,
+                onRms: onRms
+            )
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                created.stop()
+                return
+            }
+            session = created
+            started = true
+            lock.unlock()
+            activeSession = created
+            onSpeakingStarted(created, fallbackText.isEmpty ? textToEnqueue : fallbackText)
+        } else if let existing = existingSession {
+            activeSession = existing
+            if !fallbackText.isEmpty {
+                onCaptionUpdate(fallbackText)
+            }
+        } else {
+            return
+        }
+
+        activeSession.enqueue(textToEnqueue, language: lang)
+    }
+
+    func resetBeforeToolStep() async {
+        let active = withLock { () -> SpeechStreamSession? in
+            _ = chunker.flush()
+            accumulatedText = ""
+            let s = session
+            session = nil
+            started = false
+            return s
+        }
+        if let active {
+            await active.finish()
+        }
+    }
+
+    func finish() async {
+        let active = withLock { session }
+        if let active {
+            await active.finish()
+        }
+    }
+
+    func cancel() {
+        let active = withLock { () -> SpeechStreamSession? in
+            cancelled = true
+            _ = chunker.flush()
+            let s = session
+            session = nil
+            return s
+        }
+        active?.stop()
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+}
+
+/// Main @MainActor coordinator driving voice turns, tool loops, pipelined streaming Gemini TTS,
 /// Hard Safety Rails (local + cross-device PC confirmation), instant voice cancel, and PC link.
 @MainActor
 final class JarvisOrchestrator: ObservableObject {
@@ -18,6 +243,10 @@ final class JarvisOrchestrator: ObservableObject {
     @Published var settings: JarvisSettings
     @Published var pcLinkStatus: PcLinkStatus = PcLinkStatus()
     @Published var toastMessage: String = ""
+    @Published var isWakeMonitorActive: Bool = false
+    @Published var wakeStatusText: String = ""
+    @Published var voiceEngineStatus: String = ""
+    @Published var voiceEngineError: String = ""
 
     let keychain: KeychainStore
     let store: JarvisStore
@@ -30,6 +259,9 @@ final class JarvisOrchestrator: ObservableObject {
     private var history: [LlmTurnMessage] = []
     private var lastTurnDate: Date = .distantPast
     private var activeTask: Task<Void, Never>?
+    private var activeSpeechBridge: TurnSpeechBridge?
+    private var activeSpeechSession: SpeechStreamSession?
+    private var activeTurnToken: UInt64 = 0
     private var cancelRequested = false
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var isFromPcRelay = false
@@ -42,6 +274,22 @@ final class JarvisOrchestrator: ObservableObject {
         self.soundFX = StarkSoundEffects { [keychain] in keychain.loadSettings().soundEffectsEnabled }
         self.tts = GeminiTTSClient()
         self.voiceCapture = VoiceCaptureEngine()
+
+        self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isWakeMonitorActive = active
+                self.wakeStatusText = status
+            }
+        }
+
+        self.tts.onEngineStatusChanged = { [weak self] summary, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.voiceEngineStatus = summary
+                self.voiceEngineError = error
+            }
+        }
 
         let allTools: [any JarvisTool] = [
             GetDeviceDiagnosticsTool(),
@@ -131,19 +379,35 @@ final class JarvisOrchestrator: ObservableObject {
     // MARK: - Settings & Lifecycle
 
     func updateSettings(_ mutate: (inout JarvisSettings) -> Void) {
+        let wasWakeEnabled = settings.foregroundWakeEnabled
         var next = settings
         mutate(&next)
         settings = next
         keychain.saveSettings(next)
-        refreshForegroundWakeMonitor()
+
+        if next.foregroundWakeEnabled && !wasWakeEnabled
+            && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            && (!VoiceCaptureEngine.isMicrophonePermissionGranted() || !VoiceCaptureEngine.isSpeechPermissionGranted()) {
+            requestBasePermissions()
+        } else {
+            refreshForegroundWakeMonitor()
+        }
     }
 
     func requestBasePermissions() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
-        SFSpeechRecognizer.requestAuthorization { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshForegroundWakeMonitor()
+        Task { @MainActor [weak self] in
+            let micGranted = await VoiceCaptureEngine.requestMicrophonePermission()
+            let speechGranted = await VoiceCaptureEngine.requestSpeechPermission()
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+            guard let self else { return }
+            if !micGranted {
+                self.isWakeMonitorActive = false
+                self.wakeStatusText = "Microphone permission required"
+            } else if !speechGranted {
+                self.isWakeMonitorActive = false
+                self.wakeStatusText = "Speech recognition permission required"
             }
+            self.refreshForegroundWakeMonitor()
         }
     }
 
@@ -156,8 +420,11 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     func refreshForegroundWakeMonitor() {
-        guard state == .idle, settings.foregroundWakeEnabled else {
-            if state == .idle { voiceCapture.stopMonitor() }
+        guard state == .idle else { return }
+        guard settings.foregroundWakeEnabled else {
+            voiceCapture.stopMonitor()
+            isWakeMonitorActive = false
+            wakeStatusText = ""
             return
         }
         voiceCapture.startMonitor(mode: .wakePhrase(settings.wakePhrase), languageMode: settings.languageMode) { [weak self] _ in
@@ -205,8 +472,13 @@ final class JarvisOrchestrator: ObservableObject {
 
     func instantVoiceCancel(propagateToPc: Bool = true) {
         cancelRequested = true
+        activeTurnToken &+= 1
         voiceCapture.stopMonitor()
         voiceCapture.cancelActiveCapture()
+        activeSpeechBridge?.cancel()
+        activeSpeechBridge = nil
+        activeSpeechSession?.stop()
+        activeSpeechSession = nil
         tts.stopAll()
         resolveConfirmation(false)
         activeTask?.cancel()
@@ -270,8 +542,12 @@ final class JarvisOrchestrator: ObservableObject {
                 Task { @MainActor [weak self] in self?.rmsLevel = lvl }
             }
         ), !cancelRequested else {
+            if !cancelRequested && !VoiceCaptureEngine.isMicrophonePermissionGranted() {
+                showToast("Enable Microphone access in iOS Settings to speak with J.A.R.V.I.S.")
+            }
             state = .idle
             caption = ""
+            rmsLevel = 0
             refreshForegroundWakeMonitor()
             return
         }
@@ -279,7 +555,7 @@ final class JarvisOrchestrator: ObservableObject {
         _ = await executeTurn(userText: "", audioWav: wav, speak: settings.ttsEnabled)
 
         var turns = 0
-        while settings.continuousConversation && !cancelRequested && turns < 5 {
+        while settings.continuousConversation && !cancelRequested && state != .error && turns < 5 {
             try? await Task.sleep(nanoseconds: 280_000_000)
             if cancelRequested { break }
             state = .listening
@@ -298,7 +574,9 @@ final class JarvisOrchestrator: ObservableObject {
             _ = await executeTurn(userText: "", audioWav: followWav, speak: settings.ttsEnabled)
         }
 
-        if !cancelRequested {
+        if state == .error && !cancelRequested {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+        } else if !cancelRequested {
             soundFX.play(.done)
         }
         state = .idle
@@ -343,17 +621,25 @@ final class JarvisOrchestrator: ObservableObject {
         }
     }
 
-    private func executeTurn(userText: String, audioWav: Data?, speak: Bool) async -> String {
-        state = .thinking
-        caption = userText.isEmpty ? "Processing..." : userText
-
-        // Arm instant voice cancel kill-switch across THINKING, EXECUTING, and SPEAKING!
+    private func armCancelMonitorForActiveTurn() {
+        guard !cancelRequested else { return }
         voiceCapture.startMonitor(mode: .cancelKillSwitch, languageMode: settings.languageMode) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.instantVoiceCancel(propagateToPc: true)
             }
         }
-        defer { voiceCapture.stopMonitor() }
+    }
+
+    private func executeTurn(userText: String, audioWav: Data?, speak: Bool) async -> String {
+        activeTurnToken &+= 1
+        let turnToken = activeTurnToken
+
+        state = .thinking
+        caption = userText.isEmpty ? "Processing..." : userText
+
+        // Arm instant voice cancel kill-switch during THINKING & EXECUTING; paused automatically
+        // right before neural TTS playback starts so AVAudioEngine never suffers session churn.
+        armCancelMonitorForActiveTurn()
 
         if Date().timeIntervalSince(lastTurnDate) > 180 {
             history.removeAll()
@@ -411,17 +697,73 @@ final class JarvisOrchestrator: ObservableObject {
             }
         )
 
+        let shouldSpeak = speak && turnSettings.ttsEnabled
+        let speechBridge = TurnSpeechBridge(
+            speak: shouldSpeak,
+            apiKey: keychain.getSecret(.geminiApiKey),
+            neuralEnabled: turnSettings.neuralJarvisVoice,
+            voiceProfile: turnSettings.voiceProfile,
+            languageMode: turnSettings.languageMode,
+            dspEnabled: turnSettings.intercomDspEnabled,
+            tts: tts,
+            voiceCapture: voiceCapture,
+            onSpeakingStarted: { [weak self] session, text in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeTurnToken == turnToken, !self.cancelRequested else { return }
+                    self.activeSpeechSession = session
+                    self.state = .speaking
+                    if !text.isEmpty {
+                        self.caption = text
+                    }
+                }
+            },
+            onCaptionUpdate: { [weak self] text in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeTurnToken == turnToken, !self.cancelRequested else { return }
+                    if !text.isEmpty {
+                        self.caption = text
+                    }
+                }
+            },
+            onRms: { [weak self] lvl in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeTurnToken == turnToken, !self.cancelRequested else { return }
+                    self.rmsLevel = lvl
+                }
+            }
+        )
+        activeSpeechBridge = speechBridge
+
+        defer {
+            voiceCapture.stopMonitor()
+            if activeSpeechBridge === speechBridge {
+                activeSpeechBridge = nil
+            }
+            activeSpeechSession = nil
+            rmsLevel = 0
+            if !tts.lastEngineSummary.isEmpty {
+                voiceEngineStatus = tts.lastEngineSummary
+                voiceEngineError = tts.lastDiagnosticError
+            }
+        }
+
         let llm = turnClient
         var finalReply = ""
+        var encounteredError = false
 
         do {
             for _ in 0..<8 {
-                if cancelRequested { return "Cancelled." }
+                if cancelRequested {
+                    speechBridge.cancel()
+                    return "Cancelled."
+                }
                 let resp = try await llm.completeStreaming(
                     systemPrompt: systemPrompt,
                     messages: history,
                     tools: specs,
-                    onTextDelta: { _ in }
+                    onTextDelta: { delta in
+                        speechBridge.pushDelta(delta)
+                    }
                 )
 
                 // Strip heavy inline audio/image from prior turn once consumed
@@ -446,8 +788,15 @@ final class JarvisOrchestrator: ObservableObject {
                     break
                 }
 
+                // If any preamble text streamed before tool calls, finish/reset cleanly before executing tools
+                await speechBridge.resetBeforeToolStep()
+                armCancelMonitorForActiveTurn()
+
                 for tc in resp.toolCalls {
-                    if cancelRequested { return "Cancelled." }
+                    if cancelRequested {
+                        speechBridge.cancel()
+                        return "Cancelled."
+                    }
                     guard let tool = registry.tool(named: tc.name) else {
                         history.append(LlmTurnMessage(role: .tool, content: "Unknown tool '\(tc.name)'.", toolName: tc.name, toolCallId: tc.id))
                         continue
@@ -457,6 +806,9 @@ final class JarvisOrchestrator: ObservableObject {
                     var approved = true
                     if needsConfirm {
                         approved = await requestConfirmation(toolName: tc.name, summary: summary, isRemotePc: false)
+                        if approved && !cancelRequested {
+                            armCancelMonitorForActiveTurn()
+                        }
                     }
                     if !approved {
                         soundFX.play(.abort)
@@ -476,7 +828,9 @@ final class JarvisOrchestrator: ObservableObject {
                 }
             }
         } catch {
+            speechBridge.cancel()
             if !cancelRequested {
+                encounteredError = true
                 finalReply = "Error: \(error.localizedDescription)"
                 state = .error
                 caption = finalReply
@@ -487,22 +841,14 @@ final class JarvisOrchestrator: ObservableObject {
         if !finalReply.isEmpty && !cancelRequested {
             messages.append(ChatMessage(isUser: false, text: finalReply))
             if messages.count > 40 { messages.removeFirst(messages.count - 40) }
-            if speak && settings.ttsEnabled {
-                state = .speaking
-                caption = finalReply
-                let lang = LanguageDetector.detect(text: finalReply, mode: settings.languageMode)
-                await tts.speak(
-                    text: finalReply,
-                    apiKey: keychain.getSecret(.geminiApiKey),
-                    neuralEnabled: settings.neuralJarvisVoice,
-                    voiceProfile: settings.voiceProfile,
-                    language: lang,
-                    dspEnabled: settings.intercomDspEnabled,
-                    onRms: { [weak self] lvl in
-                        Task { @MainActor [weak self] in self?.rmsLevel = lvl }
-                    }
-                )
+            if !encounteredError && shouldSpeak {
+                speechBridge.flushFinal(fallbackText: finalReply)
+                await speechBridge.finish()
+            } else {
+                speechBridge.cancel()
             }
+        } else {
+            speechBridge.cancel()
         }
         return finalReply
     }
@@ -515,6 +861,8 @@ final class JarvisOrchestrator: ObservableObject {
             return await waitForConfirmDecision(timeoutSec: 24.0)
         }
 
+        // Pause cancel monitor so neural TTS confirmation prompt plays cleanly with zero audio-engine fighting
+        voiceCapture.stopMonitor()
         soundFX.play(.authAlert)
         state = .awaitingAuth
         caption = summary
@@ -536,6 +884,10 @@ final class JarvisOrchestrator: ObservableObject {
                     Task { @MainActor [weak self] in self?.rmsLevel = lvl }
                 }
             )
+            if !tts.lastEngineSummary.isEmpty {
+                voiceEngineStatus = tts.lastEngineSummary
+                voiceEngineError = tts.lastDiagnosticError
+            }
         }
 
         // Simultaneously allow spoken Yes/No OR 1-tap Confirm/Cancel button
@@ -558,6 +910,7 @@ final class JarvisOrchestrator: ObservableObject {
         let approved = await requestConfirmation(toolName: toolName, summary: summary, isRemotePc: true)
         state = .idle
         caption = ""
+        refreshForegroundWakeMonitor()
         return approved
     }
 

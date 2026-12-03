@@ -196,13 +196,148 @@ enum WakePhrase: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Exact wake phrases and common EN/DE Apple ASR phonetic mishearings (longest phrases first).
     var matchTriggers: [String] {
         switch self {
-        case .heyJarvis: return ["hey jarvis", "ok jarvis", "okay jarvis", "hallo jarvis", "jarvis"]
-        case .jarvis: return ["jarvis"]
-        case .heyFriday: return ["hey friday", "friday"]
-        case .computer: return ["computer"]
+        case .heyJarvis:
+            return [
+                "hey jarvis", "ok jarvis", "okay jarvis", "hallo jarvis", "hi jarvis",
+                "hey jarvas", "hey javis", "hey garvis", "hey charvis", "hey chavez",
+                "hey service", "hey jarves", "hey jarwis", "hey yarvis", "hey djarvis",
+                "hey chavis", "hey dschavis", "ok javis", "okay javis", "hallo javis",
+                "hallo garvis", "hi javis", "a jarvis",
+                "jarvis", "jarvas", "javis", "garvis", "jarwis", "yarvis", "djarvis"
+            ]
+        case .jarvis:
+            return [
+                "jarvis", "jarvas", "javis", "garvis", "charvis", "jarves",
+                "jarwis", "yarvis", "djarvis"
+            ]
+        case .heyFriday:
+            return [
+                "hey friday", "ok friday", "okay friday", "hallo friday", "hi friday",
+                "hey freitag", "ok freitag", "okay freitag", "hallo freitag", "hi freitag",
+                "friday"
+            ]
+        case .computer:
+            return ["computer", "komputer"]
         }
+    }
+
+    /// Priority contextual biasing strings for Apple's SFSpeechRecognitionRequest.
+    var contextualHints: [String] {
+        switch self {
+        case .heyJarvis: return ["Hey Jarvis", "Jarvis", "J.A.R.V.I.S.", "Hallo Jarvis", "OK Jarvis"]
+        case .jarvis: return ["Jarvis", "J.A.R.V.I.S.", "Hey Jarvis"]
+        case .heyFriday: return ["Hey Friday", "Friday", "Hey Freitag", "Hallo Friday"]
+        case .computer: return ["Computer", "Komputer", "Hey Computer"]
+        }
+    }
+
+    private struct NormalizedToken {
+        let word: String
+        let range: Range<String.Index>
+    }
+
+    private static func preprocessAcronyms(_ raw: String) -> String {
+        let pattern = #"(?i)\bj\.\s*a\.\s*r\.\s*v\.\s*i\.\s*s\.?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
+        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return regex.stringByReplacingMatches(in: raw, options: [], range: fullRange, withTemplate: "Jarvis")
+    }
+
+    private static func tokenizeWithRanges(_ text: String) -> [NormalizedToken] {
+        var tokens: [NormalizedToken] = []
+        var tokenStart: String.Index? = nil
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch.isLetter || ch.isNumber {
+                if tokenStart == nil { tokenStart = idx }
+            } else if let start = tokenStart {
+                let word = String(text[start..<idx]).lowercased()
+                if !word.isEmpty {
+                    tokens.append(NormalizedToken(word: word, range: start..<idx))
+                }
+                tokenStart = nil
+            }
+            idx = text.index(after: idx)
+        }
+        if let start = tokenStart {
+            let word = String(text[start..<text.endIndex]).lowercased()
+            if !word.isEmpty {
+                tokens.append(NormalizedToken(word: word, range: start..<text.endIndex))
+            }
+        }
+        return tokens
+    }
+
+    private func findMatchEndIndex(in tokens: [NormalizedToken]) -> Int? {
+        guard !tokens.isEmpty else { return nil }
+        let words = tokens.map(\.word)
+        var bestEnd: Int? = nil
+        var bestLen = 0
+
+        for trigger in matchTriggers {
+            let triggerWords = trigger.split(separator: " ").map(String.init)
+            let tLen = triggerWords.count
+            guard tLen > 0, tLen <= words.count else { continue }
+
+            var start = words.count - tLen
+            while start >= 0 {
+                var allEqual = true
+                for offset in 0..<tLen {
+                    if words[start + offset] != triggerWords[offset] {
+                        allEqual = false
+                        break
+                    }
+                }
+                if allEqual {
+                    let end = start + tLen
+                    if let currentBest = bestEnd {
+                        if end > currentBest || (end == currentBest && tLen > bestLen) {
+                            bestEnd = end
+                            bestLen = tLen
+                        }
+                    } else {
+                        bestEnd = end
+                        bestLen = tLen
+                    }
+                    break
+                }
+                start -= 1
+            }
+        }
+        return bestEnd
+    }
+
+    /// Checks whether the normalized tail (last 8 words, punctuation stripped) of a transcript
+    /// matches this wake phrase or one of its common English/German Apple ASR phonetic variants.
+    func matchesTranscript(_ rawTranscript: String) -> Bool {
+        let prepared = Self.preprocessAcronyms(rawTranscript)
+        let allTokens = Self.tokenizeWithRanges(prepared)
+        guard !allTokens.isEmpty else { return false }
+        let tail = Array(allTokens.suffix(8))
+        return findMatchEndIndex(in: tail) != nil
+    }
+
+    /// Extracts an optional trailing spoken command after the wake phrase when at least 2 words follow it.
+    func extractTrailingCommand(from rawTranscript: String) -> String? {
+        let prepared = Self.preprocessAcronyms(rawTranscript)
+        let tokens = Self.tokenizeWithRanges(prepared)
+        guard !tokens.isEmpty else { return nil }
+
+        let windowStart = max(0, tokens.count - 16)
+        let windowTokens = Array(tokens[windowStart...])
+        guard let localMatchEnd = findMatchEndIndex(in: windowTokens) else { return nil }
+
+        let trailingCount = windowTokens.count - localMatchEnd
+        guard trailingCount >= 2 else { return nil }
+
+        let commandStart = windowTokens[localMatchEnd].range.lowerBound
+        let rawTail = String(prepared[commandStart...])
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        return rawTail.isEmpty ? nil : rawTail
     }
 }
 

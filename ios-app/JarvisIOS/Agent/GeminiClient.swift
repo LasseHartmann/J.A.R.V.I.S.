@@ -111,6 +111,15 @@ struct LlmTurnResponse: @unchecked Sendable {
 /// Unified Gemini 4 (SSE streaming, direct audio, Vision, Google Search Grounding, Function Calling)
 /// and OpenAI / Local Ollama compatible client.
 final class GeminiClient: @unchecked Sendable {
+    /// Shared HTTP/2 connection-pooled session reused across turns to avoid repeated TLS handshakes.
+    static let sharedSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 120
+        cfg.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: cfg)
+    }()
+
     private let provider: AiProvider
     private let apiKey: String
     private let model: String
@@ -121,16 +130,15 @@ final class GeminiClient: @unchecked Sendable {
         provider: AiProvider = .gemini,
         apiKey: String,
         model: String = GeminiModel.hydrogen.rawValue,
-        openAiBaseUrl: String = "https://api.openai.com/v1"
+        openAiBaseUrl: String = "https://api.openai.com/v1",
+        session: URLSession = GeminiClient.sharedSession
     ) {
         self.provider = provider
         self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.model = trimmedModel.hasPrefix("models/") ? String(trimmedModel.dropFirst(7)) : trimmedModel
         self.openAiBaseUrl = openAiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 45
-        cfg.timeoutIntervalForResource = 120
-        self.session = URLSession(configuration: cfg)
+        self.session = session
     }
 
     func completeStreaming(
@@ -143,6 +151,36 @@ final class GeminiClient: @unchecked Sendable {
             return try await completeOpenAi(systemPrompt: systemPrompt, messages: messages, tools: tools, onTextDelta: onTextDelta)
         }
         return try await completeGeminiStreaming(systemPrompt: systemPrompt, messages: messages, tools: tools, onTextDelta: onTextDelta)
+    }
+
+    /// Builds the Gemini REST/SSE request JSON dictionary (exposed internally for unit tests).
+    func buildGeminiRequestPayload(
+        systemPrompt: String,
+        messages: [LlmTurnMessage],
+        tools: [ToolSpec]
+    ) -> [String: Any] {
+        let contents = buildGeminiContents(messages)
+        var payload: [String: Any] = [
+            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "contents": contents,
+            "generationConfig": buildGenerationConfig(temperature: 0.35, maxOutputTokens: 900)
+        ]
+        if !tools.isEmpty {
+            payload["tools"] = [["functionDeclarations": tools.map { $0.toGeminiDeclaration() }]]
+        }
+        return payload
+    }
+
+    private func buildGenerationConfig(temperature: Double, maxOutputTokens: Int) -> [String: Any] {
+        var genConfig: [String: Any] = [
+            "temperature": temperature,
+            "maxOutputTokens": maxOutputTokens
+        ]
+        let lower = model.lowercased()
+        if lower.hasPrefix("gemini-4") || lower.hasPrefix("gemini-3") {
+            genConfig["thinkingConfig"] = ["thinkingLevel": "LOW"]
+        }
+        return genConfig
     }
 
     private func completeGeminiStreaming(
@@ -160,22 +198,12 @@ final class GeminiClient: @unchecked Sendable {
             throw NSError(domain: "JarvisLLM", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Gemini endpoint URL."])
         }
 
-        let contents = buildGeminiContents(messages)
-        var payload: [String: Any] = [
-            "systemInstruction": ["parts": [["text": systemPrompt]]],
-            "contents": contents,
-            "generationConfig": [
-                "temperature": 0.35,
-                "maxOutputTokens": 900
-            ]
-        ]
-        if !tools.isEmpty {
-            payload["tools"] = [["functionDeclarations": tools.map { $0.toGeminiDeclaration() }]]
-        }
+        let payload = buildGeminiRequestPayload(systemPrompt: systemPrompt, messages: messages, tools: tools)
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (bytes, response) = try await session.bytes(for: req)
@@ -190,26 +218,36 @@ final class GeminiClient: @unchecked Sendable {
         var fullText = ""
         var calls: [ToolCallItem] = []
         var rawParts: [[String: Any]] = []
+        var blockReason = ""
 
         for try await line in bytes.lines {
             guard line.hasPrefix("data:") else { continue }
             let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if jsonStr.isEmpty || jsonStr == "[DONE]" { continue }
             guard let data = jsonStr.data(using: .utf8),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let candidates = root["candidates"] as? [[String: Any]],
-                  let first = candidates.first,
-                  let content = first["content"] as? [String: Any],
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            guard let candidates = root["candidates"] as? [[String: Any]],
+                  let first = candidates.first else {
+                if let pf = root["promptFeedback"] as? [String: Any],
+                   let br = pf["blockReason"] as? String, !br.isEmpty {
+                    blockReason = br
+                }
+                continue
+            }
+            guard let content = first["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]] else {
                 continue
             }
 
+            var chunkDelta = ""
             for part in parts {
                 rawParts.append(part)
                 if let isThought = part["thought"] as? Bool, isThought { continue }
                 if let t = part["text"] as? String, !t.isEmpty {
                     fullText += t
-                    onTextDelta(t)
+                    chunkDelta += t
                 }
                 if let fc = part["functionCall"] as? [String: Any],
                    let name = fc["name"] as? String {
@@ -220,9 +258,21 @@ final class GeminiClient: @unchecked Sendable {
                     calls.append(ToolCallItem(id: callId, name: name, argumentsJson: argsJson))
                 }
             }
+
+            if !chunkDelta.isEmpty && calls.isEmpty {
+                onTextDelta(chunkDelta)
+            }
         }
 
-        return LlmTurnResponse(text: fullText, toolCalls: calls, rawGeminiParts: rawParts.isEmpty ? nil : rawParts)
+        let trimmedText = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedText.isEmpty && calls.isEmpty && !blockReason.isEmpty {
+            return LlmTurnResponse(
+                text: "Request blocked by Gemini safety filter (\(blockReason)).",
+                toolCalls: [],
+                rawGeminiParts: rawParts.isEmpty ? nil : rawParts
+            )
+        }
+        return LlmTurnResponse(text: trimmedText, toolCalls: calls, rawGeminiParts: rawParts.isEmpty ? nil : rawParts)
     }
 
     private func buildGeminiContents(_ messages: [LlmTurnMessage]) -> [[String: Any]] {
@@ -260,15 +310,24 @@ final class GeminiClient: @unchecked Sendable {
 
             case .tool:
                 let name = m.toolName ?? "tool"
-                out.append([
-                    "role": "user",
-                    "parts": [[
-                        "functionResponse": [
-                            "name": name,
-                            "response": ["result": m.content]
-                        ]
-                    ]]
-                ])
+                let part: [String: Any] = [
+                    "functionResponse": [
+                        "name": name,
+                        "response": ["result": m.content]
+                    ]
+                ]
+                if !out.isEmpty,
+                   (out[out.count - 1]["role"] as? String) == "user",
+                   var prevParts = out[out.count - 1]["parts"] as? [[String: Any]],
+                   prevParts.first?["functionResponse"] != nil {
+                    prevParts.append(part)
+                    out[out.count - 1]["parts"] = prevParts
+                } else {
+                    out.append([
+                        "role": "user",
+                        "parts": [part]
+                    ])
+                }
             }
         }
         return out
@@ -372,7 +431,7 @@ final class GeminiClient: @unchecked Sendable {
                     ["text": prompt]
                 ]
             ]],
-            "generationConfig": ["temperature": 0.25, "maxOutputTokens": 700]
+            "generationConfig": buildGenerationConfig(temperature: 0.25, maxOutputTokens: 700)
         ]
         if let sys = systemInstruction {
             payload["systemInstruction"] = ["parts": [["text": sys]]]
@@ -398,7 +457,7 @@ final class GeminiClient: @unchecked Sendable {
         let payload: [String: Any] = [
             "contents": [["role": "user", "parts": [["text": query]]]],
             "tools": [["google_search": [:]]],
-            "generationConfig": ["temperature": 0.2, "maxOutputTokens": 600]
+            "generationConfig": buildGenerationConfig(temperature: 0.2, maxOutputTokens: 600)
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -422,7 +481,7 @@ final class GeminiClient: @unchecked Sendable {
                     ["text": "The user is answering a yes/no security confirmation in English or German. Reply with ONLY one word: APPROVE, REJECT, or UNCLEAR."]
                 ]
             ]],
-            "generationConfig": ["temperature": 0.0, "maxOutputTokens": 8]
+            "generationConfig": buildGenerationConfig(temperature: 0.0, maxOutputTokens: 16)
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

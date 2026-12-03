@@ -407,21 +407,41 @@ struct PlayMusicTool: JarvisTool {
         let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return .fail("Missing music query.") }
         let app = ((args["app"] as? String) ?? "spotify").lowercased()
-        let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-        let rawUrl: String
-        switch app {
-        case "apple_music": rawUrl = "https://music.apple.com/search?term=\(enc)"
-        case "youtube": rawUrl = "https://www.youtube.com/results?search_query=\(enc)"
-        default: rawUrl = "spotify:search:\(enc)"
-        }
-        await MainActor.run {
-            if let u = URL(string: rawUrl), UIApplication.shared.canOpenURL(u) {
-                UIApplication.shared.open(u)
-            } else if let web = URL(string: "https://open.spotify.com/search/\(enc)") {
-                UIApplication.shared.open(web)
+        let (nativeUrl, webUrl) = Self.resolveUrls(app: app, query: query)
+        let opened = await MainActor.run { () -> Bool in
+            if let native = nativeUrl, UIApplication.shared.canOpenURL(native) {
+                UIApplication.shared.open(native)
+                return true
             }
+            if let web = webUrl {
+                UIApplication.shared.open(web)
+                return true
+            }
+            return false
         }
-        return .ok("Opened \(app) for '\(query)'.")
+        return opened ? .ok("Opened \(app) for '\(query)'.") : .fail("Could not open \(app) for '\(query)'.")
+    }
+
+    static func resolveUrls(app: String, query: String) -> (native: URL?, web: URL?) {
+        let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+?#"))
+        let enc = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
+        switch app.lowercased() {
+        case "apple_music":
+            return (
+                URL(string: "music://music.apple.com/search?term=\(enc)"),
+                URL(string: "https://music.apple.com/search?term=\(enc)")
+            )
+        case "youtube":
+            return (
+                URL(string: "youtube://www.youtube.com/results?search_query=\(enc)"),
+                URL(string: "https://www.youtube.com/results?search_query=\(enc)")
+            )
+        default:
+            return (
+                URL(string: "spotify:search:\(enc)"),
+                URL(string: "https://open.spotify.com/search/\(enc)")
+            )
+        }
     }
 }
 

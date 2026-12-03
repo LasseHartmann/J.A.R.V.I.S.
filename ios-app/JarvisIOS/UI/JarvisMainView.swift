@@ -114,10 +114,32 @@ struct JarvisMainView: View {
                 )
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.white.opacity(0.72))
+                .lineLimit(1)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(Color.white.opacity(0.06), in: Capsule())
+
+            // Live Wake Mic status pill
+            if orchestrator.settings.foregroundWakeEnabled || !orchestrator.wakeStatusText.isEmpty {
+                Button {
+                    handleWakeStatusTap()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(wakeDotColor)
+                            .frame(width: 6, height: 6)
+                        Text(compactWakePillLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
 
             Spacer()
 
@@ -174,6 +196,20 @@ struct JarvisMainView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white.opacity(0.78))
                     .multilineTextAlignment(.center)
+
+                if orchestrator.state == .idle && isWakePermissionBlocked {
+                    Button {
+                        handleWakeStatusTap()
+                    } label: {
+                        Label(orchestrator.wakeStatusText, systemImage: "mic.badge.plus")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+                    .padding(.top, 2)
+                }
 
                 if orchestrator.state != .idle {
                     Button {
@@ -235,12 +271,60 @@ struct JarvisMainView: View {
         }
     }
 
+    private var isWakePermissionBlocked: Bool {
+        let lower = orchestrator.wakeStatusText.lowercased()
+        return !orchestrator.isWakeMonitorActive && (lower.contains("permission") || lower.contains("restricted"))
+    }
+
+    private var wakeDotColor: Color {
+        if orchestrator.isWakeMonitorActive { return .green }
+        if isWakePermissionBlocked || !orchestrator.wakeStatusText.isEmpty { return .orange }
+        return Color.gray.opacity(0.6)
+    }
+
+    private var compactWakePillLabel: String {
+        if orchestrator.isWakeMonitorActive {
+            if orchestrator.state != .idle {
+                return "Cancel Armed"
+            }
+            return sizeClass == .regular
+                ? "Wake · \(orchestrator.settings.wakePhrase.displayName)"
+                : "Wake On"
+        }
+        let lower = orchestrator.wakeStatusText.lowercased()
+        if lower.contains("microphone") { return "Mic Needed" }
+        if lower.contains("speech") { return "Speech Needed" }
+        if !orchestrator.wakeStatusText.isEmpty { return orchestrator.wakeStatusText }
+        return orchestrator.state == .idle ? "Wake Standby" : "Mic Paused"
+    }
+
+    private func handleWakeStatusTap() {
+        if isWakePermissionBlocked {
+            Task { @MainActor in
+                let micOk = await VoiceCaptureEngine.requestMicrophonePermission()
+                let speechOk = await VoiceCaptureEngine.requestSpeechPermission()
+                orchestrator.refreshForegroundWakeMonitor()
+                if (!micOk || !speechOk), let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(settingsUrl)
+                }
+            }
+        } else {
+            orchestrator.refreshForegroundWakeMonitor()
+        }
+    }
+
     private var statusLine: String {
         if orchestrator.state == .idle {
             if !orchestrator.keychain.hasActiveApiKey(for: orchestrator.settings) {
                 return "Open Settings to add a Gemini API key (or scan Windows PC QR)"
             }
             if orchestrator.settings.foregroundWakeEnabled {
+                if orchestrator.isWakeMonitorActive {
+                    return "Standby · Say \"\(orchestrator.settings.wakePhrase.displayName)\" or tap the orb"
+                }
+                if !orchestrator.wakeStatusText.isEmpty && !isWakePermissionBlocked {
+                    return "\(orchestrator.wakeStatusText) · Tap the orb to speak"
+                }
                 return "Standby · Say \"\(orchestrator.settings.wakePhrase.displayName)\" or tap the orb"
             }
             return "Standby · Tap the orb to speak"

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Native pure-dark Settings console for standalone iOS/iPadOS setup and optional Windows PC Link.
 struct SettingsSheetView: View {
@@ -40,6 +41,9 @@ struct SettingsSheetView: View {
                             Button("Save") {
                                 orchestrator.keychain.setSecret(.geminiApiKey, value: geminiKeyDraft)
                                 geminiKeyDraft = ""
+                                orchestrator.tts.resetCachedModel()
+                                orchestrator.voiceEngineStatus = ""
+                                orchestrator.voiceEngineError = ""
                                 orchestrator.showToast("Gemini key saved to Keychain.")
                             }
                             .foregroundStyle(accent)
@@ -90,6 +94,19 @@ struct SettingsSheetView: View {
                     Toggle("Spoken Replies (TTS)", isOn: binding(\.ttsEnabled)).tint(accent)
                     Toggle("Neural Gemini 3.8 Voice", isOn: binding(\.neuralJarvisVoice)).tint(accent)
                     Toggle("Stark Helmet Intercom DSP", isOn: binding(\.intercomDspEnabled)).tint(accent)
+                    HStack {
+                        Text("Active Voice Engine")
+                        Spacer()
+                        Text(activeVoiceEngineLabel)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(activeVoiceEngineColor)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    if !orchestrator.voiceEngineError.isEmpty {
+                        Text(orchestrator.voiceEngineError)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                     Toggle("Acoustic Sound Cues", isOn: binding(\.soundEffectsEnabled)).tint(accent)
                     Toggle("Continuous Follow-Up", isOn: binding(\.continuousConversation)).tint(accent)
                     Toggle("Show Live Captions", isOn: binding(\.showOverlayCaptions)).tint(accent)
@@ -97,11 +114,34 @@ struct SettingsSheetView: View {
 
                 // 3. Foreground Wake Phrase & Safety Rails
                 Section("Wake Phrase & Security") {
-                    Toggle("Foreground Wake Phrase (On-Device)", isOn: binding(\.foregroundWakeEnabled)).tint(accent)
+                    Toggle("Foreground Wake Phrase", isOn: binding(\.foregroundWakeEnabled)).tint(accent)
                     if orchestrator.settings.foregroundWakeEnabled {
                         Picker("Wake Phrase", selection: binding(\.wakePhrase)) {
                             ForEach(WakePhrase.allCases) { w in
                                 Text(w.displayName).tag(w)
+                            }
+                        }
+                        HStack {
+                            Text("Wake Mic Status")
+                            Spacer()
+                            Text(wakeMicStatusLabel)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(orchestrator.isWakeMonitorActive ? .green : .orange)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        if !orchestrator.isWakeMonitorActive {
+                            Button {
+                                Task { @MainActor in
+                                    let micOk = await VoiceCaptureEngine.requestMicrophonePermission()
+                                    let speechOk = await VoiceCaptureEngine.requestSpeechPermission()
+                                    orchestrator.refreshForegroundWakeMonitor()
+                                    if (!micOk || !speechOk), let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(settingsUrl)
+                                    }
+                                }
+                            } label: {
+                                Label("Check Mic & Speech Permissions", systemImage: "mic.badge.plus")
+                                    .foregroundStyle(accent)
                             }
                         }
                     }
@@ -247,6 +287,38 @@ struct SettingsSheetView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var activeVoiceEngineLabel: String {
+        if !orchestrator.voiceEngineStatus.isEmpty {
+            return orchestrator.voiceEngineStatus
+        }
+        if !orchestrator.settings.ttsEnabled {
+            return "Muted"
+        }
+        if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
+            return "Ready · Gemini 3.8 Neural"
+        }
+        return "Offline System Voice"
+    }
+
+    private var activeVoiceEngineColor: Color {
+        if orchestrator.voiceEngineStatus.lowercased().contains("gemini neural") {
+            return orchestrator.voiceEngineError.isEmpty ? .green : .orange
+        }
+        if !orchestrator.voiceEngineError.isEmpty || orchestrator.voiceEngineStatus.lowercased().contains("offline") {
+            return .orange
+        }
+        return .secondary
+    }
+
+    private var wakeMicStatusLabel: String {
+        if !orchestrator.wakeStatusText.isEmpty {
+            return orchestrator.wakeStatusText
+        }
+        return orchestrator.isWakeMonitorActive
+            ? "Listening for \"\(orchestrator.settings.wakePhrase.displayName)\""
+            : "Standby"
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<JarvisSettings, Value>) -> Binding<Value> {
