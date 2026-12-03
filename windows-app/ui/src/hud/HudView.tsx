@@ -322,7 +322,7 @@ export const HudView: React.FC = () => {
           <span className="titlebar-dot" />
           <span>J.A.R.V.I.S.</span>
           <span style={{ fontSize: 11, letterSpacing: "0.04em", color: "var(--text-secondary)", fontWeight: 400 }}>
-            Windows Edition v3.0
+            Windows Edition v4.0
           </span>
         </div>
         <div className="titlebar-controls">
@@ -430,7 +430,9 @@ export const HudView: React.FC = () => {
                 />
                 <div className="hero-status">
                   {state === "IDLE"
-                    ? `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or press ${settings?.hotkey || "Alt+Space"}`
+                    ? settings?.hotkey_enabled
+                      ? `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or press ${settings?.hotkey || "Alt+Space"}`
+                      : `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or click the orb`
                     : state}
                 </div>
 
@@ -697,20 +699,42 @@ export const HudView: React.FC = () => {
                   </div>
 
                   <div className="field-col">
-                    <label className="field-label">Global Summon Hotkey</label>
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <label className="field-label" style={{ margin: 0 }}>
+                        Global Summon Hotkey ({settings.hotkey_enabled ? "On" : "Off"})
+                      </label>
+                      <button
+                        className={`toggle ${settings.hotkey_enabled ? "on" : ""}`}
+                        title="Toggle global summon hotkey"
+                        onClick={async () => {
+                          const nextEnabled = !settings.hotkey_enabled;
+                          const targetHotkey = hotkeyDraft.trim() || settings.hotkey || "Alt+Space";
+                          const ok = await window.jarvisDesktop?.setHotkey(targetHotkey, nextEnabled);
+                          if (nextEnabled && ok === false) {
+                            showToast("Could not register hotkey (occupied or invalid).");
+                            return;
+                          }
+                          await patchSettings({ hotkey_enabled: nextEnabled, hotkey: targetHotkey });
+                          showToast(nextEnabled ? `Hotkey enabled (${targetHotkey})` : "Global hotkey turned off");
+                        }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", gap: 8, opacity: settings.hotkey_enabled ? 1 : 0.5 }}>
                       <input
                         className="input"
+                        disabled={!settings.hotkey_enabled}
                         value={hotkeyDraft}
                         onChange={(e) => setHotkeyDraft(e.target.value)}
                       />
                       <button
                         className="btn"
+                        disabled={!settings.hotkey_enabled}
                         onClick={async () => {
-                          const ok = await window.jarvisDesktop?.setHotkey(hotkeyDraft);
+                          const targetHotkey = hotkeyDraft.trim() || "Alt+Space";
+                          const ok = await window.jarvisDesktop?.setHotkey(targetHotkey, true);
                           if (ok) {
-                            await patchSettings({ hotkey: hotkeyDraft });
-                            showToast(`Hotkey set to ${hotkeyDraft}`);
+                            await patchSettings({ hotkey_enabled: true, hotkey: targetHotkey });
+                            showToast(`Hotkey set to ${targetHotkey}`);
                           } else {
                             showToast("Invalid or occupied hotkey.");
                           }

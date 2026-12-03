@@ -24,6 +24,8 @@ let overlayWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let backendProc: ChildProcess | null = null;
 let currentHotkey = "Alt+Space";
+let hotkeyEnabled = false;
+let refreshTrayMenu: (() => void) | null = null;
 let isQuitting = false;
 
 // Prevent multiple instances
@@ -236,10 +238,17 @@ function showHudWindow(): void {
   hudWindow.focus();
 }
 
-function registerHotkey(accel: string): boolean {
+function registerHotkey(accel: string, enabled: boolean): boolean {
   try {
     globalShortcut.unregisterAll();
-    const ok = globalShortcut.register(accel, () => {
+    const cleaned = (accel || "Alt+Space").trim() || "Alt+Space";
+    currentHotkey = cleaned;
+    hotkeyEnabled = Boolean(enabled);
+    if (!hotkeyEnabled) {
+      refreshTrayMenu?.();
+      return true;
+    }
+    const ok = globalShortcut.register(cleaned, () => {
       if (overlayWindow && !overlayWindow.isDestroyed()) {
         positionOverlayBottomCenter(overlayWindow);
         overlayWindow.setIgnoreMouseEvents(false);
@@ -247,9 +256,14 @@ function registerHotkey(accel: string): boolean {
       }
       void httpPostEmpty(`${BASE_URL}/ui/wake`);
     });
-    if (ok) currentHotkey = accel;
+    if (!ok) {
+      hotkeyEnabled = false;
+    }
+    refreshTrayMenu?.();
     return ok;
   } catch {
+    hotkeyEnabled = false;
+    refreshTrayMenu?.();
     return false;
   }
 }
@@ -260,9 +274,12 @@ function setupTray(): void {
 
   const rebuildMenu = () => {
     const login = app.getLoginItemSettings();
+    const summonLabel = hotkeyEnabled
+      ? `Summon J.A.R.V.I.S. (${currentHotkey})`
+      : "Summon J.A.R.V.I.S.";
     const menu = Menu.buildFromTemplate([
       {
-        label: `Summon J.A.R.V.I.S. (${currentHotkey})`,
+        label: summonLabel,
         click: () => {
           if (overlayWindow && !overlayWindow.isDestroyed()) {
             positionOverlayBottomCenter(overlayWindow);
@@ -308,6 +325,7 @@ function setupTray(): void {
     tray?.setContextMenu(menu);
   };
 
+  refreshTrayMenu = rebuildMenu;
   rebuildMenu();
   tray.on("click", () => showHudWindow());
 }
@@ -338,9 +356,17 @@ ipcMain.handle("overlay:visibility", (_e, opts: { visible: boolean; clickThrough
   }
 });
 
-ipcMain.handle("desktop:setHotkey", (_e, accel: string) => {
-  return registerHotkey(accel || "Alt+Space");
-});
+ipcMain.handle(
+  "desktop:setHotkey",
+  (_e, payload: string | { accelerator?: string; enabled?: boolean }) => {
+    if (typeof payload === "string") {
+      return registerHotkey(payload || currentHotkey, true);
+    }
+    const accel = payload?.accelerator || currentHotkey || "Alt+Space";
+    const enabled = payload?.enabled ?? true;
+    return registerHotkey(accel, Boolean(enabled));
+  }
+);
 
 ipcMain.handle("desktop:setAutostart", (_e, enabled: boolean) => {
   app.setLoginItemSettings({
@@ -366,13 +392,14 @@ app.whenReady().then(async () => {
   hudWindow = createHudWindow();
   setupTray();
 
-  // Pull saved hotkey from backend if available
+  // Pull saved hotkey preference from backend (off by default)
   try {
     const boot = await httpGetJson(`${BASE_URL}/ui/bootstrap`);
     const savedHotkey = boot?.settings?.hotkey || "Alt+Space";
-    registerHotkey(savedHotkey);
+    const savedEnabled = Boolean(boot?.settings?.hotkey_enabled);
+    registerHotkey(savedHotkey, savedEnabled);
   } catch {
-    registerHotkey("Alt+Space");
+    registerHotkey("Alt+Space", false);
   }
 
   const reposition = () => {

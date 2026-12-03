@@ -69,6 +69,7 @@ export interface JarvisSettings {
   wake_word_model: string;
   voiceprint_lock_enabled: boolean;
   voiceprint_sensitivity: string;
+  hotkey_enabled: boolean;
   hotkey: string;
   autostart_enabled: boolean;
   server_port: number;
@@ -141,7 +142,7 @@ declare global {
       backendWsUrl: string;
       windowControl: (action: "minimize" | "maximize" | "hide" | "quit") => Promise<void>;
       setOverlayVisible: (visible: boolean, clickThrough?: boolean) => Promise<void>;
-      setHotkey: (accelerator: string) => Promise<boolean>;
+      setHotkey: (accelerator: string, enabled?: boolean) => Promise<boolean>;
       setAutostart: (enabled: boolean) => Promise<boolean>;
       getAutostart: () => Promise<boolean>;
       openExternal: (url: string) => Promise<void>;

@@ -31,7 +31,15 @@ from jarvis_win.tools.windows_vision import _describe_monitors, is_window_privac
 def test_dpapi_settings_roundtrip(tmp_path: Path) -> None:
     cfg_path = tmp_path / "settings.json"
     s1 = SettingsStore(cfg_path)
-    s1.update({"gemini_api_key": "test-secret-key-12345", "hud_color_theme": "STARK_FROST", "show_overlay_captions": False})
+    assert s1.current.hotkey_enabled is False
+    s1.update(
+        {
+            "gemini_api_key": "test-secret-key-12345",
+            "hud_color_theme": "STARK_FROST",
+            "show_overlay_captions": False,
+            "hotkey_enabled": True,
+        }
+    )
 
     # Verify secret is NOT stored in plaintext on disk
     raw_file = cfg_path.read_text(encoding="utf-8")
@@ -42,6 +50,7 @@ def test_dpapi_settings_roundtrip(tmp_path: Path) -> None:
     assert s2.current.gemini_api_key == "test-secret-key-12345"
     assert s2.current.hud_color_theme == "STARK_FROST"
     assert s2.current.show_overlay_captions is False
+    assert s2.current.hotkey_enabled is True
     assert s2.current.public_dict()["has_gemini_key"] is True
 
 

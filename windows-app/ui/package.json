@@ -1,6 +1,6 @@
 {
   "name": "jarvis-windows",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "J.A.R.V.I.S. for Windows — Standalone Desktop AI Assistant with Optional Android Link",
   "main": "dist-electron/main.js",
   "scripts": {

@@ -175,6 +175,7 @@ class JarvisWinSettings:
     voiceprint_lock_enabled: bool = False
     voiceprint_sensitivity: str = "BALANCED"
     enrolled_voiceprints_json: str = ""
+    hotkey_enabled: bool = False  # Off by default so it never conflicts with system/app shortcuts
     hotkey: str = "Alt+Space"
     autostart_enabled: bool = True
     server_port: int = 8765
