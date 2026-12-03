@@ -305,7 +305,7 @@ struct JarvisMainView: View {
                 let speechOk = await VoiceCaptureEngine.requestSpeechPermission()
                 orchestrator.refreshForegroundWakeMonitor()
                 if (!micOk || !speechOk), let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(settingsUrl)
+                    await UIApplication.shared.open(settingsUrl)
                 }
             }
         } else {

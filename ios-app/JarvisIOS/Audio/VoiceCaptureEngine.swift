@@ -781,7 +781,7 @@ final class VoiceCaptureEngine: @unchecked Sendable {
         ) { [weak self] notification in
             guard let self,
                   let info = notification.userInfo,
-                  let rawType = info[AVAudioSession.interruptionTypeKey] as? UInt,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
                 return
             }
@@ -803,7 +803,7 @@ final class VoiceCaptureEngine: @unchecked Sendable {
         ) { [weak self] notification in
             guard let self,
                   let info = notification.userInfo,
-                  let rawReason = info[AVAudioSession.routeChangeReasonKey] as? UInt,
+                  let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
                 return
             }
