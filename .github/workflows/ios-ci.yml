@@ -1,0 +1,96 @@
+name: Build & Test iOS/iPadOS (.ipa)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'ios-app/**'
+      - '.github/workflows/ios-ci.yml'
+  pull_request:
+    paths:
+      - 'ios-app/**'
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Select available iOS Simulator
+        id: sim
+        run: |
+          SIM_ID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable"):
+                      name = d.get("name", "")
+                      prio = 0 if "iPad" in name else (1 if "iPhone" in name else 2)
+                      candidates.append((prio, runtime, name, d["udid"]))
+          candidates.sort(key=lambda x: (x[0], x[1]), reverse=False)
+          # Prefer latest iOS runtime among top priority
+          best_prio = candidates[0][0]
+          top = [c for c in candidates if c[0] == best_prio]
+          top.sort(key=lambda x: x[1], reverse=True)
+          print(top[0][3])
+          PY
+          )
+          echo "Selected Simulator UDID: $SIM_ID"
+          echo "udid=$SIM_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Run XCTest suite on iOS Simulator
+        working-directory: ios-app
+        run: |
+          xcodebuild test \
+            -project Jarvis.xcodeproj \
+            -scheme Jarvis \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build/DerivedData \
+            ONLY_ACTIVE_ARCH=YES
+
+      - name: Build unsigned Release iOS/iPadOS archive (.xcarchive)
+        working-directory: ios-app
+        run: |
+          xcodebuild archive \
+            -project Jarvis.xcodeproj \
+            -scheme Jarvis \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/Jarvis.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package sideloadable Jarvis-iOS.ipa (SideStore / AltStore)
+        working-directory: ios-app
+        run: |
+          mkdir -p build/ipa/Payload build/dist
+          cp -R build/Jarvis.xcarchive/Products/Applications/Jarvis.app build/ipa/Payload/
+          file build/ipa/Payload/Jarvis.app/Jarvis
+          (cd build/ipa && zip -qry ../dist/Jarvis-iOS.ipa Payload)
+          (cd build/dist && shasum -a 256 Jarvis-iOS.ipa > SHA256SUMS-iOS.txt)
+          ls -lh build/dist
+
+      - name: Upload Jarvis-iOS.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-iOS-ipa
+          path: |
+            ios-app/build/dist/Jarvis-iOS.ipa
+            ios-app/build/dist/SHA256SUMS-iOS.txt
+          retention-days: 14

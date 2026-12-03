@@ -1,0 +1,98 @@
+import Foundation
+
+struct ToolExecutionOutput: Sendable {
+    let success: Bool
+    let message: String
+
+    static func ok(_ msg: String) -> ToolExecutionOutput { ToolExecutionOutput(success: true, message: msg) }
+    static func fail(_ msg: String) -> ToolExecutionOutput { ToolExecutionOutput(success: false, message: msg) }
+}
+
+final class ToolRuntimeContext: @unchecked Sendable {
+    let keychain: KeychainStore
+    let store: JarvisStore
+    let settingsProvider: () -> JarvisSettings
+    let geminiFactory: () -> GeminiClient
+    let pcBaseUrlProvider: () -> String
+    let sharedImageProvider: () -> Data?
+    let onReminderChanged: () -> Void
+
+    init(
+        keychain: KeychainStore,
+        store: JarvisStore,
+        settingsProvider: @escaping () -> JarvisSettings,
+        geminiFactory: @escaping () -> GeminiClient,
+        pcBaseUrlProvider: @escaping () -> String,
+        sharedImageProvider: @escaping () -> Data?,
+        onReminderChanged: @escaping () -> Void
+    ) {
+        self.keychain = keychain
+        self.store = store
+        self.settingsProvider = settingsProvider
+        self.geminiFactory = geminiFactory
+        self.pcBaseUrlProvider = pcBaseUrlProvider
+        self.sharedImageProvider = sharedImageProvider
+        self.onReminderChanged = onReminderChanged
+    }
+}
+
+protocol JarvisTool: Sendable {
+    var spec: ToolSpec { get }
+    func confirmationSummary(args: [String: Any]) -> String
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput
+}
+
+extension JarvisTool {
+    func confirmationSummary(args: [String: Any]) -> String {
+        "execute \(spec.name)"
+    }
+
+    func requiresConfirmation(args: [String: Any], safetyMode: SafetyMode) -> (Bool, String) {
+        switch safetyMode {
+        case .autonomous:
+            return spec.riskLevel == .critical ? (true, confirmationSummary(args: args)) : (false, "")
+        case .balanced:
+            return spec.riskLevel != .safe ? (true, confirmationSummary(args: args)) : (false, "")
+        case .strict:
+            return spec.riskLevel != .safe ? (true, confirmationSummary(args: args)) : (false, "")
+        }
+    }
+}
+
+final class ToolRegistry: @unchecked Sendable {
+    private let tools: [String: any JarvisTool]
+    private let order: [String]
+    private let keychain: KeychainStore
+    private let settingsProvider: () -> JarvisSettings
+
+    init(list: [any JarvisTool], keychain: KeychainStore, settingsProvider: @escaping () -> JarvisSettings) {
+        var map: [String: any JarvisTool] = [:]
+        var names: [String] = []
+        for t in list {
+            map[t.spec.name] = t
+            names.append(t.spec.name)
+        }
+        self.tools = map
+        self.order = names
+        self.keychain = keychain
+        self.settingsProvider = settingsProvider
+    }
+
+    var isPcLinked: Bool {
+        let s = settingsProvider()
+        return !s.pcBridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !keychain.getSecret(.pcBridgeToken).isEmpty
+    }
+
+    func activeSpecs() -> [ToolSpec] {
+        let linked = isPcLinked
+        return order.compactMap { name in
+            if name == "pc_bridge_action" && !linked { return nil }
+            return tools[name]?.spec
+        }
+    }
+
+    func tool(named name: String) -> (any JarvisTool)? {
+        tools[name]
+    }
+}

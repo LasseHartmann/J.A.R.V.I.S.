@@ -109,7 +109,10 @@ jobs:
           - **Auto-updates via Obtainium**: Add \`https://github.com/LasseHartmann/Jarvis-on-Android\` in Obtainium.
 
           ### Quick Install on Windows 10 / 11 (Standalone or Linked)
-          - Download **\`J.A.R.V.I.S Setup *.exe\`** (Installer) or **\`Jarvis-Windows-Portable-*.exe\`** (Portable) below. Runs 100% standalone or pairs with Android via 1-scan QR code.
+          - Download **\`J.A.R.V.I.S Setup *.exe\`** (Installer) or **\`Jarvis-Windows-Portable-*.exe\`** (Portable) below. Runs 100% standalone or pairs with Android & iOS/iPadOS simultaneously via 1-scan QR code.
+
+          ### Quick Install on iPad / iPhone (iOS & iPadOS 17+ · Free via SideStore / AltStore)
+          - Download **\`Jarvis-iOS.ipa\`** below and install with **[SideStore](https://sidestore.io)** (on-device Wi-Fi auto-refresh) or **[AltStore](https://altstore.io)** using any free Apple ID. Runs 100% standalone or pairs with Windows via 1-scan QR code (automatically imports keys & synced memories!).
 
           **Signing**: ${SIGNED_MODE}
           EOF
@@ -180,3 +183,101 @@ jobs:
           if ($exes) {
             gh release upload "$tag" @exes --clobber
           }
+
+  release-ios:
+    needs: release-apk
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Resolve version tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Select available iOS Simulator
+        id: sim
+        run: |
+          SIM_ID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable"):
+                      name = d.get("name", "")
+                      prio = 0 if "iPad" in name else (1 if "iPhone" in name else 2)
+                      candidates.append((prio, runtime, name, d["udid"]))
+          candidates.sort(key=lambda x: (x[0], x[1]))
+          best_prio = candidates[0][0]
+          top = [c for c in candidates if c[0] == best_prio]
+          top.sort(key=lambda x: x[1], reverse=True)
+          print(top[0][3])
+          PY
+          )
+          echo "udid=$SIM_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Run XCTest suite on iOS Simulator
+        working-directory: ios-app
+        run: |
+          xcodebuild test \
+            -project Jarvis.xcodeproj \
+            -scheme Jarvis \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build/DerivedData \
+            ONLY_ACTIVE_ARCH=YES
+
+      - name: Build unsigned Release iOS/iPadOS archive (.xcarchive)
+        working-directory: ios-app
+        run: |
+          xcodebuild archive \
+            -project Jarvis.xcodeproj \
+            -scheme Jarvis \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/Jarvis.xcarchive \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Jarvis-iOS.ipa & checksums
+        working-directory: ios-app
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p build/ipa/Payload build/dist
+          cp -R build/Jarvis.xcarchive/Products/Applications/Jarvis.app build/ipa/Payload/
+          (cd build/ipa && zip -qry ../dist/Jarvis-iOS.ipa Payload)
+          cp build/dist/Jarvis-iOS.ipa "build/dist/Jarvis-iOS-${TAG}.ipa"
+          (cd build/dist && shasum -a 256 Jarvis-iOS.ipa "Jarvis-iOS-${TAG}.ipa" > SHA256SUMS-iOS.txt)
+          ls -lh build/dist
+
+      - name: Upload Jarvis-iOS.ipa to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          gh release upload "$TAG" \
+            ios-app/build/dist/Jarvis-iOS.ipa \
+            "ios-app/build/dist/Jarvis-iOS-${TAG}.ipa" \
+            ios-app/build/dist/SHA256SUMS-iOS.txt \
+            --clobber

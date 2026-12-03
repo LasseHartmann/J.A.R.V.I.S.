@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>J.A.R.V.I.S.</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.jarvis.assistant.ios</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>jarvis</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Images</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.image</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>PDF Documents</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.adobe.pdf</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>whatsapp</string>
+		<string>spotify</string>
+		<string>youtube</string>
+		<string>youtubemusic</string>
+		<string>comgooglemaps</string>
+		<string>shortcuts</string>
+		<string>facetime</string>
+		<string>facetime-audio</string>
+		<string>music</string>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBlack</string>
+	</dict>
+	<key>UIRequiresFullScreen</key>
+	<false/>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_jarvis-link._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>J.A.R.V.I.S. discovers and links to your optional J.A.R.V.I.S. for Windows PC or Home Assistant server on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>J.A.R.V.I.S. uses the microphone for hands-free voice commands, follow-ups, and instant voice cancel.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>J.A.R.V.I.S. uses on-device speech recognition for foreground wake phrases and instant voice cancel.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>J.A.R.V.I.S. uses the camera for Gemini Camera Vision and scanning the Windows PC Link QR code.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>J.A.R.V.I.S. saves desktop screenshots beamed from your linked Windows PC into Photos.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>J.A.R.V.I.S. reads and creates calendar events when you ask.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>J.A.R.V.I.S. reads and creates calendar events when you ask.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>J.A.R.V.I.S. reads and creates Apple Reminders when you ask.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>J.A.R.V.I.S. reads and creates Apple Reminders when you ask.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>J.A.R.V.I.S. searches your contacts when you ask to message or call someone.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>J.A.R.V.I.S. uses your location for local weather and public transit queries.</string>
+</dict>
+</plist>

@@ -1,0 +1,455 @@
+import Foundation
+
+struct ToolParamSpec: Sendable {
+    let name: String
+    let type: String
+    let description: String
+    let required: Bool
+    let enumValues: [String]?
+
+    init(_ name: String, _ type: String, _ description: String, required: Bool = false, enumValues: [String]? = nil) {
+        self.name = name
+        self.type = type
+        self.description = description
+        self.required = required
+        self.enumValues = enumValues
+    }
+}
+
+struct ToolSpec: Sendable {
+    let name: String
+    let description: String
+    let riskLevel: RiskLevel
+    let params: [ToolParamSpec]
+
+    func toGeminiDeclaration() -> [String: Any] {
+        var props: [String: Any] = [:]
+        var req: [String] = []
+        for p in params {
+            var schema: [String: Any] = [
+                "type": p.type.uppercased(),
+                "description": p.description
+            ]
+            if let enums = p.enumValues {
+                schema["enum"] = enums
+            }
+            props[p.name] = schema
+            if p.required { req.append(p.name) }
+        }
+        return [
+            "name": name,
+            "description": description,
+            "parameters": [
+                "type": "OBJECT",
+                "properties": props,
+                "required": req
+            ]
+        ]
+    }
+
+    func toOpenAiTool() -> [String: Any] {
+        var props: [String: Any] = [:]
+        var req: [String] = []
+        for p in params {
+            var schema: [String: Any] = [
+                "type": p.type.lowercased(),
+                "description": p.description
+            ]
+            if let enums = p.enumValues {
+                schema["enum"] = enums
+            }
+            props[p.name] = schema
+            if p.required { req.append(p.name) }
+        }
+        return [
+            "type": "function",
+            "function": [
+                "name": name,
+                "description": description,
+                "parameters": [
+                    "type": "object",
+                    "properties": props,
+                    "required": req
+                ]
+            ]
+        ]
+    }
+}
+
+struct ToolCallItem: Sendable {
+    let id: String
+    let name: String
+    let argumentsJson: String
+
+    func decodedArguments() -> [String: Any] {
+        guard let data = argumentsJson.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return dict
+    }
+}
+
+struct LlmTurnMessage: @unchecked Sendable {
+    enum Role: String { case user, assistant, tool }
+    var role: Role
+    var content: String
+    var audioWav: Data? = nil
+    var imageJpeg: Data? = nil
+    var toolName: String? = nil
+    var toolCallId: String? = nil
+    var toolCalls: [ToolCallItem] = []
+    var rawGeminiParts: [[String: Any]]? = nil
+}
+
+struct LlmTurnResponse: @unchecked Sendable {
+    var text: String
+    var toolCalls: [ToolCallItem]
+    var rawGeminiParts: [[String: Any]]?
+}
+
+/// Unified Gemini 4 (SSE streaming, direct audio, Vision, Google Search Grounding, Function Calling)
+/// and OpenAI / Local Ollama compatible client.
+final class GeminiClient: @unchecked Sendable {
+    private let provider: AiProvider
+    private let apiKey: String
+    private let model: String
+    private let openAiBaseUrl: String
+    private let session: URLSession
+
+    init(
+        provider: AiProvider = .gemini,
+        apiKey: String,
+        model: String = GeminiModel.hydrogen.rawValue,
+        openAiBaseUrl: String = "https://api.openai.com/v1"
+    ) {
+        self.provider = provider
+        self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.openAiBaseUrl = openAiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 120
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func completeStreaming(
+        systemPrompt: String,
+        messages: [LlmTurnMessage],
+        tools: [ToolSpec],
+        onTextDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LlmTurnResponse {
+        if provider == .openAiCompatible {
+            return try await completeOpenAi(systemPrompt: systemPrompt, messages: messages, tools: tools, onTextDelta: onTextDelta)
+        }
+        return try await completeGeminiStreaming(systemPrompt: systemPrompt, messages: messages, tools: tools, onTextDelta: onTextDelta)
+    }
+
+    private func completeGeminiStreaming(
+        systemPrompt: String,
+        messages: [LlmTurnMessage],
+        tools: [ToolSpec],
+        onTextDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LlmTurnResponse {
+        guard !apiKey.isEmpty else {
+            throw NSError(domain: "JarvisLLM", code: 401, userInfo: [NSLocalizedDescriptionKey: "Gemini API key is not configured."])
+        }
+        guard let url = URL(
+            string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):streamGenerateContent?alt=sse&key=\(apiKey)"
+        ) else {
+            throw NSError(domain: "JarvisLLM", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Gemini endpoint URL."])
+        }
+
+        let contents = buildGeminiContents(messages)
+        var payload: [String: Any] = [
+            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "contents": contents,
+            "generationConfig": [
+                "temperature": 0.35,
+                "maxOutputTokens": 900
+            ]
+        ]
+        if !tools.isEmpty {
+            payload["tools"] = [["functionDeclarations": tools.map { $0.toGeminiDeclaration() }]]
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (bytes, response) = try await session.bytes(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            var errBody = ""
+            for try await line in bytes.lines { errBody += line }
+            throw NSError(domain: "JarvisLLM", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Gemini HTTP \(http.statusCode): \(String(errBody.prefix(240)))"
+            ])
+        }
+
+        var fullText = ""
+        var calls: [ToolCallItem] = []
+        var rawParts: [[String: Any]] = []
+
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data:") else { continue }
+            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if jsonStr.isEmpty || jsonStr == "[DONE]" { continue }
+            guard let data = jsonStr.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = root["candidates"] as? [[String: Any]],
+                  let first = candidates.first,
+                  let content = first["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]] else {
+                continue
+            }
+
+            for part in parts {
+                rawParts.append(part)
+                if let isThought = part["thought"] as? Bool, isThought { continue }
+                if let t = part["text"] as? String, !t.isEmpty {
+                    fullText += t
+                    onTextDelta(t)
+                }
+                if let fc = part["functionCall"] as? [String: Any],
+                   let name = fc["name"] as? String {
+                    let argsObj = (fc["args"] as? [String: Any]) ?? [:]
+                    let argsData = (try? JSONSerialization.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
+                    let argsJson = String(data: argsData, encoding: .utf8) ?? "{}"
+                    let callId = "call_\(UUID().uuidString.prefix(8))"
+                    calls.append(ToolCallItem(id: callId, name: name, argumentsJson: argsJson))
+                }
+            }
+        }
+
+        return LlmTurnResponse(text: fullText, toolCalls: calls, rawGeminiParts: rawParts.isEmpty ? nil : rawParts)
+    }
+
+    private func buildGeminiContents(_ messages: [LlmTurnMessage]) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for m in messages {
+            switch m.role {
+            case .user:
+                var parts: [[String: Any]] = []
+                if let wav = m.audioWav {
+                    parts.append(["inlineData": ["mimeType": "audio/wav", "data": wav.base64EncodedString()]])
+                }
+                if let jpg = m.imageJpeg {
+                    parts.append(["inlineData": ["mimeType": "image/jpeg", "data": jpg.base64EncodedString()]])
+                }
+                if !m.content.isEmpty {
+                    parts.append(["text": m.content])
+                }
+                if !parts.isEmpty {
+                    out.append(["role": "user", "parts": parts])
+                }
+
+            case .assistant:
+                if let raw = m.rawGeminiParts, !raw.isEmpty {
+                    out.append(["role": "model", "parts": raw])
+                } else {
+                    var parts: [[String: Any]] = []
+                    if !m.content.isEmpty { parts.append(["text": m.content]) }
+                    for tc in m.toolCalls {
+                        parts.append(["functionCall": ["name": tc.name, "args": tc.decodedArguments()]])
+                    }
+                    if !parts.isEmpty {
+                        out.append(["role": "model", "parts": parts])
+                    }
+                }
+
+            case .tool:
+                let name = m.toolName ?? "tool"
+                out.append([
+                    "role": "user",
+                    "parts": [[
+                        "functionResponse": [
+                            "name": name,
+                            "response": ["result": m.content]
+                        ]
+                    ]]
+                ])
+            }
+        }
+        return out
+    }
+
+    private func completeOpenAi(
+        systemPrompt: String,
+        messages: [LlmTurnMessage],
+        tools: [ToolSpec],
+        onTextDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LlmTurnResponse {
+        guard let url = URL(string: "\(openAiBaseUrl)/chat/completions") else {
+            throw NSError(domain: "JarvisLLM", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid OpenAI/Ollama base URL."])
+        }
+        var apiMsgs: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+        for m in messages {
+            switch m.role {
+            case .user:
+                apiMsgs.append(["role": "user", "content": m.content])
+            case .assistant:
+                var item: [String: Any] = ["role": "assistant", "content": m.content]
+                if !m.toolCalls.isEmpty {
+                    item["tool_calls"] = m.toolCalls.map { tc in
+                        [
+                            "id": tc.id,
+                            "type": "function",
+                            "function": ["name": tc.name, "arguments": tc.argumentsJson]
+                        ]
+                    }
+                }
+                apiMsgs.append(item)
+            case .tool:
+                apiMsgs.append([
+                    "role": "tool",
+                    "tool_call_id": m.toolCallId ?? "call",
+                    "content": m.content
+                ])
+            }
+        }
+
+        var payload: [String: Any] = [
+            "model": model,
+            "messages": apiMsgs,
+            "temperature": 0.35
+        ]
+        if !tools.isEmpty {
+            payload["tools"] = tools.map { $0.toOpenAiTool() }
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !apiKey.isEmpty {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let txt = String(data: data, encoding: .utf8) ?? ""
+            throw NSError(domain: "JarvisLLM", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "OpenAI/Ollama HTTP \(http.statusCode): \(String(txt.prefix(200)))"
+            ])
+        }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = root["choices"] as? [[String: Any]],
+              let msg = choices.first?["message"] as? [String: Any] else {
+            return LlmTurnResponse(text: "", toolCalls: [], rawGeminiParts: nil)
+        }
+        let text = (msg["content"] as? String) ?? ""
+        if !text.isEmpty { onTextDelta(text) }
+
+        var calls: [ToolCallItem] = []
+        if let tcs = msg["tool_calls"] as? [[String: Any]] {
+            for tc in tcs {
+                let cid = (tc["id"] as? String) ?? "call_\(UUID().uuidString.prefix(8))"
+                if let fn = tc["function"] as? [String: Any], let name = fn["name"] as? String {
+                    let argsStr = (fn["arguments"] as? String) ?? "{}"
+                    calls.append(ToolCallItem(id: cid, name: name, argumentsJson: argsStr))
+                }
+            }
+        }
+        return LlmTurnResponse(text: text, toolCalls: calls, rawGeminiParts: nil)
+    }
+
+    // MARK: - Multimodal Vision, Google Search Grounding & Voice Confirmation
+
+    func analyzeImage(jpegData: Data, prompt: String, systemInstruction: String? = nil) async throws -> String {
+        guard !apiKey.isEmpty else {
+            return "Gemini API key is required for Vision analysis."
+        }
+        guard let url = URL(
+            string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
+        ) else { return "Invalid Vision URL." }
+
+        var payload: [String: Any] = [
+            "contents": [[
+                "role": "user",
+                "parts": [
+                    ["inlineData": ["mimeType": "image/jpeg", "data": jpegData.base64EncodedString()]],
+                    ["text": prompt]
+                ]
+            ]],
+            "generationConfig": ["temperature": 0.25, "maxOutputTokens": 700]
+        ]
+        if let sys = systemInstruction {
+            payload["systemInstruction"] = ["parts": [["text": sys]]]
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, _) = try await session.data(for: req)
+        return Self.extractFirstText(from: data) ?? "I could not interpret the image."
+    }
+
+    func groundedWebSearch(query: String) async throws -> String {
+        guard !apiKey.isEmpty else {
+            return "Gemini API key is required for live web search."
+        }
+        guard let url = URL(
+            string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
+        ) else { return "Invalid search URL." }
+
+        let payload: [String: Any] = [
+            "contents": [["role": "user", "parts": [["text": query]]]],
+            "tools": [["google_search": [:]]],
+            "generationConfig": ["temperature": 0.2, "maxOutputTokens": 600]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, _) = try await session.data(for: req)
+        return Self.extractFirstText(from: data) ?? "No live web results found."
+    }
+
+    func classifyVoiceConfirmation(wavData: Data) async -> String {
+        guard !apiKey.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else {
+            return "UNCLEAR"
+        }
+        let payload: [String: Any] = [
+            "contents": [[
+                "role": "user",
+                "parts": [
+                    ["inlineData": ["mimeType": "audio/wav", "data": wavData.base64EncodedString()]],
+                    ["text": "The user is answering a yes/no security confirmation in English or German. Reply with ONLY one word: APPROVE, REJECT, or UNCLEAR."]
+                ]
+            ]],
+            "generationConfig": ["temperature": 0.0, "maxOutputTokens": 8]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        guard let (data, _) = try? await session.data(for: req),
+              let raw = Self.extractFirstText(from: data)?.uppercased() else {
+            return "UNCLEAR"
+        }
+        if raw.contains("APPROVE") { return "APPROVE" }
+        if raw.contains("REJECT") { return "REJECT" }
+        return "UNCLEAR"
+    }
+
+    private static func extractFirstText(from data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = root["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else {
+            return nil
+        }
+        let texts = parts.compactMap { part -> String? in
+            if (part["thought"] as? Bool) == true { return nil }
+            return part["text"] as? String
+        }
+        let joined = texts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+}

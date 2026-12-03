@@ -1,7 +1,7 @@
 {
   "name": "jarvis-windows",
-  "version": "4.0.1",
-  "description": "J.A.R.V.I.S. for Windows — Standalone Desktop AI Assistant with Optional Android Link",
+  "version": "4.1.0",
+  "description": "J.A.R.V.I.S. for Windows — Standalone Desktop AI Assistant with Optional Android & iOS/iPadOS Link",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev:vite": "vite --host 127.0.0.1 --port 5173",

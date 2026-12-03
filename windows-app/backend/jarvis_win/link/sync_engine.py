@@ -11,10 +11,13 @@ class SyncEngine:
     def __init__(self, db: JarvisDatabase) -> None:
         self._db = db
 
+    def export_snapshot(self) -> dict[str, Any]:
+        return self._db.export_sync_snapshot()
+
     def build_sync_message(self) -> dict[str, Any]:
         return {
             "type": "sync_delta",
-            "payload": self._db.export_sync_snapshot(),
+            "payload": self.export_snapshot(),
         }
 
     def apply_remote_snapshot(self, payload: dict[str, Any]) -> dict[str, int]:

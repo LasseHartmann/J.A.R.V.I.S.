@@ -1,0 +1,385 @@
+import PhotosUI
+import SwiftUI
+
+/// Adaptive pure-black J.A.R.V.I.S. workspace tailored for iPad (Split View, Stage Manager, landscape/portrait) & iPhone.
+struct JarvisMainView: View {
+    @ObservedObject var orchestrator: JarvisOrchestrator
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    @State private var directiveInput: String = ""
+    @State private var showSettings = false
+    @State private var showQrScanner = false
+    @State private var selectedPhotoItem: PhotosPickerItem? = nil
+
+    private var theme: HudTheme { orchestrator.settings.hudTheme }
+    private var accent: Color { theme.primaryColor }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topBar
+
+                if sizeClass == .regular {
+                    // iPad wide / landscape two-pane layout
+                    HStack(spacing: 0) {
+                        orbWorkspace(orbSize: 250)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if !orchestrator.messages.isEmpty || orchestrator.settings.showOverlayCaptions {
+                            Divider().background(Color.white.opacity(0.08))
+                            transcriptPanel
+                                .frame(width: 340)
+                        }
+                    }
+                } else {
+                    // iPhone / iPad Slide Over compact layout
+                    orbWorkspace(orbSize: 215)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                bottomDirectiveBar
+            }
+
+            if !orchestrator.toastMessage.isEmpty {
+                VStack {
+                    Text(orchestrator.toastMessage)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Color(white: 0.14), in: Capsule())
+                        .overlay(Capsule().stroke(accent.opacity(0.45), lineWidth: 1))
+                        .padding(.top, 58)
+                    Spacer()
+                }
+                .transition(.opacity)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showSettings) {
+            SettingsSheetView(orchestrator: orchestrator)
+        }
+        .sheet(isPresented: $showQrScanner) {
+            QrScannerSheetView(accent: accent) { uri in
+                Task {
+                    let res = await orchestrator.pcLink.pairFromQrUri(uri, syncKeysAndMemories: true)
+                    switch res {
+                    case .success(let msg): orchestrator.showToast(msg)
+                    case .failure(let err): orchestrator.showToast(err.localizedDescription)
+                    }
+                }
+            }
+        }
+        .onChange(of: selectedPhotoItem) { _, newItem in
+            guard let newItem else { return }
+            Task {
+                if let raw = try? await newItem.loadTransferable(type: Data.self),
+                   let img = UIImage(data: raw),
+                   let resized = CameraCaptureHelper.resizeIfNeeded(img, maxDim: 1440),
+                   let jpeg = resized.jpegData(compressionQuality: 0.82) {
+                    orchestrator.pendingSharedImage = jpeg
+                    orchestrator.showToast("Photo ready — ask J.A.R.V.I.S. about it.")
+                }
+                selectedPhotoItem = nil
+            }
+        }
+    }
+
+    // MARK: - Top Status Bar
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 8, height: 8)
+                Text("J.A.R.V.I.S.")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .tracking(2.0)
+                    .foregroundStyle(.white)
+            }
+
+            // Standalone vs Linked Windows PC pill
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(orchestrator.pcLinkStatus.connected ? Color.green : Color.gray.opacity(0.6))
+                    .frame(width: 6, height: 6)
+                Text(
+                    orchestrator.pcLinkStatus.connected
+                        ? "PC · \(orchestrator.pcLinkStatus.pcName.isEmpty ? "Linked" : orchestrator.pcLinkStatus.pcName)"
+                        : (orchestrator.registry.isPcLinked ? "PC Offline" : "Standalone")
+                )
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.72))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.06), in: Capsule())
+
+            Spacer()
+
+            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                Image(systemName: orchestrator.pendingSharedImage != nil ? "photo.fill.on.rectangle.fill" : "photo")
+                    .font(.system(size: 16))
+                    .foregroundStyle(orchestrator.pendingSharedImage != nil ? accent : .white.opacity(0.75))
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+
+            Button {
+                showQrScanner = true
+            } label: {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.06), in: Circle())
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - Central 3D Orb & Controls
+
+    private func orbWorkspace(orbSize: CGFloat) -> some View {
+        VStack(spacing: 18) {
+            Spacer()
+
+            FibonacciOrbView(
+                state: orchestrator.state,
+                rms: orchestrator.rmsLevel,
+                theme: theme,
+                size: orbSize
+            )
+            .onTapGesture {
+                orchestrator.triggerVoiceSession()
+            }
+
+            VStack(spacing: 6) {
+                Text(statusLine)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .multilineTextAlignment(.center)
+
+                if orchestrator.state != .idle {
+                    Button {
+                        orchestrator.instantVoiceCancel(propagateToPc: true)
+                    } label: {
+                        Label("Cancel", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.42))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Color.red.opacity(0.14), in: Capsule())
+                    }
+                    .padding(.top, 4)
+                }
+
+                if orchestrator.settings.showOverlayCaptions && !orchestrator.caption.isEmpty && orchestrator.state != .idle {
+                    Text(orchestrator.caption)
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 6)
+                }
+            }
+
+            if let pending = orchestrator.pendingConfirmation {
+                confirmationCard(pending)
+                    .padding(.horizontal, 24)
+            }
+
+            if orchestrator.pendingSharedImage != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "eye.fill").foregroundStyle(accent)
+                    Text("Image attached for Vision")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                    Button {
+                        orchestrator.pendingSharedImage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.08), in: Capsule())
+            }
+
+            if sizeClass != .regular, let last = orchestrator.messages.last, !last.isUser, orchestrator.settings.showOverlayCaptions {
+                Text(last.text)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.78))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(4)
+                    .padding(.horizontal, 26)
+            }
+
+            Spacer()
+        }
+    }
+
+    private var statusLine: String {
+        if orchestrator.state == .idle {
+            if !orchestrator.keychain.hasActiveApiKey(for: orchestrator.settings) {
+                return "Open Settings to add a Gemini API key (or scan Windows PC QR)"
+            }
+            if orchestrator.settings.foregroundWakeEnabled {
+                return "Standby · Say \"\(orchestrator.settings.wakePhrase.displayName)\" or tap the orb"
+            }
+            return "Standby · Tap the orb to speak"
+        }
+        return orchestrator.state.label
+    }
+
+    private func confirmationCard(_ pending: PendingConfirmation) -> some View {
+        VStack(spacing: 12) {
+            Text(pending.isRemotePc ? "Windows PC Confirmation Required" : "Authorization Required")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(accent)
+            Text(pending.summary)
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                Button {
+                    orchestrator.resolveConfirmation(true)
+                } label: {
+                    Text("Authorize")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(accent, in: RoundedRectangle(cornerRadius: 12))
+                }
+                Button {
+                    orchestrator.resolveConfirmation(false)
+                } label: {
+                    Text("Cancel")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.red.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 440)
+        .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.45), lineWidth: 1))
+    }
+
+    // MARK: - iPad Side Transcript Panel
+
+    private var transcriptPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("TRANSCRIPT")
+                    .font(.caption2.weight(.semibold))
+                    .tracking(1.4)
+                    .foregroundStyle(.white.opacity(0.5))
+                Spacer()
+                Button("Clear") { orchestrator.messages.removeAll() }
+                    .font(.caption2)
+                    .foregroundStyle(accent)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(orchestrator.messages) { msg in
+                            HStack {
+                                if msg.isUser { Spacer(minLength: 32) }
+                                Text(msg.text)
+                                    .font(.callout)
+                                    .foregroundStyle(msg.isUser ? .black : .white.opacity(0.9))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        msg.isUser ? accent : Color(white: 0.12),
+                                        in: RoundedRectangle(cornerRadius: 14)
+                                    )
+                                if !msg.isUser { Spacer(minLength: 32) }
+                            }
+                            .id(msg.id)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 16)
+                }
+                .onChange(of: orchestrator.messages.count) { _, _ in
+                    if let last = orchestrator.messages.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .background(Color(white: 0.03))
+    }
+
+    // MARK: - Bottom Typed Directive Bar
+
+    private var bottomDirectiveBar: some View {
+        HStack(spacing: 10) {
+            TextField("Type a directive (EN / DE)...", text: $directiveInput)
+                .textFieldStyle(.plain)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.10), lineWidth: 1))
+                .submitLabel(.send)
+                .onSubmit { sendTypedDirective() }
+
+            Button {
+                orchestrator.triggerVoiceSession()
+            } label: {
+                Image(systemName: orchestrator.state == .listening ? "stop.fill" : "mic.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(orchestrator.state == .listening ? .white : .black)
+                    .frame(width: 42, height: 42)
+                    .background(orchestrator.state == .listening ? Color.red : accent, in: Circle())
+            }
+
+            if !directiveInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    sendTypedDirective()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.black)
+                        .frame(width: 42, height: 42)
+                        .background(accent, in: Circle())
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.black)
+    }
+
+    private func sendTypedDirective() {
+        let txt = directiveInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !txt.isEmpty else { return }
+        directiveInput = ""
+        Task { _ = await orchestrator.runTextDirective(txt, speak: orchestrator.settings.ttsEnabled) }
+    }
+}

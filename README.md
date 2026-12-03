@@ -1,14 +1,14 @@
-# J.A.R.V.I.S. — Universal Android & Windows AI Assistant
+# J.A.R.V.I.S. — Universal Android, iOS/iPadOS & Windows AI Assistant
 
 [![Download Latest Release](https://img.shields.io/github/v/release/LasseHartmann/Jarvis-on-Android?label=Download%20Latest%20Release&style=for-the-badge&color=F0B44C)](https://github.com/LasseHartmann/Jarvis-on-Android/releases/latest)
 [![Build & Release](https://github.com/LasseHartmann/Jarvis-on-Android/actions/workflows/release.yml/badge.svg)](https://github.com/LasseHartmann/Jarvis-on-Android/actions/workflows/release.yml)
 
-A minimalist, voice-controlled **Android 12+** and **Windows 10/11** AI assistant inspired by J.A.R.V.I.S.  
-**Both apps run 100% standalone on any Android device or any Windows PC** — and optionally link together over local Wi-Fi or Tailscale for instant two-way handoff, real-time sync, and cross-device control.
+A minimalist, voice-controlled **Android 12+**, **iOS/iPadOS 17+**, and **Windows 10/11** AI assistant inspired by J.A.R.V.I.S.  
+**All three apps run 100% standalone on any compatible device** — and optionally link together simultaneously over local Wi-Fi or Tailscale for instant handoff, real-time CRDT sync, and cross-device control.
 
 ---
 
-## J.A.R.V.I.S. for Windows (`v4.0.0` · Windows 10 & 11)
+## J.A.R.V.I.S. for Windows (`v4.1.0` · Windows 10 & 11)
 
 Lives in [`windows-app/`](windows-app/). Works completely **standalone** on any Windows desktop or laptop (NVIDIA, AMD Radeon, Intel Arc/Integrated GPUs; 1, 2, or 3+ monitors with Per-Monitor DPI Awareness v2; 0, 1, or N cameras):
 
@@ -16,16 +16,16 @@ Lives in [`windows-app/`](windows-app/). Works completely **standalone** on any 
 - **0 MB GPU VRAM Overhead**: `openWakeWord` (4 selectable wake phrases), **NVIDIA NeMo SpeakerNet** Voiceprint Lock, instant bilingual **"Cancel / Stop / Abbrechen"** voice kill-switch, and multi-camera capture run strictly on CPU — leaving 100% of your GPU VRAM free.
 - **53 Native Windows, Vision, Multi-Camera, Mouse/UI Pilot & Optional Relay Tools**:
   - Core controls (`pc_open_url`, `pc_media_control`, WASAPI `pc_set_volume`, `pc_set_brightness`, `pc_notify`, `pc_lock`, confirmed `pc_power_action`), Start Menu App & Win32 Window Manager, **Multi-Monitor Screen Vision** (captures all displays simultaneously with Privacy Shield), **Multi-Camera Vision** (`pc_list_cameras`, `pc_look_with_camera` across all integrated/USB/virtual cameras), **AI Vision-Guided Mouse & Keyboard Pilot** (`pc_locate_and_click`, drag, scroll, Unicode typing, deep UIA), **Universal Hardware Telemetry** (CPU, RAM, NVIDIA/AMD/Intel GPU, laptop battery or desktop AC power), File Search + confirmed **PowerShell**, Worldwide Weather & Public Transit, Amazon Alexa, and Home Assistant.
-- **Optional Bidirectional Android Companion Link**:
-  - **1-Scan QR Pairing & AES-256-GCM Bootstrap**: Scan the QR code from Jarvis on Android over **mDNS (`_jarvis-link._tcp.local.`)** + WebSocket (`/ws/phone`) — or skip pairing entirely to use Windows standalone (and unlink anytime).
-  - **Smart `<65 ms` Dual-Device Wake Arbitration**, **Instant Tab & Route Handoff**, **Bidirectional Remote Confirmation Passthrough**, **On-Demand Clipboard / Screenshot / File Beam**, **Remote Camera Peek**, **Coordinated Protocols & Opt-In Gaming Mode Toast Relay**, **Cross-Device Cancel Kill-Switch**, and **Real-Time CRDT Sync**.
+- **Optional Multi-Companion Link (Android + iPad/iPhone Simultaneously)**:
+  - **1-Scan Bidirectional QR Pairing & AES-256-GCM Bootstrap**: Scan the QR code from Jarvis on Android or iOS/iPadOS over **mDNS (`_jarvis-link._tcp.local.`)** + WebSocket (`/ws/phone`) — fresh companion devices automatically receive your encrypted keys, theme, and CRDT memories! Or skip pairing completely to use Windows standalone (and unlink anytime).
+  - **Smart `<65 ms` Multi-Device Wake Arbitration**, **Instant Tab & Route Handoff**, **Bidirectional Remote Confirmation Passthrough**, **On-Demand Clipboard / Screenshot / File Beam**, **Remote Camera Peek**, **Coordinated Protocols & Opt-In Gaming Mode Toast Relay**, **Cross-Device Cancel Kill-Switch**, and **Real-Time Multi-Device CRDT Sync**.
 
 ### Run or Build J.A.R.V.I.S. for Windows
 ```powershell
 # Launch in dev mode (auto-creates Python 3.11 venv + launches Electron HUD & Tray)
 .\windows-app\scripts\dev.ps1
 
-# Optional: open Windows Defender Firewall if using the optional Android Link (TCP 8765 + mDNS UDP 5353)
+# Optional: open Windows Defender Firewall if using the optional Companion Link (TCP 8765 + mDNS UDP 5353)
 .\windows-app\scripts\add_firewall_rule.ps1
 
 # Build standalone Portable .exe + NSIS Installer (.exe)
@@ -34,7 +34,29 @@ Lives in [`windows-app/`](windows-app/). Works completely **standalone** on any 
 
 ---
 
-## J.A.R.V.I.S. for Android (`v4.0.0` · Android 12+ · Universal Multi-ABI)
+## J.A.R.V.I.S. for iOS & iPadOS (`v4.1.0` · iOS/iPadOS 17+ · Native SwiftUI)
+
+Lives in [`ios-app/`](ios-app/). Compiled natively on GitHub Actions (`macos-latest`) into a zero-dependency **universal iPad & iPhone `.ipa`** with a single App ID for effortless free sideloading — works **100% standalone** OR linked to **J.A.R.V.I.S. for Windows** (even simultaneously alongside Android!):
+
+- **Adaptive iPad & iPhone 3D Fibonacci Orb UI**: Full-screen, **Split View**, and **Stage Manager** adaptive layout (60–120 Hz ProMotion `TimelineView`), pure-black Stark HUD with **5 themes**, **off-by-default live captions**, one-tap **Cancel** pill, and **PhotosPicker** / **Open-In** image vision.
+- **Ultra-Low-Latency Bilingual Voice, Stark DSP & Instant Cancel**:
+  - Streams **Gemini 4** SSE replies directly into **Gemini 3.8 Flash Lite TTS** (`Charon`, `Orus`, `Enceladus`) with stateful **Stark Helmet Intercom Audio DSP** (plus offline `AVSpeechSynthesizer` fallback), foreground on-device `SFSpeechRecognizer` wake phrases & instant bilingual **"Cancel / Stop / Abbrechen"** kill-switch.
+- **Native Apple Ecosystem, AppIntents & ~33 Tools**:
+  - **Apple AppIntents & Shortcuts**: Summon from **Siri** (*"Hey Siri, Summon Jarvis"* / *"Ask Jarvis"*), **Control Center**, **Lock Screen**, **Action Button**, or a 2-action **Take Screenshot → Analyze Image with Jarvis** Apple Shortcut! Also invokes any custom Apple Shortcut (`run_apple_shortcut`).
+  - **Native Apple & Cloud Tools**: Apple Calendar (`EventKit`), Apple Reminders, Apple Contacts, Apple/Google Maps navigation, Apple Music / Spotify / YouTube deep links, Camera Vision (`look_with_camera` front/rear), Clipboard, Device Telemetry, Live Web Grounding, Open-Meteo Weather, Global Public Transit, Home Assistant, Amazon Alexa, and Local CRDT Memories/Protocols/Reminders.
+  - **Optional Windows PC Link**: 1-Scan QR pairing (**auto-imports encrypted Gemini/smart-home keys & memories from Windows!**), Bonjour mDNS auto-discovery, full remote PC control (`pc_bridge_action`), inbound file/photo/clipboard/URL/camera-peek beam, and cross-device Cancel kill-switch.
+
+### Install on iPad / iPhone for Free (No Mac Required)
+1. Download **`Jarvis-iOS.ipa`** from **[Releases → Latest](https://github.com/LasseHartmann/Jarvis-on-Android/releases/latest)** on your iPad or iPhone.
+2. Install using **[SideStore](https://sidestore.io)** *(recommended — auto-refreshes the 7-day free Apple ID signature directly on your iPad over Wi-Fi without needing a PC)* or **[AltStore](https://altstore.io)** *(refreshes automatically when your Windows PC is on the same Wi-Fi)*.
+3. Open **J.A.R.V.I.S.**:
+   - **Linked setup (2 seconds)**: Open **Settings → Scan Windows QR** to pair with J.A.R.V.I.S. for Windows and automatically import your encrypted Gemini API key & synced memories!
+   - **Standalone setup**: Open **Settings** and paste your Gemini API key (stored securely in the **iOS Keychain**).
+4. *(Optional)* Create a 2-step **Apple Shortcut** (`Take Screenshot` → `Analyze Image with J.A.R.V.I.S.`) and pin it to **Control Center** or **Back Tap** for 1-tap Screen Vision anywhere on iPadOS/iOS!
+
+---
+
+## J.A.R.V.I.S. for Android (`v4.1.0` · Android 12+ · Universal Multi-ABI)
 
 Works completely **standalone** on any Android 12+ phone or tablet (`arm64-v8a`, `armeabi-v7a`, `x86_64`) — including Google Pixel, Samsung Galaxy, OnePlus, Motorola, Nothing, Sony, Xiaomi, and tablets:
 
@@ -75,7 +97,7 @@ irm https://raw.githubusercontent.com/LasseHartmann/Jarvis-on-Android/main/scrip
 ## Security & Privacy
 
 - **Zero bundled keys or device specifics**: No API keys, tokens, LAN IPs, personal hostnames, or device-specific hardcoding are shipped in this repository.
-- **Hardware / OS-backed encryption**: Android stores secrets in **Android Keystore (`AES/GCM/NoPadding`)** excluded from cloud backups; Windows encrypts all secrets via **Windows DPAPI (`CryptProtectData`)**.
+- **Hardware / OS-backed encryption**: Android stores secrets in **Android Keystore (`AES/GCM/NoPadding`)** excluded from cloud backups; iOS/iPadOS stores secrets in the **iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`)**; Windows encrypts all secrets via **Windows DPAPI (`CryptProtectData`)**.
 - **Privacy Shields**: Both Android Accessibility and Windows Screen Vision / UIA automatically redact password fields and block password managers & banking windows before visual/UI context ever leaves the device.
 
 ---

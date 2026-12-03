@@ -1,3 +1,3 @@
 """J.A.R.V.I.S. for Windows — Local AI Core & Phone Link Sidecar."""
 
-__version__ = "4.0.1"
+__version__ = "4.1.0"

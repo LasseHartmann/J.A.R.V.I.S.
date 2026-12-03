@@ -453,3 +453,88 @@ def test_cross_device_link_and_camera_tools(tmp_path: Path) -> None:
     assert "phone_camera_peek" not in prompt_standalone
     prompt_linked = build_system_prompt(store.current, "CPU 12%", "Phone ONLINE", [], [], phone_linked=True)
     assert "phone_camera_peek" in prompt_linked
+
+
+def test_multi_companion_simultaneous_and_bidirectional_bootstrap(tmp_path: Path) -> None:
+    """Verifies Android + iPad can link simultaneously to Windows & fresh companion receives encrypted pc_bootstrap."""
+    store = SettingsStore(tmp_path / "settings.json")
+    store.update(
+        {
+            "gemini_api_key": "pc-existing-gemini-key",
+            "hud_color_theme": "STARK_FROST",
+            "tts_enabled": False,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "jarvis.db")
+    db.upsert_memory("workspace", "Dual display desk", "fact", updated_at_ms=5000)
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        tok = store.current.pc_bridge_token
+
+        # 1) Fresh tablet scans Windows QR without its own Gemini key -> receives encrypted pc_bootstrap
+        qr = client.get("/ui/pairing-qr").json()
+        assert qr["uri"].startswith("jarvis-pair://v1?")
+        ek = app.state.runtime.phone_hub._pairing.ephemeral_key_bytes
+        iv, ct = encrypt_bootstrap_bundle(ek, {"device_name": "Apple Tablet", "sync_snapshot": {"memories": []}})
+        boot = client.post(
+            "/pair/bootstrap",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"iv": iv, "ciphertext": ct},
+        )
+        assert boot.status_code == 200
+        body = boot.json()
+        assert "pc_bootstrap" in body
+        pc_plain = decrypt_bootstrap_bundle(ek, body["pc_bootstrap"]["iv"], body["pc_bootstrap"]["ciphertext"])
+        assert pc_plain["gemini_api_key"] == "pc-existing-gemini-key"
+        assert pc_plain["hud_color_theme"] == "STARK_FROST"
+        assert any(m["mem_key"] == "workspace" for m in pc_plain["sync_snapshot"]["memories"])
+        # Existing Windows key must NOT have been wiped
+        assert store.current.gemini_api_key == "pc-existing-gemini-key"
+
+        # 2) Android Phone AND Apple Tablet connect simultaneously without disconnecting each other
+        with client.websocket_connect(f"/ws/phone?token={tok}") as android_ws, client.websocket_connect(
+            f"/ws/phone?token={tok}"
+        ) as ipad_ws:
+            assert json.loads(android_ws.receive_text())["type"] == "hello"
+            assert json.loads(android_ws.receive_text())["type"] == "sync_delta"
+            assert json.loads(ipad_ws.receive_text())["type"] == "hello"
+            assert json.loads(ipad_ws.receive_text())["type"] == "sync_delta"
+
+            android_ws.send_text(json.dumps({"type": "heartbeat", "device_name": "Android Phone", "battery_pct": 81}))
+            assert json.loads(android_ws.receive_text())["type"] == "heartbeat_ack"
+            ipad_ws.send_text(json.dumps({"type": "heartbeat", "device_name": "Apple Tablet", "battery_pct": 94}))
+            assert json.loads(ipad_ws.receive_text())["type"] == "heartbeat_ack"
+
+            hub = app.state.runtime.phone_hub
+            assert hub.phone_status["companion_count"] == 2
+            summary = hub.phone_status_summary()
+            assert "Android Phone ONLINE" in summary
+            assert "Apple Tablet ONLINE" in summary
+
+            # 3) CRDT sync from Android propagates through PC to iPad automatically
+            android_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "sync_delta",
+                        "payload": {
+                            "memories": [
+                                {"mem_key": "flight", "content": "Gate B12", "updated_at_ms": 9999999, "deleted": 0}
+                            ]
+                        },
+                    }
+                )
+            )
+            propagated = json.loads(ipad_ws.receive_text())
+            assert propagated["type"] == "sync_delta"
+            assert any(m["mem_key"] == "flight" for m in propagated["payload"]["memories"])
+
+            # 4) Cancel from iPad relays to Android immediately
+            ipad_ws.send_text(json.dumps({"type": "cancel_relay", "ts_ms": 55555}))
+            relayed_cancel = json.loads(android_ws.receive_text())
+            assert relayed_cancel["type"] == "cancel_relay"
+
+            # 5) Inbound relay_tool from Android replies directly to Android
+            android_ws.send_text(json.dumps({"type": "relay_tool", "request_id": "req_a1", "action": "cancel_pc", "payload": {}}))
+            res_a = json.loads(android_ws.receive_text())
+            assert res_a["type"] == "relay_result" and res_a["request_id"] == "req_a1" and res_a["success"] is True
