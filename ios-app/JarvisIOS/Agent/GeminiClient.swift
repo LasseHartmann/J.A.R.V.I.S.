@@ -123,6 +123,7 @@ final class GeminiClient: @unchecked Sendable {
     private let provider: AiProvider
     private let apiKey: String
     private let model: String
+    private let thinkingLevel: ThinkingLevel
     private let openAiBaseUrl: String
     private let session: URLSession
 
@@ -130,6 +131,7 @@ final class GeminiClient: @unchecked Sendable {
         provider: AiProvider = .gemini,
         apiKey: String,
         model: String = GeminiModel.hydrogen.rawValue,
+        thinkingLevel: ThinkingLevel = .minimal,
         openAiBaseUrl: String = "https://api.openai.com/v1",
         session: URLSession = GeminiClient.sharedSession
     ) {
@@ -137,6 +139,7 @@ final class GeminiClient: @unchecked Sendable {
         self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = trimmedModel.hasPrefix("models/") ? String(trimmedModel.dropFirst(7)) : trimmedModel
+        self.thinkingLevel = thinkingLevel
         self.openAiBaseUrl = openAiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.session = session
     }
@@ -171,14 +174,19 @@ final class GeminiClient: @unchecked Sendable {
         return payload
     }
 
-    private func buildGenerationConfig(temperature: Double, maxOutputTokens: Int) -> [String: Any] {
+    private func buildGenerationConfig(
+        temperature: Double,
+        maxOutputTokens: Int,
+        thinkingLevelOverride: ThinkingLevel? = nil
+    ) -> [String: Any] {
         var genConfig: [String: Any] = [
             "temperature": temperature,
             "maxOutputTokens": maxOutputTokens
         ]
         let lower = model.lowercased()
         if lower.hasPrefix("gemini-4") || lower.hasPrefix("gemini-3") {
-            genConfig["thinkingConfig"] = ["thinkingLevel": "LOW"]
+            let level = thinkingLevelOverride ?? thinkingLevel
+            genConfig["thinkingConfig"] = ["thinkingLevel": level.rawValue]
         }
         return genConfig
     }
@@ -415,6 +423,52 @@ final class GeminiClient: @unchecked Sendable {
 
     // MARK: - Multimodal Vision, Google Search Grounding & Voice Confirmation
 
+    /// Invokes Gemini `:generateContent` with optional JPEG attachment for deep reasoning / specialist tasks
+    /// (typically called on `gemini-4-neon` with `thinkingLevel: .medium`).
+    func generateDeepResponse(
+        prompt: String,
+        imageJpeg: Data? = nil,
+        systemInstruction: String? = nil,
+        maxOutputTokens: Int = 1800
+    ) async throws -> String {
+        guard !apiKey.isEmpty else {
+            throw NSError(domain: "JarvisLLM", code: 401, userInfo: [NSLocalizedDescriptionKey: "Gemini API key is required for Deep Think Specialist."])
+        }
+        guard let url = URL(
+            string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
+        ) else {
+            throw NSError(domain: "JarvisLLM", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Gemini endpoint URL."])
+        }
+
+        var parts: [[String: Any]] = []
+        if let jpg = imageJpeg {
+            parts.append(["inlineData": ["mimeType": "image/jpeg", "data": jpg.base64EncodedString()]])
+        }
+        parts.append(["text": prompt])
+
+        var payload: [String: Any] = [
+            "contents": [["role": "user", "parts": parts]],
+            "generationConfig": buildGenerationConfig(temperature: 0.3, maxOutputTokens: maxOutputTokens)
+        ]
+        if let sys = systemInstruction, !sys.isEmpty {
+            payload["systemInstruction"] = ["parts": [["text": sys]]]
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let errBody = String(data: data, encoding: .utf8) ?? ""
+            throw NSError(domain: "JarvisLLM", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Gemini Specialist HTTP \(http.statusCode): \(String(errBody.prefix(240)))"
+            ])
+        }
+        return Self.extractFirstText(from: data) ?? "Deep Think Specialist produced no response."
+    }
+
     func analyzeImage(jpegData: Data, prompt: String, systemInstruction: String? = nil) async throws -> String {
         guard !apiKey.isEmpty else {
             return "Gemini API key is required for Vision analysis."
@@ -481,7 +535,7 @@ final class GeminiClient: @unchecked Sendable {
                     ["text": "The user is answering a yes/no security confirmation in English or German. Reply with ONLY one word: APPROVE, REJECT, or UNCLEAR."]
                 ]
             ]],
-            "generationConfig": buildGenerationConfig(temperature: 0.0, maxOutputTokens: 16)
+            "generationConfig": buildGenerationConfig(temperature: 0.0, maxOutputTokens: 16, thinkingLevelOverride: .minimal)
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

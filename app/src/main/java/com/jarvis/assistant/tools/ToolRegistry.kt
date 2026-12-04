@@ -38,9 +38,10 @@ class ToolRegistry(
             SetDndTool(context),
             MediaControlTool(context),
             OpenSystemPanelTool(context),
-            // Multimodal Vision (Screen & Rear Camera)
+            // Multimodal Vision (Screen & Rear Camera) & Tier 2 Deep Specialist
             AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot),
             LookWithCameraTool(context, settingsProvider),
+            DeepThinkSpecialistTool(context, settingsProvider, prepareScreenForPilot),
             // Live Web Grounding, GPS, Weather & Public Transit
             LiveWebAnswerTool(settingsProvider),
             FetchWebpageTool(),

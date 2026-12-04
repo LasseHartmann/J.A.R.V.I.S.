@@ -114,6 +114,10 @@ final class ToolRegistry: @unchecked Sendable {
         return hasToken && hasUrlOrMesh
     }
 
+    var totalToolCount: Int {
+        order.count
+    }
+
     func activeSpecs() -> [ToolSpec] {
         let linked = isPcLinked
         return order.compactMap { name in

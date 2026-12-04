@@ -4,7 +4,9 @@ import {
   Bell,
   Copy,
   Cpu,
+  ExternalLink,
   Home,
+  Info,
   Laptop,
   Link2,
   Mic,
@@ -13,6 +15,7 @@ import {
   Network,
   Pencil,
   QrCode,
+  RefreshCw,
   Send,
   Settings,
   Shield,
@@ -24,10 +27,12 @@ import {
   Tv,
   Volume2,
   X,
+  Zap,
 } from "lucide-react";
 import { FibonacciOrb } from "../components/FibonacciOrb";
 import { HudThemeKey, resolveFinish, STARK_FINISHES } from "../theme/starkTheme";
 import {
+  AboutInfo,
   AuditLogItem,
   DeviceType,
   JarvisSettings,
@@ -41,6 +46,7 @@ import {
   ProtocolItem,
   ReminderItem,
   TelemetryData,
+  UpdateCheckResult,
 } from "../types";
 
 const DEVICE_TYPE_OPTIONS: { value: DeviceType; label: string }[] = [
@@ -74,7 +80,7 @@ function renderDeviceIcon(dt: string) {
   }
 }
 
-type NavTab = "overview" | "core" | "security" | "ecosystem" | "routines";
+type NavTab = "overview" | "core" | "security" | "ecosystem" | "routines" | "about";
 
 const BASE = window.jarvisDesktop?.backendBaseUrl || "http://127.0.0.1:8765";
 const WS_URL = window.jarvisDesktop?.backendWsUrl || "ws://127.0.0.1:8765/ws/ui";
@@ -124,7 +130,11 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
+  const [appVersion, setAppVersion] = useState("5.1.0");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [oaiKeyDraft, setOaiKeyDraft] = useState("");
+  const [oaiBaseUrlDraft, setOaiBaseUrlDraft] = useState("https://api.openai.com/v1");
+  const [oaiModelDraft, setOaiModelDraft] = useState("gpt-4o-mini");
   const [haUrlDraft, setHaUrlDraft] = useState("");
   const [haTokenDraft, setHaTokenDraft] = useState("");
   const [alexaTokenDraft, setAlexaTokenDraft] = useState("");
@@ -132,6 +142,11 @@ export const HudView: React.FC = () => {
   const [alexaWebhookDraft, setAlexaWebhookDraft] = useState("");
   const [hotkeyDraft, setHotkeyDraft] = useState("Alt+Space");
   const [autostartOn, setAutostartOn] = useState(false);
+
+  // About & Update Checker
+  const [aboutInfo, setAboutInfo] = useState<AboutInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
 
   // New Protocol form
   const [protoName, setProtoName] = useState("");
@@ -148,6 +163,7 @@ export const HudView: React.FC = () => {
   const refreshBootstrap = useCallback(async () => {
     try {
       const data = await api("/ui/bootstrap");
+      if (data.version) setAppVersion(String(data.version));
       setSettings(data.settings);
       setTelemetry(data.telemetry);
       setPhone(data.phone);
@@ -162,6 +178,8 @@ export const HudView: React.FC = () => {
       setProtocols(data.protocols || []);
       setReminders(data.reminders || []);
       setAuditLogs(data.audit_logs || []);
+      setOaiBaseUrlDraft(data.settings?.open_ai_base_url || "https://api.openai.com/v1");
+      setOaiModelDraft(data.settings?.open_ai_model || "gpt-4o-mini");
       setHaUrlDraft(data.settings?.home_assistant_url || "");
       setAlexaDeviceDraft(data.settings?.alexa_default_device || "");
       setAlexaWebhookDraft(data.settings?.alexa_webhook_url || "");
@@ -173,6 +191,50 @@ export const HudView: React.FC = () => {
       // backend still starting
     }
   }, []);
+
+  const refreshAbout = useCallback(async () => {
+    try {
+      const info = await api<AboutInfo>("/ui/about");
+      setAboutInfo(info);
+      if (info.version) setAppVersion(info.version);
+    } catch {
+      // ignore if backend not ready
+    }
+  }, []);
+
+  const handleCheckUpdate = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const res = await api<UpdateCheckResult>("/ui/check-update");
+      setUpdateResult(res);
+      if (!res.ok) {
+        showToast(res.error || "Update check failed.");
+      } else if (res.update_available) {
+        showToast(`Update available: v${res.latest_version}`);
+      } else {
+        showToast(`You are up to date (v${res.current_version}).`);
+      }
+    } catch {
+      setUpdateResult({
+        ok: false,
+        current_version: appVersion,
+        update_available: false,
+        release_url: "https://github.com/LasseHartmann/J.A.R.V.I.S./releases",
+        error: "Could not contact local backend.",
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const openExternalUrl = (url: string) => {
+    if (window.jarvisDesktop?.openExternal) {
+      void window.jarvisDesktop.openExternal(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
 
   const openQrModal = useCallback(async () => {
     try {
@@ -193,6 +255,12 @@ export const HudView: React.FC = () => {
       unsubQr?.();
     };
   }, [refreshBootstrap, openQrModal]);
+
+  useEffect(() => {
+    if (tab === "about") {
+      void refreshAbout();
+    }
+  }, [tab, refreshAbout]);
 
   useEffect(() => {
     const finish = resolveFinish(settings?.hud_color_theme);
@@ -478,7 +546,7 @@ export const HudView: React.FC = () => {
           <span className="titlebar-dot" />
           <span>J.A.R.V.I.S.</span>
           <span style={{ fontSize: 11, letterSpacing: "0.04em", color: "var(--text-secondary)", fontWeight: 400 }}>
-            Windows Edition v5.0
+            Windows Edition v{appVersion}
           </span>
         </div>
         <div className="titlebar-controls">
@@ -547,6 +615,12 @@ export const HudView: React.FC = () => {
             onClick={() => setTab("routines")}
           >
             <Sparkles size={16} /> Memory & Routines
+          </button>
+          <button
+            className={`nav-item ${tab === "about" ? "active" : ""}`}
+            onClick={() => setTab("about")}
+          >
+            <Info size={16} /> About J.A.R.V.I.S.
           </button>
 
           <div className="sidebar-footer">
@@ -654,7 +728,7 @@ export const HudView: React.FC = () => {
                         },
                         battery_pct: telemetry?.battery_pct ?? null,
                         charging: telemetry?.battery_charging ?? null,
-                        app_version: "5.0.0",
+                        app_version: appVersion,
                         last_seen_ms: Date.now(),
                         updated_at_ms: Date.now(),
                         revoked: 0,
@@ -1184,11 +1258,85 @@ export const HudView: React.FC = () => {
               <section className="card">
                 <div className="card-header">
                   <div className="card-title">
-                    <Sparkles size={16} color="var(--accent)" /> Gemini 4 Engine
+                    <Sparkles size={16} color="var(--accent)" /> AI Brain &amp; Tiered Routing
                   </div>
                   <span className={`badge ${settings.has_gemini_key ? "badge-ok" : "badge-warn"}`}>
-                    {settings.has_gemini_key ? "KEY STORED (DPAPI)" : "API KEY REQUIRED"}
+                    {settings.has_gemini_key ? "GEMINI KEY STORED (DPAPI)" : "API KEY REQUIRED"}
                   </span>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field-col">
+                    <label className="field-label">Active AI Provider</label>
+                    <select
+                      className="select"
+                      value={settings.provider || "GEMINI"}
+                      onChange={(e) => void patchSettings({ provider: e.target.value })}
+                    >
+                      <option value="GEMINI">Google Gemini (Native Audio, Vision &amp; Tools)</option>
+                      <option value="OPENAI_COMPATIBLE">OpenAI-Compatible (Groq LPU / Cerebras / Local)</option>
+                    </select>
+                  </div>
+
+                  <div className="field-col">
+                    <label className="field-label">Gemini Model (Tier 1 Everyday Brain)</label>
+                    <select
+                      className="select"
+                      value={settings.gemini_model}
+                      onChange={(e) => void patchSettings({ gemini_model: e.target.value })}
+                    >
+                      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Fastest ~350 tok/s)</option>
+                      <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (Ultra-Light)</option>
+                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fastest Gen 4)</option>
+                      <option value="gemini-4-argon">Gemini 4 Argon (Tool Precision)</option>
+                      <option value="gemini-4-neon">Gemini 4 Neon (Balanced Frontier)</option>
+                      <option value="gemini-4-carbon">Gemini 4 Carbon (Deep Reasoning)</option>
+                    </select>
+                  </div>
+
+                  <div className="field-col">
+                    <label className="field-label">Thinking Speed (Gemini Thinking Level)</label>
+                    <select
+                      className="select"
+                      value={settings.thinking_level || "MINIMAL"}
+                      onChange={(e) => void patchSettings({ thinking_level: e.target.value })}
+                    >
+                      <option value="MINIMAL">MINIMAL — Turbo (Fastest TTFA)</option>
+                      <option value="LOW">LOW — Balanced</option>
+                      <option value="MEDIUM">MEDIUM — Deep Reasoning</option>
+                    </select>
+                  </div>
+
+                  <div className="field-col">
+                    <label className="field-label">Language Mode</label>
+                    <select
+                      className="select"
+                      value={settings.language_mode}
+                      onChange={(e) => void patchSettings({ language_mode: e.target.value })}
+                    >
+                      <option value="BILINGUAL_EN_DE">Bilingual (English + Deutsch)</option>
+                      <option value="ENGLISH_ONLY">English Only</option>
+                      <option value="GERMAN_ONLY">Deutsch Only</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Auto-Escalate Complex Tasks → Gemini 4 Neon</div>
+                    <div className="setting-desc">
+                      Automatically routes complex coding, debugging, and multi-step planning to{" "}
+                      <strong>{settings.strong_model || "gemini-4-neon"}</strong> (MEDIUM thinking) via Tier 2 escalation.
+                    </div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.auto_escalate_strong_model ? "on" : ""}`}
+                    onClick={() =>
+                      void patchSettings({
+                        auto_escalate_strong_model: !settings.auto_escalate_strong_model,
+                      })
+                    }
+                  />
                 </div>
 
                 <div className="field-col">
@@ -1218,33 +1366,6 @@ export const HudView: React.FC = () => {
                 </div>
 
                 <div className="grid-2">
-                  <div className="field-col">
-                    <label className="field-label">Gemini 4 Model</label>
-                    <select
-                      className="select"
-                      value={settings.gemini_model}
-                      onChange={(e) => void patchSettings({ gemini_model: e.target.value })}
-                    >
-                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fastest)</option>
-                      <option value="gemini-4-argon">Gemini 4 Argon (Tool Precision)</option>
-                      <option value="gemini-4-neon">Gemini 4 Neon (Balanced Frontier)</option>
-                      <option value="gemini-4-carbon">Gemini 4 Carbon (Deep Reasoning)</option>
-                    </select>
-                  </div>
-
-                  <div className="field-col">
-                    <label className="field-label">Language Mode</label>
-                    <select
-                      className="select"
-                      value={settings.language_mode}
-                      onChange={(e) => void patchSettings({ language_mode: e.target.value })}
-                    >
-                      <option value="BILINGUAL_EN_DE">Bilingual (English + Deutsch)</option>
-                      <option value="ENGLISH_ONLY">English Only</option>
-                      <option value="GERMAN_ONLY">Deutsch Only</option>
-                    </select>
-                  </div>
-
                   <div className="field-col">
                     <label className="field-label">Neural Voice Profile</label>
                     <select
@@ -1304,6 +1425,109 @@ export const HudView: React.FC = () => {
                         Apply
                       </button>
                     </div>
+                  </div>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <Zap size={16} color="var(--accent)" /> OpenAI-Compatible Fast Inference Presets
+                  </div>
+                  <span className={`badge ${settings.provider === "OPENAI_COMPATIBLE" ? "badge-ok" : "badge-off"}`}>
+                    {settings.provider === "OPENAI_COMPATIBLE" ? "ACTIVE" : "OPTIONAL"}
+                  </span>
+                </div>
+
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  1-tap presets for ultra-fast inference via Groq LPU or Cerebras (synced across your mesh):
+                </div>
+
+                <div className="preset-row">
+                  <button
+                    className="preset-chip"
+                    onClick={() => {
+                      const base = "https://api.groq.com/openai/v1";
+                      const model = "llama-3.3-70b-versatile";
+                      setOaiBaseUrlDraft(base);
+                      setOaiModelDraft(model);
+                      void patchSettings({
+                        provider: "OPENAI_COMPATIBLE",
+                        open_ai_base_url: base,
+                        open_ai_model: model,
+                      });
+                      showToast("Groq LPU preset applied (llama-3.3-70b-versatile).");
+                    }}
+                  >
+                    <Zap size={13} color="var(--accent)" /> Groq LPU (llama-3.3-70b-versatile)
+                  </button>
+                  <button
+                    className="preset-chip"
+                    onClick={() => {
+                      const base = "https://api.cerebras.ai/v1";
+                      const model = "llama-3.3-70b";
+                      setOaiBaseUrlDraft(base);
+                      setOaiModelDraft(model);
+                      void patchSettings({
+                        provider: "OPENAI_COMPATIBLE",
+                        open_ai_base_url: base,
+                        open_ai_model: model,
+                      });
+                      showToast("Cerebras preset applied (llama-3.3-70b).");
+                    }}
+                  >
+                    <Zap size={13} color="var(--accent)" /> Cerebras (llama-3.3-70b)
+                  </button>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field-col">
+                    <label className="field-label">Base URL</label>
+                    <input
+                      className="input"
+                      placeholder="https://api.groq.com/openai/v1"
+                      value={oaiBaseUrlDraft}
+                      onChange={(e) => setOaiBaseUrlDraft(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-col">
+                    <label className="field-label">Model ID</label>
+                    <input
+                      className="input"
+                      placeholder="llama-3.3-70b-versatile"
+                      value={oaiModelDraft}
+                      onChange={(e) => setOaiModelDraft(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="field-col">
+                  <label className="field-label">
+                    OpenAI-Compatible API Key {settings.has_open_ai_key ? "(leave blank to keep stored key)" : ""}
+                  </label>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      className="input"
+                      type="password"
+                      placeholder="gsk_... / csk-... / sk-..."
+                      value={oaiKeyDraft}
+                      onChange={(e) => setOaiKeyDraft(e.target.value)}
+                    />
+                    <button
+                      className="btn btn-primary"
+                      onClick={async () => {
+                        const patch: Partial<JarvisSettings> = {
+                          open_ai_base_url: oaiBaseUrlDraft.trim() || "https://api.openai.com/v1",
+                          open_ai_model: oaiModelDraft.trim() || "gpt-4o-mini",
+                        };
+                        if (oaiKeyDraft.trim()) patch.open_ai_api_key = oaiKeyDraft.trim();
+                        await patchSettings(patch);
+                        setOaiKeyDraft("");
+                        showToast("OpenAI-compatible settings saved.");
+                      }}
+                    >
+                      Save Endpoint
+                    </button>
                   </div>
                 </div>
               </section>
@@ -1755,6 +1979,184 @@ export const HudView: React.FC = () => {
                     </div>
                   </div>
                 ))}
+              </section>
+            </>
+          )}
+
+          {tab === "about" && (
+            <>
+              <section className="about-hero">
+                <div className="about-title">{aboutInfo?.name || "J.A.R.V.I.S."}</div>
+                <div className="about-acronym">
+                  {aboutInfo?.acronym || "Just A Really Versatile Intelligent System"}
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
+                  <span className="mesh-chip accent">
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 23}
+                  </span>
+                  <span className="mesh-chip">Windows Desktop Core</span>
+                  <span className="mesh-chip">
+                    {(aboutInfo?.mesh_devices_count ?? meshDevices.length) > 1
+                      ? `Mesh · ${aboutInfo?.mesh_online_count ?? 1}/${aboutInfo?.mesh_devices_count ?? meshDevices.length} online`
+                      : "Standalone"}
+                  </span>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <Cpu size={16} color="var(--accent)" /> Live System Diagnostics
+                  </div>
+                  <button className="btn" style={{ padding: "6px 11px", fontSize: 12 }} onClick={() => void refreshAbout()}>
+                    <RefreshCw size={13} /> Refresh
+                  </button>
+                </div>
+
+                <div className="stat-grid">
+                  <div className="stat-tile">
+                    <div className="stat-label">Version &amp; Build</div>
+                    <div className="stat-value">
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 23})
+                    </div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">This Device</div>
+                    <div className="stat-value">
+                      {aboutInfo?.device_name || settings?.device_name || "Windows PC"} ·{" "}
+                      {formatDeviceTypeLabel(aboutInfo?.device_type || settings?.device_type || "desktop")}
+                    </div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Active AI Model &amp; Thinking</div>
+                    <div className="stat-value">
+                      {aboutInfo?.active_model || settings?.gemini_model || "gemini-4-hydrogen"} ·{" "}
+                      {aboutInfo?.thinking_level || settings?.thinking_level || "MINIMAL"}
+                    </div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Tier 2 Auto-Escalation</div>
+                    <div className="stat-value">
+                      {(aboutInfo?.auto_escalate_strong_model ?? settings?.auto_escalate_strong_model ?? true)
+                        ? `Auto → ${aboutInfo?.strong_model || settings?.strong_model || "gemini-4-neon"}`
+                        : "Manual only"}
+                    </div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Voice Engine</div>
+                    <div className="stat-value">{aboutInfo?.voice_engine || "Gemini 3.8 Neural TTS"}</div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Registered Tools</div>
+                    <div className="stat-value">{aboutInfo?.tools_count ?? "—"} native &amp; mesh tools</div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Mesh Status</div>
+                    <div className="stat-value">
+                      {(aboutInfo?.mesh_devices_count ?? meshDevices.length) > 1
+                        ? `Mesh · ${aboutInfo?.mesh_online_count ?? 1} of ${aboutInfo?.mesh_devices_count ?? meshDevices.length} online`
+                        : "Standalone (1 node)"}
+                    </div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Mesh ID</div>
+                    <div className="stat-value" style={{ fontFamily: "monospace", fontSize: 13 }}>
+                      {aboutInfo?.mesh_id || settings?.mesh_id || "—"}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-title">
+                  <Shield size={16} color="var(--accent)" /> Architecture &amp; Security
+                </div>
+                <div className="security-badge-grid">
+                  <span className="security-pill">
+                    <Shield size={12} color="var(--accent)" /> Windows DPAPI Secret Encryption
+                  </span>
+                  <span className="security-pill">
+                    <Network size={12} color="var(--accent)" /> AES-256-GCM E2E N-Device Mesh
+                  </span>
+                  <span className="security-pill">
+                    <Cpu size={12} color="var(--accent)" /> Zero-VRAM CPU Wake &amp; Voiceprint (ONNX)
+                  </span>
+                  <span className="security-pill">
+                    <Shield size={12} color="var(--accent)" /> Privacy Shield (Password &amp; Banking Redaction)
+                  </span>
+                  <span className="security-pill">
+                    <Zap size={12} color="var(--accent)" /> Tier 0 Offline EN + DE Reflexes (&lt;50 ms)
+                  </span>
+                  <span className="security-pill">
+                    <Sparkles size={12} color="var(--accent)" /> Tier 2 Deep Think Escalation (Gemini 4 Neon)
+                  </span>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <ExternalLink size={16} color="var(--accent)" /> Updates &amp; Open Source
+                  </div>
+                  <button
+                    className="btn btn-primary"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    <RefreshCw size={14} /> {checkingUpdate ? "Checking..." : "Check for Updates"}
+                  </button>
+                </div>
+
+                {updateResult && (
+                  <div className="reply-bubble" style={{ maxWidth: "100%" }}>
+                    {!updateResult.ok ? (
+                      <span style={{ color: "var(--warning)" }}>{updateResult.error || "Update check failed."}</span>
+                    ) : updateResult.update_available ? (
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <strong style={{ color: "var(--accent)" }}>
+                            Update Available: v{updateResult.latest_version}
+                          </strong>{" "}
+                          (installed: v{updateResult.current_version})
+                        </div>
+                        <button
+                          className="btn btn-primary"
+                          style={{ padding: "6px 12px", fontSize: 12 }}
+                          onClick={() => openExternalUrl(updateResult.release_url)}
+                        >
+                          <ExternalLink size={13} /> View Release
+                        </button>
+                      </div>
+                    ) : (
+                      <span style={{ color: "var(--success)" }}>
+                        Up to date — running J.A.R.V.I.S. v{updateResult.current_version}
+                        {updateResult.latest_version ? ` (latest: v${updateResult.latest_version})` : ""}.
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    className="btn"
+                    onClick={() => openExternalUrl(aboutInfo?.repo_url || "https://github.com/LasseHartmann/J.A.R.V.I.S.")}
+                  >
+                    <ExternalLink size={14} /> GitHub Repository
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={() =>
+                      openExternalUrl(aboutInfo?.releases_url || "https://github.com/LasseHartmann/J.A.R.V.I.S./releases")
+                    }
+                  >
+                    <ExternalLink size={14} /> Releases &amp; Downloads
+                  </button>
+                </div>
+
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  Open-source cross-platform AI assistant for Windows, Android, and iOS/iPadOS.
+                  Repository: <code>{aboutInfo?.repo_url || "https://github.com/LasseHartmann/J.A.R.V.I.S."}</code>
+                </div>
               </section>
             </>
           )}

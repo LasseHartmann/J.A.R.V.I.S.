@@ -16,6 +16,7 @@ import com.jarvis.assistant.agent.MeshCrypto
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.PersonaStyle
 import com.jarvis.assistant.agent.SafetyMode
+import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.agent.VoiceprintSensitivity
 import com.jarvis.assistant.agent.WakeWordModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -141,6 +142,9 @@ class SecureSettingsStore(context: Context) {
             provider = provider,
             geminiApiKey = decryptSecret(prefs.getString(KEY_GEMINI_API_KEY, "") ?: ""),
             geminiModel = GeminiModel.fromApiId(prefs.getString(KEY_GEMINI_MODEL, GeminiModel.HYDROGEN.apiId)).apiId,
+            thinkingLevel = ThinkingLevel.fromStored(prefs.getString(KEY_THINKING_LEVEL, ThinkingLevel.MINIMAL.apiValue)).apiValue,
+            autoEscalateStrongModel = prefs.getBoolean(KEY_AUTO_ESCALATE_STRONG_MODEL, true),
+            strongModel = prefs.getString(KEY_STRONG_MODEL, GeminiModel.NEON.apiId).orEmpty().trim().ifBlank { GeminiModel.NEON.apiId },
             openAiApiKey = decryptSecret(prefs.getString(KEY_OPENAI_API_KEY, "") ?: ""),
             openAiBaseUrl = prefs.getString(KEY_OPENAI_BASE_URL, AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl) ?: AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl,
             openAiModel = prefs.getString(KEY_OPENAI_MODEL, AiProvider.OPENAI_COMPATIBLE.defaultModel) ?: AiProvider.OPENAI_COMPATIBLE.defaultModel,
@@ -198,6 +202,9 @@ class SecureSettingsStore(context: Context) {
             .putString(KEY_PROVIDER, s.provider.name)
             .putString(KEY_GEMINI_API_KEY, encryptSecret(s.geminiApiKey.trim()))
             .putString(KEY_GEMINI_MODEL, s.geminiModel.trim().ifBlank { AiProvider.GEMINI.defaultModel })
+            .putString(KEY_THINKING_LEVEL, ThinkingLevel.fromStored(s.thinkingLevel).apiValue)
+            .putBoolean(KEY_AUTO_ESCALATE_STRONG_MODEL, s.autoEscalateStrongModel)
+            .putString(KEY_STRONG_MODEL, s.strongModel.trim().ifBlank { GeminiModel.NEON.apiId })
             .putString(KEY_OPENAI_API_KEY, encryptSecret(s.openAiApiKey.trim()))
             .putString(KEY_OPENAI_BASE_URL, s.openAiBaseUrl.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl })
             .putString(KEY_OPENAI_MODEL, s.openAiModel.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultModel })
@@ -311,6 +318,9 @@ class SecureSettingsStore(context: Context) {
         private const val KEY_PROVIDER = "provider"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_GEMINI_MODEL = "gemini_model"
+        private const val KEY_THINKING_LEVEL = "thinking_level"
+        private const val KEY_AUTO_ESCALATE_STRONG_MODEL = "auto_escalate_strong_model"
+        private const val KEY_STRONG_MODEL = "strong_model"
         private const val KEY_OPENAI_API_KEY = "openai_api_key"
         private const val KEY_OPENAI_BASE_URL = "openai_base_url"
         private const val KEY_OPENAI_MODEL = "openai_model"

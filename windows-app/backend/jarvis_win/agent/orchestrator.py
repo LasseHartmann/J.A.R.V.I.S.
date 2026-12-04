@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -21,15 +22,56 @@ from typing import Any, Awaitable, Callable
 from ..audio.capture import capture_utterance_wav
 from ..audio.sound_cues import StarkCue, StarkSoundEffects
 from ..audio.tts_dsp import GeminiTtsClient, SentenceChunker, SpeechStreamSession
-from ..config import SettingsStore
+from ..config import JarvisWinSettings, SettingsStore
 from ..db import JarvisDatabase
 from ..tools.base import ToolContext, ToolResult
 from ..tools.registry import ToolRegistry
 from ..tools.windows_uia import set_abort_event
-from .gemini_client import GeminiClient, LlmMessage
-from .persona import build_system_prompt, detect_spoken_language
+from .gemini_client import GeminiClient, LlmMessage, OpenAICompatibleClient
+from .local_reflex import execute_local_reflex, match_local_reflex
+from .persona import (
+    LanguageTagStreamFilter,
+    build_system_prompt,
+    detect_spoken_language,
+    strip_language_tag,
+)
 
 log = logging.getLogger("jarvis.orchestrator")
+
+_COMPLEXITY_KEYWORDS_RE = re.compile(
+    r"\b(?:"
+    r"debug|debugging|refactor|refactoring|stack\s*trace|traceback|exception|architecture|"
+    r"algorithm|optimize|benchmark|implement|code\s+review|unit\s+test|bug\s*fix|root\s+cause|"
+    r"memory\s+leak|deadlock|concurrency|sql\s+query|regex|write\s+(?:a\s+)?(?:python\s+|typescript\s+|powershell\s+)?(?:script|code|function|class)|"
+    r"step[\s-]by[\s-]step|detailed\s+plan|multi[\s-]step|compare\s+and\s+contrast|pros\s+and\s+cons|"
+    r"trade[\s-]?offs|analyze\s+in\s+detail|deep\s+dive|explain\s+in\s+detail|"
+    r"schritt[\s-]für[\s-]schritt|schritt[\s-]fuer[\s-]schritt|detailliert|architektur|debuggen|"
+    r"refaktor|fehlermeldung|analysiere\s+ausführlich|analysiere\s+ausfuehrlich|"
+    r"vergleiche\s+ausführlich|vor-\s*und\s+nachteile|code\s+schreiben|skript\s+schreiben|"
+    r"plan\s+erstellen|mehrstufig"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def should_escalate_to_strong_model(text: str, settings: JarvisWinSettings) -> bool:
+    """
+    Lightweight Tier 2 pre-flight router: returns True when auto_escalate_strong_model is enabled
+    and a typed prompt clearly requests complex coding, debugging, or multi-step planning.
+    """
+    if not settings.auto_escalate_strong_model:
+        return False
+    if (settings.provider or "GEMINI").upper() != "GEMINI":
+        return False
+    cur_model = (settings.gemini_model or "").lower()
+    if "neon" in cur_model or "carbon" in cur_model:
+        return False
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if len(clean) > 220:
+        return True
+    return bool(_COMPLEXITY_KEYWORDS_RE.search(clean))
 
 
 @dataclass
@@ -108,9 +150,28 @@ class JarvisOrchestrator:
             self._reminder_task.cancel()
         self.cancel_active_turn()
 
-    def build_gemini_client(self) -> GeminiClient:
+    def build_gemini_client(
+        self,
+        model_override: str | None = None,
+        thinking_level_override: str | None = None,
+    ) -> GeminiClient:
         s = self._settings_store.current
-        return GeminiClient(api_key=s.gemini_api_key, model=s.gemini_model)
+        model = (model_override or s.gemini_model).strip() or "gemini-4-hydrogen"
+        thinking = thinking_level_override if model_override else (thinking_level_override or s.thinking_level)
+        return GeminiClient(api_key=s.gemini_api_key, model=model, thinking_level=thinking)
+
+    def build_llm_client(self, escalate: bool = False, require_gemini: bool = False) -> GeminiClient | OpenAICompatibleClient:
+        s = self._settings_store.current
+        if not require_gemini and (s.provider or "GEMINI").upper() == "OPENAI_COMPATIBLE":
+            return OpenAICompatibleClient(
+                api_key=s.open_ai_api_key,
+                model=s.open_ai_model,
+                base_url=s.open_ai_base_url,
+            )
+        if escalate:
+            strong = (s.strong_model or "gemini-4-neon").strip() or "gemini-4-neon"
+            return self.build_gemini_client(model_override=strong, thinking_level_override="MEDIUM")
+        return self.build_gemini_client()
 
     async def _set_state(self, state: str, caption: str = "", overlay_visible: bool | None = None) -> None:
         self._state = state
@@ -301,8 +362,7 @@ class JarvisOrchestrator:
         self, user_text: str, audio_wav: bytes | None, speak: bool, play_done_cue: bool = True
     ) -> str:
         s = self._settings_store.current
-        if not s.gemini_api_key.strip():
-            return "Gemini API key is not configured. Open Jarvis Settings or scan the QR code from your phone."
+        loop = asyncio.get_running_loop()
 
         # Expire stale conversational context after 3 minutes of silence
         now = time.monotonic()
@@ -310,8 +370,17 @@ class JarvisOrchestrator:
             self._history.clear()
         self._last_turn_ts = now
 
+        tool_ctx = ToolContext(
+            settings_store=self._settings_store,
+            db=self._db,
+            gemini_factory=self.build_gemini_client,
+            phone_hub=self._phone_hub,
+            notify_ui=self._emit_ui,
+        )
+
         # Check custom/built-in Stark protocol shortcuts for typed directives
         effective_text = user_text
+        matched_protocol = False
         if effective_text:
             lowered = effective_text.lower()
             for proto in self._db.list_protocols():
@@ -321,14 +390,77 @@ class JarvisOrchestrator:
                         f"Execute Stark Protocol '{proto.get('name')}': {proto.get('command_prompt')}\n"
                         f"(Original request: {user_text})"
                     )
+                    matched_protocol = True
                     break
 
+        # Tier 0: Local EN + DE Instant Reflexes (<50 ms, 100% offline, zero cloud calls)
+        if audio_wav is None and not matched_protocol and user_text.strip():
+            reflex = match_local_reflex(user_text, user_title=s.user_title, language_mode=s.language_mode)
+            if reflex is not None:
+                self._sound_fx.play(StarkCue.EXECUTE)
+                reply = await execute_local_reflex(reflex, self._registry, tool_ctx, user_title=s.user_title)
+                self._db.log_audit(
+                    reflex.tool_name or f"local_reflex:{reflex.intent}",
+                    json.dumps(reflex.tool_args, ensure_ascii=False),
+                    "SAFE",
+                    approved=True,
+                    success=True,
+                    summary=reply[:300],
+                )
+                if speak and s.tts_enabled:
+                    sp = SpeechStreamSession(
+                        tts_client=self._tts_client,
+                        api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                        voice_name=s.voice_profile,
+                        language=reflex.language,
+                        dsp_enabled=s.intercom_dsp_enabled,
+                        on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                    )
+                    self._active_speech = sp
+                    try:
+                        sp.start()
+                        await self._set_state("SPEAKING", reply)
+                        await sp.enqueue(reply)
+                        await sp.finish()
+                    finally:
+                        self._active_speech = None
+                    if play_done_cue:
+                        self._sound_fx.play(StarkCue.DONE)
+                if reply and s.conversation_continuity_enabled and self._phone_hub:
+                    try:
+                        await self._phone_hub.publish_conversation_turns(
+                            [
+                                {"role": "user", "text": user_text},
+                                {"role": "assistant", "text": reply},
+                            ],
+                            broadcast=True,
+                        )
+                    except Exception as exc:
+                        log.debug("Could not publish conversation continuity tail: %s", exc)
+                await self._emit_ui({"type": "transcript", "user": user_text, "assistant": reply})
+                return reply
+
+        use_openai = (audio_wav is None) and ((s.provider or "GEMINI").upper() == "OPENAI_COMPATIBLE")
+        if use_openai:
+            is_local_oai = any(h in (s.open_ai_base_url or "").lower() for h in ("127.0.0.1", "localhost"))
+            if not s.open_ai_api_key.strip() and not is_local_oai:
+                return "OpenAI-compatible API key is not configured. Open Jarvis Settings to add your key."
+        elif not s.gemini_api_key.strip():
+            return "Gemini API key is not configured. Open Jarvis Settings or scan the QR code from your phone."
+
+        lang_mode = (s.language_mode or "BILINGUAL_EN_DE").upper()
         if audio_wav is not None:
+            tag_hint = (
+                "Begin your final spoken reply with '[DE] ' or '[EN] '. "
+                if lang_mode == "BILINGUAL_EN_DE"
+                else ""
+            )
             user_msg = LlmMessage(
                 role="user",
                 content=(
                     "Listen carefully to the user's spoken request in this audio (English or German). "
-                    "Execute any needed tools or respond directly in the exact same language they spoke. "
+                    "Execute any needed tools or respond directly in the EXACT same language they spoke, "
+                    f"ignoring English tool names and outputs. {tag_hint}"
                     "If the audio is empty noise or unintelligible, reply briefly asking them to repeat."
                 ),
                 audio_wav=audio_wav,
@@ -341,7 +473,13 @@ class JarvisOrchestrator:
         if len(self._history) > 12:
             self._history = self._history[-12:]
 
-        gemini = self.build_gemini_client()
+        escalate = (audio_wav is None) and should_escalate_to_strong_model(effective_text, s)
+        if escalate:
+            log.info(
+                "Auto-escalating complex turn to %s (thinkingLevel=MEDIUM)",
+                s.strong_model or "gemini-4-neon",
+            )
+        llm_client = self.build_llm_client(escalate=escalate, require_gemini=(audio_wav is not None))
         memories = self._db.list_memories()
         protocols = self._db.list_protocols()
         mesh_devices = self._phone_hub.list_mesh_devices_with_status() if self._phone_hub else []
@@ -364,33 +502,43 @@ class JarvisOrchestrator:
         )
         all_specs = self._registry.specs()
         tool_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
-        tool_ctx = ToolContext(
-            settings_store=self._settings_store,
-            db=self._db,
-            gemini_factory=self.build_gemini_client,
-            phone_hub=self._phone_hub,
-            notify_ui=self._emit_ui,
-        )
 
-        loop = asyncio.get_running_loop()
         final_reply = ""
         speech_session: SpeechStreamSession | None = None
-        chunker = SentenceChunker()
-        detected_lang = detect_spoken_language(user_text, s.language_mode)
+        # Lock turn_lang across tool steps so English tool outputs never flip a German turn
+        if lang_mode == "GERMAN_ONLY":
+            turn_lang: str | None = "de"
+        elif lang_mode == "ENGLISH_ONLY":
+            turn_lang = "en"
+        elif audio_wav is None and user_text.strip():
+            turn_lang = detect_spoken_language(user_text, lang_mode)
+        else:
+            turn_lang = None
+        detected_lang = turn_lang or "en"
 
         try:
             for step in range(8):
                 if self._capture_cancel.is_set():
                     break
                 streamed_any_sentence = False
+                tag_filter = LanguageTagStreamFilter()
+                chunker = SentenceChunker()
 
                 def _on_delta(delta: str) -> None:
-                    nonlocal speech_session, streamed_any_sentence, detected_lang
-                    if not speak:
+                    nonlocal speech_session, streamed_any_sentence, detected_lang, turn_lang
+                    clean_delta = tag_filter.push(delta)
+                    if tag_filter.detected_lang and lang_mode == "BILINGUAL_EN_DE":
+                        turn_lang = tag_filter.detected_lang
+                        detected_lang = turn_lang
+                    if not speak or not clean_delta:
                         return
-                    for sent in chunker.push(delta):
+                    for sent in chunker.push(clean_delta):
                         if not streamed_any_sentence:
-                            detected_lang = detect_spoken_language(sent, s.language_mode)
+                            if turn_lang is not None:
+                                detected_lang = turn_lang
+                            else:
+                                detected_lang = detect_spoken_language(sent, lang_mode)
+                                turn_lang = detected_lang
                             speech_session = SpeechStreamSession(
                                 tts_client=self._tts_client,
                                 api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
@@ -406,28 +554,64 @@ class JarvisOrchestrator:
                         if speech_session is not None:
                             speech_session.enqueue_nowait(sent)
 
-                resp = await gemini.complete_streaming(system_prompt, self._history, tool_specs, _on_delta)
+                resp = await llm_client.complete_streaming(system_prompt, self._history, tool_specs, _on_delta)
 
-                # Strip raw audio_wav from history once processed so subsequent tool steps stay tiny & fast
+                rem_tag = tag_filter.flush()
+                if tag_filter.detected_lang and lang_mode == "BILINGUAL_EN_DE":
+                    turn_lang = tag_filter.detected_lang
+                    detected_lang = turn_lang
+                if rem_tag and speak and not resp.tool_calls:
+                    for sent in chunker.push(rem_tag):
+                        if not streamed_any_sentence:
+                            detected_lang = turn_lang or detect_spoken_language(sent, lang_mode)
+                            turn_lang = detected_lang
+                            speech_session = SpeechStreamSession(
+                                tts_client=self._tts_client,
+                                api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                                voice_name=s.voice_profile,
+                                language=detected_lang,
+                                dsp_enabled=s.intercom_dsp_enabled,
+                                on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                            )
+                            self._active_speech = speech_session
+                            speech_session.start()
+                            streamed_any_sentence = True
+                            await self._set_state("SPEAKING", sent)
+                        if speech_session is not None:
+                            speech_session.enqueue_nowait(sent)
+
+                tag_lang, clean_resp_text = strip_language_tag(resp.text)
+                if tag_lang and lang_mode == "BILINGUAL_EN_DE":
+                    turn_lang = tag_lang
+                    detected_lang = tag_lang
+                elif clean_resp_text and turn_lang is None:
+                    turn_lang = detect_spoken_language(clean_resp_text, lang_mode)
+                    detected_lang = turn_lang
+
+                # Strip raw audio_wav from history once processed without English-biased language amnesia
                 if user_msg.audio_wav is not None:
                     user_msg.audio_wav = None
-                    user_msg.content = "[User spoke a voice command]"
+                    user_msg.content = (
+                        "[User spoke a voice command — reply strictly in the EXACT same language they spoke, "
+                        "ignoring English tool outputs]"
+                    )
 
                 self._history.append(
                     LlmMessage(
                         role="assistant",
-                        content=resp.text,
+                        content=clean_resp_text,
                         tool_calls=resp.tool_calls,
                         raw_gemini_parts=resp.raw_gemini_parts,
                     )
                 )
 
                 if not resp.tool_calls:
-                    final_reply = resp.text.strip()
+                    final_reply = clean_resp_text.strip()
                     tail = chunker.flush()
                     if speak and tail:
                         if speech_session is None:
-                            detected_lang = detect_spoken_language(final_reply or tail, s.language_mode)
+                            detected_lang = turn_lang or detect_spoken_language(final_reply or tail, lang_mode)
+                            turn_lang = detected_lang
                             speech_session = SpeechStreamSession(
                                 tts_client=self._tts_client,
                                 api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
@@ -462,7 +646,7 @@ class JarvisOrchestrator:
                             summary=confirm_summary,
                             arguments=tc.arguments,
                             speak=speak,
-                            language=detected_lang,
+                            language=turn_lang or detected_lang,
                         )
                     if not approved:
                         self._sound_fx.play(StarkCue.ABORT)

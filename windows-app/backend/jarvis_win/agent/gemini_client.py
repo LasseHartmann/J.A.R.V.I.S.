@@ -19,6 +19,23 @@ from ..tools.base import ToolSpec
 log = logging.getLogger("jarvis.llm")
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+VALID_THINKING_LEVELS = ("MINIMAL", "LOW", "MEDIUM")
+
+
+def resolve_thinking_level(model: str, thinking_level: str | None = None) -> str:
+    """
+    Resolves Gemini thinkingConfig.thinkingLevel ('MINIMAL' | 'LOW' | 'MEDIUM').
+    Defaults to 'MINIMAL' for Flash-Lite & Hydrogen, 'MEDIUM' for Neon & Carbon, and 'LOW' otherwise.
+    """
+    raw = (thinking_level or "").strip().upper()
+    if raw in VALID_THINKING_LEVELS:
+        return raw
+    low = (model or "").strip().lower()
+    if "neon" in low or "carbon" in low:
+        return "MEDIUM"
+    if "flash-lite" in low or "hydrogen" in low:
+        return "MINIMAL"
+    return "LOW"
 
 
 @dataclass
@@ -60,12 +77,19 @@ def _to_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 class GeminiClient:
-    """Async Gemini 4 REST + SSE client matching Android GeminiLlmClient.kt."""
+    """Async Gemini 3.x / 4 REST + SSE client matching Android GeminiLlmClient.kt."""
 
-    def __init__(self, api_key: str, model: str = "gemini-4-hydrogen", base_url: str = GEMINI_BASE_URL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-4-hydrogen",
+        base_url: str = GEMINI_BASE_URL,
+        thinking_level: str | None = None,
+    ) -> None:
         self.api_key = api_key.strip()
         self.model = model.strip().removeprefix("models/") or "gemini-4-hydrogen"
         self.base_url = base_url.rstrip("/")
+        self.thinking_level = resolve_thinking_level(self.model, thinking_level)
 
     def build_request_body(
         self, system_prompt: str, messages: list[LlmMessage], tools: list[ToolSpec]
@@ -121,7 +145,7 @@ class GeminiClient:
         gen_config: dict[str, Any] = {"temperature": 0.35, "maxOutputTokens": 1024}
         lower = self.model.lower()
         if lower.startswith(("gemini-4", "gemini-3")):
-            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -235,7 +259,7 @@ class GeminiClient:
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
         gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": 900}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
-            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
         parts: list[dict[str, Any]] = []
         for label, jpeg_bytes in images:
@@ -267,7 +291,7 @@ class GeminiClient:
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
         gen_config: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": 768}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
-            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
         body = {
             "systemInstruction": {
@@ -295,12 +319,52 @@ class GeminiClient:
                 return f"{text}\nSources: {', '.join(sources)}"
             return text or "No live web answer found."
 
+    async def deep_think(
+        self,
+        task: str,
+        images: list[tuple[str, bytes]] | None = None,
+        system_instruction: str = (
+            "You are J.A.R.V.I.S. Tier 2 Deep Think Specialist. Provide a thorough, accurate, well-structured "
+            "engineering or analytical answer in the exact same language as the task."
+        ),
+    ) -> str:
+        """Invokes the configured strong model (default gemini-4-neon, thinkingLevel=MEDIUM) for complex tasks."""
+        url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
+        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": 2048}
+        if self.model.lower().startswith(("gemini-4", "gemini-3")):
+            gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+
+        parts: list[dict[str, Any]] = []
+        for label, jpeg_bytes in images or []:
+            if label:
+                parts.append({"text": f"[{label}]"})
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": "image/jpeg",
+                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    }
+                }
+            )
+        parts.append({"text": task})
+
+        body = {
+            "systemInstruction": {"parts": [{"text": system_instruction}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_config,
+        }
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
+            resp = await client.post(url, json=body)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Gemini Deep Think error ({resp.status_code}): {_extract_error(resp.text)}")
+            return _parse_text_response(resp.json()) or "No specialist analysis returned."
+
     async def classify_voice_confirmation(self, wav_bytes: bytes) -> str:
         """Quickly classifies a short spoken confirmation reply into APPROVE / REJECT / UNKNOWN."""
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
         gen_config: dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 16}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
-            gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
         body = {
             "contents": [
@@ -372,3 +436,141 @@ def _extract_grounding_sources(data: dict[str, Any]) -> list[str]:
         return seen
     except Exception:
         return []
+
+
+class OpenAICompatibleClient:
+    """Async OpenAI-compatible SSE client supporting Groq LPU, Cerebras, OpenAI, and local Ollama."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gpt-4o-mini",
+        base_url: str = "https://api.openai.com/v1",
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.model = model.strip() or "gpt-4o-mini"
+        self.base_url = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+
+    def build_request_body(
+        self, system_prompt: str, messages: list[LlmMessage], tools: list[ToolSpec]
+    ) -> dict[str, Any]:
+        oai_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for msg in messages:
+            if msg.role == "user":
+                if msg.content:
+                    oai_msgs.append({"role": "user", "content": msg.content})
+            elif msg.role == "assistant":
+                entry: dict[str, Any] = {"role": "assistant", "content": msg.content or None}
+                if msg.tool_calls:
+                    entry["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in msg.tool_calls
+                    ]
+                oai_msgs.append(entry)
+            elif msg.role == "tool":
+                oai_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": msg.tool_call_id or f"call_{uuid.uuid4().hex[:8]}",
+                        "name": msg.tool_name,
+                        "content": msg.content,
+                    }
+                )
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": oai_msgs,
+            "temperature": 0.35,
+            "max_tokens": 1024,
+            "stream": True,
+        }
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.to_json_schema(),
+                    },
+                }
+                for t in tools
+            ]
+        return body
+
+    async def complete_streaming(
+        self,
+        system_prompt: str,
+        messages: list[LlmMessage],
+        tools: list[ToolSpec],
+        on_text_delta: Callable[[str], None] | None = None,
+    ) -> LlmResponse:
+        url = f"{self.base_url}/chat/completions"
+        payload = self.build_request_body(system_prompt, messages, tools)
+        headers: dict[str, str] = {"Accept": "text/event-stream", "Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        spoken_parts: list[str] = []
+        tc_acc: dict[int, dict[str, str]] = {}
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
+            async with client.stream("POST", url, json=payload, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"OpenAI-compatible API error ({resp.status_code}): {_extract_error(err_body)}")
+
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data_str)
+                    except Exception:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    txt = delta.get("content") or ""
+                    if txt:
+                        spoken_parts.append(txt)
+                        if not tc_acc and on_text_delta is not None:
+                            on_text_delta(txt)
+                    for tc_delta in delta.get("tool_calls") or []:
+                        idx = int(tc_delta.get("index") or 0)
+                        slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if tc_delta.get("id"):
+                            slot["id"] = str(tc_delta["id"])
+                        fn = tc_delta.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["arguments"] += str(fn["arguments"])
+
+        tool_calls: list[ToolCall] = []
+        for idx in sorted(tc_acc):
+            slot = tc_acc[idx]
+            if not slot["name"]:
+                continue
+            try:
+                parsed_args = json.loads(slot["arguments"]) if slot["arguments"].strip() else {}
+            except Exception:
+                parsed_args = {}
+            tool_calls.append(
+                ToolCall(
+                    id=slot["id"] or f"oai_{uuid.uuid4().hex[:8]}",
+                    name=slot["name"],
+                    arguments=parsed_args if isinstance(parsed_args, dict) else {},
+                )
+            )
+        return LlmResponse(text="".join(spoken_parts).strip(), tool_calls=tool_calls)

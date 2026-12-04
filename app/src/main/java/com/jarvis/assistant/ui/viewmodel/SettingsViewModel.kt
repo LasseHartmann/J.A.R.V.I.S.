@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.JarvisApplication
 import com.jarvis.assistant.agent.AuditLogEntry
 import com.jarvis.assistant.agent.JarvisLanguageMode
@@ -30,7 +31,42 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+
+object JarvisAboutInfo {
+    const val APP_NAME = "J.A.R.V.I.S."
+    const val APP_ACRONYM = "Just A Really Versatile Intelligent System"
+    const val GITHUB_REPO_URL = "https://github.com/LasseHartmann/J.A.R.V.I.S."
+    const val GITHUB_RELEASES_URL = "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
+    const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/LasseHartmann/J.A.R.V.I.S./releases/latest"
+
+    fun normalizeVersion(raw: String): String =
+        raw.trim().removePrefix("v").removePrefix("V").substringBefore("-").trim()
+
+    fun isNewerSemver(latestTag: String, currentVersion: String): Boolean {
+        val latestParts = normalizeVersion(latestTag).split(".").map { it.toIntOrNull() ?: 0 }
+        val currentParts = normalizeVersion(currentVersion).split(".").map { it.toIntOrNull() ?: 0 }
+        val len = maxOf(latestParts.size, currentParts.size)
+        for (i in 0 until len) {
+            val l = latestParts.getOrElse(i) { 0 }
+            val c = currentParts.getOrElse(i) { 0 }
+            if (l != c) return l > c
+        }
+        return false
+    }
+}
+
+data class UpdateCheckUiState(
+    val checking: Boolean = false,
+    val latestVersion: String = "",
+    val updateAvailable: Boolean = false,
+    val releaseUrl: String = JarvisAboutInfo.GITHUB_RELEASES_URL,
+    val statusMessage: String = ""
+)
 
 data class VoiceprintUiState(
     val isRecording: Boolean = false,
@@ -58,6 +94,82 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     private val _voiceprintUi = MutableStateFlow(VoiceprintUiState())
     val voiceprintUi: StateFlow<VoiceprintUiState> = _voiceprintUi.asStateFlow()
+
+    private val _updateCheckUi = MutableStateFlow(UpdateCheckUiState())
+    val updateCheckUi: StateFlow<UpdateCheckUiState> = _updateCheckUi.asStateFlow()
+
+    private val updateHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+
+    fun registeredToolsCount(): Int = container.toolRegistry.allSpecs().size
+
+    fun checkForUpdates() {
+        if (_updateCheckUi.value.checking) return
+        _updateCheckUi.value = _updateCheckUi.value.copy(
+            checking = true,
+            statusMessage = "Checking GitHub releases..."
+        )
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(JarvisAboutInfo.GITHUB_LATEST_RELEASE_API)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("User-Agent", "JARVIS-Android/${BuildConfig.VERSION_NAME}")
+                        .get()
+                        .build()
+                    updateHttpClient.newCall(req).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        if (resp.code == 404) {
+                            return@use UpdateCheckUiState(
+                                checking = false,
+                                latestVersion = BuildConfig.VERSION_NAME,
+                                updateAvailable = false,
+                                releaseUrl = JarvisAboutInfo.GITHUB_RELEASES_URL,
+                                statusMessage = "Up to date (v${BuildConfig.VERSION_NAME})."
+                            )
+                        }
+                        if (!resp.isSuccessful) {
+                            return@use UpdateCheckUiState(
+                                checking = false,
+                                releaseUrl = JarvisAboutInfo.GITHUB_RELEASES_URL,
+                                statusMessage = "GitHub returned HTTP ${resp.code}."
+                            )
+                        }
+                        val obj = JSONObject(bodyStr)
+                        val tag = obj.optString("tag_name", "").trim()
+                        val htmlUrl = obj.optString("html_url", JarvisAboutInfo.GITHUB_RELEASES_URL)
+                            .trim()
+                            .ifBlank { JarvisAboutInfo.GITHUB_RELEASES_URL }
+                        val normalizedLatest = JarvisAboutInfo.normalizeVersion(tag).ifBlank { BuildConfig.VERSION_NAME }
+                        val newer = JarvisAboutInfo.isNewerSemver(tag, BuildConfig.VERSION_NAME)
+                        UpdateCheckUiState(
+                            checking = false,
+                            latestVersion = normalizedLatest,
+                            updateAvailable = newer,
+                            releaseUrl = htmlUrl,
+                            statusMessage = if (newer) {
+                                "Update available: v$normalizedLatest (current v${BuildConfig.VERSION_NAME})"
+                            } else {
+                                "Up to date (v${BuildConfig.VERSION_NAME})"
+                            }
+                        )
+                    }
+                }.getOrElse { err ->
+                    UpdateCheckUiState(
+                        checking = false,
+                        releaseUrl = JarvisAboutInfo.GITHUB_RELEASES_URL,
+                        statusMessage = "Update check failed: ${err.message ?: "offline"}"
+                    )
+                }
+            }
+            _updateCheckUi.value = result
+        }
+    }
 
     init {
         viewModelScope.launch {

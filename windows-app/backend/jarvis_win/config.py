@@ -52,10 +52,24 @@ VOICEPRINT_THRESHOLDS: dict[str, float] = {
 
 DEVICE_TYPES: tuple[str, ...] = ("desktop", "laptop", "phone", "tablet", "tv_hub", "other")
 
+GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+)
+
+THINKING_LEVELS: tuple[str, ...] = ("MINIMAL", "LOW", "MEDIUM")
+
 GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "provider",
     "gemini_api_key",
     "gemini_model",
+    "thinking_level",
+    "auto_escalate_strong_model",
+    "strong_model",
     "open_ai_api_key",
     "open_ai_base_url",
     "open_ai_model",
@@ -232,6 +246,9 @@ class JarvisWinSettings:
     provider: str = "GEMINI"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
+    thinking_level: str = "MINIMAL"  # MINIMAL | LOW | MEDIUM
+    auto_escalate_strong_model: bool = True
+    strong_model: str = "gemini-4-neon"
     open_ai_api_key: str = ""
     open_ai_base_url: str = "https://api.openai.com/v1"
     open_ai_model: str = "gpt-4o-mini"
@@ -303,6 +320,7 @@ class JarvisWinSettings:
         """Safe settings view for UI rendering (masks secret contents while exposing set flags)."""
         d = asdict(self)
         d["has_gemini_key"] = bool(self.gemini_api_key.strip())
+        d["has_open_ai_key"] = bool(self.open_ai_api_key.strip())
         d["has_home_assistant"] = bool(self.home_assistant_url.strip() and self.home_assistant_token.strip())
         d["has_alexa"] = bool(self.alexa_voice_monkey_token.strip() or self.alexa_webhook_url.strip())
         d["has_mesh_secret"] = bool(self.mesh_secret.strip())
@@ -359,6 +377,11 @@ class SettingsStore:
         valid_fields = {f.name for f in JarvisWinSettings.__dataclass_fields__.values()}
         for k, v in patch.items():
             if k in valid_fields and v is not None:
+                if k == "thinking_level":
+                    norm = str(v).strip().upper()
+                    v = norm if norm in THINKING_LEVELS else "MINIMAL"
+                elif k == "auto_escalate_strong_model":
+                    v = bool(v)
                 setattr(self._settings, k, v)
         self._save()
         return self._settings

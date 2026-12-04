@@ -152,7 +152,8 @@ class JarvisAppContainer(context: Context) {
             if (settings.geminiApiKey.isBlank()) null
             else GeminiLlmClient(
                 apiKey = settings.geminiApiKey,
-                model = settings.geminiModel
+                model = settings.geminiModel,
+                thinkingLevel = settings.thinkingLevel
             )
         }
 

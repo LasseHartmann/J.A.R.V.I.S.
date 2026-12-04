@@ -52,6 +52,16 @@ enum class GeminiModel(
     val displayName: String,
     val description: String
 ) {
+    FLASH_LITE_35(
+        apiId = "gemini-3.5-flash-lite",
+        displayName = "Gemini 3.5 Flash-Lite",
+        description = "Fastest ~350 tok/s everyday voice & device control"
+    ),
+    FLASH_LITE_31(
+        apiId = "gemini-3.1-flash-lite",
+        displayName = "Gemini 3.1 Flash-Lite",
+        description = "Ultra-lightweight fast responses"
+    ),
     HYDROGEN(
         apiId = "gemini-4-hydrogen",
         displayName = "Gemini 4 Hydrogen",
@@ -76,6 +86,36 @@ enum class GeminiModel(
     companion object {
         fun fromApiId(id: String?): GeminiModel =
             entries.firstOrNull { it.apiId.equals(id?.trim(), ignoreCase = true) } ?: HYDROGEN
+    }
+}
+
+enum class ThinkingLevel(
+    val apiValue: String,
+    val displayName: String,
+    val description: String
+) {
+    MINIMAL(
+        apiValue = "MINIMAL",
+        displayName = "Minimal",
+        description = "Turbo speed — lowest first-token voice latency"
+    ),
+    LOW(
+        apiValue = "LOW",
+        displayName = "Low",
+        description = "Balanced reasoning for everyday multi-step control"
+    ),
+    MEDIUM(
+        apiValue = "MEDIUM",
+        displayName = "Medium",
+        description = "Deep reasoning for complex planning, debugging & analysis"
+    );
+
+    companion object {
+        fun fromStored(raw: String?): ThinkingLevel =
+            entries.firstOrNull {
+                it.apiValue.equals(raw?.trim(), ignoreCase = true) ||
+                    it.name.equals(raw?.trim(), ignoreCase = true)
+            } ?: MINIMAL
     }
 }
 
@@ -276,6 +316,9 @@ data class JarvisSettings(
     val provider: AiProvider = AiProvider.GEMINI,
     val geminiApiKey: String = "",
     val geminiModel: String = AiProvider.GEMINI.defaultModel,
+    val thinkingLevel: String = ThinkingLevel.MINIMAL.apiValue,
+    val autoEscalateStrongModel: Boolean = true,
+    val strongModel: String = GeminiModel.NEON.apiId,
     val openAiApiKey: String = "",
     val openAiBaseUrl: String = AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl,
     val openAiModel: String = AiProvider.OPENAI_COMPATIBLE.defaultModel,

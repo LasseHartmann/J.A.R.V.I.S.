@@ -21,6 +21,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.jarvis.assistant.agent.JarvisLanguageDetector
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.SpokenLanguage
 import kotlinx.coroutines.CompletableDeferred
@@ -676,8 +677,13 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
 
             override fun onLanguageDetection(results: Bundle) {
                 if (token != activeListenToken) return
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val detected = results.getString(SpeechRecognizer.DETECTED_LANGUAGE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val detectedKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        SpeechRecognizer.DETECTED_LANGUAGE
+                    } else {
+                        EXTRA_DETECTED_LANGUAGE_COMPAT
+                    }
+                    val detected = results.getString(detectedKey)
                     if (!detected.isNullOrBlank()) {
                         lastDetectedLanguageTag = detected
                         Log.i(TAG, "Detected spoken language: $detected")
@@ -977,20 +983,29 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun sanitizeForSpeech(raw: String): String =
-        raw.replace(Regex("[*`#_~]"), "")
+        JarvisLanguageDetector.stripLanguageTag(raw)
+            .replace(Regex("[*`#_~]"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
             .take(600)
 
     companion object {
         private const val TAG = "JarvisVoice"
+        private const val EXTRA_ENABLE_LANGUAGE_DETECTION_COMPAT = "android.speech.extra.ENABLE_LANGUAGE_DETECTION"
+        private const val EXTRA_LANGUAGE_DETECTION_ALLOWED_COMPAT = "android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES"
+        private const val EXTRA_ENABLE_LANGUAGE_SWITCH_COMPAT = "android.speech.extra.ENABLE_LANGUAGE_SWITCH"
+        private const val EXTRA_LANGUAGE_SWITCH_ALLOWED_COMPAT = "android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES"
+        private const val EXTRA_ADDITIONAL_LANGUAGES_COMPAT = "android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES"
+        private const val LANGUAGE_SWITCH_QUICK_RESPONSE_COMPAT = "quick_response"
+        private const val EXTRA_DETECTED_LANGUAGE_COMPAT = "detected_language"
 
         fun buildSpeechIntent(
             callingPackage: String,
             languageMode: JarvisLanguageMode,
             enableLanguageSwitch: Boolean,
             completeSilenceMs: Long = 1_300L,
-            segmentedSession: Boolean = false
+            segmentedSession: Boolean = false,
+            sdkInt: Int = Build.VERSION.SDK_INT
         ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
@@ -1008,26 +1023,38 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
                 }
 
                 JarvisLanguageMode.BILINGUAL_EN_DE -> {
-                    val primary = if (Locale.getDefault().language.equals("de", ignoreCase = true)) {
-                        "de-DE"
+                    val allowed = arrayListOf("en-US", "de-DE")
+                    putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+                    putExtra(EXTRA_ADDITIONAL_LANGUAGES_COMPAT, arrayOf("de-DE", "en-US"))
+
+                    if (sdkInt >= Build.VERSION_CODES.TIRAMISU && enableLanguageSwitch) {
+                        // Android 13+: enable live EN+DE detection & quick switching without locking EXTRA_LANGUAGE exclusively to en-US
+                        if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                            putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, allowed)
+                            putExtra(
+                                RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH,
+                                RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE
+                            )
+                            putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, allowed)
+                        } else {
+                            putExtra(EXTRA_ENABLE_LANGUAGE_DETECTION_COMPAT, true)
+                            putStringArrayListExtra(EXTRA_LANGUAGE_DETECTION_ALLOWED_COMPAT, allowed)
+                            putExtra(EXTRA_ENABLE_LANGUAGE_SWITCH_COMPAT, LANGUAGE_SWITCH_QUICK_RESPONSE_COMPAT)
+                            putStringArrayListExtra(EXTRA_LANGUAGE_SWITCH_ALLOWED_COMPAT, allowed)
+                        }
                     } else {
-                        "en-US"
-                    }
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, primary)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && enableLanguageSwitch) {
-                        val allowed = arrayListOf("en-US", "de-DE")
-                        putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
-                        putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, allowed)
-                        putExtra(
-                            RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH,
-                            RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE
-                        )
-                        putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, allowed)
+                        val fallbackPrimary = if (Locale.getDefault().language.equals("de", ignoreCase = true)) {
+                            "de-DE"
+                        } else {
+                            "en-US"
+                        }
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, fallbackPrimary)
                     }
                 }
             }
 
-            if (segmentedSession && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (segmentedSession && sdkInt >= Build.VERSION_CODES.TIRAMISU) {
                 putExtra(
                     RecognizerIntent.EXTRA_SEGMENTED_SESSION,
                     RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS

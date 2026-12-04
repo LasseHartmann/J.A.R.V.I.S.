@@ -86,6 +86,8 @@ enum AiProvider: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum GeminiModel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case flashLite35 = "gemini-3.5-flash-lite"
+    case flashLite31 = "gemini-3.1-flash-lite"
     case hydrogen = "gemini-4-hydrogen"
     case argon = "gemini-4-argon"
     case neon = "gemini-4-neon"
@@ -94,10 +96,36 @@ enum GeminiModel: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
     var displayName: String {
         switch self {
+        case .flashLite35: return "Gemini 3.5 Flash-Lite (Fastest ~350 tok/s)"
+        case .flashLite31: return "Gemini 3.1 Flash-Lite (Ultra-Light)"
         case .hydrogen: return "Gemini 4 Hydrogen (Fastest)"
         case .argon: return "Gemini 4 Argon (Tool Precision)"
         case .neon: return "Gemini 4 Neon (Balanced Frontier)"
         case .carbon: return "Gemini 4 Carbon (Deep Reasoning)"
+        }
+    }
+}
+
+enum ThinkingLevel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case minimal = "MINIMAL"
+    case low = "LOW"
+    case medium = "MEDIUM"
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .minimal: return "Minimal (Turbo)"
+        case .low: return "Low (Balanced)"
+        case .medium: return "Medium (Deep)"
+        }
+    }
+
+    static func fromWire(_ raw: String) -> ThinkingLevel {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "MINIMAL": return .minimal
+        case "LOW": return .low
+        case "MEDIUM": return .medium
+        default: return .minimal
         }
     }
 }
@@ -539,7 +567,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
     var batteryPct: Int = -1
     var charging: Bool = false
     var online: Bool = false
-    var appVersion: String = "5.0.0"
+    var appVersion: String = "5.1.0"
     var lastSeenMs: Int64 = 0
     var updatedAtMs: Int64 = 0
     var revoked: Bool = false
@@ -574,7 +602,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct: Int = -1,
         charging: Bool = false,
         online: Bool = false,
-        appVersion: String = "5.0.0",
+        appVersion: String = "5.1.0",
         lastSeenMs: Int64 = 0,
         updatedAtMs: Int64 = 0,
         revoked: Bool = false
@@ -615,7 +643,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
         charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
-        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.0.0"
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.1.0"
         lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
         updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         if let b = try? c.decode(Bool.self, forKey: .revoked) {
@@ -696,7 +724,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
             batteryPct: batt,
             charging: boolVal("charging"),
             online: boolVal("online"),
-            appVersion: (dict["app_version"] as? String) ?? "5.0.0",
+            appVersion: (dict["app_version"] as? String) ?? "5.1.0",
             lastSeenMs: int64Val("last_seen_ms"),
             updatedAtMs: int64Val("updated_at_ms"),
             revoked: boolVal("revoked")
@@ -827,6 +855,9 @@ struct EncryptedConversationTail: Codable, Equatable, Sendable {
 struct JarvisSettings: Codable, Equatable, Sendable {
     var provider: AiProvider = .gemini
     var geminiModel: String = GeminiModel.hydrogen.rawValue
+    var thinkingLevel: ThinkingLevel = .minimal
+    var autoEscalateStrongModel: Bool = true
+    var strongModel: String = GeminiModel.neon.rawValue
     var openAiBaseUrl: String = "https://api.openai.com/v1"
     var openAiModel: String = "gpt-4o-mini"
     var safetyMode: SafetyMode = .autonomous
@@ -859,7 +890,8 @@ struct JarvisSettings: Codable, Equatable, Sendable {
     var meshGlobalConfigUpdatedAtMs: Int64 = 0
 
     enum CodingKeys: String, CodingKey {
-        case provider, geminiModel, openAiBaseUrl, openAiModel, safetyMode, personaStyle, hudTheme
+        case provider, geminiModel, thinkingLevel, autoEscalateStrongModel, strongModel
+        case openAiBaseUrl, openAiModel, safetyMode, personaStyle, hudTheme
         case userTitle, customSystemNotes, ttsEnabled, neuralJarvisVoice, voiceProfile, intercomDspEnabled
         case soundEffectsEnabled, showOverlayCaptions, continuousConversation, languageMode
         case foregroundWakeEnabled, wakePhrase, pcBridgeUrl, homeAssistantUrl, alexaDefaultDevice
@@ -873,6 +905,15 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         provider = try c.decodeIfPresent(AiProvider.self, forKey: .provider) ?? .gemini
         geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? GeminiModel.hydrogen.rawValue
+        if let tl = try? c.decode(ThinkingLevel.self, forKey: .thinkingLevel) {
+            thinkingLevel = tl
+        } else if let tlStr = try c.decodeIfPresent(String.self, forKey: .thinkingLevel) {
+            thinkingLevel = ThinkingLevel.fromWire(tlStr)
+        } else {
+            thinkingLevel = .minimal
+        }
+        autoEscalateStrongModel = try c.decodeIfPresent(Bool.self, forKey: .autoEscalateStrongModel) ?? true
+        strongModel = try c.decodeIfPresent(String.self, forKey: .strongModel) ?? GeminiModel.neon.rawValue
         openAiBaseUrl = try c.decodeIfPresent(String.self, forKey: .openAiBaseUrl) ?? "https://api.openai.com/v1"
         openAiModel = try c.decodeIfPresent(String.self, forKey: .openAiModel) ?? "gpt-4o-mini"
         safetyMode = try c.decodeIfPresent(SafetyMode.self, forKey: .safetyMode) ?? .autonomous

@@ -73,6 +73,7 @@ object AmbientPillStateResolver {
                 raw.take(20)
             lower.contains("analyze_screen_vision") -> "Inspecting screen"
             lower.contains("look_with_camera") -> "Using camera"
+            lower.contains("deep_think_specialist") -> "Deep thinking"
             lower.contains("live_web_answer") -> "Searching web"
             lower.contains("fetch_webpage") -> "Reading page"
             lower.contains("get_current_location") -> "Locating"

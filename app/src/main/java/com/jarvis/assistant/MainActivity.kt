@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
             val pcLinkState by viewModel.pcLinkState.collectAsState()
             val meshDevices by viewModel.meshDevices.collectAsState()
             val meshStatusMessage by viewModel.meshStatusMessage.collectAsState()
+            val updateCheckUi by viewModel.updateCheckUi.collectAsState()
 
             StarkTheme(finish = settings.hudColorTheme) {
                 Scaffold(
@@ -61,6 +62,8 @@ class MainActivity : ComponentActivity() {
                         pcLinkState = pcLinkState,
                         meshDevices = meshDevices,
                         meshStatusMessage = meshStatusMessage,
+                        registeredToolsCount = viewModel.registeredToolsCount(),
+                        updateCheckUi = updateCheckUi,
                         onUpdateSettings = viewModel::updateSettings,
                         onTestVoice = viewModel::testVoiceSample,
                         onPermissionsUpdated = viewModel::refreshTelemetry,
@@ -74,6 +77,7 @@ class MainActivity : ComponentActivity() {
                         onPingMeshDevice = viewModel::pingMeshDevice,
                         onLeaveMesh = viewModel::leaveMesh,
                         onClearMeshStatus = viewModel::clearMeshStatusMessage,
+                        onCheckForUpdates = viewModel::checkForUpdates,
                         onDeleteMemory = viewModel::deleteMemory,
                         onDeleteProtocol = viewModel::deleteProtocol,
                         onCancelReminder = viewModel::cancelReminder,

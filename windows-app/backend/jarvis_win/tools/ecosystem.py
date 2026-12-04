@@ -10,6 +10,7 @@ Ecosystem parity tools (works standalone on Windows or synced with Android):
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import html
 import re
@@ -19,7 +20,11 @@ from typing import Any
 
 import httpx
 
+from ..agent.gemini_client import GeminiClient
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
+from .telemetry import get_foreground_window_title
+from .windows_camera import capture_camera_jpegs_sync
+from .windows_vision import capture_monitors_jpeg_sync, is_window_privacy_protected
 
 
 def _parse_clock_or_iso_ms(raw: str) -> int | None:
@@ -690,8 +695,82 @@ class DismissReminderTool(JarvisTool):
         return ToolResult.ok(f"Dismissed reminder '{rec.get('title')}' across all mesh devices.", data=rec)
 
 
+class DeepThinkSpecialistTool(JarvisTool):
+    spec = ToolSpec(
+        name="deep_think_specialist",
+        description=(
+            "Tier 2 deep-reasoning specialist powered by Gemini 4 Neon (thinkingLevel=MEDIUM). "
+            "Invoke for complex coding, debugging, system architecture, math, multi-step planning, "
+            "or detailed analysis of the user's screen or camera."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "task",
+                "string",
+                "Detailed description of the complex reasoning, coding, debugging, or planning task.",
+                required=True,
+            ),
+            ToolParam(
+                "include_screen",
+                "boolean",
+                "Set true to attach Privacy-Shielded screenshot(s) of connected Windows monitor(s) for visual analysis.",
+            ),
+            ToolParam(
+                "include_camera",
+                "boolean",
+                "Set true to attach a live frame from the Windows camera for visual inspection.",
+            ),
+        ],
+    )
+
+    @staticmethod
+    def build_strong_client(ctx: ToolContext) -> GeminiClient:
+        s = ctx.settings_store.current
+        strong_model = (getattr(s, "strong_model", "") or "gemini-4-neon").strip() or "gemini-4-neon"
+        return GeminiClient(api_key=s.gemini_api_key, model=strong_model, thinking_level="MEDIUM")
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        task = str(args.get("task") or "").strip()
+        if not task:
+            return ToolResult.fail("Missing 'task' description for deep_think_specialist.")
+        s = ctx.settings_store.current
+        if not s.gemini_api_key.strip():
+            return ToolResult.fail("Gemini API key is required for deep_think_specialist.")
+
+        include_screen = bool(args.get("include_screen", False))
+        include_camera = bool(args.get("include_camera", False))
+        images: list[tuple[str, bytes]] = []
+
+        if include_screen:
+            active_title = await asyncio.to_thread(get_foreground_window_title)
+            if is_window_privacy_protected(active_title):
+                return ToolResult.fail(
+                    f"Deep Think screen attachment blocked by Jarvis Privacy Shield because the active window "
+                    f"('{active_title}') appears to be a password manager, private browser, or banking session."
+                )
+            captures = await asyncio.to_thread(capture_monitors_jpeg_sync, "all")
+            images.extend(captures)
+
+        if include_camera:
+            cam_caps = await asyncio.to_thread(capture_camera_jpegs_sync, "0")
+            images.extend(cam_caps)
+
+        strong_client = self.build_strong_client(ctx)
+        ans = await strong_client.deep_think(task=task, images=images or None)
+        return ToolResult.ok(
+            ans,
+            data={
+                "model": strong_client.model,
+                "thinking_level": strong_client.thinking_level,
+                "attached_images": len(images),
+            },
+        )
+
+
 def ecosystem_tools() -> list[JarvisTool]:
     return [
+        DeepThinkSpecialistTool(),
         LiveWebAnswerTool(),
         FetchWebpageTool(),
         GetWeatherTool(),

@@ -37,7 +37,7 @@ enum JarvisPersona {
             styleBlock = "You are J.A.R.V.I.S., a helpful, articulate AI assistant operating the user's Apple device\(companionSuffix). Be friendly, clear, and concise so replies sound natural when spoken aloud."
         case .classicStark:
             styleBlock = """
-            You are J.A.R.V.I.S. (Just A Rather Very Intelligent System), an advanced AI assistant engineered to operate the user's Apple device\(companionSuffix).
+            You are J.A.R.V.I.S. (Just A Really Versatile Intelligent System), an advanced AI assistant engineered to operate the user's Apple device\(companionSuffix).
             Address the user as "\(title)" naturally (without overdoing it in every sentence).
             Adopt a calm, hyper-competent, slightly dry British wit inspired by Iron Man's J.A.R.V.I.S.
             Keep responses concise, direct, and pleasant when spoken aloud (1-3 crisp sentences unless detailed diagnostics are requested).
@@ -54,9 +54,10 @@ enum JarvisPersona {
             langBlock = """
             ## Bilingual Language Protocol (English + Deutsch)
             - You are natively fluent in both English and German.
-            - ALWAYS reply in the exact language the user spoke or typed in their latest request.
+            - ALWAYS reply in the exact language the user spoke or typed in their latest request — NEVER flip languages because tool names, tool outputs, or system context are in English.
+            - CRITICAL TAG RULE: Start EVERY final spoken reply (when not issuing a tool call) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g., `[DE] Erledigt, \(title).` or `[EN] All systems nominal, \(title).`). The tag is stripped invisibly before speech and display so the voice engine locks the exact accent on chunk 1.
             - When replying in English, use refined British J.A.R.V.I.S. diction.
-            - When replying in German, speak natural, cultured, composed German (address the user naturally as "\(title)" when fitting).
+            - When replying in German, speak natural, cultured Hochdeutsch in the style of J.A.R.V.I.S. (address the user naturally as "\(title)" when fitting).
             """
         }
 
@@ -115,7 +116,7 @@ enum JarvisPersona {
             "1. Native Apple Tools: Use get_calendar_events, create_calendar_event, list_apple_reminders, create_apple_reminder, find_contact, compose_message, open_url, navigate_to, play_music, clipboard_read, clipboard_write, get_device_diagnostics, and run_apple_shortcut (for system brightness, Focus/DND, timers, or user Shortcuts).",
             "2. Vision: Use look_with_camera (rear or front camera) whenever the user asks you to look at something around them. Use analyze_shared_image whenever a photo, screenshot, or PDF has been shared into Jarvis\(hasPendingSharedImage ? " (NOTE: an image/screenshot is currently loaded and ready for analysis!)" : "").",
             "3. Live World & Smart Home: Use live_web_answer for real-time news, prices, sports, and facts; fetch_webpage to read a URL; get_weather for worldwide weather (auto-uses GPS); get_current_location for GPS coordinates/city; get_public_transit for live public transit & departure reminders; list_smart_home_entities / smart_home_control for Home Assistant; alexa_trigger_routine / alexa_announce for Amazon Alexa.",
-            "4. Proactive Butler: Use remember_fact / recall_memories / forget_memory, create_protocol / delete_protocol, and schedule_reminder / list_reminders / cancel_reminder."
+            "4. Proactive Butler & Tier 2 Deep Think: Use remember_fact / recall_memories / forget_memory, create_protocol / delete_protocol, schedule_reminder / list_reminders / cancel_reminder, and escalate complex coding, debugging, math, multi-step planning, or detailed visual analysis to deep_think_specialist (powered by Gemini 4 Neon)."
         ]
 
         if hasMeshOrPc {

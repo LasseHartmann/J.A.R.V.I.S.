@@ -21,6 +21,7 @@ class GeminiLlmClient(
     private val apiKey: String,
     private val model: String,
     private val baseUrl: String = AiProvider.GEMINI.defaultBaseUrl,
+    private val thinkingLevel: String? = null,
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) : LlmClient {
 
@@ -113,7 +114,7 @@ class GeminiLlmClient(
             .put("maxOutputTokens", 768)
         val lower = cleanModel.lowercase()
         if (lower.startsWith("gemini-4") || lower.startsWith("gemini-3")) {
-            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolveThinkingLevel(lower)))
         }
 
         val parts = JSONArray()
@@ -148,6 +149,81 @@ class GeminiLlmClient(
     }
 
     /**
+     * Deep Tier 2 specialist invocation (text + optional screen/camera JPEG images)
+     * using configured strong model (typically gemini-4-neon with thinkingLevel=MEDIUM).
+     */
+    suspend fun deepThink(
+        task: String,
+        imagesJpeg: List<Pair<String, ByteArray>> = emptyList(),
+        systemInstruction: String = "You are J.A.R.V.I.S. Tier 2 Deep Reasoning Specialist. Think carefully and return a clear, accurate, concise answer (plain text, matching the user's language) suitable for J.A.R.V.I.S. to relay or act upon."
+    ): String = withContext(Dispatchers.IO) {
+        val cleanModel = model.trim().removePrefix("models/").ifBlank { GeminiModel.NEON.apiId }
+        val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent?key=${apiKey.trim()}"
+        val payload = buildDeepThinkRequestBody(task, imagesJpeg, systemInstruction)
+
+        val req = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
+                throw IOException("Gemini Deep Think error (${resp.code}): $errMsg")
+            }
+            parseResponseBody(bodyStr).text.ifBlank { "No specialist analysis returned." }
+        }
+    }
+
+    internal fun buildDeepThinkRequestBody(
+        task: String,
+        imagesJpeg: List<Pair<String, ByteArray>> = emptyList(),
+        systemInstruction: String
+    ): JSONObject {
+        val cleanModel = model.trim().removePrefix("models/").lowercase().ifBlank { GeminiModel.NEON.apiId }
+        val genConfig = JSONObject()
+            .put("temperature", 0.25)
+            .put("maxOutputTokens", 2048)
+        if (cleanModel.startsWith("gemini-4") || cleanModel.startsWith("gemini-3")) {
+            val level = thinkingLevel?.trim()?.takeIf { it.isNotBlank() }?.let { ThinkingLevel.fromStored(it).apiValue }
+                ?: ThinkingLevel.MEDIUM.apiValue
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", level))
+        }
+
+        val parts = JSONArray()
+        for ((label, jpeg) in imagesJpeg) {
+            if (jpeg.isEmpty()) continue
+            if (label.isNotBlank()) {
+                parts.put(JSONObject().put("text", "Attached visual context: $label"))
+            }
+            val b64 = java.util.Base64.getEncoder().encodeToString(jpeg)
+            parts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", b64)
+                )
+            )
+        }
+        parts.put(JSONObject().put("text", task))
+
+        return JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put("generationConfig", genConfig)
+    }
+
+    internal fun resolveThinkingLevel(cleanModel: String): String {
+        val explicit = thinkingLevel?.trim().orEmpty()
+        if (explicit.isNotBlank()) {
+            return ThinkingLevel.fromStored(explicit).apiValue
+        }
+        return defaultThinkingLevelForModel(cleanModel)
+    }
+
+    /**
      * Live Google Search Grounding call using Gemini's built-in {"google_search": {}} tool.
      * Kept separate from custom functionDeclarations as required by Gemini REST API.
      */
@@ -160,7 +236,7 @@ class GeminiLlmClient(
             .put("maxOutputTokens", 768)
         val lower = cleanModel.lowercase()
         if (lower.startsWith("gemini-4") || lower.startsWith("gemini-3")) {
-            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolveThinkingLevel(lower)))
         }
 
         val root = JSONObject()
@@ -361,7 +437,7 @@ class GeminiLlmClient(
             .put("maxOutputTokens", 1024)
         val cleanModel = model.trim().removePrefix("models/").lowercase()
         if (cleanModel.startsWith("gemini-4") || cleanModel.startsWith("gemini-3")) {
-            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolveThinkingLevel(cleanModel)))
         }
 
         val root = JSONObject().apply {
@@ -473,6 +549,15 @@ class GeminiLlmClient(
     companion object {
         private const val TAG = "GeminiLlm"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun defaultThinkingLevelForModel(modelId: String): String {
+            val lower = modelId.trim().removePrefix("models/").lowercase()
+            return when {
+                lower.contains("neon") || lower.contains("carbon") -> ThinkingLevel.MEDIUM.apiValue
+                lower.contains("flash-lite") || lower.contains("hydrogen") -> ThinkingLevel.MINIMAL.apiValue
+                else -> ThinkingLevel.LOW.apiValue
+            }
+        }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

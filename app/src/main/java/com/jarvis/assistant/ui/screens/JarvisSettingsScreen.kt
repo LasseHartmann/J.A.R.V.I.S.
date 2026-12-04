@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.AuditLogEntry
 import com.jarvis.assistant.agent.GeminiModel
@@ -59,6 +60,7 @@ import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
 import com.jarvis.assistant.agent.SpokenLanguage
+import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.assist.JarvisAssistActivity
 import com.jarvis.assistant.device.DeviceTelemetry
 import com.jarvis.assistant.device.DeviceSetupHelper
@@ -68,6 +70,7 @@ import com.jarvis.assistant.link.QrScannerActivity
 import com.jarvis.assistant.ui.components.JarvisIcons
 import com.jarvis.assistant.ui.components.MiniJarvisOrb
 import com.jarvis.assistant.ui.theme.JarvisPalette
+import com.jarvis.assistant.ui.viewmodel.UpdateCheckUiState
 import com.jarvis.assistant.ui.viewmodel.VoiceprintUiState
 
 @Composable
@@ -82,6 +85,8 @@ fun JarvisSettingsScreen(
     pcLinkState: PcLinkState = PcLinkState(),
     meshDevices: List<MeshDeviceRecord> = emptyList(),
     meshStatusMessage: String = "",
+    registeredToolsCount: Int = 0,
+    updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
     onTestVoice: (SpokenLanguage?) -> Unit,
     onPermissionsUpdated: () -> Unit,
@@ -95,6 +100,7 @@ fun JarvisSettingsScreen(
     onPingMeshDevice: (String) -> Unit = {},
     onLeaveMesh: () -> Unit = {},
     onClearMeshStatus: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
@@ -258,10 +264,15 @@ fun JarvisSettingsScreen(
                     onClick = { activeSheet = ActiveSettingsSheet.API_KEY }
                 )
                 GroupDivider()
+                val modelSummary = if (settings.provider == AiProvider.GEMINI) {
+                    "$activeModelLabel · ${ThinkingLevel.fromStored(settings.thinkingLevel).displayName}"
+                } else {
+                    activeModelLabel
+                }
                 NavigationRow(
                     icon = JarvisIcons.Sparkle,
-                    title = "Model",
-                    value = activeModelLabel,
+                    title = "Model & speed",
+                    value = modelSummary,
                     onClick = { activeSheet = ActiveSettingsSheet.MODEL }
                 )
                 GroupDivider()
@@ -532,6 +543,18 @@ fun JarvisSettingsScreen(
             }
         }
 
+        // GROUP 6: ABOUT
+        item {
+            SettingsGroup(title = "About") {
+                NavigationRow(
+                    icon = JarvisIcons.Info,
+                    title = "About J.A.R.V.I.S.",
+                    value = "v${BuildConfig.VERSION_NAME}",
+                    onClick = { activeSheet = ActiveSettingsSheet.ABOUT }
+                )
+            }
+        }
+
         item { Spacer(Modifier.height(16.dp)) }
     }
 
@@ -549,6 +572,8 @@ fun JarvisSettingsScreen(
             meshDevices = meshDevices,
             selectedMeshDeviceId = selectedMeshDeviceId,
             meshStatusMessage = meshStatusMessage,
+            registeredToolsCount = registeredToolsCount,
+            updateCheckUi = updateCheckUi,
             accent = accent,
             onDismiss = { activeSheet = null },
             onUpdateSettings = onUpdateSettings,
@@ -563,6 +588,7 @@ fun JarvisSettingsScreen(
             onUpdateMeshDevice = onUpdateMeshDevice,
             onPingMeshDevice = onPingMeshDevice,
             onLeaveMesh = onLeaveMesh,
+            onCheckForUpdates = onCheckForUpdates,
             onDeleteMemory = onDeleteMemory,
             onDeleteProtocol = onDeleteProtocol,
             onCancelReminder = onCancelReminder,

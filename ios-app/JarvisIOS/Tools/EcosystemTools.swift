@@ -624,3 +624,72 @@ struct DismissReminderTool: JarvisTool {
         return .ok("Dismissed reminder '\(dismissed.title)' across all mesh devices.")
     }
 }
+
+struct DeepThinkSpecialistTool: JarvisTool {
+    let spec = ToolSpec(
+        name: "deep_think_specialist",
+        description: "Escalates complex coding, debugging, math, multi-step planning, or detailed camera/shared image visual analysis to Gemini 4 Neon (MEDIUM thinking).",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec("task", "string", "Detailed problem, code snippet, debugging question, or analysis task.", required: true),
+            ToolParamSpec("include_camera", "boolean", "If true, captures a live camera frame for detailed Gemini 4 Neon inspection."),
+            ToolParamSpec("include_shared_image", "boolean", "If true, attaches the currently shared photo or screenshot for deep visual analysis."),
+            ToolParamSpec("lens", "string", "Optional camera lens ('back' or 'front') when include_camera is true.", enumValues: ["back", "front"])
+        ]
+    )
+
+    private static func boolArg(_ args: [String: Any], _ key: String) -> Bool {
+        if let b = args[key] as? Bool { return b }
+        if let n = args[key] as? NSNumber { return n.intValue != 0 }
+        if let s = args[key] as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low == "true" || low == "1" || low == "yes"
+        }
+        return false
+    }
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        let task = ((args["task"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !task.isEmpty else { return .fail("Missing 'task' for deep_think_specialist.") }
+
+        let apiKey = ctx.keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            return .fail("Gemini API key is required for deep_think_specialist. Add it in Settings -> AI Engine.")
+        }
+
+        let includeCamera = Self.boolArg(args, "include_camera")
+        let includeShared = Self.boolArg(args, "include_shared_image")
+        let lens = ((args["lens"] as? String) ?? "back").lowercased()
+
+        var imageData: Data? = nil
+        if includeShared {
+            imageData = ctx.sharedImageProvider()
+        }
+        if imageData == nil && includeCamera {
+            imageData = await CameraCaptureHelper.captureJPEG(lens: lens)
+            if imageData == nil {
+                return .fail("Could not capture camera frame for deep_think_specialist. Check Camera permission.")
+            }
+        }
+
+        let configuredStrong = ctx.settingsProvider().strongModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = configuredStrong.isEmpty ? GeminiModel.neon.rawValue : configuredStrong
+        let specialist = GeminiClient(
+            provider: .gemini,
+            apiKey: apiKey,
+            model: model,
+            thinkingLevel: .medium
+        )
+
+        do {
+            let answer = try await specialist.generateDeepResponse(
+                prompt: task,
+                imageJpeg: imageData,
+                systemInstruction: "You are J.A.R.V.I.S. Deep Think Specialist running on Gemini 4 Neon. Reason thoroughly and provide a clear, accurate, concise plain-text answer in the exact language of the task."
+            )
+            return .ok(answer)
+        } catch {
+            return .fail("Deep Think Specialist error: \(error.localizedDescription)")
+        }
+    }
+}

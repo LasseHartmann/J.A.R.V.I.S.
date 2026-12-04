@@ -160,8 +160,12 @@ final class JarvisIOSTests: XCTestCase {
     }
 
     func testGeminiClientThinkingConfigLowToolGroupingAndMusicDeepLinks() throws {
-        // Gemini 4 Hydrogen must send thinkingConfig.thinkingLevel = LOW
-        let hydrogen = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue)
+        // Gemini 4 Hydrogen defaults to thinkingConfig.thinkingLevel = MINIMAL and supports explicit LOW/MEDIUM
+        let hydrogenDefault = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue)
+        let defaultCfg = try XCTUnwrap(hydrogenDefault.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        XCTAssertEqual((defaultCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "MINIMAL")
+
+        let hydrogen = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue, thinkingLevel: .low)
         let messages: [LlmTurnMessage] = [
             LlmTurnMessage(role: .user, content: "Check weather and open ren on YouTube"),
             LlmTurnMessage(role: .assistant, content: "", toolCalls: [
@@ -185,8 +189,8 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual((toolParts[0]["functionResponse"] as? [String: Any])?["name"] as? String, "get_weather")
         XCTAssertEqual((toolParts[1]["functionResponse"] as? [String: Any])?["name"] as? String, "play_music")
 
-        // Gemini 3 also uses thinkingLevel LOW; Gemini 2 omits thinkingConfig
-        let gen3 = GeminiClient(provider: .gemini, apiKey: "test-key", model: "gemini-3-flash")
+        // Gemini 3 also uses configurable thinkingLevel; Gemini 2 omits thinkingConfig
+        let gen3 = GeminiClient(provider: .gemini, apiKey: "test-key", model: "gemini-3-flash", thinkingLevel: .low)
         let gen3Cfg = try XCTUnwrap(gen3.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
         XCTAssertEqual((gen3Cfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "LOW")
 
@@ -891,5 +895,325 @@ final class JarvisIOSTests: XCTestCase {
             "http://100.64.5.11:8765",
             "http://100.64.5.12:8765"
         ])
+    }
+
+    // MARK: - Release 1 (v5.1.0) Bilingual German, Local Reflexes, Tiered Brain & About Tests
+
+    func testBilingualLanguageTagParsingStreamingStripAndShortGermanDetection() throws {
+        // Explicit [DE] / [EN] tag parsing & stripping
+        let pDe = LanguageDetector.parseAndStripTag("[DE] Erledigt, Sir.")
+        XCTAssertEqual(pDe.language, .german)
+        XCTAssertEqual(pDe.cleanedText, "Erledigt, Sir.")
+
+        let pEn = LanguageDetector.parseAndStripTag("[EN] All systems nominal.")
+        XCTAssertEqual(pEn.language, .english)
+        XCTAssertEqual(pEn.cleanedText, "All systems nominal.")
+
+        let pColon = LanguageDetector.parseAndStripTag("  [de]: Verstanden.")
+        XCTAssertEqual(pColon.language, .german)
+        XCTAssertEqual(pColon.cleanedText, "Verstanden.")
+
+        let pNone = LanguageDetector.parseAndStripTag("No tag present.")
+        XCTAssertNil(pNone.language)
+        XCTAssertEqual(pNone.cleanedText, "No tag present.")
+
+        // StreamingLanguageTagFilter across 1-char / fragmented SSE deltas
+        let filter = StreamingLanguageTagFilter()
+        let fragmented = ["[", "D", "E", "]", " ", "Erledigt, ", "Sir."]
+        let streamedOut = fragmented.map { (chunk: String) -> String in filter.push(chunk) }.joined() + filter.flush()
+        XCTAssertEqual(filter.detectedLanguage, .german)
+        XCTAssertEqual(streamedOut, "Erledigt, Sir.")
+        XCTAssertFalse(streamedOut.contains("[DE]"))
+
+        filter.reset()
+        let singleEn = filter.push("[EN] Done, Sir.") + filter.flush()
+        XCTAssertEqual(filter.detectedLanguage, .english)
+        XCTAssertEqual(singleEn, "Done, Sir.")
+
+        filter.reset()
+        let plainOut = filter.push("Good ") + filter.push("evening, Sir.") + filter.flush()
+        XCTAssertNil(filter.detectedLanguage)
+        XCTAssertEqual(plainOut, "Good evening, Sir.")
+
+        // Short German Stark confirmations (without tags) MUST always detect .german
+        let shortGermanPhrases = [
+            "Erledigt, Sir.",
+            "Verstanden.",
+            "Alles klar.",
+            "Musik pausiert.",
+            "Guten Abend, Sir.",
+            "Jawohl, Sir.",
+            "Sofort gemacht.",
+            "Helligkeit aktiviert."
+        ]
+        for phrase in shortGermanPhrases {
+            XCTAssertEqual(LanguageDetector.detect(text: phrase, mode: .bilingualEnDe), .german, "Expected .german for '\(phrase)'")
+        }
+
+        // Short English replies MUST detect .english
+        let shortEnglishPhrases = [
+            "Done, Sir.",
+            "Understood.",
+            "All right.",
+            "Music paused.",
+            "Good evening, Sir.",
+            "All systems operational, Sir."
+        ]
+        for phrase in shortEnglishPhrases {
+            XCTAssertEqual(LanguageDetector.detect(text: phrase, mode: .bilingualEnDe), .english, "Expected .english for '\(phrase)'")
+        }
+
+        // German Gemini 3.8 TTS styling includes Hochdeutsch + modern loanwords
+        let deTts = GeminiTTSClient.buildPayload(
+            model: "gemini-3.8-flash-lite-tts",
+            text: "YouTube wird geöffnet, Sir.",
+            voiceName: "Charon",
+            language: .german
+        )
+        let deContent = try XCTUnwrap((deTts["contents"] as? [[String: Any]])?.first)
+        let dePart = try XCTUnwrap((deContent["parts"] as? [[String: Any]])?.first)
+        let deMeta = try XCTUnwrap(dePart["speechMetadata"] as? [String: Any])
+        let deStyle = try XCTUnwrap(deMeta["style"] as? String)
+        XCTAssertTrue(deStyle.contains("Hochdeutsch"))
+        XCTAssertTrue(deStyle.contains("YouTube"))
+        XCTAssertTrue(deStyle.contains("Spotify"))
+        XCTAssertTrue(deStyle.contains("WhatsApp"))
+        XCTAssertTrue(deStyle.contains("iPad"))
+
+        // Bilingual wake/cancel contextual hints & German iPad locale ordering
+        let wakeHints = VoiceCaptureEngine.buildContextualStrings(for: .wakePhrase(.heyJarvis))
+        XCTAssertTrue(wakeHints.contains("Hey Jarvis"))
+        XCTAssertTrue(wakeHints.contains("Abbrechen"))
+        XCTAssertTrue(wakeHints.contains("Stopp"))
+        XCTAssertTrue(wakeHints.contains("Aufhören"))
+        XCTAssertEqual(
+            VoiceCaptureEngine.preferredLocaleIdentifiers(for: .bilingualEnDe, enUsSupportsOnDevice: true, currentLocaleId: "de_DE").first,
+            "de-DE"
+        )
+    }
+
+    func testLocalReflexRouterEnglishAndGermanZeroCloudReflexes() throws {
+        var comps = DateComponents()
+        comps.year = 2026
+        comps.month = 12
+        comps.day = 4
+        comps.hour = 14
+        comps.minute = 35
+        comps.second = 0
+        var cal = Calendar(identifier: .gregorian)
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        cal.timeZone = utc
+        let fixedDate = try XCTUnwrap(cal.date(from: comps))
+
+        let ctx = LocalReflexContext(
+            now: fixedDate,
+            timeZone: utc,
+            batteryPct: 84,
+            charging: true,
+            thermalLabelEn: "nominal",
+            thermalLabelDe: "normal",
+            freeStorageGb: 42.5,
+            clipboardText: "Project Stark notes",
+            userTitle: "Sir",
+            languageMode: .bilingualEnDe
+        )
+
+        // Time reflexes (EN + DE)
+        let timeEn = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "What time is it?", context: ctx))
+        XCTAssertEqual(timeEn.kind, .time)
+        XCTAssertEqual(timeEn.language, .english)
+        XCTAssertTrue(timeEn.reply.contains("2:35 PM"))
+
+        let timeDe = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "Wie spät ist es?", context: ctx))
+        XCTAssertEqual(timeDe.kind, .time)
+        XCTAssertEqual(timeDe.language, .german)
+        XCTAssertTrue(timeDe.reply.contains("14:35 Uhr"))
+
+        // Date reflexes (EN + DE)
+        let dateEn = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "What's the date?", context: ctx))
+        XCTAssertEqual(dateEn.kind, .date)
+        XCTAssertEqual(dateEn.language, .english)
+        XCTAssertTrue(dateEn.reply.contains("2026"))
+
+        let dateDe = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "Welches Datum ist heute?", context: ctx))
+        XCTAssertEqual(dateDe.kind, .date)
+        XCTAssertEqual(dateDe.language, .german)
+        XCTAssertTrue(dateDe.reply.contains("2026"))
+
+        // Battery & status reflexes (EN + DE)
+        let battEn = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "battery", context: ctx))
+        XCTAssertEqual(battEn.kind, .battery)
+        XCTAssertEqual(battEn.language, .english)
+        XCTAssertTrue(battEn.reply.contains("84 percent"))
+
+        let battDe = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "Akkustand", context: ctx))
+        XCTAssertEqual(battDe.kind, .battery)
+        XCTAssertEqual(battDe.language, .german)
+        XCTAssertTrue(battDe.reply.contains("84 Prozent"))
+
+        let statusDe = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "Systemstatus", context: ctx))
+        XCTAssertEqual(statusDe.kind, .battery)
+        XCTAssertEqual(statusDe.language, .german)
+        XCTAssertTrue(statusDe.reply.contains("42.5 GB"))
+
+        // Clipboard readback reflexes (EN + DE, non-empty and empty)
+        let clipEn = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "read clipboard", context: ctx))
+        XCTAssertEqual(clipEn.kind, .clipboardRead)
+        XCTAssertEqual(clipEn.language, .english)
+        XCTAssertTrue(clipEn.reply.contains("Project Stark notes"))
+
+        let clipDe = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "Zwischenablage vorlesen", context: ctx))
+        XCTAssertEqual(clipDe.kind, .clipboardRead)
+        XCTAssertEqual(clipDe.language, .german)
+        XCTAssertTrue(clipDe.reply.contains("Project Stark notes"))
+
+        let emptyCtx = LocalReflexContext(now: fixedDate, timeZone: utc, clipboardText: "", userTitle: "Sir")
+        let emptyClipDe = try XCTUnwrap(LocalReflexRouter.tryHandle(text: "Zwischenablage vorlesen", context: emptyCtx))
+        XCTAssertTrue(emptyClipDe.reply.lowercased().contains("leer"))
+
+        // Guardrails: complex, foreign-city, other-device, and write requests must NOT hit Tier 0 reflexes
+        XCTAssertNil(LocalReflexRouter.tryHandle(text: "What time is it in Tokyo?", context: ctx))
+        XCTAssertNil(LocalReflexRouter.tryHandle(text: "What is my PC battery?", context: ctx))
+        XCTAssertNil(LocalReflexRouter.tryHandle(text: "Wie ist der Akkustand vom Handy?", context: ctx))
+        XCTAssertNil(LocalReflexRouter.tryHandle(text: "Copy hello to clipboard", context: ctx))
+        XCTAssertNil(LocalReflexRouter.tryHandle(text: "What time is it and set a timer", context: ctx))
+    }
+
+    func testFastModelsThinkingLevelsDeepThinkSpecialistAndComplexityEscalation() throws {
+        // New fast Flash-Lite models in GeminiModel enum
+        XCTAssertEqual(GeminiModel.flashLite35.rawValue, "gemini-3.5-flash-lite")
+        XCTAssertTrue(GeminiModel.flashLite35.displayName.contains("3.5 Flash-Lite"))
+        XCTAssertEqual(GeminiModel.flashLite31.rawValue, "gemini-3.1-flash-lite")
+        XCTAssertTrue(GeminiModel.allCases.contains(.flashLite35))
+        XCTAssertTrue(GeminiModel.allCases.contains(.flashLite31))
+        XCTAssertTrue(GeminiModel.allCases.contains(.hydrogen))
+        XCTAssertTrue(GeminiModel.allCases.contains(.neon))
+
+        // Flash-Lite 3.5 + ThinkingLevel.minimal payload + thoughtSignature preservation
+        let flashLite = GeminiClient(
+            provider: .gemini,
+            apiKey: "test-key",
+            model: GeminiModel.flashLite35.rawValue,
+            thinkingLevel: .minimal
+        )
+        let signedParts: [[String: Any]] = [
+            ["thought": true, "text": "internal", "thoughtSignature": "sig_abc123"],
+            ["functionCall": ["name": "get_weather", "args": ["location": "Berlin"]]]
+        ]
+        let turnMsgs: [LlmTurnMessage] = [
+            LlmTurnMessage(role: .user, content: "Wetter in Berlin?"),
+            LlmTurnMessage(role: .assistant, content: "", rawGeminiParts: signedParts),
+            LlmTurnMessage(role: .tool, content: "15C sunny", toolName: "get_weather", toolCallId: "c1")
+        ]
+        let payload = flashLite.buildGeminiRequestPayload(systemPrompt: "Sys", messages: turnMsgs, tools: [])
+        let genCfg = try XCTUnwrap(payload["generationConfig"] as? [String: Any])
+        XCTAssertEqual((genCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "MINIMAL")
+        let contents = try XCTUnwrap(payload["contents"] as? [[String: Any]])
+        let modelParts = try XCTUnwrap(contents[1]["parts"] as? [[String: Any]])
+        XCTAssertEqual(modelParts.first?["thoughtSignature"] as? String, "sig_abc123")
+
+        // Gemini 4 Neon + ThinkingLevel.medium payload
+        let neon = GeminiClient(
+            provider: .gemini,
+            apiKey: "test-key",
+            model: GeminiModel.neon.rawValue,
+            thinkingLevel: .medium
+        )
+        let neonCfg = try XCTUnwrap(neon.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        XCTAssertEqual((neonCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "MEDIUM")
+
+        // DeepThinkSpecialistTool spec check
+        let deepTool = DeepThinkSpecialistTool()
+        XCTAssertEqual(deepTool.spec.name, "deep_think_specialist")
+        XCTAssertEqual(deepTool.spec.riskLevel, .safe)
+        let paramNames = deepTool.spec.params.map { (p: ToolParamSpec) -> String in p.name }
+        XCTAssertTrue(paramNames.contains("task"))
+        XCTAssertTrue(paramNames.contains("include_camera"))
+        XCTAssertTrue(paramNames.contains("include_shared_image"))
+        XCTAssertTrue(deepTool.spec.params.first(where: { $0.name == "task" })?.required == true)
+
+        // Pre-flight complexity auto-escalation routing
+        var settings = JarvisSettings()
+        settings.provider = .gemini
+        settings.geminiModel = GeminiModel.flashLite35.rawValue
+        settings.autoEscalateStrongModel = true
+        settings.strongModel = GeminiModel.neon.rawValue
+
+        XCTAssertTrue(JarvisOrchestrator.shouldEscalateToStrongModel(text: "Debug this Swift concurrency crash step by step", settings: settings))
+        XCTAssertTrue(JarvisOrchestrator.shouldEscalateToStrongModel(text: "Schreibe ein Skript für eine detaillierte Ursachenanalyse", settings: settings))
+        XCTAssertTrue(JarvisOrchestrator.shouldEscalateToStrongModel(text: String(repeating: "a", count: 240), settings: settings))
+        XCTAssertFalse(JarvisOrchestrator.shouldEscalateToStrongModel(text: "Open Spotify", settings: settings))
+        XCTAssertFalse(JarvisOrchestrator.shouldEscalateToStrongModel(text: "Wie wird das Wetter heute?", settings: settings))
+
+        settings.autoEscalateStrongModel = false
+        XCTAssertFalse(JarvisOrchestrator.shouldEscalateToStrongModel(text: "Debug this Swift concurrency crash step by step", settings: settings))
+
+        settings.autoEscalateStrongModel = true
+        settings.geminiModel = GeminiModel.neon.rawValue
+        XCTAssertFalse(JarvisOrchestrator.shouldEscalateToStrongModel(text: "Debug this Swift concurrency crash step by step", settings: settings))
+    }
+
+    func testV51SettingsBackwardCompatibilityMeshSyncPersonaAndUpdateChecker() throws {
+        // Default safety & v5.1.0 tiered brain settings
+        let fresh = JarvisSettings()
+        XCTAssertEqual(fresh.thinkingLevel, .minimal)
+        XCTAssertTrue(fresh.autoEscalateStrongModel)
+        XCTAssertEqual(fresh.strongModel, GeminiModel.neon.rawValue)
+        XCTAssertFalse(fresh.liveClipboardAutoSync)
+        XCTAssertFalse(fresh.showOverlayCaptions)
+
+        // Legacy v5.0.0 JSON missing v5.1.0 fields decodes cleanly with backward-compatible defaults
+        let legacyJson = Data("{\"provider\":\"GEMINI\",\"geminiModel\":\"gemini-4-hydrogen\",\"userTitle\":\"Sir\"}".utf8)
+        let decoded = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertEqual(decoded.thinkingLevel, .minimal)
+        XCTAssertTrue(decoded.autoEscalateStrongModel)
+        XCTAssertEqual(decoded.strongModel, GeminiModel.neon.rawValue)
+        XCTAssertFalse(decoded.liveClipboardAutoSync)
+        XCTAssertFalse(decoded.showOverlayCaptions)
+
+        // Encrypted mesh_global_config syncs thinking_level, auto_escalate_strong_model & strong_model
+        let suite = "com.jarvis.tests.v51gc.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: defaults, serviceName: "com.jarvis.tests.v51svc.\(UUID().uuidString)")
+        let meshSecret = KeychainStore.randomBase64Url(byteCount: 32)
+
+        var cfg = JarvisSettings()
+        cfg.geminiModel = GeminiModel.flashLite35.rawValue
+        cfg.thinkingLevel = .medium
+        cfg.autoEscalateStrongModel = false
+        cfg.strongModel = GeminiModel.neon.rawValue
+
+        let encrypted = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: meshSecret,
+            settings: cfg,
+            keychain: keychain,
+            updatedAtMs: 1_764_900_000_000
+        )
+        let decrypted = try CryptoBootstrap.decryptGlobalConfig(meshSecret: meshSecret, config: encrypted)
+        XCTAssertEqual(decrypted["gemini_model"] as? String, "gemini-3.5-flash-lite")
+        XCTAssertEqual(decrypted["thinking_level"] as? String, "MEDIUM")
+        XCTAssertEqual(decrypted["auto_escalate_strong_model"] as? Bool, false)
+        XCTAssertEqual(decrypted["strong_model"] as? String, "gemini-4-neon")
+
+        // Persona expansion, bilingual [DE]/[EN] protocol, and deep_think_specialist
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: cfg,
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: []
+        )
+        XCTAssertTrue(prompt.contains("Just A Really Versatile Intelligent System"))
+        XCTAssertTrue(prompt.contains("[DE]"))
+        XCTAssertTrue(prompt.contains("[EN]"))
+        XCTAssertTrue(prompt.contains("deep_think_specialist"))
+
+        // About & GitHub Update Checker constants + semver comparison
+        XCTAssertEqual(JarvisUpdateChecker.officialAcronym, "Just A Really Versatile Intelligent System")
+        XCTAssertEqual(JarvisUpdateChecker.repoUrlString, "https://github.com/LasseHartmann/J.A.R.V.I.S.")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.0", currentVersion: "5.1.0"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "5.1.1", currentVersion: "5.1.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.1.0", currentVersion: "5.1.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.0.9", currentVersion: "5.1.0"))
     }
 }

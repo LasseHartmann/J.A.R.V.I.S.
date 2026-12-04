@@ -142,8 +142,9 @@ enum CancelPhraseMatcher {
     private static let cancelSet: Set<String> = [
         "cancel", "stop", "abort", "cancel that", "stop that", "stop now",
         "please cancel", "please stop", "never mind", "nevermind",
-        "abbrechen", "abbruch", "stopp", "aufhören", "aufhoeren", "halt",
-        "bitte abbrechen", "bitte stopp"
+        "abbrechen", "abbruch", "stopp", "stopp jetzt", "aufhören", "aufhoeren",
+        "hör auf", "hoer auf", "halt", "bitte abbrechen", "bitte stopp",
+        "bitte aufhören", "bitte aufhoeren"
     ]
 
     private static let approveSet: Set<String> = [

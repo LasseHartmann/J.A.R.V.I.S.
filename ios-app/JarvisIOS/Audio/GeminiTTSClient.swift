@@ -97,7 +97,8 @@ final class SpeechStreamSession: @unchecked Sendable {
 
     /// Enqueues a spoken sentence synchronously and non-blockingly for immediate synthesis & playback.
     func enqueue(_ sentence: String, language: SpokenLanguage? = nil) {
-        let clean = SentenceChunker.sanitizeForSpeech(sentence)
+        let parsed = LanguageDetector.parseAndStripTag(sentence)
+        let clean = SentenceChunker.sanitizeForSpeech(parsed.cleanedText)
         guard !clean.isEmpty else { return }
         let accepted = withStateLock { () -> Bool in
             guard !_isStopped, !_finishCalled else { return false }
@@ -105,7 +106,7 @@ final class SpeechStreamSession: @unchecked Sendable {
             return true
         }
         guard accepted else { return }
-        sentenceContinuation.yield(SentenceJob(text: clean, language: language ?? defaultLanguage))
+        sentenceContinuation.yield(SentenceJob(text: clean, language: language ?? parsed.language ?? defaultLanguage))
     }
 
     /// Signals that no more sentences will be enqueued and awaits full audio playback completion.
@@ -782,14 +783,16 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
         dspEnabled: Bool,
         onRms: @escaping @Sendable (Float) -> Void
     ) async {
-        let clean = SentenceChunker.sanitizeForSpeech(text)
+        let parsed = LanguageDetector.parseAndStripTag(text)
+        let clean = SentenceChunker.sanitizeForSpeech(parsed.cleanedText)
         guard !clean.isEmpty else { return }
+        let effectiveLanguage = parsed.language ?? language
 
         let streamSession = createStreamSession(
             apiKey: apiKey,
             neuralEnabled: neuralEnabled,
             voiceProfile: voiceProfile,
-            language: language,
+            language: effectiveLanguage,
             dspEnabled: dspEnabled,
             onRms: onRms
         )
@@ -1211,12 +1214,12 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
         let part: [String: Any]
         if isGen38 {
             let style = language == .german
-                ? "kultiviert, ruhig, vornehmer deutscher KI-Butler, klar und präzise"
+                ? "kultiviert, ruhig, vornehmer deutscher KI-Butler in klarem Hochdeutsch im Stil eines Kino-Butlers, präzise Betonung, natürliche Aussprache moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad sowie natürlicher deutscher Uhrzeiten und Zahlen"
                 : "refined British RP male AI butler, calm, articulate, crisp pacing"
             part = ["text": text, "speechMetadata": ["style": style]]
         } else {
             let prefix = language == .german
-                ? "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.), klar und präzise. Lies nur:\n"
+                ? "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.) in klarem Hochdeutsch mit natürlicher Aussprache moderner Lehnwörter (YouTube, Spotify, WhatsApp, iPad) und deutscher Uhrzeiten und Zahlen. Lies nur:\n"
                 : "Refined British RP male AI butler (J.A.R.V.I.S.), calm and crisp. Read only:\n"
             part = ["text": prefix + text]
         }

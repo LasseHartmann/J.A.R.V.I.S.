@@ -12,6 +12,7 @@ struct SettingsSheetView: View {
     @State private var alexaTokenDraft: String = ""
     @State private var showQrScanner = false
     @State private var showAddDeviceQr = false
+    @State private var showAbout = false
     @State private var editingDevice: MeshDeviceRecord? = nil
     @State private var syncKeysOnScan = true
 
@@ -215,11 +216,23 @@ struct SettingsSheetView: View {
                     }
 
                     if orchestrator.settings.provider == .gemini {
-                        Picker("Gemini 4 Model", selection: binding(\.geminiModel)) {
+                        Picker("Gemini Model", selection: binding(\.geminiModel)) {
                             ForEach(GeminiModel.allCases) { m in
                                 Text(m.displayName).tag(m.rawValue)
                             }
                         }
+
+                        Picker("Thinking Speed", selection: binding(\.thinkingLevel)) {
+                            ForEach(ThinkingLevel.allCases) { level in
+                                Text(level.displayName).tag(level)
+                            }
+                        }
+
+                        Toggle("Auto-Escalate Complex Tasks → Gemini 4 Neon", isOn: binding(\.autoEscalateStrongModel))
+                            .tint(accent)
+                        Text("Routes heavy coding, debugging, planning, and deep_think_specialist calls to Gemini 4 Neon (Medium thinking).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
 
                         HStack {
                             SecureField(
@@ -245,6 +258,44 @@ struct SettingsSheetView: View {
                         TextField("Model ID", text: binding(\.openAiModel))
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                orchestrator.updateSettings { cfg in
+                                    cfg.openAiBaseUrl = "https://api.groq.com/openai/v1"
+                                    cfg.openAiModel = "llama-3.3-70b-versatile"
+                                }
+                                orchestrator.showToast("Applied Groq LPU preset.")
+                            } label: {
+                                Label("Groq LPU", systemImage: "bolt.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(accent.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+
+                            Button {
+                                orchestrator.updateSettings { cfg in
+                                    cfg.openAiBaseUrl = "https://api.cerebras.ai/v1"
+                                    cfg.openAiModel = "llama-3.3-70b"
+                                }
+                                orchestrator.showToast("Applied Cerebras preset.")
+                            } label: {
+                                Label("Cerebras", systemImage: "cpu.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(accent.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+
+                            Spacer()
+                        }
+                        .padding(.vertical, 2)
+
                         HStack {
                             SecureField("API Key (optional for local Ollama)", text: $openAiKeyDraft)
                             Button("Save") {
@@ -419,6 +470,33 @@ struct SettingsSheetView: View {
                         orchestrator.showToast("Audit log cleared.")
                     }
                 }
+
+                // 8. About J.A.R.V.I.S. & Updates
+                Section("About") {
+                    Button {
+                        showAbout = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("About J.A.R.V.I.S.")
+                                    .foregroundStyle(.primary)
+                                Text(JarvisUpdateChecker.officialAcronym)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("v\(appVersionString)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .navigationTitle("J.A.R.V.I.S. Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -447,11 +525,18 @@ struct SettingsSheetView: View {
             .sheet(isPresented: $showAddDeviceQr) {
                 MeshAddDeviceQrSheet(orchestrator: orchestrator)
             }
+            .sheet(isPresented: $showAbout) {
+                AboutJarvisSheetView(orchestrator: orchestrator)
+            }
             .sheet(item: $editingDevice) { device in
                 MeshDeviceEditorSheet(orchestrator: orchestrator, device: device)
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var appVersionString: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.1.0"
     }
 
     private var activeVoiceEngineLabel: String {
@@ -837,5 +922,349 @@ private struct MeshAddDeviceQrSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - GitHub Release Update Checker & Pure-Dark About J.A.R.V.I.S. Sheet
+
+enum JarvisUpdateChecker {
+    static let officialAcronym = "Just A Really Versatile Intelligent System"
+    static let repoUrlString = "https://github.com/LasseHartmann/J.A.R.V.I.S."
+    static let releasesUrlString = "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
+    static let latestReleaseApiUrlString = "https://api.github.com/repos/LasseHartmann/J.A.R.V.I.S./releases/latest"
+
+    struct UpdateCheckResult: Equatable, Sendable {
+        let latestTag: String
+        let htmlUrl: String
+        let updateAvailable: Bool
+    }
+
+    static func parseSemverComponents(_ raw: String) -> [Int] {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned = String(cleaned.dropFirst())
+        }
+        if let dash = cleaned.firstIndex(of: "-") {
+            cleaned = String(cleaned[..<dash])
+        }
+        let parts = cleaned.split(separator: ".").compactMap { Int($0) }
+        return parts.isEmpty ? [0, 0, 0] : parts
+    }
+
+    static func isNewer(remoteTag: String, currentVersion: String) -> Bool {
+        let remote = parseSemverComponents(remoteTag)
+        let current = parseSemverComponents(currentVersion)
+        let count = max(remote.count, current.count)
+        for i in 0..<count {
+            let r = i < remote.count ? remote[i] : 0
+            let c = i < current.count ? current[i] : 0
+            if r != c {
+                return r > c
+            }
+        }
+        return false
+    }
+
+    static func checkLatestRelease(currentVersion: String) async throws -> UpdateCheckResult {
+        guard let url = URL(string: latestReleaseApiUrlString) else {
+            throw NSError(domain: "JarvisUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid update endpoint URL."])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 10
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("JARVIS-iOS/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw NSError(domain: "JarvisUpdate", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "GitHub Releases returned HTTP \(http.statusCode)."
+            ])
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = (json["tag_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !tag.isEmpty else {
+            throw NSError(domain: "JarvisUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "No published release tag found."])
+        }
+        let htmlUrl = (json["html_url"] as? String) ?? releasesUrlString
+        return UpdateCheckResult(
+            latestTag: tag,
+            htmlUrl: htmlUrl,
+            updateAvailable: isNewer(remoteTag: tag, currentVersion: currentVersion)
+        )
+    }
+}
+
+struct AboutJarvisSheetView: View {
+    @ObservedObject var orchestrator: JarvisOrchestrator
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isCheckingUpdates = false
+    @State private var updateStatusText = ""
+    @State private var updateIsAvailable = false
+    @State private var updateIsError = false
+    @State private var updateDownloadUrl: String = JarvisUpdateChecker.releasesUrlString
+
+    private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
+
+    private var appVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.1.0"
+    }
+
+    private var appBuild: String {
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "23"
+    }
+
+    private var platformLabel: String {
+        orchestrator.pcLink.currentSelfPlatform().lowercased() == "ipados" ? "iPadOS" : "iOS"
+    }
+
+    private var meshStatusSummary: String {
+        let onlinePeers = orchestrator.pcLinkStatus.onlinePeerCount
+        let totalPeers = orchestrator.meshDevices.filter {
+            $0.deviceId != orchestrator.settings.deviceId && !$0.revoked
+        }.count
+        if onlinePeers > 0 {
+            return "Mesh · \(onlinePeers + 1) online"
+        }
+        if totalPeers > 0 || orchestrator.registry.isPcLinked {
+            return "Mesh · Offline (\(totalPeers) peer\(totalPeers == 1 ? "" : "s"))"
+        }
+        return "Standalone"
+    }
+
+    private var activeModelLabel: String {
+        switch orchestrator.settings.provider {
+        case .gemini:
+            if let known = GeminiModel(rawValue: orchestrator.settings.geminiModel) {
+                return known.displayName
+            }
+            return orchestrator.settings.geminiModel
+        case .openAiCompatible:
+            return orchestrator.settings.openAiModel
+        }
+    }
+
+    private var activeVoiceLabel: String {
+        if !orchestrator.voiceEngineStatus.isEmpty {
+            return orchestrator.voiceEngineStatus
+        }
+        if !orchestrator.settings.ttsEnabled {
+            return "Muted"
+        }
+        if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
+            return "Gemini 3.8 Neural (\(orchestrator.settings.voiceProfile.geminiVoiceName))"
+        }
+        return "Offline System Voice"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                headerSection
+                diagnosticsSection
+                architectureSection
+                updatesSection
+            }
+            .navigationTitle("About J.A.R.V.I.S.")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .foregroundStyle(accent)
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var headerSection: some View {
+        Section {
+            VStack(spacing: 10) {
+                FibonacciOrbView(
+                    state: .idle,
+                    rms: 0.10,
+                    theme: orchestrator.settings.hudTheme,
+                    size: 72
+                )
+                .padding(.top, 4)
+
+                Text("J.A.R.V.I.S.")
+                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .tracking(3.0)
+                    .foregroundStyle(.white)
+
+                Text(JarvisUpdateChecker.officialAcronym)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(accent)
+                    .multilineTextAlignment(.center)
+
+                Text("Version \(appVersion) · Build \(appBuild) · \(platformLabel)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 4)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private var diagnosticsSection: some View {
+        Section("Live System Diagnostics") {
+            diagRow("Version", value: "\(appVersion) (\(appBuild))")
+            diagRow("Platform", value: platformLabel)
+            diagRow(
+                "This Device",
+                value: "\(orchestrator.settings.deviceName.isEmpty ? platformLabel : orchestrator.settings.deviceName) · \(orchestrator.settings.deviceType.displayName)"
+            )
+            diagRow("Mesh Status", value: meshStatusSummary)
+            diagRow("Active AI Model", value: activeModelLabel)
+            if orchestrator.settings.provider == .gemini {
+                diagRow("Thinking Speed", value: orchestrator.settings.thinkingLevel.displayName)
+                diagRow(
+                    "Auto-Escalation",
+                    value: orchestrator.settings.autoEscalateStrongModel ? "Enabled → Gemini 4 Neon" : "Disabled"
+                )
+            }
+            diagRow("Active Voice Engine", value: activeVoiceLabel)
+            diagRow("Registered Tools", value: "\(orchestrator.registry.totalToolCount)")
+        }
+    }
+
+    private var architectureSection: some View {
+        Section("Security & Architecture") {
+            badgeRow(
+                icon: "applelogo",
+                title: "100% Native Apple Frameworks",
+                detail: "Zero external SPM or CocoaPods dependencies · SwiftUI, CryptoKit, AVFoundation, Network."
+            )
+            badgeRow(
+                icon: "lock.shield.fill",
+                title: "E2E Encrypted N-Device Mesh",
+                detail: "AES-256-GCM global config & continuity sync with Bonjour LAN and Tailscale VPN roaming."
+            )
+            badgeRow(
+                icon: "key.fill",
+                title: "Hardware-Backed Keychain Secrets",
+                detail: "API keys and mesh credentials stored exclusively in iOS/iPadOS Keychain."
+            )
+            badgeRow(
+                icon: "hand.raised.fill",
+                title: "Privacy-First Defaults",
+                detail: "Opt-in Live Clipboard Auto-Sync and Live Overlay Captions are off by default."
+            )
+        }
+    }
+
+    private var updatesSection: some View {
+        Section("Updates & Repository") {
+            Button {
+                runUpdateCheck()
+            } label: {
+                HStack {
+                    Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
+                        .foregroundStyle(accent)
+                    Spacer()
+                    if isCheckingUpdates {
+                        ProgressView()
+                            .tint(accent)
+                    }
+                }
+            }
+            .disabled(isCheckingUpdates)
+
+            if !updateStatusText.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: updateIsError ? "exclamationmark.triangle.fill" : (updateIsAvailable ? "arrow.down.circle.fill" : "checkmark.circle.fill"))
+                        .foregroundStyle(updateIsError ? .orange : (updateIsAvailable ? accent : .green))
+                    Text(updateStatusText)
+                        .font(.caption)
+                        .foregroundStyle(updateIsError ? .orange : (updateIsAvailable ? accent : .green))
+                    Spacer()
+                    if updateIsAvailable, let url = URL(string: updateDownloadUrl) {
+                        Button("Open") {
+                            Task { @MainActor in
+                                await UIApplication.shared.open(url)
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+
+            if let repoUrl = URL(string: JarvisUpdateChecker.repoUrlString) {
+                Link(destination: repoUrl) {
+                    Label("GitHub Repository", systemImage: "chevron.left.forwardslash.chevron.right")
+                        .foregroundStyle(.primary)
+                }
+            }
+
+            if let releasesUrl = URL(string: JarvisUpdateChecker.releasesUrlString) {
+                Link(destination: releasesUrl) {
+                    Label("Releases & Changelog", systemImage: "tag.fill")
+                        .foregroundStyle(.primary)
+                }
+            }
+
+            Text("Open-source unified J.A.R.V.I.S. ecosystem across Windows, Android, iOS & iPadOS.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func diagRow(_ title: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(title)
+            Spacer()
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func badgeRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .foregroundStyle(accent)
+                .frame(width: 22)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func runUpdateCheck() {
+        isCheckingUpdates = true
+        updateStatusText = ""
+        updateIsAvailable = false
+        updateIsError = false
+        let current = appVersion
+        Task { @MainActor in
+            do {
+                let result = try await JarvisUpdateChecker.checkLatestRelease(currentVersion: current)
+                updateDownloadUrl = result.htmlUrl
+                if result.updateAvailable {
+                    updateIsAvailable = true
+                    updateStatusText = "Update available: \(result.latestTag)"
+                } else {
+                    updateIsAvailable = false
+                    updateStatusText = "Up to date (\(result.latestTag))"
+                }
+            } catch {
+                updateIsError = true
+                updateStatusText = "Update check failed: \(error.localizedDescription)"
+            }
+            isCheckingUpdates = false
+        }
     }
 }

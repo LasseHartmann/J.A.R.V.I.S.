@@ -5,6 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -68,6 +70,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.AuditLogEntry
 import com.jarvis.assistant.agent.GeminiModel
@@ -84,6 +87,7 @@ import com.jarvis.assistant.agent.PersonaStyle
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.SafetyMode
 import com.jarvis.assistant.agent.SpokenLanguage
+import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.agent.VoiceprintSensitivity
 import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.device.DeviceTelemetry
@@ -95,6 +99,8 @@ import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.link.QrScannerActivity
 import com.jarvis.assistant.ui.components.JarvisIcons
 import com.jarvis.assistant.ui.theme.JarvisPalette
+import com.jarvis.assistant.ui.viewmodel.JarvisAboutInfo
+import com.jarvis.assistant.ui.viewmodel.UpdateCheckUiState
 import com.jarvis.assistant.ui.viewmodel.VoiceprintUiState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -113,7 +119,8 @@ enum class ActiveSettingsSheet {
     ROUTINES,
     PERMISSIONS,
     MEMORY,
-    ACTIVITY
+    ACTIVITY,
+    ABOUT
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -131,6 +138,8 @@ fun JarvisSheetHost(
     meshDevices: List<MeshDeviceRecord> = emptyList(),
     selectedMeshDeviceId: String? = null,
     meshStatusMessage: String = "",
+    registeredToolsCount: Int = 0,
+    updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
     accent: Color,
     onDismiss: () -> Unit,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
@@ -145,6 +154,7 @@ fun JarvisSheetHost(
     onUpdateMeshDevice: (String, String?, String?, MeshPerDeviceSettings?, Boolean?) -> Unit = { _, _, _, _, _ -> },
     onPingMeshDevice: (String) -> Unit = {},
     onLeaveMesh: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
@@ -229,6 +239,14 @@ fun JarvisSheetHost(
                 ActiveSettingsSheet.PERMISSIONS -> PermissionsSheetContent(telemetry, accent, onRequestRuntimePermissions)
                 ActiveSettingsSheet.MEMORY -> MemorySheetContent(memories, onDeleteMemory)
                 ActiveSettingsSheet.ACTIVITY -> ActivitySheetContent(auditLogs, onClearAuditLogs)
+                ActiveSettingsSheet.ABOUT -> AboutJarvisSheetContent(
+                    settings = settings,
+                    meshDevices = meshDevices,
+                    registeredToolsCount = registeredToolsCount,
+                    updateCheckUi = updateCheckUi,
+                    accent = accent,
+                    onCheckForUpdates = onCheckForUpdates
+                )
             }
         }
     }
@@ -293,6 +311,64 @@ private fun ApiKeySheetContent(
         }
 
         AiProvider.OPENAI_COMPATIBLE -> {
+            Text(
+                text = "1-tap ultra-fast inference presets",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = JarvisPalette.TextSecondary
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PresetChip(
+                    label = "Groq LPU",
+                    selected = settings.openAiBaseUrl.contains("api.groq.com", ignoreCase = true),
+                    accent = accent,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onUpdateSettings {
+                            it.copy(
+                                provider = AiProvider.OPENAI_COMPATIBLE,
+                                openAiBaseUrl = "https://api.groq.com/openai/v1",
+                                openAiModel = "llama-3.3-70b-versatile"
+                            )
+                        }
+                    }
+                )
+                PresetChip(
+                    label = "Cerebras",
+                    selected = settings.openAiBaseUrl.contains("api.cerebras.ai", ignoreCase = true),
+                    accent = accent,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onUpdateSettings {
+                            it.copy(
+                                provider = AiProvider.OPENAI_COMPATIBLE,
+                                openAiBaseUrl = "https://api.cerebras.ai/v1",
+                                openAiModel = "llama-3.3-70b"
+                            )
+                        }
+                    }
+                )
+                PresetChip(
+                    label = "OpenAI",
+                    selected = settings.openAiBaseUrl.contains("api.openai.com", ignoreCase = true),
+                    accent = accent,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onUpdateSettings {
+                            it.copy(
+                                provider = AiProvider.OPENAI_COMPATIBLE,
+                                openAiBaseUrl = "https://api.openai.com/v1",
+                                openAiModel = "gpt-4o-mini"
+                            )
+                        }
+                    }
+                )
+            }
+            Spacer(Modifier.height(14.dp))
             MinimalTextField(
                 value = settings.openAiBaseUrl,
                 onValueChange = { v -> onUpdateSettings { it.copy(openAiBaseUrl = v) } },
@@ -348,13 +424,45 @@ private fun ApiKeySheetContent(
 }
 
 @Composable
+private fun PresetChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (selected) accent.copy(alpha = 0.18f) else JarvisPalette.Elevated,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(if (selected) 1.dp else 0.6.dp, if (selected) accent else JarvisPalette.HairlineStrong),
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(vertical = 9.dp, horizontal = 8.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.5.sp,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                color = if (selected) accent else JarvisPalette.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun ModelPickerSheetContent(
     settings: JarvisSettings,
     accent: Color,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
     onDone: () -> Unit
 ) {
-    SheetHeading("Model", "Choose the Gemini 4 tier powering Jarvis.")
+    val selectedThinking = ThinkingLevel.fromStored(settings.thinkingLevel)
+
+    SheetHeading("Model & speed", "Choose the Gemini tier, thinking speed, and Tier 2 escalation.")
     Spacer(Modifier.height(14.dp))
 
     SheetGroupBox {
@@ -365,9 +473,8 @@ private fun ModelPickerSheetContent(
                     .fillMaxWidth()
                     .clickable {
                         onUpdateSettings { it.copy(geminiModel = model.apiId, provider = AiProvider.GEMINI) }
-                        onDone()
                     }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -378,13 +485,299 @@ private fun ModelPickerSheetContent(
                         color = if (selected) accent else JarvisPalette.TextPrimary
                     )
                     Spacer(Modifier.height(2.dp))
-                    Text(model.description, fontSize = 12.5.sp, color = JarvisPalette.TextSecondary)
+                    Text(model.description, fontSize = 12.sp, color = JarvisPalette.TextSecondary)
                 }
                 if (selected) {
                     Icon(JarvisIcons.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
                 }
             }
             if (idx < GeminiModel.entries.lastIndex) SheetDivider()
+        }
+    }
+
+    Spacer(Modifier.height(18.dp))
+    Text(
+        text = "Thinking speed",
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        color = JarvisPalette.TextSecondary
+    )
+    Spacer(Modifier.height(8.dp))
+    SegmentedRow(
+        options = ThinkingLevel.entries,
+        selected = selectedThinking,
+        labelOf = { it.displayName },
+        accent = accent,
+        onSelect = { lvl -> onUpdateSettings { it.copy(thinkingLevel = lvl.apiValue) } }
+    )
+    Spacer(Modifier.height(6.dp))
+    Text(
+        text = selectedThinking.description,
+        fontSize = 12.sp,
+        color = JarvisPalette.TextSecondary
+    )
+
+    Spacer(Modifier.height(16.dp))
+    SheetGroupBox {
+        SheetToggleRow(
+            title = "Auto-escalate complex tasks → Gemini 4 Neon",
+            subtitle = "Routes deep reasoning, coding, debugging & planning to ${GeminiModel.fromApiId(settings.strongModel).displayName} (MEDIUM)",
+            checked = settings.autoEscalateStrongModel,
+            accent = accent,
+            onCheckedChange = { enabled -> onUpdateSettings { it.copy(autoEscalateStrongModel = enabled) } }
+        )
+    }
+
+    Spacer(Modifier.height(20.dp))
+    Button(
+        onClick = onDone,
+        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+    ) {
+        Text("Done", fontWeight = FontWeight.Medium, fontSize = 15.sp)
+    }
+}
+
+@Composable
+private fun AboutJarvisSheetContent(
+    settings: JarvisSettings,
+    meshDevices: List<MeshDeviceRecord>,
+    registeredToolsCount: Int,
+    updateCheckUi: UpdateCheckUiState,
+    accent: Color,
+    onCheckForUpdates: () -> Unit
+) {
+    val context = LocalContext.current
+    val openUrl: (String) -> Unit = { url ->
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+
+    val remoteDevices = meshDevices.filter { !it.revoked && !it.isSelf && it.deviceId != settings.deviceId }
+    val onlineCount = remoteDevices.count { it.online }
+    val meshSummary = when {
+        remoteDevices.isEmpty() -> "Standalone"
+        onlineCount > 0 -> "Mesh · $onlineCount/${remoteDevices.size} online"
+        else -> "Mesh · ${remoteDevices.size} paired (offline)"
+    }
+    val activeModelLabel = when (settings.provider) {
+        AiProvider.GEMINI -> GeminiModel.fromApiId(settings.geminiModel).displayName
+        AiProvider.OPENAI_COMPATIBLE -> settings.openAiModel.ifBlank { "Custom OpenAI" }
+        AiProvider.LOCAL_ONLY -> "Offline Reflex Core"
+    }
+    val thinkingLabel = ThinkingLevel.fromStored(settings.thinkingLevel).apiValue
+    val strongLabel = GeminiModel.fromApiId(settings.strongModel).displayName
+    val voiceEngineLabel = when {
+        !settings.ttsEnabled -> "Muted"
+        settings.neuralJarvisVoice && settings.geminiApiKey.isNotBlank() ->
+            "Gemini Neural (${settings.voiceProfile.geminiVoiceName})"
+        else -> "Offline System Voice"
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = JarvisAboutInfo.APP_NAME,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.6.sp,
+            color = JarvisPalette.TextPrimary
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = JarvisAboutInfo.APP_ACRONYM,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = accent
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Version ${BuildConfig.VERSION_NAME}  ·  Build ${BuildConfig.VERSION_CODE}",
+            fontSize = 12.sp,
+            color = JarvisPalette.TextSecondary
+        )
+    }
+
+    Spacer(Modifier.height(18.dp))
+    Text("System Diagnostics", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        AboutDiagRow("Version", "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})")
+        SheetDivider()
+        AboutDiagRow("Platform", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        SheetDivider()
+        AboutDiagRow("Device", "${settings.effectiveDeviceName()} · ${MeshDeviceType.fromWire(settings.deviceType).displayName}")
+        SheetDivider()
+        AboutDiagRow("Mesh Status", meshSummary, valueColor = if (onlineCount > 0) JarvisPalette.Success else JarvisPalette.TextSecondary)
+        SheetDivider()
+        AboutDiagRow("AI Model", "$activeModelLabel · $thinkingLabel")
+        SheetDivider()
+        AboutDiagRow(
+            "Auto-Escalation",
+            if (settings.autoEscalateStrongModel) "On → $strongLabel" else "Off",
+            valueColor = if (settings.autoEscalateStrongModel) accent else JarvisPalette.TextSecondary
+        )
+        SheetDivider()
+        AboutDiagRow("Voice Engine", voiceEngineLabel)
+        SheetDivider()
+        AboutDiagRow("Registered Tools", "$registeredToolsCount tools")
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text("Architecture & Security", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        AboutBadgeRow("On-Device Wake & Voiceprint", "Zero-VRAM CPU openWakeWord + SpeakerNet ONNX")
+        SheetDivider()
+        AboutBadgeRow("Encrypted N-Device Mesh", "End-to-end AES-256-GCM config & relay sync")
+        SheetDivider()
+        AboutBadgeRow("Privacy Shield & Safety Guard", "Blocks secret leaks; voice confirmation on sensitive actions")
+        SheetDivider()
+        AboutBadgeRow("Hardware Keystore Secrets", "API keys & mesh tokens encrypted via Android Keystore")
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text("Repository & Updates", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { openUrl(JarvisAboutInfo.GITHUB_REPO_URL) }
+                .padding(horizontal = 16.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("GitHub Repository", fontSize = 14.5.sp, color = JarvisPalette.TextPrimary)
+                Text("github.com/LasseHartmann/J.A.R.V.I.S.", fontSize = 12.sp, color = JarvisPalette.TextSecondary)
+            }
+            Icon(JarvisIcons.ChevronRight, contentDescription = null, tint = JarvisPalette.TextTertiary, modifier = Modifier.size(18.dp))
+        }
+        SheetDivider()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { openUrl(JarvisAboutInfo.GITHUB_RELEASES_URL) }
+                .padding(horizontal = 16.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Releases & Changelog", fontSize = 14.5.sp, color = JarvisPalette.TextPrimary)
+                Text("Download APK, Windows installer & iOS builds", fontSize = 12.sp, color = JarvisPalette.TextSecondary)
+            }
+            Icon(JarvisIcons.ChevronRight, contentDescription = null, tint = JarvisPalette.TextTertiary, modifier = Modifier.size(18.dp))
+        }
+    }
+
+    Spacer(Modifier.height(14.dp))
+    Button(
+        onClick = onCheckForUpdates,
+        enabled = !updateCheckUi.checking,
+        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+    ) {
+        Text(
+            text = if (updateCheckUi.checking) "Checking for Updates..." else "Check for Updates",
+            fontWeight = FontWeight.Medium,
+            fontSize = 14.5.sp
+        )
+    }
+
+    if (updateCheckUi.statusMessage.isNotBlank()) {
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = updateCheckUi.statusMessage,
+                fontSize = 12.5.sp,
+                color = when {
+                    updateCheckUi.updateAvailable -> accent
+                    updateCheckUi.statusMessage.startsWith("Up to date") -> JarvisPalette.Success
+                    else -> JarvisPalette.TextSecondary
+                },
+                modifier = Modifier.weight(1f)
+            )
+            if (updateCheckUi.updateAvailable) {
+                TextButton(onClick = { openUrl(updateCheckUi.releaseUrl) }) {
+                    Text("Open Release", color = accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+    Text(
+        text = "Open-source cross-platform AI assistant for Android, Windows, and iOS/iPadOS.",
+        fontSize = 11.5.sp,
+        color = JarvisPalette.TextTertiary
+    )
+}
+
+@Composable
+private fun AboutDiagRow(
+    label: String,
+    value: String,
+    valueColor: Color = JarvisPalette.TextPrimary
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            fontSize = 13.5.sp,
+            color = JarvisPalette.TextSecondary,
+            modifier = Modifier.weight(0.42f)
+        )
+        Text(
+            text = value,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(0.58f)
+        )
+    }
+}
+
+@Composable
+private fun AboutBadgeRow(
+    title: String,
+    subtitle: String
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = JarvisIcons.Shield,
+            contentDescription = null,
+            tint = JarvisPalette.Success,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextPrimary)
+            Text(subtitle, fontSize = 11.5.sp, color = JarvisPalette.TextSecondary)
         }
     }
 }

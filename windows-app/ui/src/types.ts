@@ -82,8 +82,15 @@ export interface PhoneStatus {
 }
 
 export interface JarvisSettings {
+  provider: string;
   gemini_api_key: string;
   gemini_model: string;
+  thinking_level: string;
+  auto_escalate_strong_model: boolean;
+  strong_model: string;
+  open_ai_api_key: string;
+  open_ai_base_url: string;
+  open_ai_model: string;
   safety_mode: string;
   persona_style: string;
   hud_color_theme: string;
@@ -120,9 +127,45 @@ export interface JarvisSettings {
   alexa_default_device: string;
   alexa_webhook_url: string;
   has_gemini_key: boolean;
+  has_open_ai_key?: boolean;
   has_home_assistant: boolean;
   has_alexa: boolean;
   enrolled_voiceprint_count: number;
+}
+
+export interface AboutInfo {
+  name: string;
+  acronym: string;
+  version: string;
+  build: number;
+  repo_url: string;
+  releases_url: string;
+  device_name: string;
+  device_type: string;
+  platform: string;
+  mesh_id: string;
+  mesh_devices_count: number;
+  mesh_online_count?: number;
+  provider?: string;
+  active_model: string;
+  thinking_level: string;
+  auto_escalate_strong_model: boolean;
+  strong_model: string;
+  voice_engine: string;
+  tools_count: number;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  current_version: string;
+  latest_version?: string;
+  tag_name?: string;
+  update_available: boolean;
+  release_url: string;
+  release_name?: string;
+  published_at?: string;
+  notes?: string;
+  error?: string;
 }
 
 export interface MemoryItem {

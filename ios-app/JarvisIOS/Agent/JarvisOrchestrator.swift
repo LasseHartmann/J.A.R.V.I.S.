@@ -4,13 +4,15 @@ import Speech
 import UIKit
 import UserNotifications
 
-/// Thread-safe bridge incrementally streaming Gemini 4 text deltas through `SentenceChunker`
-/// into a pipelined `SpeechStreamSession` without capturing `@MainActor` state off-main.
+/// Thread-safe bridge incrementally streaming Gemini 4 text deltas through `StreamingLanguageTagFilter`
+/// and `SentenceChunker` into a pipelined `SpeechStreamSession` without capturing `@MainActor` state off-main.
 private final class TurnSpeechBridge: @unchecked Sendable {
     private let lock = NSLock()
+    private let tagFilter = StreamingLanguageTagFilter()
     private let chunker = SentenceChunker()
     private var session: SpeechStreamSession?
     private var accumulatedText = ""
+    private var lockedLanguage: SpokenLanguage?
     private var started = false
     private var cancelled = false
 
@@ -19,6 +21,7 @@ private final class TurnSpeechBridge: @unchecked Sendable {
     private let neuralEnabled: Bool
     private let voiceProfile: VoiceProfile
     private let languageMode: LanguageMode
+    private let fallbackLanguage: SpokenLanguage
     private let dspEnabled: Bool
     private let tts: GeminiTTSClient
     private let voiceCapture: VoiceCaptureEngine
@@ -32,6 +35,7 @@ private final class TurnSpeechBridge: @unchecked Sendable {
         neuralEnabled: Bool,
         voiceProfile: VoiceProfile,
         languageMode: LanguageMode,
+        initialLanguage: SpokenLanguage? = nil,
         dspEnabled: Bool,
         tts: GeminiTTSClient,
         voiceCapture: VoiceCaptureEngine,
@@ -44,6 +48,8 @@ private final class TurnSpeechBridge: @unchecked Sendable {
         self.neuralEnabled = neuralEnabled
         self.voiceProfile = voiceProfile
         self.languageMode = languageMode
+        self.fallbackLanguage = initialLanguage ?? (languageMode == .germanOnly ? .german : .english)
+        self.lockedLanguage = initialLanguage
         self.dspEnabled = dspEnabled
         self.tts = tts
         self.voiceCapture = voiceCapture
@@ -52,37 +58,71 @@ private final class TurnSpeechBridge: @unchecked Sendable {
         self.onRms = onRms
     }
 
-    func pushDelta(_ delta: String) {
-        guard speak, !delta.isEmpty else { return }
+    var resolvedLanguage: SpokenLanguage? {
+        withLock { lockedLanguage ?? tagFilter.detectedLanguage }
+    }
 
-        var toEnqueue: [(String, SpokenLanguage)] = []
-        var shouldCreateSession = false
-        var firstLang: SpokenLanguage = .english
-        var captionPreview = ""
-
-        lock.lock()
-        if cancelled {
-            lock.unlock()
-            return
-        }
-        accumulatedText.append(delta)
-        let sentences = chunker.push(delta)
-        if !sentences.isEmpty {
-            let lang = LanguageDetector.detect(text: accumulatedText, mode: languageMode)
-            firstLang = lang
-            toEnqueue = sentences.map { ($0, lang) }
-            captionPreview = SentenceChunker.sanitizeForSpeech(accumulatedText)
-            if session == nil {
-                shouldCreateSession = true
+    private func resolveLanguageLocked(basis: String) -> SpokenLanguage {
+        switch languageMode {
+        case .germanOnly:
+            return .german
+        case .englishOnly:
+            return .english
+        case .bilingualEnDe:
+            if let tagged = tagFilter.detectedLanguage {
+                lockedLanguage = tagged
+                return tagged
             }
+            if let locked = lockedLanguage {
+                return locked
+            }
+            let detected = LanguageDetector.detect(text: basis, mode: .bilingualEnDe, fallback: fallbackLanguage)
+            return detected
         }
-        let existingSession = session
-        lock.unlock()
+    }
 
-        guard !toEnqueue.isEmpty else { return }
+    func pushDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+
+        struct PushPlan {
+            let toEnqueue: [(String, SpokenLanguage)]
+            let shouldCreateSession: Bool
+            let firstLang: SpokenLanguage
+            let captionPreview: String
+            let existingSession: SpeechStreamSession?
+        }
+
+        let plan: PushPlan? = withLock { () -> PushPlan? in
+            guard !cancelled else { return nil }
+            let cleanDelta = tagFilter.push(delta)
+            if let tagged = tagFilter.detectedLanguage {
+                lockedLanguage = tagged
+            }
+            guard speak, !cleanDelta.isEmpty else { return nil }
+
+            accumulatedText.append(cleanDelta)
+            let sentences = chunker.push(cleanDelta)
+            guard !sentences.isEmpty else { return nil }
+
+            let lang = resolveLanguageLocked(basis: accumulatedText)
+            if lockedLanguage == nil {
+                lockedLanguage = lang
+            }
+            let items: [(String, SpokenLanguage)] = sentences.map { ($0, lang) }
+            let preview = SentenceChunker.sanitizeForSpeech(accumulatedText)
+            return PushPlan(
+                toEnqueue: items,
+                shouldCreateSession: session == nil,
+                firstLang: lang,
+                captionPreview: preview,
+                existingSession: session
+            )
+        }
+
+        guard let plan, !plan.toEnqueue.isEmpty else { return }
 
         let activeSession: SpeechStreamSession
-        if shouldCreateSession {
+        if plan.shouldCreateSession {
             // Pause mic monitor cleanly before starting neural playback so AVAudioEngine
             // never contends with an active input tap or triggers speaker-echo self-cancels.
             voiceCapture.stopMonitor()
@@ -90,31 +130,32 @@ private final class TurnSpeechBridge: @unchecked Sendable {
                 apiKey: apiKey,
                 neuralEnabled: neuralEnabled,
                 voiceProfile: voiceProfile,
-                language: firstLang,
+                language: plan.firstLang,
                 dspEnabled: dspEnabled,
                 onRms: onRms
             )
-            lock.lock()
-            if cancelled {
-                lock.unlock()
+            let accepted = withLock { () -> Bool in
+                guard !cancelled else { return false }
+                session = created
+                started = true
+                return true
+            }
+            guard accepted else {
                 created.stop()
                 return
             }
-            session = created
-            started = true
-            lock.unlock()
             activeSession = created
-            onSpeakingStarted(created, captionPreview)
-        } else if let existing = existingSession {
+            onSpeakingStarted(created, plan.captionPreview)
+        } else if let existing = plan.existingSession {
             activeSession = existing
-            if !captionPreview.isEmpty {
-                onCaptionUpdate(captionPreview)
+            if !plan.captionPreview.isEmpty {
+                onCaptionUpdate(plan.captionPreview)
             }
         } else {
             return
         }
 
-        for (sentence, lang) in toEnqueue {
+        for (sentence, lang) in plan.toEnqueue {
             activeSession.enqueue(sentence, language: lang)
         }
     }
@@ -122,76 +163,108 @@ private final class TurnSpeechBridge: @unchecked Sendable {
     func flushFinal(fallbackText: String) {
         guard speak else { return }
 
-        var tailToSpeak: String?
-        var lang: SpokenLanguage = .english
-        var shouldCreateSession = false
-        var existingSession: SpeechStreamSession?
-
-        lock.lock()
-        if cancelled {
-            lock.unlock()
-            return
+        struct FlushPlan {
+            let sentences: [String]
+            let lang: SpokenLanguage
+            let cleanCaption: String
+            let shouldCreateSession: Bool
+            let existingSession: SpeechStreamSession?
         }
-        let flushed = chunker.flush()
-        let basis = !fallbackText.isEmpty ? fallbackText : accumulatedText
-        lang = LanguageDetector.detect(text: basis, mode: languageMode)
-        if let flushed, !flushed.isEmpty {
-            tailToSpeak = flushed
-        } else if !started {
-            let clean = SentenceChunker.sanitizeForSpeech(fallbackText)
-            if !clean.isEmpty {
-                tailToSpeak = clean
+
+        let plan: FlushPlan? = withLock { () -> FlushPlan? in
+            guard !cancelled else { return nil }
+
+            let tagTail = tagFilter.flush()
+            if let tagged = tagFilter.detectedLanguage {
+                lockedLanguage = tagged
             }
-        }
-        existingSession = session
-        if tailToSpeak != nil && existingSession == nil {
-            shouldCreateSession = true
-        }
-        lock.unlock()
 
-        guard let textToEnqueue = tailToSpeak else {
-            if existingSession != nil && !fallbackText.isEmpty {
-                onCaptionUpdate(fallbackText)
+            var queued: [String] = []
+            if !tagTail.isEmpty {
+                accumulatedText.append(tagTail)
+                queued.append(contentsOf: chunker.push(tagTail))
+            }
+            if let flushed = chunker.flush(), !flushed.isEmpty {
+                queued.append(flushed)
+            }
+
+            let parsedFallback = LanguageDetector.parseAndStripTag(fallbackText)
+            if let tagged = parsedFallback.language {
+                lockedLanguage = tagged
+            }
+            let cleanFallback = SentenceChunker.sanitizeForSpeech(parsedFallback.cleanedText)
+            let basis = !cleanFallback.isEmpty ? cleanFallback : accumulatedText
+            let lang = resolveLanguageLocked(basis: basis)
+            if lockedLanguage == nil {
+                lockedLanguage = lang
+            }
+
+            if queued.isEmpty && !started && !cleanFallback.isEmpty {
+                queued.append(cleanFallback)
+            }
+
+            let existing = session
+            let captionText = cleanFallback.isEmpty ? (queued.joined(separator: " ")) : cleanFallback
+            return FlushPlan(
+                sentences: queued,
+                lang: lang,
+                cleanCaption: captionText,
+                shouldCreateSession: !queued.isEmpty && existing == nil,
+                existingSession: existing
+            )
+        }
+
+        guard let plan else { return }
+        guard !plan.sentences.isEmpty else {
+            if plan.existingSession != nil && !plan.cleanCaption.isEmpty {
+                onCaptionUpdate(plan.cleanCaption)
             }
             return
         }
 
         let activeSession: SpeechStreamSession
-        if shouldCreateSession {
+        if plan.shouldCreateSession {
             voiceCapture.stopMonitor()
             let created = tts.createStreamSession(
                 apiKey: apiKey,
                 neuralEnabled: neuralEnabled,
                 voiceProfile: voiceProfile,
-                language: lang,
+                language: plan.lang,
                 dspEnabled: dspEnabled,
                 onRms: onRms
             )
-            lock.lock()
-            if cancelled {
-                lock.unlock()
+            let accepted = withLock { () -> Bool in
+                guard !cancelled else { return false }
+                session = created
+                started = true
+                return true
+            }
+            guard accepted else {
                 created.stop()
                 return
             }
-            session = created
-            started = true
-            lock.unlock()
             activeSession = created
-            onSpeakingStarted(created, fallbackText.isEmpty ? textToEnqueue : fallbackText)
-        } else if let existing = existingSession {
+            onSpeakingStarted(created, plan.cleanCaption)
+        } else if let existing = plan.existingSession {
             activeSession = existing
-            if !fallbackText.isEmpty {
-                onCaptionUpdate(fallbackText)
+            if !plan.cleanCaption.isEmpty {
+                onCaptionUpdate(plan.cleanCaption)
             }
         } else {
             return
         }
 
-        activeSession.enqueue(textToEnqueue, language: lang)
+        for sentence in plan.sentences {
+            activeSession.enqueue(sentence, language: plan.lang)
+        }
     }
 
     func resetBeforeToolStep() async {
         let active = withLock { () -> SpeechStreamSession? in
+            if let tagged = tagFilter.detectedLanguage, lockedLanguage == nil {
+                lockedLanguage = tagged
+            }
+            tagFilter.reset()
             _ = chunker.flush()
             accumulatedText = ""
             let s = session
@@ -214,6 +287,7 @@ private final class TurnSpeechBridge: @unchecked Sendable {
     func cancel() {
         let active = withLock { () -> SpeechStreamSession? in
             cancelled = true
+            tagFilter.reset()
             _ = chunker.flush()
             let s = session
             session = nil
@@ -333,6 +407,7 @@ final class JarvisOrchestrator: ObservableObject {
             ListRemindersTool(),
             CancelReminderTool(),
             DismissReminderTool(),
+            DeepThinkSpecialistTool(),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
             MeshRenameDeviceTool(),
@@ -456,6 +531,9 @@ final class JarvisOrchestrator: ObservableObject {
 
         let globalChanged = prev.provider != next.provider
             || prev.geminiModel != next.geminiModel
+            || prev.thinkingLevel != next.thinkingLevel
+            || prev.autoEscalateStrongModel != next.autoEscalateStrongModel
+            || prev.strongModel != next.strongModel
             || prev.openAiBaseUrl != next.openAiBaseUrl
             || prev.openAiModel != next.openAiModel
             || prev.voiceProfile != next.voiceProfile
@@ -763,6 +841,49 @@ final class JarvisOrchestrator: ObservableObject {
     func runTextDirective(_ text: String, speak: Bool = true, fromPcRelay: Bool = false) async -> String {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return "" }
+
+        let lowered = clean.lowercased()
+        let matchesProtocol = store.listProtocols().contains { !$0.triggerPhrase.isEmpty && lowered.contains($0.triggerPhrase.lowercased()) }
+        if !matchesProtocol, let reflex = LocalReflexRouter.tryHandleLive(text: clean, settings: settings) {
+            voiceCapture.stopMonitor()
+            cancelRequested = false
+            isFromPcRelay = fromPcRelay
+            defer {
+                isFromPcRelay = false
+                state = .idle
+                caption = ""
+                rmsLevel = 0
+                refreshForegroundWakeMonitor()
+            }
+            messages.append(ChatMessage(isUser: true, text: clean))
+            messages.append(ChatMessage(isUser: false, text: reflex.reply))
+            if messages.count > 40 { messages.removeFirst(messages.count - 40) }
+            if settings.conversationContinuityEnabled {
+                pcLink.publishConversationTurn(role: "user", text: clean)
+                pcLink.publishConversationTurn(role: "assistant", text: reflex.reply)
+            }
+            if speak && settings.ttsEnabled {
+                state = .speaking
+                caption = reflex.reply
+                await tts.speak(
+                    text: reflex.reply,
+                    apiKey: keychain.getSecret(.geminiApiKey),
+                    neuralEnabled: settings.neuralJarvisVoice,
+                    voiceProfile: settings.voiceProfile,
+                    language: reflex.language,
+                    dspEnabled: settings.intercomDspEnabled,
+                    onRms: { [weak self] lvl in
+                        Task { @MainActor [weak self] in self?.rmsLevel = lvl }
+                    }
+                )
+                if !tts.lastEngineSummary.isEmpty {
+                    voiceEngineStatus = tts.lastEngineSummary
+                    voiceEngineError = tts.lastDiagnosticError
+                }
+            }
+            return reflex.reply
+        }
+
         guard keychain.hasActiveApiKey(for: settings) else {
             return "Configure your Gemini API key in Settings or scan the Windows PC QR code."
         }
@@ -781,10 +902,47 @@ final class JarvisOrchestrator: ObservableObject {
         return await executeTurn(userText: clean, audioWav: nil, speak: speak)
     }
 
-    private func buildGeminiClient() -> GeminiClient {
+    /// Lightweight pre-flight complexity heuristic deciding when a typed prompt should automatically
+    /// escalate from the fast Tier 1 model to Tier 2 (`gemini-4-neon`, MEDIUM thinking).
+    nonisolated static func shouldEscalateToStrongModel(text: String, settings: JarvisSettings) -> Bool {
+        guard settings.autoEscalateStrongModel, settings.provider == .gemini else { return false }
+        let strong = settings.strongModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let active = settings.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if active == strong || active == GeminiModel.carbon.rawValue {
+            return false
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.count >= 220 { return true }
+
+        let lower = trimmed.lowercased()
+        let complexityMarkers: [String] = [
+            "```", "traceback", "stack trace", "syntax error", "compile error", "fehlermeldung",
+            "debug", "debugge", "debuggen", "refactor", "refaktor", "architecture", "architektur",
+            "step-by-step", "step by step", "schritt für schritt", "schritt-für-schritt",
+            "multi-step", "mehrstufig", "trade-off", "tradeoff", "compare in detail",
+            "deep dive", "deep analysis", "tiefgehende analyse", "explain in detail",
+            "detailliert erklären", "genau erklären", "vergleiche ausführlich",
+            "write code", "write a script", "schreibe code", "schreibe ein skript",
+            "implementiere", "algorithm", "algorithmus", "optimize", "optimiere",
+            "code review", "root cause", "ursachenanalyse", "fehleranalyse",
+            "komplexer plan", "prove that", "derive"
+        ]
+        return complexityMarkers.contains { lower.contains($0) }
+    }
+
+    private func buildGeminiClient(
+        modelOverride: String? = nil,
+        thinkingLevelOverride: ThinkingLevel? = nil
+    ) -> GeminiClient {
         switch settings.provider {
         case .gemini:
-            return GeminiClient(provider: .gemini, apiKey: keychain.getSecret(.geminiApiKey), model: settings.geminiModel)
+            return GeminiClient(
+                provider: .gemini,
+                apiKey: keychain.getSecret(.geminiApiKey),
+                model: modelOverride ?? settings.geminiModel,
+                thinkingLevel: thinkingLevelOverride ?? settings.thinkingLevel
+            )
         case .openAiCompatible:
             return GeminiClient(
                 provider: .openAiCompatible,
@@ -830,9 +988,18 @@ final class JarvisOrchestrator: ObservableObject {
 
         let userMsg: LlmTurnMessage
         if let wav = audioWav {
+            let audioPrompt: String
+            switch settings.languageMode {
+            case .bilingualEnDe:
+                audioPrompt = "Listen carefully to the user's spoken request in this audio (English or German). Execute any needed tools or reply concisely in the exact language spoken. Start your final spoken reply with [DE] or [EN]."
+            case .germanOnly:
+                audioPrompt = "Höre dir die gesprochene Anfrage aufmerksam an. Führe nötige Tools aus oder antworte präzise auf kultiviertem Deutsch."
+            case .englishOnly:
+                audioPrompt = "Listen carefully to the user's spoken request in this audio. Execute any needed tools or reply concisely in refined British English."
+            }
             userMsg = LlmTurnMessage(
                 role: .user,
-                content: "Listen carefully to the user's spoken request in this audio (English or German). Execute any needed tools or reply concisely in the exact language spoken.",
+                content: audioPrompt,
                 audioWav: wav,
                 imageJpeg: pendingSharedImage
             )
@@ -861,7 +1028,13 @@ final class JarvisOrchestrator: ObservableObject {
         )
         let specs = registry.activeSpecs()
         let turnSettings = settings
-        let turnClient = buildGeminiClient()
+        let escalateTurn = (audioWav == nil) && Self.shouldEscalateToStrongModel(text: effectiveText, settings: turnSettings)
+        let resolvedStrongModel = turnSettings.strongModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? GeminiModel.neon.rawValue
+            : turnSettings.strongModel
+        let turnClient = escalateTurn
+            ? buildGeminiClient(modelOverride: resolvedStrongModel, thinkingLevelOverride: .medium)
+            : buildGeminiClient()
         let turnImage = pendingSharedImage
         let linkRef = pcLink!
         let turnPcUrl = linkRef.activeBaseUrl()
@@ -910,6 +1083,15 @@ final class JarvisOrchestrator: ObservableObject {
             }
         )
 
+        let initialTypedLanguage: SpokenLanguage?
+        if audioWav == nil && !userText.isEmpty {
+            let asEnFallback = LanguageDetector.detect(text: userText, mode: turnSettings.languageMode, fallback: .english)
+            let asDeFallback = LanguageDetector.detect(text: userText, mode: turnSettings.languageMode, fallback: .german)
+            initialTypedLanguage = (asEnFallback == asDeFallback) ? asEnFallback : nil
+        } else {
+            initialTypedLanguage = nil
+        }
+
         let shouldSpeak = speak && turnSettings.ttsEnabled
         let speechBridge = TurnSpeechBridge(
             speak: shouldSpeak,
@@ -917,6 +1099,7 @@ final class JarvisOrchestrator: ObservableObject {
             neuralEnabled: turnSettings.neuralJarvisVoice,
             voiceProfile: turnSettings.voiceProfile,
             languageMode: turnSettings.languageMode,
+            initialLanguage: initialTypedLanguage,
             dspEnabled: turnSettings.intercomDspEnabled,
             tts: tts,
             voiceCapture: voiceCapture,
@@ -962,6 +1145,7 @@ final class JarvisOrchestrator: ObservableObject {
 
         let llm = turnClient
         var finalReply = ""
+        var rawFinalReply = ""
         var encounteredError = false
 
         do {
@@ -979,12 +1163,13 @@ final class JarvisOrchestrator: ObservableObject {
                     }
                 )
 
-                // Strip heavy inline audio/image from prior turn once consumed
+                // Strip heavy inline audio/image from prior turn once consumed, preserving a strict
+                // bilingual language lock so English tool outputs never flip a German voice turn.
                 if !history.isEmpty {
                     let lastIdx = history.count - 1
                     if history[lastIdx].audioWav != nil {
                         history[lastIdx].audioWav = nil
-                        history[lastIdx].content = "[User spoke a voice command]"
+                        history[lastIdx].content = "[User spoke a voice command — reply strictly in the EXACT same language they spoke, ignoring English tool outputs]"
                     }
                     history[lastIdx].imageJpeg = nil
                 }
@@ -997,7 +1182,9 @@ final class JarvisOrchestrator: ObservableObject {
                 ))
 
                 if resp.toolCalls.isEmpty {
-                    finalReply = SentenceChunker.sanitizeForSpeech(resp.text)
+                    rawFinalReply = resp.text
+                    let parsed = LanguageDetector.parseAndStripTag(resp.text)
+                    finalReply = SentenceChunker.sanitizeForSpeech(parsed.cleanedText)
                     break
                 }
 
@@ -1061,7 +1248,7 @@ final class JarvisOrchestrator: ObservableObject {
                 linkRef.publishConversationTurn(role: "assistant", text: finalReply)
             }
             if !encounteredError && shouldSpeak {
-                speechBridge.flushFinal(fallbackText: finalReply)
+                speechBridge.flushFinal(fallbackText: rawFinalReply.isEmpty ? finalReply : rawFinalReply)
                 await speechBridge.finish()
             } else {
                 speechBridge.cancel()
@@ -1087,7 +1274,7 @@ final class JarvisOrchestrator: ObservableObject {
         caption = summary
         pendingConfirmation = PendingConfirmation(id: cid, toolName: toolName, summary: summary, isRemotePc: isRemotePc)
 
-        let lang = LanguageDetector.detect(text: summary, mode: settings.languageMode)
+        let lang = activeSpeechBridge?.resolvedLanguage ?? LanguageDetector.detect(text: summary, mode: settings.languageMode)
         if settings.ttsEnabled {
             let prompt = lang == .german
                 ? "\(isRemotePc ? "PC-" : "")Bestätigung erforderlich: \(summary). Soll ich fortfahren?"

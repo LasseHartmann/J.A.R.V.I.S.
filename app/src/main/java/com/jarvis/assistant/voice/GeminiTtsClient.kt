@@ -163,8 +163,10 @@ class GeminiTtsClient(
         val partObj = if (isGen38Plus) {
             // Gemini 3.8 TTS reads inline text prefixes aloud verbatim; pass style via structured speechMetadata
             val style = when (language) {
-                SpokenLanguage.GERMAN -> "kultiviert, ruhig, vornehmer deutscher KI-Butler, klar und präzise"
-                SpokenLanguage.ENGLISH -> "refined British RP male AI butler, calm, articulate, crisp pacing"
+                SpokenLanguage.GERMAN ->
+                    "natürliches, kultiviertes Hochdeutsch, ruhiger vornehmer Kino-KI-Butler (J.A.R.V.I.S.), präzise Artikulation, natürliche deutsche Aussprache von Zahlen und Uhrzeiten, saubere Aussprache moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad"
+                SpokenLanguage.ENGLISH ->
+                    "refined British RP male AI butler, calm, articulate, crisp pacing"
             }
             JSONObject()
                 .put("text", cleanText)
@@ -172,7 +174,7 @@ class GeminiTtsClient(
         } else {
             val steeredPrompt = when (language) {
                 SpokenLanguage.GERMAN ->
-                    "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.), klar und präzise. Lies nur:\n$cleanText"
+                    "Natürliches, kultiviertes Hochdeutsch, ruhiger vornehmer Kino-KI-Butler (J.A.R.V.I.S.), natürliche deutsche Zahlen/Uhrzeiten und saubere Aussprache von Lehnwörtern wie YouTube, Spotify, WhatsApp, iPad. Lies nur:\n$cleanText"
                 SpokenLanguage.ENGLISH ->
                     "Refined British RP male AI butler (J.A.R.V.I.S.), calm and crisp. Read only:\n$cleanText"
             }

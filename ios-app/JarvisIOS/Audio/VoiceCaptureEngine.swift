@@ -225,6 +225,32 @@ final class VoiceCaptureEngine: @unchecked Sendable {
         eng?.stop()
     }
 
+    private final class CaptureBufferState: @unchecked Sendable {
+        private let lock = NSLock()
+        var converter: AVAudioConverter
+        var samples: [Int16] = []
+        var speechStarted = false
+        var lastVoiceTime = Date()
+        let startTime = Date()
+        var done = false
+
+        init(converter: AVAudioConverter) {
+            self.converter = converter
+        }
+
+        func withLock<T>(_ body: (CaptureBufferState) -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(self)
+        }
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
     /// Captures a single spoken utterance via VAD and returns 16 kHz mono 16-bit WAV bytes.
     func captureUtteranceWAV(
         maxDurationSec: Double = 11.0,
@@ -246,14 +272,14 @@ final class VoiceCaptureEngine: @unchecked Sendable {
             return nil
         }
 
-        lock.lock()
-        captureCancelled = false
-        captureInProgress = true
-        lock.unlock()
+        withLock {
+            captureCancelled = false
+            captureInProgress = true
+        }
         defer {
-            lock.lock()
-            captureInProgress = false
-            lock.unlock()
+            withLock {
+                captureInProgress = false
+            }
         }
 
         guard Self.configureSharedAudioSession() else {
@@ -278,31 +304,18 @@ final class VoiceCaptureEngine: @unchecked Sendable {
             return nil
         }
 
-        final class CaptureBufferState: @unchecked Sendable {
-            let lock = NSLock()
-            var converter: AVAudioConverter
-            var samples: [Int16] = []
-            var speechStarted = false
-            var lastVoiceTime = Date()
-            let startTime = Date()
-            var done = false
-
-            init(converter: AVAudioConverter) {
-                self.converter = converter
-            }
-        }
         let bufState = CaptureBufferState(converter: initialConverter)
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return }
 
-            bufState.lock.lock()
-            if bufState.converter.inputFormat != buffer.format,
-               let rebuilt = AVAudioConverter(from: buffer.format, to: targetFormat) {
-                bufState.converter = rebuilt
+            let activeConverter = bufState.withLock { state -> AVAudioConverter in
+                if state.converter.inputFormat != buffer.format,
+                   let rebuilt = AVAudioConverter(from: buffer.format, to: targetFormat) {
+                    state.converter = rebuilt
+                }
+                return state.converter
             }
-            let activeConverter = bufState.converter
-            bufState.lock.unlock()
 
             let ratio = 16_000.0 / buffer.format.sampleRate
             let outFrames = AVAudioFrameCount(max(1, Int(Double(buffer.frameLength) * ratio) + 32))
@@ -334,74 +347,69 @@ final class VoiceCaptureEngine: @unchecked Sendable {
             onRms(min(1.0, rms * 6.0))
 
             let now = Date()
-            bufState.lock.lock()
-            if rms > 0.018 {
-                bufState.speechStarted = true
-                bufState.lastVoiceTime = now
-            }
-            if bufState.speechStarted || bufState.samples.count < 8_000 {
-                bufState.samples.append(contentsOf: chunk)
-                if !bufState.speechStarted && bufState.samples.count > 8_000 {
-                    bufState.samples.removeFirst(bufState.samples.count - 8_000)
+            bufState.withLock { state in
+                if rms > 0.018 {
+                    state.speechStarted = true
+                    state.lastVoiceTime = now
+                }
+                if state.speechStarted || state.samples.count < 8_000 {
+                    state.samples.append(contentsOf: chunk)
+                    if !state.speechStarted && state.samples.count > 8_000 {
+                        state.samples.removeFirst(state.samples.count - 8_000)
+                    }
+                }
+                let elapsed = now.timeIntervalSince(state.startTime)
+                if state.speechStarted && now.timeIntervalSince(state.lastVoiceTime) >= silenceTailSec && state.samples.count > 4_800 {
+                    state.done = true
+                } else if !state.speechStarted && elapsed >= startTimeoutSec {
+                    state.done = true
+                } else if elapsed >= maxDurationSec {
+                    state.done = true
                 }
             }
-            let elapsed = now.timeIntervalSince(bufState.startTime)
-            if bufState.speechStarted && now.timeIntervalSince(bufState.lastVoiceTime) >= silenceTailSec && bufState.samples.count > 4_800 {
-                bufState.done = true
-            } else if !bufState.speechStarted && elapsed >= startTimeoutSec {
-                bufState.done = true
-            } else if elapsed >= maxDurationSec {
-                bufState.done = true
-            }
-            bufState.lock.unlock()
         }
 
-        lock.lock()
-        if captureCancelled {
-            lock.unlock()
+        let registered = withLock { () -> Bool in
+            if captureCancelled { return false }
+            self.captureEngine = engine
+            return true
+        }
+        if !registered {
             inputNode.removeTap(onBus: 0)
             return nil
         }
-        self.captureEngine = engine
-        lock.unlock()
 
         engine.prepare()
         do {
             try engine.start()
         } catch {
-            lock.lock()
-            if self.captureEngine === engine { self.captureEngine = nil }
-            lock.unlock()
+            withLock {
+                if self.captureEngine === engine { self.captureEngine = nil }
+            }
             inputNode.removeTap(onBus: 0)
             return nil
         }
 
         while true {
             try? await Task.sleep(nanoseconds: 50_000_000)
-            lock.lock()
-            let cancelled = captureCancelled
-            lock.unlock()
-            bufState.lock.lock()
-            let finished = bufState.done
-            bufState.lock.unlock()
+            let cancelled = withLock { captureCancelled }
+            let finished = bufState.withLock { $0.done }
             if cancelled || finished || Task.isCancelled { break }
         }
 
-        lock.lock()
-        let wasCancelled = captureCancelled || Task.isCancelled
-        let shouldStop = self.captureEngine === engine
-        if shouldStop { self.captureEngine = nil }
-        lock.unlock()
+        let (wasCancelled, shouldStop) = withLock { () -> (Bool, Bool) in
+            let cancelled = captureCancelled || Task.isCancelled
+            let stop = self.captureEngine === engine
+            if stop { self.captureEngine = nil }
+            return (cancelled, stop)
+        }
         if shouldStop {
             inputNode.removeTap(onBus: 0)
             engine.stop()
         }
         onRms(0)
 
-        bufState.lock.lock()
-        let captured = bufState.samples
-        let hadSpeech = bufState.speechStarted
-        bufState.lock.unlock()
+        let (captured, hadSpeech) = bufState.withLock { ($0.samples, $0.speechStarted) }
 
         guard !wasCancelled, hadSpeech, captured.count >= 4_000 else {
             return nil
@@ -910,14 +918,16 @@ final class VoiceCaptureEngine: @unchecked Sendable {
         }
     }
 
-    private static func buildContextualStrings(for mode: MonitorMode) -> [String] {
+    static func buildContextualStrings(for mode: MonitorMode) -> [String] {
         var hints: [String] = []
         if case .wakePhrase(let phrase) = mode {
             hints.append(contentsOf: phrase.contextualHints)
         }
         let defaults = [
-            "Hey Jarvis", "Jarvis", "Hey Friday", "Computer",
-            "Cancel", "Stop", "Abort", "Abbrechen", "Stopp", "Aufhören"
+            "Hey Jarvis", "Jarvis", "Hallo Jarvis", "OK Jarvis", "J.A.R.V.I.S.",
+            "Hey Friday", "Hey Freitag", "Computer", "Komputer",
+            "Cancel", "Stop", "Abort",
+            "Abbrechen", "Stopp", "Aufhören", "Bitte abbrechen", "Bitte stopp"
         ]
         for item in defaults where !hints.contains(item) {
             hints.append(item)
@@ -932,13 +942,16 @@ final class VoiceCaptureEngine: @unchecked Sendable {
         currentLocaleId: String = Locale.current.identifier
     ) -> [String] {
         let rawList: [String]
+        let isGermanDevice = currentLocaleId.replacingOccurrences(of: "_", with: "-").lowercased().hasPrefix("de")
         switch languageMode {
         case .germanOnly:
             rawList = ["de-DE", currentLocaleId, "en-US"]
         case .englishOnly:
             rawList = ["en-US", "en-GB", currentLocaleId]
         case .bilingualEnDe:
-            if enUsSupportsOnDevice {
+            if isGermanDevice {
+                rawList = ["de-DE", currentLocaleId, "en-US", "en-GB"]
+            } else if enUsSupportsOnDevice {
                 rawList = ["en-US", currentLocaleId, "de-DE", "en-GB"]
             } else {
                 rawList = [currentLocaleId, "de-DE", "en-US", "en-GB"]

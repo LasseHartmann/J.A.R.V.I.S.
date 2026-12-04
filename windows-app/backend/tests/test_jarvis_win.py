@@ -1658,3 +1658,278 @@ def test_stark_drop_handoff_media_vision_alert_and_roaming(tmp_path: Path, monke
             assert h_res.success is True
             assert "pause" in paused_calls
             assert "Opened URL on Desk Tablet" in h_res.output
+
+
+def test_bilingual_german_detector_and_streaming_tag_stripper() -> None:
+    """Tests upgraded differential EN-vs-DE scorer, short Stark German replies, [DE]/[EN] streaming stripper, and German TTS style."""
+    from jarvis_win.agent.persona import LanguageTagStreamFilter, strip_language_tag
+
+    # Short 1-2 word German replies must ALL detect as 'de'
+    for phrase in (
+        "Erledigt, Sir.",
+        "Verstanden.",
+        "Alles klar.",
+        "Musik pausiert.",
+        "Guten Abend, Sir.",
+        "Jawohl, sofort.",
+        "Bildschirm gesperrt.",
+        "Verbindung aktiviert.",
+        "Stelle die Lautstärke bitte auf 40 Prozent.",
+    ):
+        assert detect_spoken_language(phrase) == "de", f"Expected 'de' for {phrase!r}"
+
+    # English replies & commands must detect as 'en'
+    for phrase in (
+        "Done, Sir.",
+        "Understood, Sir.",
+        "Music paused.",
+        "Good evening, Sir.",
+        "Set laptop brightness to 70 percent.",
+        "The kitchen light is turned off.",
+    ):
+        assert detect_spoken_language(phrase) == "en", f"Expected 'en' for {phrase!r}"
+
+    # Explicit tags take highest precedence
+    assert detect_spoken_language("[DE] OK, Sir.") == "de"
+    assert detect_spoken_language("[EN] Alles.") == "en"
+    assert strip_language_tag("[DE] Erledigt, Sir.") == ("de", "Erledigt, Sir.")
+    assert strip_language_tag("  [en]  Done, Sir.") == ("en", "Done, Sir.")
+    assert strip_language_tag("No tag here.") == (None, "No tag here.")
+
+    # Streaming chunk-by-chunk tag stripper (tag split across tokens)
+    flt_de = LanguageTagStreamFilter()
+    chunks_de = [flt_de.push("["), flt_de.push("D"), flt_de.push("E"), flt_de.push("]"), flt_de.push(" Erledigt, "), flt_de.push("Sir.")]
+    chunks_de.append(flt_de.flush())
+    assert flt_de.detected_lang == "de"
+    assert "".join(chunks_de) == "Erledigt, Sir."
+
+    flt_en = LanguageTagStreamFilter()
+    chunks_en = [flt_en.push("[EN] "), flt_en.push("All systems nominal.")]
+    chunks_en.append(flt_en.flush())
+    assert flt_en.detected_lang == "en"
+    assert "".join(chunks_en) == "All systems nominal."
+
+    flt_plain = LanguageTagStreamFilter()
+    assert flt_plain.push("Good evening, Sir.") == "Good evening, Sir."
+    assert flt_plain.detected_lang is None
+
+    # Upgraded German Gemini 3.8 TTS styling mentions Hochdeutsch & modern loanwords
+    de_tts = GeminiTtsClient.build_payload("gemini-3.8-flash-lite-tts", "Musik pausiert.", "Charon", "de")
+    style_de = de_tts["contents"][0]["parts"][0]["speechMetadata"]["style"]
+    assert "Hochdeutsch" in style_de
+    for loanword in ("YouTube", "Spotify", "WhatsApp", "iPad"):
+        assert loanword in style_de
+
+
+def test_tier0_local_reflexes_en_and_de(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests <50ms Tier 0 EN + DE local reflexes offline without any API key or cloud call."""
+    import psutil
+    from jarvis_win.agent.local_reflex import match_local_reflex
+
+    class _FakeBattery:
+        percent = 73
+        power_plugged = False
+
+    monkeypatch.setattr(psutil, "sensors_battery", lambda: _FakeBattery())
+
+    # English reflexes
+    assert match_local_reflex("volume up").intent == "volume_up"  # type: ignore[union-attr]
+    assert match_local_reflex("volume down").intent == "volume_down"  # type: ignore[union-attr]
+    assert match_local_reflex("mute").intent == "volume_mute"  # type: ignore[union-attr]
+    m_vol_en = match_local_reflex("set volume to 45%")
+    assert m_vol_en is not None and m_vol_en.language == "en" and m_vol_en.tool_args == {"level": 45}
+    assert match_local_reflex("pause music").tool_args == {"command": "pause"}  # type: ignore[union-attr]
+    assert match_local_reflex("play music").tool_args == {"command": "play"}  # type: ignore[union-attr]
+    assert match_local_reflex("next track").tool_args == {"command": "next"}  # type: ignore[union-attr]
+    assert match_local_reflex("previous music").tool_args == {"command": "previous"}  # type: ignore[union-attr]
+    assert match_local_reflex("lock pc").tool_name == "pc_lock"  # type: ignore[union-attr]
+    m_time_en = match_local_reflex("what time is it?")
+    assert m_time_en is not None and m_time_en.language == "en" and m_time_en.reply.startswith("It is ")
+    m_batt_en = match_local_reflex("battery")
+    assert m_batt_en is not None and m_batt_en.language == "en" and "73 percent" in m_batt_en.reply
+
+    # German reflexes
+    m_de_up = match_local_reflex("Hey Jarvis, lauter bitte")
+    assert m_de_up is not None and m_de_up.language == "de" and m_de_up.intent == "volume_up"
+    assert match_local_reflex("leiser").language == "de"  # type: ignore[union-attr]
+    assert match_local_reflex("stumm").tool_args == {"mute": True}  # type: ignore[union-attr]
+    m_vol_de = match_local_reflex("Lautstärke 40 Prozent")
+    assert m_vol_de is not None and m_vol_de.language == "de" and m_vol_de.tool_args == {"level": 40}
+    assert match_local_reflex("Musik pausieren").language == "de"  # type: ignore[union-attr]
+    assert match_local_reflex("weiter").tool_args == {"command": "next"}  # type: ignore[union-attr]
+    assert match_local_reflex("vorheriges").tool_args == {"command": "previous"}  # type: ignore[union-attr]
+    assert match_local_reflex("Bildschirm sperren").tool_name == "pc_lock"  # type: ignore[union-attr]
+    m_time_de = match_local_reflex("Wie spät ist es?")
+    assert m_time_de is not None and m_time_de.language == "de" and "Uhr" in m_time_de.reply
+    m_batt_de = match_local_reflex("Akkustand")
+    assert m_batt_de is not None and m_batt_de.language == "de" and "73 Prozent" in m_batt_de.reply
+
+    # Compound / cross-device prompts must NOT be swallowed by Tier 0 reflexes
+    assert match_local_reflex("pause music and open chrome") is None
+    assert match_local_reflex("lauter auf meinem handy") is None
+
+    # End-to-end offline execution via orchestrator with empty API key (no cloud call!)
+    store = SettingsStore(tmp_path / "reflex_settings.json")
+    store.update({"gemini_api_key": "", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "reflex.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app) as client:
+        res_de = client.post("/ui/directive", json={"text": "Wie spät ist es?", "speak": False})
+        assert res_de.status_code == 200
+        assert "Uhr" in res_de.json()["reply"]
+
+        res_en = client.post("/ui/directive", json={"text": "battery", "speak": False})
+        assert res_en.status_code == 200
+        assert "73 percent" in res_en.json()["reply"]
+
+
+@pytest.mark.asyncio
+async def test_thinking_level_minimal_deep_think_specialist_and_escalation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests thinkingLevel=MINIMAL + thoughtSignature, deep_think_specialist registration/Privacy Shield, and Tier 2 routing."""
+    from jarvis_win.agent.gemini_client import GeminiClient, LlmMessage, LlmResponse, ToolCall
+    from jarvis_win.agent.orchestrator import should_escalate_to_strong_model
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.ecosystem import DeepThinkSpecialistTool
+
+    # 1) thinkingLevel defaults: MINIMAL for Flash-Lite & Hydrogen, MEDIUM for Neon
+    c_lite = GeminiClient("fake-key", model="gemini-3.5-flash-lite")
+    assert c_lite.thinking_level == "MINIMAL"
+    body_lite = c_lite.build_request_body(
+        "sys",
+        [
+            LlmMessage(role="user", content="Hi"),
+            LlmMessage(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="t1", name="pc_get_telemetry", arguments={}, thought_signature="sig_abc")],
+            ),
+        ],
+        [],
+    )
+    assert body_lite["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+    assert body_lite["contents"][1]["parts"][0]["thoughtSignature"] == "sig_abc"
+
+    c_hydro = GeminiClient("fake-key", model="gemini-4-hydrogen")
+    assert c_hydro.thinking_level == "MINIMAL"
+
+    c_neon = GeminiClient("fake-key", model="gemini-4-neon")
+    assert c_neon.thinking_level == "MEDIUM"
+    body_neon = c_neon.build_request_body("sys", [LlmMessage(role="user", content="Analyze")], [])
+    assert body_neon["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM"}
+
+    # 2) Pre-flight complexity escalation router
+    store = SettingsStore(tmp_path / "esc_settings.json")
+    assert store.current.thinking_level == "MINIMAL"
+    assert store.current.auto_escalate_strong_model is True
+    assert store.current.strong_model == "gemini-4-neon"
+    assert should_escalate_to_strong_model("Open Spotify", store.current) is False
+    assert should_escalate_to_strong_model("Debug this Python asyncio deadlock stack trace step by step", store.current) is True
+    assert should_escalate_to_strong_model("Erstelle einen mehrstufigen Plan für die Architektur", store.current) is True
+    assert should_escalate_to_strong_model("a" * 240, store.current) is True
+    store.update({"auto_escalate_strong_model": False})
+    assert should_escalate_to_strong_model("Debug this stack trace", store.current) is False
+    store.update({"auto_escalate_strong_model": True, "gemini_api_key": "fake-key", "tts_enabled": False, "sound_effects_enabled": False})
+
+    # 3) deep_think_specialist registered in runtime + uses gemini-4-neon MEDIUM + honors Privacy Shield
+    db = JarvisDatabase(tmp_path / "esc.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    await app.state.runtime.start(enable_hardware=False)
+    try:
+        tool = app.state.runtime.registry.get("deep_think_specialist")
+        assert isinstance(tool, DeepThinkSpecialistTool)
+        ctx = ToolContext(
+            settings_store=store,
+            db=db,
+            gemini_factory=app.state.runtime.orchestrator.build_gemini_client,
+            phone_hub=app.state.runtime.phone_hub,
+        )
+        strong_c = tool.build_strong_client(ctx)
+        assert strong_c.model == "gemini-4-neon"
+        assert strong_c.thinking_level == "MEDIUM"
+
+        # Privacy Shield must block screen capture on a password manager window
+        import jarvis_win.tools.ecosystem as eco_mod
+
+        monkeypatch.setattr(eco_mod, "get_foreground_window_title", lambda: "Bitwarden - Vault")
+        blocked = await tool.execute({"task": "Inspect error", "include_screen": True}, ctx)
+        assert blocked.success is False and "Privacy Shield" in blocked.output
+
+        # 4) Verify audio-strip language amnesia fix & [DE] tag stripping inside orchestrator turn
+        seen_audio_replacements: list[str] = []
+        turn_calls = 0
+
+        class _FakeToolThenGermanClient:
+            async def complete_streaming(self, _sys, msgs, _tools, on_delta=None):
+                nonlocal turn_calls
+                turn_calls += 1
+                if turn_calls == 1:
+                    return LlmResponse(
+                        text="",
+                        tool_calls=[ToolCall(id="tc_1", name="pc_get_telemetry", arguments={})],
+                    )
+                seen_audio_replacements.append(msgs[0].content)
+                if on_delta:
+                    on_delta("[D")
+                    on_delta("E] ")
+                    on_delta("Erledigt, Sir.")
+                return LlmResponse(text="[DE] Erledigt, Sir.")
+
+        monkeypatch.setattr(app.state.runtime.orchestrator, "build_llm_client", lambda **_kw: _FakeToolThenGermanClient())
+        reply = await app.state.runtime.orchestrator._execute_turn(
+            user_text="", audio_wav=b"RIFFxxxxWAVEfmt ", speak=False
+        )
+        assert reply == "Erledigt, Sir."
+        assert "[DE]" not in reply
+        assert len(seen_audio_replacements) == 1
+        assert "EXACT same language they spoke, ignoring English tool outputs" in seen_audio_replacements[0]
+    finally:
+        await app.state.runtime.stop()
+
+
+def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> None:
+    """Tests GET /ui/about (Option D acronym + repo URL + diagnostics), semver helper, and v5.1.0 defaults."""
+    from jarvis_win import __version__
+    from jarvis_win.main import is_newer_version
+
+    assert __version__ == "5.1.0"
+    assert is_newer_version("5.2.0", "5.1.0") is True
+    assert is_newer_version("5.10.0", "5.2.0") is True
+    assert is_newer_version("5.1.0", "5.1.0") is False
+    assert is_newer_version("5.0.9", "5.1.0") is False
+
+    store = SettingsStore(tmp_path / "about_settings.json")
+    assert store.current.hotkey_enabled is False
+    assert store.current.show_overlay_captions is False
+    assert store.current.live_clipboard_auto_sync is False
+    assert store.current.thinking_level == "MINIMAL"
+    assert store.current.auto_escalate_strong_model is True
+    assert store.current.strong_model == "gemini-4-neon"
+
+    # Encrypted mesh_global_config includes new thinking/escalation keys
+    gcfg = store.current.global_config_dict()
+    assert gcfg["thinking_level"] == "MINIMAL"
+    assert gcfg["auto_escalate_strong_model"] is True
+    assert gcfg["strong_model"] == "gemini-4-neon"
+
+    db = JarvisDatabase(tmp_path / "about.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app) as client:
+        r = client.get("/ui/about")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["name"] == "J.A.R.V.I.S."
+        assert body["acronym"] == "Just A Really Versatile Intelligent System"
+        assert body["version"] == "5.1.0"
+        assert body["build"] == 23
+        assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
+        assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
+        assert body["platform"] == "windows"
+        assert body["thinking_level"] == "MINIMAL"
+        assert body["auto_escalate_strong_model"] is True
+        assert body["strong_model"] == "gemini-4-neon"
+        assert body["tools_count"] >= 51
+        assert body["mesh_devices_count"] >= 1
+        assert body["voice_engine"]
+

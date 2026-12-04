@@ -212,19 +212,27 @@ class GeminiTtsClient:
     def __init__(self) -> None:
         self._cached_model: str | None = None
 
+    @property
+    def cached_model(self) -> str | None:
+        return self._cached_model
+
     @staticmethod
     def build_payload(model: str, text: str, voice_name: str = "Charon", language: str = "en") -> dict:
         is_gen38 = model.lower().startswith(("gemini-3.8", "gemini-4"))
         if is_gen38:
             style = (
-                "kultiviert, ruhig, vornehmer deutscher KI-Butler, klar und präzise"
+                "kultiviertes, ruhiges Hochdeutsch eines vornehmen KI-Butlers im Kinostil; "
+                "souveräne, klare Betonung, flüssiges natürliches Tempo, saubere Aussprache "
+                "moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad sowie "
+                "natürlicher deutscher Zahlen und Uhrzeiten"
                 if language == "de"
-                else "refined British RP male AI butler, calm, articulate, crisp pacing"
+                else "refined British RP male AI butler, calm, articulate, crisp cinematic pacing"
             )
             part = {"text": text, "speechMetadata": {"style": style}}
         else:
             prefix = (
-                "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.), klar und präzise. Lies nur:\n"
+                "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.) in klarem Hochdeutsch im Kinostil, "
+                "mit natürlicher Aussprache englischer Namen (YouTube, Spotify, WhatsApp, iPad) sowie deutscher Zahlen und Uhrzeiten. Lies nur:\n"
                 if language == "de"
                 else "Refined British RP male AI butler (J.A.R.V.I.S.), calm and crisp. Read only:\n"
             )
@@ -418,7 +426,7 @@ class SpeechStreamSession:
                         got_audio = True
                         await asyncio.to_thread(self._pcm_q.put, pcm)
                 if not got_audio and not self._cancel.is_set():
-                    await asyncio.to_thread(self._speak_windows_sapi_fallback, sentence)
+                    await asyncio.to_thread(self._speak_windows_sapi_fallback, sentence, self._language)
         except asyncio.CancelledError:
             pass
         finally:
@@ -474,7 +482,7 @@ class SpeechStreamSession:
                 self._on_rms(0.0)
 
     @staticmethod
-    def _speak_windows_sapi_fallback(text: str) -> None:
+    def _speak_windows_sapi_fallback(text: str, language: str = "en") -> None:
         """Zero-dependency Windows SAPI fallback when Gemini API key is unset or offline."""
         try:
             import comtypes.client  # type: ignore
@@ -482,6 +490,16 @@ class SpeechStreamSession:
             comtypes.CoInitialize()
             try:
                 voice = comtypes.client.CreateObject("SAPI.SpVoice")
+                try:
+                    want = "407" if language == "de" else "809"  # German (de-DE) / British English (en-GB)
+                    tokens = voice.GetVoices()
+                    for idx in range(tokens.Count):
+                        tok = tokens.Item(idx)
+                        if want in str(tok.GetAttribute("Language") or "").lower():
+                            voice.Voice = tok
+                            break
+                except Exception:
+                    pass
                 voice.Speak(text)
             finally:
                 comtypes.CoUninitialize()

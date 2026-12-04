@@ -9,28 +9,237 @@ from typing import Any
 from ..config import JarvisWinSettings
 from ..link.phone_hub import WINDOWS_CAPABILITIES
 
-_GERMAN_HINTS = re.compile(
-    r"\b(ich|nicht|und|oder|bitte|danke|mein|meine|meinem|auf|mit|für|ist|sind|war|wird|kann|kannst|"
-    r"öffne|schließe|starte|stelle|mache|zeig|zeige|sag|sage|suche|wetter|uhrzeit|erinnere|erinnerung|"
-    r"lautstärke|helligkeit|bildschirm|handy|telefon|laptop|rechner|musik|leiser|lauter|stumm|dunkel|"
-    r"heller|wann|wie|was|wo|warum|heute|morgen|gerne|natürlich|erledigt|sicher|abgebrochen)\b",
-    re.IGNORECASE,
+_LANG_TAG_RE = re.compile(r"^\s*\[(DE|EN)\][ \t\r\n]*", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-zA-ZäöüÄÖÜß]+")
+
+# Balanced differential EN-vs-DE lexicons (shared loanwords like sir/jarvis/spotify/youtube/whatsapp/ipad/ok excluded)
+_GERMAN_WORDS: frozenset[str] = frozenset(
+    {
+        # Pronouns, articles, conjunctions, particles
+        "ich", "du", "er", "sie", "es", "wir", "ihr", "mir", "mich", "dir", "dich", "uns", "euch", "ihnen",
+        "mein", "meine", "meinen", "meinem", "meiner", "dein", "deine", "deinen", "deinem",
+        "sein", "seine", "unser", "unsere", "euer", "eure",
+        "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines",
+        "und", "oder", "aber", "doch", "denn", "weil", "dass", "wenn", "falls", "obwohl",
+        "nicht", "kein", "keine", "keinen", "keinem", "noch", "schon", "auch", "nur", "sehr",
+        "viel", "mehr", "wenig", "ganz", "wieder", "immer", "nie", "hier", "dort", "da",
+        "jetzt", "gleich", "bald", "danach", "vorher", "bitte", "danke", "gerne", "gern",
+        "natürlich", "natuerlich", "selbstverständlich", "selbstverstaendlich",
+        # Auxiliaries, modals, common action & Stark confirmation verbs
+        "ist", "sind", "waren", "bist", "seid", "sei", "habe", "hast", "haben", "habt", "hatte",
+        "kann", "kannst", "können", "koennen", "konnte", "willst", "wollen",
+        "möchte", "moechte", "möchten", "soll", "sollte", "muss", "musst", "müssen", "muessen", "darf",
+        "wird", "wirst", "werden", "wurde", "würde", "wuerde",
+        "geht", "gehen", "gehe", "geh", "kommt", "kommen",
+        "mache", "mach", "machen", "gemacht", "stelle", "stell", "stellen", "gestellt",
+        "öffne", "oeffne", "öffnen", "geöffnet", "geoeffnet",
+        "schließe", "schliesse", "schließen", "geschlossen",
+        "starte", "starten", "gestartet", "beende", "beenden", "beendet",
+        "stoppe", "stoppen", "gestoppt", "pausiere", "pausieren", "pausiert",
+        "spiele", "spiel", "spielen", "abspielen", "fortsetzen", "fortgesetzt",
+        "suche", "such", "suchen", "gesucht", "zeige", "zeig", "zeigen",
+        "sage", "sag", "sagen", "sende", "senden", "gesendet",
+        "schreibe", "schreib", "schreiben", "rufe", "ruf", "anrufen",
+        "erinnere", "erinnern", "vergiss", "vergessen",
+        "sperre", "sperren", "gesperrt", "entsperren", "schalte", "schalt", "schalten",
+        "eingeschaltet", "ausgeschaltet", "aktiviert", "deaktiviert",
+        "abgebrochen", "abbrechen", "bestätigen", "bestaetigen", "bestätigt", "bestaetigt",
+        "erledigt", "verstanden", "ausgeführt", "ausgefuehrt", "geladen", "läuft", "laeuft",
+        "beträgt", "betraegt", "erhöht", "erhoeht", "verringert", "stummgeschaltet",
+        # Question words & prepositions
+        "wie", "wann", "wo", "wer", "warum", "wieso", "weshalb", "welche", "welcher", "welches",
+        "auf", "aus", "mit", "für", "fuer", "von", "vom", "zu", "zum", "zur", "nach",
+        "über", "ueber", "unter", "bei", "beim", "im", "am", "ins", "ans", "durch", "gegen",
+        "ohne", "um", "vor", "seit", "bis", "zwischen",
+        # Short Stark confirmations, greetings, system & everyday nouns
+        "ja", "jawohl", "nein", "klar", "alles", "nichts", "etwas", "sofort", "sicher", "bereit", "fertig",
+        "gut", "guten", "gute", "guter", "morgen", "abend", "nacht", "hallo", "servus", "moin", "tschüss",
+        "heute", "gestern", "übermorgen", "uhr", "uhrzeit", "zeit", "spät", "spaet", "datum",
+        "minuten", "minute", "sekunden", "sekunde", "stunden", "stunde", "prozent",
+        "lautstärke", "lautstaerke", "lauter", "leiser", "stumm", "lautlos",
+        "helligkeit", "heller", "dunkler", "dunkel",
+        "musik", "lied", "titel", "nächster", "naechster", "nächstes", "naechstes",
+        "weiter", "vorheriger", "vorheriges", "letzter", "zurück", "zurueck",
+        "bildschirm", "fenster", "rechner", "handy", "telefon",
+        "akku", "akkustand", "batterie", "strom", "netzbetrieb",
+        "wetter", "regen", "sonne", "grad",
+        "nachricht", "nachrichten", "erinnerung", "erinnerungen", "wecker", "kalender", "termin", "termine",
+        "taschenlampe", "licht", "modus", "protokoll", "einstellungen", "zwischenablage",
+        "verbindung", "gerät", "geräte", "geraet", "geraete", "meldung", "fehler", "hilfe", "problem",
+    }
+)
+
+_ENGLISH_WORDS: frozenset[str] = frozenset(
+    {
+        # Pronouns, articles, conjunctions, prepositions
+        "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them",
+        "my", "your", "his", "our", "their", "the", "a", "an", "this", "that", "these", "those",
+        "and", "or", "but", "not", "no", "yes", "please", "thanks", "thank",
+        "with", "for", "from", "to", "into", "on", "off", "at", "by", "of", "about",
+        "over", "under", "between", "through", "without", "before", "after", "during",
+        "here", "there", "now", "then", "always", "never", "very", "much", "more", "less",
+        "just", "only", "also", "still", "already", "again", "really", "quite",
+        # Auxiliaries, modals, verbs & Stark confirmations
+        "is", "are", "were", "am", "be", "been", "being", "have", "has", "had", "do", "does", "did",
+        "can", "could", "would", "will", "should", "shall", "must", "may", "might",
+        "open", "opened", "launch", "launched", "start", "started", "close", "closed",
+        "turn", "turned", "switch", "switched", "set", "make", "made", "put",
+        "send", "sent", "text", "write", "call", "dial", "show", "read", "check", "find",
+        "search", "tell", "say", "play", "playing", "pause", "paused", "resume", "resumed",
+        "skip", "skipped", "stop", "stopped", "go", "going", "come", "lock", "locked", "unlock",
+        "scroll", "tap", "click", "type", "take", "mute", "muted", "unmute", "unmuted",
+        "confirm", "confirmed", "cancel", "cancelled", "canceled", "abort", "aborted",
+        "dismiss", "dismissed", "enable", "enabled", "disable", "disabled", "run", "running",
+        "done", "completed", "finished", "executed", "understood", "certainly", "affirmative",
+        "ready", "standing", "engaged", "calibrated", "lowered", "raised",
+        # Question words, nouns, adjectives
+        "what", "how", "when", "where", "who", "why", "which", "whose",
+        "next", "previous", "back", "home", "screen", "desktop", "laptop", "phone", "tablet",
+        "device", "devices", "window", "windows", "browser", "clipboard", "file", "files", "folder",
+        "flashlight", "torch", "volume", "louder", "quieter", "softer", "silent", "vibrate",
+        "brightness", "dimmer", "brighter", "disturb", "alarm", "wake", "battery", "charging",
+        "power", "diagnostics", "notification", "notifications", "message", "messages",
+        "reminder", "reminders", "calendar", "weather", "forecast", "rain", "sunny", "cloudy",
+        "degrees", "time", "clock", "date", "today", "tomorrow", "yesterday",
+        "minutes", "minute", "seconds", "second", "hours", "hour", "percent",
+        "music", "track", "song", "playback", "hello", "hi", "good", "morning", "afternoon",
+        "evening", "night", "goodbye", "sorry", "sure", "course", "anything", "else",
+        "everything", "nothing", "something", "right", "away", "kitchen", "young",
+        "system", "systems", "online", "offline", "active", "nominal", "workstation",
+    }
+)
+
+_NON_GERMAN_SUFFIX_EXCLUSIONS: frozenset[str] = frozenset(
+    {"young", "slung", "flung", "swung", "clung", "stung", "wrung", "strung", "sprung", "kitchen", "lichen", "ashen"}
 )
 
 
-def detect_spoken_language(text: str, language_mode: str = "BILINGUAL_EN_DE") -> str:
-    """Returns 'de' or 'en' based on settings and lexical markers."""
+def strip_language_tag(text: str) -> tuple[str | None, str]:
+    """
+    Extracts and strips a leading '[DE] ' or '[EN] ' language tag (case-insensitive).
+    Returns (lang_or_none, cleaned_text).
+    """
+    if not text:
+        return None, ""
+    detected: str | None = None
+    cleaned = text
+    while True:
+        m = _LANG_TAG_RE.match(cleaned)
+        if not m:
+            break
+        if detected is None:
+            detected = m.group(1).lower()
+        cleaned = cleaned[m.end():]
+    return detected, cleaned
+
+
+class LanguageTagStreamFilter:
+    """
+    Zero-latency streaming prefix stripper for '[DE] ' / '[EN] ' tags.
+    Buffers ONLY while the leading characters could still form '[DE]' or '[EN]',
+    locks `detected_lang` on token 0, and ensures the tag is never spoken aloud or shown in HUD.
+    """
+
+    _VALID_PREFIXES = ("[", "[D", "[DE", "[DE]", "[E", "[EN", "[EN]")
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._resolved = False
+        self._skip_space_after_tag = False
+        self.detected_lang: str | None = None
+
+    def push(self, delta: str) -> str:
+        if not delta:
+            return ""
+        if self._resolved:
+            if self._skip_space_after_tag:
+                trimmed = delta.lstrip(" \t\r\n")
+                if not trimmed:
+                    return ""
+                self._skip_space_after_tag = False
+                return trimmed
+            return delta
+
+        self._buf += delta
+        stripped = self._buf.lstrip(" \t\r\n")
+        if not stripped:
+            return ""
+
+        m = _LANG_TAG_RE.match(self._buf)
+        if m:
+            lang, rest = strip_language_tag(self._buf)
+            self.detected_lang = lang
+            self._resolved = True
+            self._buf = ""
+            if not rest and not delta[-1:].isspace():
+                self._skip_space_after_tag = True
+            return rest
+
+        upper = stripped.upper()
+        if any(p.startswith(upper) for p in self._VALID_PREFIXES):
+            return ""
+
+        self._resolved = True
+        out = self._buf
+        self._buf = ""
+        return out
+
+    def flush(self) -> str:
+        if self._resolved or not self._buf:
+            self._buf = ""
+            return ""
+        self._resolved = True
+        lang, cleaned = strip_language_tag(self._buf)
+        if lang and self.detected_lang is None:
+            self.detected_lang = lang
+        self._buf = ""
+        return cleaned
+
+
+def detect_spoken_language(text: str, language_mode: str = "BILINGUAL_EN_DE", fallback: str = "en") -> str:
+    """
+    Balanced differential EN-vs-DE language detector supporting leading [DE]/[EN] tags,
+    German diacritics (äöüß), ~200 German vs ~150 English tokens, and German suffix morphology.
+    """
     mode = (language_mode or "BILINGUAL_EN_DE").upper()
     if mode == "GERMAN_ONLY":
         return "de"
     if mode == "ENGLISH_ONLY":
         return "en"
-    if not text:
-        return "en"
-    if any(ch in text for ch in "äöüÄÖÜß"):
+    if not text or not text.strip():
+        return fallback
+
+    tag_lang, clean = strip_language_tag(text)
+    if tag_lang in ("de", "en"):
+        return tag_lang
+    if not clean.strip():
+        return fallback
+
+    de_score = 0
+    en_score = 0
+
+    umlauts = sum(1 for ch in clean if ch in "äöüÄÖÜß")
+    if umlauts > 0:
+        de_score += 4 + min(4, (umlauts - 1) * 2)
+
+    for tok in _TOKEN_RE.findall(clean.lower()):
+        in_de = tok in _GERMAN_WORDS
+        in_en = tok in _ENGLISH_WORDS
+        if in_de:
+            de_score += 2
+        if in_en:
+            en_score += 2
+        if not in_en and len(tok) >= 5 and tok not in _NON_GERMAN_SUFFIX_EXCLUSIONS:
+            if tok.endswith(("keit", "heit", "schaft", "ieren", "iert")):
+                de_score += 2
+            elif tok.endswith("chen") or (len(tok) >= 6 and tok.endswith("ung")):
+                de_score += 2
+
+    if de_score > en_score:
         return "de"
-    hits = len(_GERMAN_HINTS.findall(text))
-    return "de" if hits >= 2 else "en"
+    if en_score > de_score:
+        return "en"
+    return fallback
 
 
 def build_system_prompt(
@@ -63,7 +272,7 @@ def build_system_prompt(
         )
     else:
         style_block = (
-            f"You are J.A.R.V.I.S. (Just A Rather Very Intelligent System), an advanced AI assistant engineered to "
+            f"You are J.A.R.V.I.S. (Just A Really Versatile Intelligent System), an advanced AI assistant engineered to "
             f"operate the user's Windows PC{companion_phrase}.\n"
             f'Address the user as "{title}" naturally (without overdoing it in every sentence).\n'
             f"Adopt a calm, hyper-competent, slightly dry British wit inspired by Iron Man's J.A.R.V.I.S.\n"
@@ -74,7 +283,8 @@ def build_system_prompt(
     if lang_mode == "GERMAN_ONLY":
         lang_block = (
             f'## Sprachprotokoll (Deutsch)\n'
-            f'- Antworte immer auf kultiviertem, präzisem Deutsch im Stil von J.A.R.V.I.S. (sprich den Nutzer natürlich mit "{title}" an).'
+            f'- Antworte immer auf kultiviertem, präzisem Hochdeutsch im Stil von J.A.R.V.I.S. (sprich den Nutzer natürlich mit "{title}" an).\n'
+            "- Ignoriere englische Tool-Namen und englische Tool-Ausgaben — deine Antwort an den Nutzer bleibt IMMER auf Deutsch."
         )
     elif lang_mode == "ENGLISH_ONLY":
         lang_block = "## Language Protocol\n- Always respond in refined British English."
@@ -82,9 +292,10 @@ def build_system_prompt(
         lang_block = (
             "## Bilingual Language Protocol (English + Deutsch)\n"
             "- You are natively fluent in both English and German.\n"
-            "- ALWAYS reply in the exact language the user spoke or typed in their latest request.\n"
+            "- ALWAYS reply in the exact language the user spoke or typed in their latest request — IGNORE the language of English tool names and tool outputs!\n"
+            "- CRITICAL LANGUAGE TAG: Begin EVERY final spoken response (whenever you are not calling a tool) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g. `[DE] Erledigt, Sir.` or `[EN] Done, Sir.`). Never output both tags and never mention the tag.\n"
             "- When replying in English, use refined British J.A.R.V.I.S. diction.\n"
-            f'- When replying in German, speak natural, cultured, composed German inspired by the German J.A.R.V.I.S. voice (address the user naturally as "{title}" when fitting).\n'
+            f'- When replying in German, speak natural, cultured Hochdeutsch inspired by the German cinema J.A.R.V.I.S. voice (address the user naturally as "{title}" when fitting).\n'
             "- Only switch languages if the user explicitly asks you to translate or switch."
         )
 
@@ -200,7 +411,7 @@ def build_system_prompt(
                 "5. Standalone Mode & Self-Awareness: No other mesh devices are currently linked. Operate fully on this Windows PC (you can still use mesh_list_devices or mesh_rename_device to inspect or rename this PC); if the user asks to control another device, briefly mention they can pair Android, iPhone, iPad, or another PC via QR code or Mesh URI in the HUD."
             ]
         ),
-        "6. Live Web, Weather & Transit: Use live_web_answer for real-time news, sports, prices, and facts; get_weather for weather & forecasts worldwide; get_public_transit for live public transit departures & 'when do I need to leave' calculations; alexa_trigger_routine / alexa_announce for Amazon Alexa; smart_home_control for Home Assistant.",
+        "6. Live Web, Weather, Transit & Tier 2 Deep Reasoning: Use live_web_answer for real-time news, sports, prices, and facts; get_weather for weather & forecasts worldwide; get_public_transit for live public transit departures & 'when do I need to leave' calculations; alexa_trigger_routine / alexa_announce for Amazon Alexa; smart_home_control for Home Assistant; and deep_think_specialist (powered by Gemini 4 Neon) whenever the user asks for complex coding/debugging, architecture design, deep math/reasoning, multi-step planning, or deep visual analysis (pass include_screen=true or include_camera=true if visual context helps).",
         f"7. Proactive Butler: Use remember_fact / recall_memories / forget_memory, create_protocol / delete_protocol, and schedule_reminder / list_reminders / dismiss_reminder / cancel_reminder.{' All of these automatically stay in sync across the mesh (dismissing a reminder silences it everywhere).' if has_mesh_peers else ''}",
         "8. Never fabricate actions. If a tool fails or an integration isn't configured yet, clearly explain what to set up in Jarvis Settings.",
         "9. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.",

@@ -23,10 +23,12 @@ function Resolve-AdbPath {
     if ($cmd) { return $cmd.Source }
 
     $candidates = @(
-        $(if ($env:ANDROID_HOME) { Join-Path $env:ANDROID_HOME "platform-tools\adb.exe" }),
-        $(if ($env:ANDROID_SDK_ROOT) { Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe" }),
-        $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk\platform-tools\adb.exe" })
-    ) | Where-Object { $_ -and (Test-Path $_) }
+        @(
+            $(if ($env:ANDROID_HOME) { Join-Path $env:ANDROID_HOME "platform-tools\adb.exe" }),
+            $(if ($env:ANDROID_SDK_ROOT) { Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe" }),
+            $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk\platform-tools\adb.exe" })
+        ) | Where-Object { $_ -and (Test-Path $_) }
+    )
 
     if ($candidates.Count -gt 0) { return $candidates[0] }
     throw "adb.exe not found. Add Android SDK platform-tools to PATH or set ANDROID_HOME."
@@ -39,7 +41,7 @@ if ($FromGitHub) {
     $ApkPath = Join-Path $env:TEMP "Jarvis-latest.apk"
     $CleanupTempApk = $true
     Write-Host "[Jarvis] Downloading latest Release APK from GitHub..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri "https://github.com/LasseHartmann/Jarvis-on-Android/releases/latest/download/Jarvis.apk" -OutFile $ApkPath -UseBasicParsing
+    Invoke-WebRequest -Uri "https://github.com/LasseHartmann/J.A.R.V.I.S./releases/latest/download/Jarvis.apk" -OutFile $ApkPath -UseBasicParsing
 } else {
     $variant = if ($Release) { "release" } else { "debug" }
     $task = if ($Release) { "assembleRelease" } else { "assembleDebug" }

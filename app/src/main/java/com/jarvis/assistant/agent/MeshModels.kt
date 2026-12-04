@@ -305,6 +305,9 @@ object MeshCrypto {
         put("provider", settings.provider.name)
         put("gemini_api_key", settings.geminiApiKey)
         put("gemini_model", settings.geminiModel)
+        put("thinking_level", ThinkingLevel.fromStored(settings.thinkingLevel).apiValue)
+        put("auto_escalate_strong_model", settings.autoEscalateStrongModel)
+        put("strong_model", settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId })
         put("open_ai_api_key", settings.openAiApiKey)
         put("open_ai_base_url", settings.openAiBaseUrl)
         put("open_ai_model", settings.openAiModel)
@@ -350,11 +353,27 @@ object MeshCrypto {
             if (plaintext.has(name) && !plaintext.isNull(name)) plaintext.optString(name, fallback) else fallback
 
         val geminiModel = optKey("gemini_model", current.geminiModel).ifBlank { current.geminiModel }
+        val thinkingLevel = if (plaintext.has("thinking_level") && !plaintext.isNull("thinking_level")) {
+            ThinkingLevel.fromStored(plaintext.optString("thinking_level", current.thinkingLevel)).apiValue
+        } else {
+            current.thinkingLevel
+        }
+        val autoEscalateStrongModel = if (
+            plaintext.has("auto_escalate_strong_model") && !plaintext.isNull("auto_escalate_strong_model")
+        ) {
+            plaintext.optBoolean("auto_escalate_strong_model", current.autoEscalateStrongModel)
+        } else {
+            current.autoEscalateStrongModel
+        }
+        val strongModel = optKey("strong_model", current.strongModel).ifBlank { GeminiModel.NEON.apiId }
 
         return current.copy(
             provider = provider,
             geminiApiKey = optKey("gemini_api_key", current.geminiApiKey),
             geminiModel = geminiModel,
+            thinkingLevel = thinkingLevel,
+            autoEscalateStrongModel = autoEscalateStrongModel,
+            strongModel = strongModel,
             openAiApiKey = optKey("open_ai_api_key", current.openAiApiKey),
             openAiBaseUrl = optKey("open_ai_base_url", current.openAiBaseUrl).ifBlank { current.openAiBaseUrl },
             openAiModel = optKey("open_ai_model", current.openAiModel).ifBlank { current.openAiModel },
@@ -377,6 +396,9 @@ object MeshCrypto {
         prev.provider != next.provider ||
             prev.geminiApiKey != next.geminiApiKey ||
             prev.geminiModel != next.geminiModel ||
+            prev.thinkingLevel != next.thinkingLevel ||
+            prev.autoEscalateStrongModel != next.autoEscalateStrongModel ||
+            prev.strongModel != next.strongModel ||
             prev.openAiApiKey != next.openAiApiKey ||
             prev.openAiBaseUrl != next.openAiBaseUrl ||
             prev.openAiModel != next.openAiModel ||

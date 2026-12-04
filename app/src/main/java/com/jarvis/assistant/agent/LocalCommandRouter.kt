@@ -1,6 +1,8 @@
 package com.jarvis.assistant.agent
 
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
@@ -38,6 +40,51 @@ object LocalCommandRouter {
             (lower.contains("?") && !isSimpleStatusQuestion(lower))
         ) {
             return null
+        }
+
+        // 0. Instant Local Time & Date (EN + DE, <5 ms, zero cloud calls)
+        if (lower in setOf(
+                "what time is it", "what's the time", "whats the time", "tell me the time",
+                "current time", "time please", "what is the time",
+                "wie spät ist es", "wie spaet ist es", "wie viel uhr ist es", "wieviel uhr ist es",
+                "wie spät haben wir es", "wie spaet haben wir es", "uhrzeit", "welche uhrzeit ist es",
+                "sag mir die uhrzeit", "wie spät", "wie spaet"
+            )
+        ) {
+            return LocalCommandPlan(
+                toolCalls = emptyList(),
+                composeReply = { _, title ->
+                    val now = Date()
+                    if (de) {
+                        val timeStr = SimpleDateFormat("HH:mm", Locale.GERMANY).format(now)
+                        "Es ist $timeStr Uhr, $title."
+                    } else {
+                        val timeStr = SimpleDateFormat("h:mm a", Locale.US).format(now)
+                        "It is $timeStr, $title."
+                    }
+                }
+            )
+        }
+        if (lower in setOf(
+                "what date is it", "what's the date", "whats the date", "what day is it",
+                "what day is today", "today's date", "todays date",
+                "welches datum ist heute", "welches datum haben wir", "was für ein datum ist heute",
+                "welcher tag ist heute", "heutiges datum"
+            )
+        ) {
+            return LocalCommandPlan(
+                toolCalls = emptyList(),
+                composeReply = { _, title ->
+                    val now = Date()
+                    if (de) {
+                        val dateStr = SimpleDateFormat("EEEE, 'der' d. MMMM yyyy", Locale.GERMANY).format(now)
+                        "Heute ist $dateStr, $title."
+                    } else {
+                        val dateStr = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.US).format(now)
+                        "Today is $dateStr, $title."
+                    }
+                }
+            )
         }
 
         // 1. Flashlight / Torch (EN + DE)
@@ -79,21 +126,33 @@ object LocalCommandRouter {
                 } else res.output
             }
         }
-        if (lower in setOf("volume up", "louder", "turn up volume", "turn up the volume", "lauter", "mach lauter", "lautstärke hoch", "mach es lauter")) {
+        if (lower in setOf(
+                "volume up", "louder", "turn up volume", "turn up the volume", "turn the volume up", "volume up please",
+                "lauter", "mach lauter", "mach mal lauter", "lautstärke hoch", "lautstaerke hoch", "mach es lauter", "etwas lauter", "bisschen lauter"
+            )
+        ) {
             return single("set_volume", JSONObject().put("stream", "media").put("delta", 20)) { res, title ->
                 if (res.success) {
                     if (de) "Lautstärke erhöht, $title." else "Increased media volume, $title."
                 } else res.output
             }
         }
-        if (lower in setOf("volume down", "quieter", "softer", "turn down volume", "turn down the volume", "leiser", "mach leiser", "lautstärke runter", "mach es leiser")) {
+        if (lower in setOf(
+                "volume down", "quieter", "softer", "turn down volume", "turn down the volume", "turn the volume down", "volume down please",
+                "leiser", "mach leiser", "mach mal leiser", "lautstärke runter", "lautstaerke runter", "mach es leiser", "etwas leiser", "bisschen leiser"
+            )
+        ) {
             return single("set_volume", JSONObject().put("stream", "media").put("delta", -20)) { res, title ->
                 if (res.success) {
                     if (de) "Lautstärke verringert, $title." else "Lowered media volume, $title."
                 } else res.output
             }
         }
-        if (lower in setOf("mute", "mute phone", "silent mode", "silence phone", "go silent", "stumm", "lautlos", "handy stumm", "stumm schalten", "stummschalten")) {
+        if (lower in setOf(
+                "mute", "mute phone", "silent mode", "silence phone", "go silent",
+                "stumm", "lautlos", "handy stumm", "stumm schalten", "stummschalten", "ton aus", "klingelton aus"
+            )
+        ) {
             return single("set_ringer_mode", JSONObject().put("mode", "silent")) { res, title ->
                 if (res.success) {
                     if (de) "Klingelton stummgeschaltet, $title." else "Ringer silenced, $title."
@@ -160,10 +219,23 @@ object LocalCommandRouter {
 
         // 5. Media Playback (EN + DE)
         val mediaAction = when (lower) {
-            "play", "play music", "resume", "resume music", "musik abspielen", "abspielen", "weiter spielen", "musik weiter" -> "play"
-            "pause", "pause music", "stop music", "musik pausieren", "pausieren", "musik stoppen", "musik aus" -> "pause"
-            "next", "next song", "next track", "skip", "skip song", "skip track", "nächster song", "nächstes lied", "überspringen", "weiter" -> "next"
-            "previous", "previous song", "previous track", "last song", "vorheriger song", "vorheriges lied", "letztes lied" -> "previous"
+            "play", "play music", "resume", "resume music",
+            "musik abspielen", "abspielen", "weiter spielen", "weiterspielen", "spiel weiter",
+            "musik weiter", "musik fortsetzen", "wiedergabe starten", "wiedergabe fortsetzen" -> "play"
+
+            "pause", "pause music", "stop music",
+            "musik pausieren", "pausieren", "pausiere musik", "pausiere die musik", "pause die musik",
+            "musik stoppen", "stoppe die musik", "musik aus", "wiedergabe pausieren" -> "pause"
+
+            "next", "next song", "next track", "skip", "skip song", "skip track",
+            "nächster song", "naechster song", "nächstes lied", "naechstes lied",
+            "nächster titel", "naechster titel", "nächstes", "naechstes", "nächster", "naechster",
+            "überspringen", "ueberspringen", "weiter" -> "next"
+
+            "previous", "previous song", "previous track", "last song",
+            "vorheriger song", "vorheriges lied", "vorheriger titel", "vorheriges stück", "vorheriges stueck",
+            "vorheriges", "vorheriger", "letztes lied", "letzter song", "letzter titel" -> "previous"
+
             else -> null
         }
         if (mediaAction != null) {
@@ -187,7 +259,9 @@ object LocalCommandRouter {
             "go back", "back", "zurück", "geh zurück" -> "back"
             "recents", "recent apps", "overview", "letzte apps", "app übersicht" -> "recents"
             "screenshot", "take screenshot", "take a screenshot", "screenshot machen", "mach einen screenshot", "bildschirmfoto", "bildschirmfoto machen" -> "screenshot"
-            "lock screen", "lock phone", "lock my phone", "bildschirm sperren", "handy sperren", "sperr den bildschirm" -> "lock_screen"
+            "lock screen", "lock phone", "lock my phone", "lock the screen",
+            "bildschirm sperren", "handy sperren", "sperr den bildschirm", "sperre den bildschirm",
+            "sperr das handy", "sperre das handy", "sperren" -> "lock_screen"
             "open notifications", "show notification shade", "benachrichtigungen öffnen", "zeig benachrichtigungen" -> "notifications"
             "open quick settings", "control center", "schnelleinstellungen öffnen", "kontrollzentrum öffnen" -> "quick_settings"
             else -> null
@@ -195,7 +269,11 @@ object LocalCommandRouter {
         if (globalAction != null) {
             return single("global_action", JSONObject().put("action", globalAction)) { res, title ->
                 if (res.success) {
-                    if (de) "Ausgeführt, $title." else "Executed ${globalAction.replace('_', ' ')}, $title."
+                    if (globalAction == "lock_screen") {
+                        if (de) "Bildschirm gesperrt, $title." else "Screen locked, $title."
+                    } else {
+                        if (de) "Ausgeführt, $title." else "Executed ${globalAction.replace('_', ' ')}, $title."
+                    }
                 } else res.output
             }
         }
@@ -304,8 +382,10 @@ object LocalCommandRouter {
         // 12. Diagnostics & Battery Status (EN + DE)
         if (lower in setOf(
                 "diagnostics", "suit diagnostics", "system diagnostics", "status report", "system status",
-                "battery status", "check battery", "how is my battery", "how's my battery", "phone status",
-                "akku", "akkustand", "wie ist mein akku", "wie viel akku habe ich", "wieviel akku habe ich",
+                "battery", "battery level", "battery status", "check battery", "how is my battery", "how's my battery",
+                "what's my battery", "whats my battery", "how much battery do i have", "phone status",
+                "akku", "akkustand", "akku status", "batteriestand", "wie ist mein akku", "wie ist der akkustand",
+                "wie voll ist der akku", "wie hoch ist mein akku", "wie viel akku habe ich", "wieviel akku habe ich",
                 "systemstatus", "diagnose", "statusbericht"
             )
         ) {
@@ -395,7 +475,10 @@ object LocalCommandRouter {
     }
 
     private fun isSimpleStatusQuestion(lower: String): Boolean =
-        lower.contains("battery") || lower.contains("akku") || lower.contains("notification") || lower.contains("benachrichtigung") || lower.contains("status")
+        lower.contains("battery") || lower.contains("akku") || lower.contains("notification") ||
+            lower.contains("benachrichtigung") || lower.contains("status") ||
+            lower.contains("time") || lower.contains("date") || lower.contains("day is") ||
+            lower.contains("spät") || lower.contains("spaet") || lower.contains("uhr") || lower.contains("datum")
 
     private fun single(
         toolName: String,

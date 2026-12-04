@@ -1433,6 +1433,9 @@ class PhoneLinkHub:
             "provider": "provider",
             "gemini_api_key": "gemini_api_key",
             "gemini_model": "gemini_model",
+            "thinking_level": "thinking_level",
+            "auto_escalate_strong_model": "auto_escalate_strong_model",
+            "strong_model": "strong_model",
             "open_ai_api_key": "open_ai_api_key",
             "open_ai_base_url": "open_ai_base_url",
             "open_ai_model": "open_ai_model",
@@ -1525,6 +1528,9 @@ class PhoneLinkHub:
             "host_platform": "windows",
             "provider": cur.provider,
             "gemini_model": cur.gemini_model,
+            "thinking_level": cur.thinking_level,
+            "auto_escalate_strong_model": cur.auto_escalate_strong_model,
+            "strong_model": cur.strong_model,
             "open_ai_base_url": cur.open_ai_base_url,
             "open_ai_model": cur.open_ai_model,
             "voice_profile": cur.voice_profile,
@@ -1608,7 +1614,7 @@ class PhoneLinkHub:
         if cur.mesh_global_config_updated_at_ms > 0 or cur.gemini_api_key.strip() or cur.open_ai_api_key.strip():
             for key in GLOBAL_CONFIG_KEYS:
                 val = getattr(cur, key, "")
-                if val:
+                if val is not None and val != "":
                     upload_payload[key] = val
 
         iv, ct = encrypt_bootstrap_bundle(ek_bytes, upload_payload)

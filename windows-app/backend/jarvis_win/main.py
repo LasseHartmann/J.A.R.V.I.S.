@@ -25,12 +25,21 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from . import __version__
+from . import (
+    APP_ACRONYM,
+    APP_BUILD,
+    APP_NAME,
+    LATEST_RELEASE_API_URL,
+    RELEASES_URL,
+    REPO_URL,
+    __version__,
+)
 from .agent.orchestrator import JarvisOrchestrator
 from .audio.cancel_monitor import VoiceCancelMonitor
 from .audio.sound_cues import StarkCue, StarkSoundEffects
@@ -67,6 +76,24 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 log = logging.getLogger("jarvis.main")
 
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def parse_semver_tuple(version_str: str) -> tuple[int, ...]:
+    """Parses a version string like 'v5.1.0' or '5.1.0-beta.1' into a comparable integer tuple."""
+    clean = str(version_str or "").strip().lstrip("vV")
+    core = clean.split("-", 1)[0].split("+", 1)[0]
+    nums: list[int] = []
+    for part in core.split("."):
+        m = re.match(r"^(\d+)", part.strip())
+        nums.append(int(m.group(1)) if m else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    """Returns True iff semver `latest` is strictly greater than `current`."""
+    return parse_semver_tuple(latest) > parse_semver_tuple(current)
 
 
 def sanitize_stark_drop_filename(raw_name: str | None) -> str:
@@ -675,8 +702,7 @@ def create_app(
             await ws.close(code=4403)
             return
         await ws.accept()
-        runtime.ui_clients.add(ws)
-        # Push initial snapshot
+        # Push initial snapshot BEFORE registering in broadcast set so 'init' is ALWAYS the first frame
         await ws.send_text(
             json.dumps(
                 {
@@ -692,6 +718,7 @@ def create_app(
                 ensure_ascii=False,
             )
         )
+        runtime.ui_clients.add(ws)
         try:
             while True:
                 raw = await ws.receive_text()
@@ -736,6 +763,102 @@ def create_app(
             "audit_logs": runtime.db.list_audit_logs(50),
             "tools_count": len(runtime.registry.names()),
         }
+
+    @app.get("/ui/about")
+    async def ui_about(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        cur = runtime.settings_store.current
+        mesh_devices = runtime.phone_hub.list_mesh_devices_with_status()
+        online_count = sum(1 for d in mesh_devices if d.get("online"))
+        is_oai = (cur.provider or "GEMINI").upper() == "OPENAI_COMPATIBLE"
+        active_model = cur.open_ai_model if is_oai else cur.gemini_model
+
+        if not cur.tts_enabled:
+            voice_engine = "TTS Muted"
+        elif cur.neural_jarvis_voice and cur.gemini_api_key.strip():
+            tts_model = runtime.tts_client.cached_model or "gemini-3.8-flash-lite-tts"
+            dsp_suffix = " + Stark DSP" if cur.intercom_dsp_enabled else ""
+            voice_engine = f"Gemini Neural ({tts_model}){dsp_suffix}"
+        else:
+            voice_engine = "Offline Windows SAPI"
+
+        return {
+            "name": APP_NAME,
+            "acronym": APP_ACRONYM,
+            "version": __version__,
+            "build": APP_BUILD,
+            "repo_url": REPO_URL,
+            "releases_url": RELEASES_URL,
+            "device_name": cur.device_name,
+            "device_type": cur.device_type,
+            "platform": "windows",
+            "mesh_id": cur.mesh_id,
+            "mesh_devices_count": len(mesh_devices),
+            "mesh_online_count": online_count,
+            "provider": cur.provider,
+            "active_model": active_model,
+            "thinking_level": cur.thinking_level,
+            "auto_escalate_strong_model": bool(cur.auto_escalate_strong_model),
+            "strong_model": cur.strong_model,
+            "voice_engine": voice_engine,
+            "tools_count": len(runtime.registry.names()),
+        }
+
+    @app.get("/ui/check-update")
+    async def ui_check_update(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
+                resp = await client.get(
+                    LATEST_RELEASE_API_URL,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "User-Agent": f"JARVIS-Windows/{__version__}",
+                    },
+                )
+            if resp.status_code == 404:
+                return {
+                    "ok": True,
+                    "current_version": __version__,
+                    "latest_version": __version__,
+                    "tag_name": f"v{__version__}",
+                    "update_available": False,
+                    "release_url": RELEASES_URL,
+                    "release_name": "",
+                    "published_at": "",
+                    "notes": "No public GitHub release found yet.",
+                }
+            if resp.status_code >= 400:
+                return {
+                    "ok": False,
+                    "current_version": __version__,
+                    "update_available": False,
+                    "release_url": RELEASES_URL,
+                    "error": f"GitHub API returned HTTP {resp.status_code}.",
+                }
+            data = resp.json() or {}
+            tag = str(data.get("tag_name") or "").strip()
+            latest_ver = tag.lstrip("vV") or __version__
+            newer = is_newer_version(latest_ver, __version__)
+            return {
+                "ok": True,
+                "current_version": __version__,
+                "latest_version": latest_ver,
+                "tag_name": tag or f"v{latest_ver}",
+                "update_available": newer,
+                "release_url": str(data.get("html_url") or RELEASES_URL),
+                "release_name": str(data.get("name") or tag),
+                "published_at": str(data.get("published_at") or ""),
+                "notes": str(data.get("body") or "")[:600],
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "current_version": __version__,
+                "update_available": False,
+                "release_url": RELEASES_URL,
+                "error": f"Could not check GitHub releases: {exc}",
+            }
 
     @app.patch("/ui/settings")
     async def ui_update_settings(request: Request) -> dict[str, Any]:

@@ -115,8 +115,17 @@ class JarvisOrchestrator(
                 return OrchestratorOutcome(reply = reply, traces = traces, replyLanguage = finalLang)
             }
 
-            // 2. Escalate to Cloud / Local LLM Agentic Loop
-            val llmClient = llmClientFactory(settings)
+            // 2. Escalate to Cloud / Local LLM Agentic Loop (with optional Tier 2 auto-escalation to Gemini 4 Neon)
+            val escalatedToStrong = shouldAutoEscalate(effectiveInput, settings)
+            val turnSettings = if (escalatedToStrong) {
+                settings.copy(
+                    geminiModel = settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId },
+                    thinkingLevel = ThinkingLevel.MEDIUM.apiValue
+                )
+            } else {
+                settings
+            }
+            val llmClient = llmClientFactory(turnSettings)
             if (llmClient == null) {
                 transition(JarvisState.IDLE, "Offline Reflex Core active")
                 val offlineMsg = if (userLang == SpokenLanguage.GERMAN) {
@@ -168,19 +177,44 @@ class JarvisOrchestrator(
                     return OrchestratorOutcome(msg, traces, aborted = true, replyLanguage = userLang)
                 }
 
-                transition(JarvisState.THINKING, "Neural cycle $step/$maxSteps...")
-                val stepBuffer = StringBuilder()
+                val thinkingLabel = if (escalatedToStrong && step == 1) {
+                    "Deep thinking (${GeminiModel.fromApiId(turnSettings.geminiModel).displayName})..."
+                } else {
+                    "Neural cycle $step/$maxSteps..."
+                }
+                transition(JarvisState.THINKING, thinkingLabel)
+                val tagFilter = StreamingLanguageTagFilter()
                 val response = llmClient.completeStreaming(systemPrompt, messages, toolSpecs) { delta ->
                     if (!abortFlag.get() && delta.isNotEmpty()) {
-                        stepBuffer.append(delta)
-                        val accText = stepBuffer.toString()
-                        val streamLang = if (settings.languageMode == JarvisLanguageMode.BILINGUAL_EN_DE && accText.length >= 16) {
-                            JarvisLanguageDetector.detectReplyLanguage(accText, fallback = userLang)
-                        } else {
-                            userLang
+                        val cleanDelta = tagFilter.push(delta)
+                        if (cleanDelta.isNotEmpty()) {
+                            val accText = tagFilter.cleanText()
+                            val streamLang = when (settings.languageMode) {
+                                JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
+                                JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
+                                JarvisLanguageMode.BILINGUAL_EN_DE -> {
+                                    tagFilter.detectedTag ?: if (accText.length >= 12) {
+                                        JarvisLanguageDetector.detectReplyLanguage(accText, fallback = userLang)
+                                    } else {
+                                        userLang
+                                    }
+                                }
+                            }
+                            onStreamingText?.invoke(accText, cleanDelta, streamLang)
                         }
-                        onStreamingText?.invoke(accText, delta, streamLang)
                     }
+                }
+                val trailingFlush = tagFilter.flush()
+                if (!abortFlag.get() && trailingFlush.isNotEmpty() && response.toolCalls.isEmpty()) {
+                    val accText = tagFilter.cleanText()
+                    val streamLang = when (settings.languageMode) {
+                        JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
+                        JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
+                        JarvisLanguageMode.BILINGUAL_EN_DE -> {
+                            tagFilter.detectedTag ?: JarvisLanguageDetector.detectReplyLanguage(accText, fallback = userLang)
+                        }
+                    }
+                    onStreamingText?.invoke(accText, trailingFlush, streamLang)
                 }
 
                 if (abortFlag.get()) {
@@ -199,11 +233,15 @@ class JarvisOrchestrator(
                     } else {
                         "Done, ${settings.userTitle}."
                     }
-                    val finalReply = response.text.ifBlank { defaultDone }
-                    val replyLang = if (settings.languageMode == JarvisLanguageMode.BILINGUAL_EN_DE) {
-                        JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = userLang)
-                    } else {
-                        userLang
+                    val parsed = JarvisLanguageDetector.parseLanguageTag(response.text)
+                    val taggedLang = parsed.language ?: tagFilter.detectedTag
+                    val finalReply = parsed.text.trim().ifBlank { defaultDone }
+                    val replyLang = when (settings.languageMode) {
+                        JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
+                        JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
+                        JarvisLanguageMode.BILINGUAL_EN_DE -> {
+                            taggedLang ?: JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = userLang)
+                        }
                     }
                     transition(JarvisState.IDLE, "Standby")
                     return OrchestratorOutcome(reply = finalReply, traces = traces, replyLanguage = replyLang)
@@ -366,5 +404,43 @@ class JarvisOrchestrator(
         _state.value = newState
         _statusDetail.value = detail
         onStateFeedback(newState)
+    }
+
+    companion object {
+        private val complexityPatterns = listOf(
+            // English deep reasoning, coding, debugging & multi-step planning
+            "debug", "refactor", "architect", "architecture", "algorithm", "optimize",
+            "explain in detail", "step by step", "step-by-step", "compare and contrast",
+            "trade-offs", "tradeoffs", "write a script", "write code", "code review",
+            "stack trace", "exception", "sql query", "regex", "derive", "prove that",
+            "deep dive", "roadmap", "itinerary", "multi-step plan", "design a system",
+            "kotlin", "python", "typescript", "javascript", "swift",
+            // German deep reasoning, coding, debugging & multi-step planning
+            "debugge", "debuggen", "refaktor", "architektur", "algorithmus", "optimiere", "optimieren",
+            "ausführlich", "ausfuehrlich", "schritt für schritt", "schritt-für-schritt",
+            "vergleiche", "vor- und nachteile", "schreib ein skript", "schreibe code",
+            "programmiere", "analysiere", "erstelle einen plan", "reiseplan", "zeitplan",
+            "erkläre mir genau", "erklaere mir genau", "fehlermeldung", "komplex"
+        ).map { kw -> Regex("(^|\\b)${Regex.escape(kw)}(\\b|$)", RegexOption.IGNORE_CASE) }
+
+        /**
+         * Lightweight pre-flight complexity router: when autoEscalateStrongModel is enabled
+         * and the prompt clearly requires deep reasoning, coding/debugging, or multi-step planning,
+         * routes the turn directly to strongModel (default: gemini-4-neon, MEDIUM thinking).
+         */
+        fun shouldAutoEscalate(input: String, settings: JarvisSettings): Boolean {
+            if (settings.provider != AiProvider.GEMINI) return false
+            if (!settings.autoEscalateStrongModel) return false
+            val targetStrong = settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId }
+            val currentModel = settings.geminiModel.trim()
+            if (currentModel.equals(targetStrong, ignoreCase = true) ||
+                currentModel.equals(GeminiModel.CARBON.apiId, ignoreCase = true)
+            ) {
+                return false
+            }
+            val clean = input.trim()
+            if (clean.length > 220) return true
+            return complexityPatterns.any { it.containsMatchIn(clean) }
+        }
     }
 }
