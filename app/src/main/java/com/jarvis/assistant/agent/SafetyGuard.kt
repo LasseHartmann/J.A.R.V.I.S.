@@ -24,7 +24,7 @@ object SafetyGuard {
         "send", "post", "publish", "tweet", "share now", "call", "dial", "submit"
     )
 
-    private val screenMutationTools = setOf("tap_element", "tap_coordinates", "type_text")
+    private val screenMutationTools = setOf("locate_and_tap", "tap_element", "tap_coordinates", "type_text")
 
     fun assess(
         call: ToolCall,
@@ -47,8 +47,12 @@ object SafetyGuard {
         }
 
         // Inspect tap targets for destructive/payment/outbound labels
-        if (call.name == "tap_element") {
-            val targetLabel = resolveTargetLabel(call, lastNodes).lowercase()
+        if (call.name == "tap_element" || call.name == "locate_and_tap") {
+            val targetLabel = if (call.name == "locate_and_tap") {
+                call.arguments.optString("target", "").trim().lowercase()
+            } else {
+                resolveTargetLabel(call, lastNodes).lowercase()
+            }
             if (targetLabel.isNotBlank()) {
                 when {
                     criticalUiKeywords.any { targetLabel.contains(it) } -> {
@@ -105,7 +109,7 @@ object SafetyGuard {
         "make_call" -> "Authorize Phone Call"
         "reply_notification" -> "Authorize Notification Reply"
         "set_dnd" -> "Authorize Do Not Disturb Change"
-        "tap_element", "tap_coordinates" -> "Authorize Screen Interaction"
+        "locate_and_tap", "tap_element", "tap_coordinates" -> "Authorize Screen Interaction"
         "type_text" -> "Authorize Text Entry"
         "create_calendar_event" -> "Authorize Calendar Entry"
         else -> "Authorize ${call.name.replace('_', ' ').replaceFirstChar { it.uppercase() }}"

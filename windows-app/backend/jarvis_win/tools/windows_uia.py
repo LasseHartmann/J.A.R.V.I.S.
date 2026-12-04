@@ -68,9 +68,48 @@ _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_MIDDLEDOWN = 0x0020
 _MOUSEEVENTF_MIDDLEUP = 0x0040
 _MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_HWHEEL = 0x01000
 
+_KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
+
+_VK_MAP: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "shift": 0x10,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "tab": 0x09,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "backspace": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "insert": 0x2D,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "home": 0x24,
+    "end": 0x23,
+    "pgup": 0x21,
+    "pageup": 0x21,
+    "pgdn": 0x22,
+    "pagedown": 0x22,
+    **{f"f{n}": 0x6F + n for n in range(1, 13)},
+    **{chr(c): c for c in range(ord("a"), ord("z") + 1)},
+    **{str(d): 0x30 + d for d in range(10)},
+}
+# Lowercase letter VK codes are uppercase ASCII (0x41..0x5A)
+for _ch in range(ord("a"), ord("z") + 1):
+    _VK_MAP[chr(_ch)] = ord(chr(_ch).upper())
+
+_EXTENDED_VKS = frozenset({0x5B, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28})
 
 
 class _MouseInput(ctypes.Structure):
@@ -234,6 +273,7 @@ def mouse_click_sync(
         if c < n_clicks - 1:
             time.sleep(0.06)
     kind = "Double-clicked" if n_clicks == 2 else (f"{button.capitalize()}-clicked" if button != "left" else "Clicked")
+    time.sleep(0.05)
     return True, f"{kind} at ({vx}, {vy}) on {desc}."
 
 
@@ -262,7 +302,12 @@ def mouse_drag_sync(
 # --- Deep Windows UI Automation Tree ---
 
 
-def read_ui_tree_sync(max_nodes: int = 130, text_filter: str = "") -> tuple[bool, str]:
+def _is_jarvis_own_window(title: str) -> bool:
+    low = (title or "").strip().lower()
+    return low in ("j.a.r.v.i.s.", "j.a.r.v.i.s", "jarvis") or low.startswith("j.a.r.v.i.s.")
+
+
+def read_ui_tree_sync(max_nodes: int = 130, text_filter: str = "", window_title: str = "") -> tuple[bool, str]:
     if sys.platform != "win32":
         return False, "Windows UI Automation is only available on Windows."
     import comtypes
@@ -270,7 +315,36 @@ def read_ui_tree_sync(max_nodes: int = 130, text_filter: str = "") -> tuple[bool
 
     comtypes.CoInitialize()
     try:
-        win = auto.GetForegroundControl()
+        win = None
+        w_filter = window_title.strip().lower()
+        if w_filter:
+            root = auto.GetRootControl()
+            for top in root.GetChildren():
+                nm = (top.Name or "").strip()
+                if nm and w_filter in nm.lower() and not _is_jarvis_own_window(nm):
+                    win = top
+                    break
+        if win is None:
+            fg = auto.GetForegroundControl()
+            fg_name = (fg.Name or "").strip() if fg is not None else ""
+            if fg is not None and not _is_jarvis_own_window(fg_name):
+                win = fg
+            else:
+                # Skip J.A.R.V.I.S.'s own HUD window and pick the topmost real desktop app window
+                root = auto.GetRootControl()
+                for top in root.GetChildren():
+                    nm = (top.Name or "").strip()
+                    if not nm or _is_jarvis_own_window(nm) or nm in ("Program Manager", "Taskbar", "Windows Input Experience"):
+                        continue
+                    try:
+                        r = top.BoundingRectangle
+                        if r is not None and r.width() > 120 and r.height() > 100:
+                            win = top
+                            break
+                    except Exception:
+                        continue
+                if win is None:
+                    win = fg
         if win is None:
             return False, "No active foreground window found."
         win_title = (win.Name or "").strip()
@@ -417,47 +491,32 @@ def type_text_sync(text: str, press_enter: bool = False, clear_first: bool = Fal
 
 
 def press_hotkey_sync(keys: str) -> tuple[bool, str]:
+    """Sends keyboard shortcuts directly via Win32 SendInput VK codes (layout-independent on EN/DE QWERTZ, zero COM)."""
     if sys.platform != "win32":
         return False, "Only supported on Windows."
-    import comtypes
-    import uiautomation as auto
 
     parts = [p.strip().lower() for p in keys.replace(" ", "").split("+") if p.strip()]
     if not parts:
         return False, "No keys specified."
-    mod_map = {"ctrl": "{Ctrl}", "control": "{Ctrl}", "alt": "{Alt}", "shift": "{Shift}", "win": "{Win}"}
-    special_map = {
-        "enter": "{Enter}",
-        "return": "{Enter}",
-        "tab": "{Tab}",
-        "esc": "{Esc}",
-        "escape": "{Esc}",
-        "space": " ",
-        "backspace": "{Back}",
-        "delete": "{Delete}",
-        "up": "{Up}",
-        "down": "{Down}",
-        "left": "{Left}",
-        "right": "{Right}",
-        "home": "{Home}",
-        "end": "{End}",
-        "pgup": "{PageUp}",
-        "pgdn": "{PageDown}",
-        **{f"f{n}": f"{{F{n}}}" for n in range(1, 13)},
-    }
-    mods = [p for p in parts[:-1] if p in mod_map]
-    main_key = parts[-1]
-    main_token = special_map.get(main_key, main_key)
-    seq = f"{''.join(mod_map[m] for m in mods)}({main_token})" if mods else main_token
 
-    comtypes.CoInitialize()
-    try:
-        auto.SendKeys(seq, waitTime=0.05)
-        return True, f"Pressed hotkey '{keys}'."
-    except Exception as exc:
-        return False, f"Hotkey failed: {exc}"
-    finally:
-        comtypes.CoUninitialize()
+    vks: list[int] = []
+    for p in parts:
+        vk = _VK_MAP.get(p)
+        if vk is None:
+            return False, f"Unsupported key '{p}' in hotkey '{keys}'."
+        vks.append(vk)
+
+    events: list[_Input] = []
+    for vk in vks:
+        flags = _KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0
+        events.append(_Input(type=_INPUT_KEYBOARD, union=_InputUnion(ki=_KeybdInput(wVk=vk, dwFlags=flags))))
+    for vk in reversed(vks):
+        flags = _KEYEVENTF_KEYUP | (_KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0)
+        events.append(_Input(type=_INPUT_KEYBOARD, union=_InputUnion(ki=_KeybdInput(wVk=vk, dwFlags=flags))))
+
+    _send_inputs(events)
+    time.sleep(0.04)
+    return True, f"Pressed hotkey '{keys}'."
 
 
 def scroll_sync(direction: str, amount: int = 5, x: float | None = None, y: float | None = None, monitor: str | None = None) -> tuple[bool, str]:
@@ -466,17 +525,26 @@ def scroll_sync(direction: str, amount: int = 5, x: float | None = None, y: floa
     if x is not None and y is not None:
         vx, vy, _ = resolve_target_xy_sync(x, y, monitor)
         _move_cursor_smooth(vx, vy, duration_sec=0.06)
+    elif monitor and str(monitor).strip():
+        vx, vy, _ = resolve_target_xy_sync(500.0, 500.0, monitor)
+        _move_cursor_smooth(vx, vy, duration_sec=0.06)
     notches = max(1, min(25, int(amount)))
-    delta = 120 * notches if direction.lower() == "up" else -120 * notches
+    d = direction.strip().lower()
+    if d in ("left", "right"):
+        delta = -120 * notches if d == "left" else 120 * notches
+        flag = _MOUSEEVENTF_HWHEEL
+    else:
+        delta = 120 * notches if d == "up" else -120 * notches
+        flag = _MOUSEEVENTF_WHEEL
     _send_inputs(
         [
             _Input(
                 type=_INPUT_MOUSE,
-                union=_InputUnion(mi=_MouseInput(mouseData=ctypes.c_uint32(delta).value, dwFlags=_MOUSEEVENTF_WHEEL)),
+                union=_InputUnion(mi=_MouseInput(mouseData=ctypes.c_uint32(delta).value, dwFlags=flag)),
             )
         ]
     )
-    return True, f"Scrolled {direction} ({notches} notches)."
+    return True, f"Scrolled {d} ({notches} notches)."
 
 
 # --- Tool Classes ---
@@ -487,15 +555,20 @@ class PcReadUiTreeTool(JarvisTool):
         name="pc_read_ui_tree",
         description=(
             "Inspects the active Windows application's buttons, web links, inputs, tabs, and controls via deep UI Automation "
-            "(works inside Chrome/Edge/YouTube/Discord/Electron). Optional 'filter' narrows results by keyword."
+            "(automatically skips J.A.R.V.I.S.'s own HUD window; works inside Chrome/Edge/YouTube/Discord/Electron). "
+            "Optional 'filter' narrows elements and 'window_title' targets a specific app window."
         ),
         risk_level=RiskLevel.SAFE,
-        params=[ToolParam("filter", "string", "Optional keyword to filter matching UI elements (e.g. 'play', 'search').")],
+        params=[
+            ToolParam("filter", "string", "Optional keyword to filter matching UI elements (e.g. 'play', 'search')."),
+            ToolParam("window_title", "string", "Optional window title substring to inspect instead of the active window (e.g. 'Chrome', 'Spotify')."),
+        ],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         flt = str(args.get("filter") or "")
-        ok, out = await asyncio.to_thread(read_ui_tree_sync, 130, flt)
+        win_t = str(args.get("window_title") or "")
+        ok, out = await asyncio.to_thread(read_ui_tree_sync, 130, flt, win_t)
         return ToolResult(success=ok, output=out)
 
 
@@ -535,25 +608,28 @@ class PcLocateAndClickTool(JarvisTool):
     spec = ToolSpec(
         name="pc_locate_and_click",
         description=(
-            "Visually locates ANY button, video thumbnail, icon, tab, link, or input box across your monitor(s) "
-            "using Gemini 4 Vision, smoothly moves the mouse cursor there, and clicks it! "
-            "Works across BOTH Left and Right screens and inside browsers, YouTube, Discord, games, and apps."
+            "Visually locates ANY button, search bar, video thumbnail, icon, tab, link, or input box across your monitor(s) "
+            "using Gemini 4 Vision bounding-box grounding, smoothly moves the mouse cursor there, clicks it, and can optionally "
+            "type text and press Enter in one atomic step! Works across ALL screens and inside browsers, YouTube, Discord, games, and apps."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
                 "target",
                 "string",
-                "Clear description of what to click (e.g. 'the first Guardians of the Galaxy playlist video on YouTube', 'Discord mute mic icon', 'Chrome address bar').",
+                "Clear description of what to click (e.g. 'the Google search bar', 'the first video thumbnail on YouTube', 'Chrome address bar', 'Discord mute icon').",
                 required=True,
             ),
             ToolParam(
                 "monitor",
                 "string",
-                "Which monitor to look on: 'all' (default — searches both screens), 'left', 'right', 'primary', 'secondary', or '1'/'2'.",
+                "Which monitor to look on: 'all' (default — searches every screen), 'left', 'right', 'primary', 'secondary', or '1'/'2'.",
             ),
             ToolParam("button", "string", "Mouse button: 'left' (default), 'right', or 'middle'.", enum=["left", "right", "middle"]),
             ToolParam("clicks", "integer", "Number of clicks: 1 (default) or 2 for double-click."),
+            ToolParam("type_text", "string", "Optional text to type immediately after clicking (great for search bars & inputs)."),
+            ToolParam("press_enter", "boolean", "If true and type_text is provided, presses Enter right after typing."),
+            ToolParam("clear_first", "boolean", "If true and type_text is provided, clears existing input text (Ctrl+A, Backspace) before typing."),
         ],
     )
 
@@ -563,6 +639,28 @@ class PcLocateAndClickTool(JarvisTool):
             return True, f"visually click sensitive target '{target}'"
         return super().requires_confirmation(args, safety_mode)
 
+    @staticmethod
+    def parse_visual_location(raw: str) -> dict[str, Any] | None:
+        match = re.search(r"\{.*\}", raw or "", re.DOTALL)
+        if not match:
+            return None
+        try:
+            loc = json.loads(match.group(0))
+            if not isinstance(loc, dict):
+                return None
+        except Exception:
+            return None
+        # Prefer Gemini's native [ymin, xmin, ymax, xmax] (0..1000) bounding box for razor-sharp center precision
+        box = loc.get("box_2d")
+        if isinstance(box, list) and len(box) == 4:
+            try:
+                ymin, xmin, ymax, xmax = [float(v) for v in box]
+                loc["x_norm"] = max(0.0, min(1000.0, (xmin + xmax) / 2.0))
+                loc["y_norm"] = max(0.0, min(1000.0, (ymin + ymax) / 2.0))
+            except Exception:
+                pass
+        return loc
+
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         target = str(args.get("target") or "").strip()
         if not target:
@@ -570,6 +668,9 @@ class PcLocateAndClickTool(JarvisTool):
         monitor = str(args.get("monitor") or "all").strip() or "all"
         button = str(args.get("button") or "left").strip().lower()
         clicks = int(args.get("clicks") or 1)
+        text_to_type = str(args.get("type_text") or "")
+        press_enter = bool(args.get("press_enter", False))
+        clear_first = bool(args.get("clear_first", False))
 
         active_title = await asyncio.to_thread(get_foreground_window_title)
         if is_window_privacy_protected(active_title):
@@ -577,35 +678,38 @@ class PcLocateAndClickTool(JarvisTool):
         if not ctx.settings_store.current.gemini_api_key.strip():
             return ToolResult.fail("Gemini API key is required for visual screen clicking.")
 
-        captures = await asyncio.to_thread(capture_monitors_jpeg_sync, monitor, 1440)
+        captures = await asyncio.to_thread(capture_monitors_jpeg_sync, monitor, 1600)
         if not captures:
             return ToolResult.fail("Could not capture desktop monitors.")
 
         prompt = (
-            f"Locate the exact center of this UI element on the provided monitor screenshot(s): \"{target}\".\n"
+            f"Locate the exact UI element on the provided monitor screenshot(s): \"{target}\".\n"
+            "Ignore any J.A.R.V.I.S. overlay/HUD window unless the user explicitly asks to click J.A.R.V.I.S.\n"
             "Return ONLY a single compact JSON object with NO markdown fences:\n"
-            '{"found": true, "monitor_number": 1, "x_norm": 500, "y_norm": 320, "label": "short name", "is_sensitive": false}\n'
+            '{"found": true, "monitor_number": 1, "box_2d": [300, 420, 345, 580], "x_norm": 500, "y_norm": 322, "label": "short name", "is_sensitive": false}\n'
             "Rules:\n"
             "- monitor_number is the 1-based Monitor number shown in the [Monitor N ...] label above the image where the element appears.\n"
-            "- x_norm is horizontal position from 0 (left edge of that monitor) to 1000 (right edge).\n"
-            "- y_norm is vertical position from 0 (top edge of that monitor) to 1000 (bottom edge).\n"
+            "- box_2d is [ymin, xmin, ymax, xmax] normalized from 0 to 1000 on THAT monitor image (tight bounding box around the clickable element).\n"
+            "- x_norm / y_norm are the exact center (0..1000) of box_2d.\n"
             "- Set is_sensitive=true if the target is a payment, purchase, money transfer, password, or permanent delete button.\n"
             '- If the element is not visible on any captured monitor, return {"found": false, "reason": "why"}.'
         )
-        raw = await ctx.gemini_factory().analyze_images(
+        # Use a high-precision Gemini 4 vision model for coordinate grounding instead of Flash-Lite MINIMAL
+        cur_model = (ctx.settings_store.current.gemini_model or "").lower()
+        vision_client = (
+            ctx.gemini_factory("gemini-4-hydrogen", "LOW")
+            if "flash-lite" in cur_model
+            else ctx.gemini_factory()
+        )
+        raw = await vision_client.analyze_images(
             images=captures,
             prompt=prompt,
-            system_instruction="You are a precise desktop UI coordinate locator. Return strictly valid JSON only.",
+            system_instruction="You are a pixel-accurate desktop UI bounding-box locator. Return strictly valid JSON only.",
         )
 
-        # Parse JSON object from Gemini response
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not match:
+        loc = self.parse_visual_location(raw)
+        if loc is None:
             return ToolResult.fail(f"Could not parse visual coordinates from Vision response: {raw[:160]}")
-        try:
-            loc = json.loads(match.group(0))
-        except Exception:
-            return ToolResult.fail(f"Invalid coordinate JSON returned: {match.group(0)[:160]}")
 
         if not loc.get("found"):
             return ToolResult.fail(f"Could not see '{target}' on screen ({loc.get('reason', 'not visible')}).")
@@ -617,7 +721,6 @@ class PcLocateAndClickTool(JarvisTool):
             )
 
         mon_num = str(loc.get("monitor_number") or (monitor if monitor != "all" else "1"))
-        # If user captured a single named monitor (e.g. 'right'), honor that monitor selector directly
         sel = mon_num if monitor.lower() in ("all", "0", "both", "") else monitor
         xn = float(loc.get("x_norm", 500))
         yn = float(loc.get("y_norm", 500))
@@ -625,7 +728,18 @@ class PcLocateAndClickTool(JarvisTool):
         if is_abort_requested():
             return ToolResult.fail("Cancelled by user before clicking.")
         ok, msg = await asyncio.to_thread(mouse_click_sync, xn, yn, button, clicks, sel)
-        return ToolResult(success=ok, output=f"{msg} Target: '{label}'.")
+        if not ok:
+            return ToolResult(success=False, output=msg)
+
+        typed_note = ""
+        if text_to_type and not is_abort_requested():
+            await asyncio.sleep(0.18)
+            t_ok, t_msg = await asyncio.to_thread(type_text_sync, text_to_type, press_enter, clear_first)
+            typed_note = f" {t_msg}" if t_ok else f" (Typing failed: {t_msg})"
+
+        new_fg = await asyncio.to_thread(get_foreground_window_title)
+        fg_note = f" Active window: '{new_fg}'." if new_fg else ""
+        return ToolResult(success=True, output=f"{msg} Target: '{label}'.{typed_note}{fg_note}")
 
 
 class PcMouseMoveTool(JarvisTool):
@@ -745,14 +859,14 @@ class PcPressHotkeyTool(JarvisTool):
 class PcScrollTool(JarvisTool):
     spec = ToolSpec(
         name="pc_scroll",
-        description="Scrolls up or down at the current mouse cursor (or optionally moves to a monitor coordinate first).",
+        description="Scrolls up, down, left, or right at the current mouse cursor (or hovers a monitor/coordinate first).",
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam("direction", "string", "Scroll direction.", required=True, enum=["up", "down"]),
+            ToolParam("direction", "string", "Scroll direction.", required=True, enum=["up", "down", "left", "right"]),
             ToolParam("amount", "integer", "Number of scroll wheel notches (default 5)."),
             ToolParam("x", "number", "Optional X coordinate to hover before scrolling."),
             ToolParam("y", "number", "Optional Y coordinate to hover before scrolling."),
-            ToolParam("monitor", "string", "Optional monitor ('left', 'right', 'primary', '1', '2') if x/y are normalized 0..1000."),
+            ToolParam("monitor", "string", "Optional monitor ('left', 'right', 'primary', '1', '2') to hover & scroll on."),
         ],
     )
 

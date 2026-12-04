@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.2.2"
-    assert is_newer_version("5.3.0", "5.2.2") is True
-    assert is_newer_version("5.10.0", "5.2.2") is True
-    assert is_newer_version("5.2.2", "5.2.2") is False
-    assert is_newer_version("5.2.1", "5.2.2") is False
+    assert __version__ == "5.2.3"
+    assert is_newer_version("5.3.0", "5.2.3") is True
+    assert is_newer_version("5.10.0", "5.2.3") is True
+    assert is_newer_version("5.2.3", "5.2.3") is False
+    assert is_newer_version("5.2.2", "5.2.3") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.2.2"
-        assert body["build"] == 26
+        assert body["version"] == "5.2.3"
+        assert body["build"] == 27
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -1978,11 +1978,22 @@ def test_gemini_live_protocol_builders_parser_and_dsp(tmp_path: Path) -> None:
     sys_txt = setup["systemInstruction"]["parts"][0]["text"]
     assert "[DE]" not in sys_txt and "[EN]" not in sys_txt
 
+    from jarvis_win.audio.gemini_live import MAX_LIVE_TOOLS
+    from jarvis_win.tools.windows_uia import PcLocateAndClickTool
+
     decls = setup["tools"][0]["functionDeclarations"]
     decl_names = [d["name"] for d in decls]
-    assert len(decls) <= 22
+    assert len(decls) <= MAX_LIVE_TOOLS
     assert "deep_think_specialist" in decl_names
-    assert len(select_live_tools(all_specs, max_tools=22)) <= 22
+    for pilot_tool in ("pc_locate_and_click", "pc_type_text", "pc_press_hotkey", "pc_scroll", "pc_read_ui_tree", "pc_click_element"):
+        assert pilot_tool in decl_names, f"{pilot_tool} must be curated for Gemini Live screen control"
+    assert len(select_live_tools(all_specs)) <= MAX_LIVE_TOOLS
+
+    # Verify box_2d [ymin, xmin, ymax, xmax] bounding-box grounding parser
+    parsed_box = PcLocateAndClickTool.parse_visual_location(
+        '{"found": true, "monitor_number": 2, "box_2d": [200, 400, 300, 600], "label": "Search bar", "is_sensitive": false}'
+    )
+    assert parsed_box is not None and parsed_box["x_norm"] == 500.0 and parsed_box["y_norm"] == 250.0
 
     # 2) Realtime audio chunk builder (uses Gemini 4 Live `realtimeInput.audio` schema)
     pcm_in = (np.sin(np.linspace(0, 6.28, 640)) * 12000).astype(np.int16).tobytes()

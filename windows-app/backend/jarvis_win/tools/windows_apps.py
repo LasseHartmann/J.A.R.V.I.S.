@@ -150,6 +150,33 @@ def list_visible_windows_sync() -> list[dict[str, Any]]:
     return windows[:40]
 
 
+def _force_foreground_window(hwnd: int) -> None:
+    """Reliably brings a window to the foreground on Windows 10/11 even from a background helper process."""
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    fg_hwnd = user32.GetForegroundWindow()
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    attached = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        # Brief synthetic Alt key release satisfies Windows Foreground Lock checks cleanly
+        user32.keybd_event(0x12, 0, 0x0002, 0)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            try:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
+
+
 def control_window_sync(title_query: str, action: str) -> tuple[bool, str]:
     if sys.platform != "win32":
         return False, "Window control only supported on Windows."
@@ -171,14 +198,14 @@ def control_window_sync(title_query: str, action: str) -> tuple[bool, str]:
 
     if act == "focus":
         user32.ShowWindow(hwnd, _SW_RESTORE)
-        user32.SetForegroundWindow(hwnd)
+        _force_foreground_window(hwnd)
         return True, f"Focused window '{title}'."
     if act == "minimize":
         user32.ShowWindow(hwnd, _SW_MINIMIZE)
         return True, f"Minimized '{title}'."
     if act == "maximize":
         user32.ShowWindow(hwnd, _SW_MAXIMIZE)
-        user32.SetForegroundWindow(hwnd)
+        _force_foreground_window(hwnd)
         return True, f"Maximized '{title}'."
     if act in ("snap_left", "snap_right"):
         user32.ShowWindow(hwnd, _SW_RESTORE)
@@ -190,7 +217,7 @@ def control_window_sync(title_query: str, action: str) -> tuple[bool, str]:
         half_w = work_w // 2
         x = rect.left if act == "snap_left" else rect.left + half_w
         user32.MoveWindow(hwnd, x, rect.top, half_w, work_h, True)
-        user32.SetForegroundWindow(hwnd)
+        _force_foreground_window(hwnd)
         side = "left" if act == "snap_left" else "right"
         return True, f"Snapped '{title}' to the {side} half of the screen."
     if act == "close":
@@ -227,6 +254,8 @@ class PcLaunchAppTool(JarvisTool):
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         q = str(args.get("app_name") or "").strip()
         ok, msg = await asyncio.to_thread(launch_app_sync, q)
+        if ok:
+            await asyncio.sleep(0.55)
         return ToolResult(success=ok, output=msg)
 
 

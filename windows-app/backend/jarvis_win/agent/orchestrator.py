@@ -476,7 +476,7 @@ class JarvisOrchestrator:
         )
         all_specs = self._registry.specs()
         eligible_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
-        live_tools = select_live_tools(eligible_specs, max_tools=22)
+        live_tools = select_live_tools(eligible_specs)
         tool_ctx = ToolContext(
             settings_store=self._settings_store,
             db=self._db,

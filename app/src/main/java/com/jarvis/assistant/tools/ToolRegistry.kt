@@ -57,8 +57,9 @@ class ToolRegistry(
             SwitchSpotifyDeviceTool(context, prepareScreenForPilot),
             OpenUrlTool(context, prepareScreenForPilot),
             WebSearchTool(context, prepareScreenForPilot),
-            // Accessibility Screen Pilot
+            // Accessibility & Vision Screen Pilot
             ReadScreenTool(prepareScreenForPilot),
+            LocateAndTapTool(settingsProvider, prepareScreenForPilot),
             TapElementTool(prepareScreenForPilot),
             TapCoordinatesTool(prepareScreenForPilot),
             TypeTextTool(prepareScreenForPilot),

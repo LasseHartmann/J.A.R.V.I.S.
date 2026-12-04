@@ -791,7 +791,7 @@ class GeminiLiveClient(
         const val MIC_SAMPLE_RATE_HZ = 16_000
         const val OUTPUT_DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
-        const val MAX_LIVE_TOOLS = 22
+        const val MAX_LIVE_TOOLS = 34
         private const val HANDSHAKE_TIMEOUT_MS = 3_500L
         private const val SPEECH_RMS_THRESHOLD = 0.025f
         private const val TRAILING_SILENCE_END_MS = 750L
@@ -808,27 +808,37 @@ class GeminiLiveClient(
 
         val CURATED_LIVE_TOOL_PRIORITY: List<String> = listOf(
             "deep_think_specialist",
+            "locate_and_tap",
+            "read_screen",
+            "tap_element",
+            "type_text",
+            "scroll_screen",
+            "global_action",
+            "tap_coordinates",
+            "analyze_screen_vision",
+            "open_app",
+            "play_music",
+            "switch_spotify_device",
+            "send_whatsapp",
+            "navigate_to",
+            "open_url",
             "set_volume",
             "set_flashlight",
             "set_brightness",
             "set_dnd",
             "set_ringer_mode",
             "media_control",
-            "open_app",
-            "play_music",
-            "switch_spotify_device",
-            "send_whatsapp",
-            "navigate_to",
             "get_weather",
             "live_web_answer",
-            "analyze_screen_vision",
             "look_with_camera",
             "set_timer",
             "set_alarm",
             "schedule_reminder",
             "get_device_diagnostics",
+            "mesh_list_devices",
             "mesh_device_action",
-            "mesh_intercom_announce"
+            "mesh_intercom_announce",
+            "mesh_handoff_media"
         )
 
         fun defaultLiveHttpClient(): OkHttpClient = OkHttpClient.Builder()

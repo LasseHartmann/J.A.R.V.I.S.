@@ -47,19 +47,30 @@ DEFAULT_LIVE_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 
-# Curated core + mesh + Tier 2 deep_think_specialist tools (<= 22 tools so Live stays ultra-fast)
+# Curated core + desktop screen pilot + mesh + Tier 2 deep_think_specialist tools (<= 34 tools so Live stays ~0.4s fast while supporting full screen control)
+MAX_LIVE_TOOLS = 34
+
 CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "deep_think_specialist",
-    "pc_open_url",
+    "pc_locate_and_click",
+    "pc_type_text",
+    "pc_press_hotkey",
+    "pc_scroll",
+    "pc_read_ui_tree",
+    "pc_click_element",
+    "pc_mouse_click",
+    "pc_mouse_drag",
+    "pc_analyze_screen_vision",
     "pc_launch_app",
+    "pc_open_url",
+    "pc_window_control",
+    "pc_list_windows",
     "pc_media_control",
     "pc_set_volume",
     "pc_set_brightness",
-    "pc_window_control",
     "pc_lock",
     "pc_power_action",
     "pc_get_telemetry",
-    "pc_analyze_screen_vision",
     "pc_look_with_camera",
     "pc_run_powershell",
     "live_web_answer",
@@ -71,6 +82,7 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "mesh_list_devices",
     "mesh_device_action",
     "mesh_intercom_announce",
+    "mesh_handoff_media",
 )
 
 _TAG_LINE_RE = re.compile(r"(?im)^.*(?:\[DE\]|\[EN\]|CRITICAL LANGUAGE TAG).*$\n?")
@@ -84,10 +96,10 @@ def sanitize_prompt_for_live_audio(system_prompt: str) -> str:
 
 def select_live_tools(
     all_specs: list[ToolSpec],
-    max_tools: int = 22,
+    max_tools: int = MAX_LIVE_TOOLS,
 ) -> list[ToolSpec]:
-    """Curates up to `max_tools` (<=22) priority tools for Gemini Live, always preserving deep_think_specialist."""
-    limit = max(1, min(22, int(max_tools)))
+    """Curates up to `max_tools` (<=MAX_LIVE_TOOLS) priority tools for Gemini Live, preserving screen pilot & deep_think_specialist."""
+    limit = max(1, min(MAX_LIVE_TOOLS, int(max_tools)))
     by_name = {sp.name: sp for sp in all_specs}
     chosen: list[ToolSpec] = []
     seen: set[str] = set()
@@ -677,7 +689,7 @@ class GeminiLiveClient:
             "outputAudioTranscription": {},
         }
         if tools:
-            curated = select_live_tools(tools, max_tools=22)
+            curated = select_live_tools(tools, max_tools=MAX_LIVE_TOOLS)
             setup["tools"] = [
                 {
                     "functionDeclarations": [

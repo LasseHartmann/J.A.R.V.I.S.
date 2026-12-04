@@ -1,10 +1,20 @@
 package com.jarvis.assistant.tools
 
+import com.jarvis.assistant.agent.GeminiLlmClient
+import com.jarvis.assistant.agent.GeminiModel
+import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.RiskLevel
+import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.services.JarvisAccessibilityService
 import com.jarvis.assistant.services.ScreenTreeSerializer
 import kotlinx.coroutines.delay
 import org.json.JSONObject
+
+private val RISKY_VISUAL_TAP_KEYWORDS = listOf(
+    "buy now", "place order", "pay now", "confirm purchase", "checkout",
+    "delete permanently", "uninstall", "factory reset", "format",
+    "jetzt kaufen", "zahlungspflichtig", "endgültig löschen", "überweisen"
+)
 
 private suspend fun captureUpdatedScreenSuffix(service: JarvisAccessibilityService, waitMs: Long = 600L): String {
     delay(waitMs)
@@ -30,7 +40,7 @@ class ReadScreenTool(
                 "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it in Jarvis permissions."
             )
         prepareScreenForPilot()
-        val snapshot = service.captureScreenSnapshot()
+        val snapshot = service.captureScreenSnapshotAsync()
             ?: return ToolExecutionOutput(false, "No active UI window available to inspect right now.")
         val formatted = ScreenTreeSerializer.formatForLlm(snapshot)
         return ToolExecutionOutput(
@@ -69,6 +79,135 @@ class TapElementTool(
     }
 }
 
+class LocateAndTapTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val prepareScreenForPilot: suspend () -> Unit = {}
+) : JarvisTool {
+    override val spec = ToolSpec(
+        name = "locate_and_tap",
+        description = "Visually locates ANY button, search bar, video thumbnail, icon, link, or input box on the current phone screen using Gemini 4 Vision bounding-box grounding, taps it precisely, and can optionally type text and submit in one atomic step! Prefer this whenever tapping visual icons, search bars, videos, or web pages.",
+        params = listOf(
+            ToolParam("target", "string", "Clear description of what to tap (e.g. 'the search bar', 'the first YouTube video', 'Send icon', 'Play button').", required = true),
+            ToolParam("type_text", "string", "Optional text to type immediately after tapping (for search bars & text inputs).", required = false),
+            ToolParam("submit", "boolean", "If true and type_text is provided, submits/searches right after typing.", required = false),
+            ToolParam("long_press", "boolean", "If true, performs a 700ms long press instead of a normal tap.", required = false)
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val target = args.optString("target", "").trim()
+        if (target.isBlank()) {
+            return ToolExecutionOutput(false, "Missing 'target' description to locate and tap.")
+        }
+        val textToType = args.optString("type_text", "")
+        val submit = args.optBoolean("submit", false)
+        val longPress = args.optBoolean("long_press", false)
+
+        val settings = settingsProvider()
+        if (settings.geminiApiKey.isBlank()) {
+            return ToolExecutionOutput(false, "Gemini API key is required for visual screen tapping.")
+        }
+        val service = JarvisAccessibilityService.instance
+            ?: return ToolExecutionOutput(false, "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it in Jarvis permissions.")
+
+        prepareScreenForPilot()
+        delay(120L)
+
+        val (jpeg, capMsg) = service.captureScreenJpeg(maxDimension = 1280, quality = 85)
+        if (jpeg == null || jpeg.isEmpty()) {
+            return ToolExecutionOutput(false, capMsg)
+        }
+
+        val curModel = settings.geminiModel.lowercase()
+        val visionModel = if (curModel.contains("flash-lite")) GeminiModel.HYDROGEN.apiId else settings.geminiModel
+        val visionThinking = if (curModel.contains("flash-lite")) ThinkingLevel.LOW.apiValue else settings.thinkingLevel
+        val client = GeminiLlmClient(apiKey = settings.geminiApiKey, model = visionModel, thinkingLevel = visionThinking)
+
+        val prompt = """
+            Locate the exact UI element on this smartphone screenshot: "$target".
+            Return ONLY a single compact JSON object with NO markdown fences:
+            {"found": true, "box_2d": [120, 100, 180, 900], "x_norm": 500, "y_norm": 150, "label": "short name", "is_sensitive": false}
+            Rules:
+            - box_2d is [ymin, xmin, ymax, xmax] normalized from 0 to 1000 (tight bounding box around the tappable target).
+            - x_norm / y_norm are the exact center (0..1000) of box_2d.
+            - Set is_sensitive=true if the target is a payment, purchase, money transfer, password, or permanent delete button.
+            - If the element is not visible on screen, return {"found": false, "reason": "why"}.
+        """.trimIndent()
+
+        val raw = client.analyzeImage(
+            jpegBytes = jpeg,
+            prompt = prompt,
+            systemInstruction = "You are a pixel-accurate mobile UI bounding-box locator. Return strictly valid JSON only."
+        )
+
+        val parsed = parseVisualBox(raw)
+            ?: return ToolExecutionOutput(false, "Could not parse visual coordinates from Vision response: ${raw.take(160)}")
+        if (!parsed.found) {
+            return ToolExecutionOutput(false, "Could not see '$target' on screen (${parsed.reason.ifBlank { "not visible" }}).")
+        }
+        val label = parsed.label.ifBlank { target }
+        if (parsed.isSensitive || RISKY_VISUAL_TAP_KEYWORDS.any { label.lowercase().contains(it) }) {
+            return ToolExecutionOutput(false, "Stopped before tapping '$label' because it looks like a sensitive financial/delete action.")
+        }
+
+        val (ok, tapMsg) = service.tapNormalizedCoordinates(parsed.xNorm01, parsed.yNorm01, longPress = longPress)
+        if (!ok) {
+            return ToolExecutionOutput(false, tapMsg)
+        }
+
+        var typedNote = ""
+        if (textToType.isNotEmpty()) {
+            delay(260L)
+            val (tOk, tMsg) = service.typeText(nodeId = null, text = textToType, submit = submit)
+            typedNote = if (tOk) " $tMsg" else " (Typing failed: $tMsg)"
+        }
+
+        val suffix = captureUpdatedScreenSuffix(service, waitMs = 650L)
+        return ToolExecutionOutput(true, "$tapMsg Target: '$label'.$typedNote$suffix")
+    }
+
+    data class ParsedVisualBox(
+        val found: Boolean,
+        val xNorm01: Float,
+        val yNorm01: Float,
+        val label: String,
+        val isSensitive: Boolean,
+        val reason: String
+    )
+
+    companion object {
+        fun parseVisualBox(raw: String): ParsedVisualBox? {
+            val match = Regex("\\{.*\\}", RegexOption.DOT_MATCHES_ALL).find(raw) ?: return null
+            val obj = runCatching { JSONObject(match.value) }.getOrNull() ?: return null
+            val found = obj.optBoolean("found", false)
+            var x1000 = obj.optDouble("x_norm", 500.0)
+            var y1000 = obj.optDouble("y_norm", 500.0)
+            val box = obj.optJSONArray("box_2d")
+            if (box != null && box.length() == 4) {
+                val ymin = box.optDouble(0, Double.NaN)
+                val xmin = box.optDouble(1, Double.NaN)
+                val ymax = box.optDouble(2, Double.NaN)
+                val xmax = box.optDouble(3, Double.NaN)
+                if (!ymin.isNaN() && !xmin.isNaN() && !ymax.isNaN() && !xmax.isNaN()) {
+                    x1000 = (xmin + xmax) / 2.0
+                    y1000 = (ymin + ymax) / 2.0
+                }
+            }
+            val nx = if (x1000 > 1.0) (x1000 / 1000.0) else x1000
+            val ny = if (y1000 > 1.0) (y1000 / 1000.0) else y1000
+            return ParsedVisualBox(
+                found = found,
+                xNorm01 = nx.toFloat().coerceIn(0.01f, 0.99f),
+                yNorm01 = ny.toFloat().coerceIn(0.01f, 0.99f),
+                label = obj.optString("label", "").trim(),
+                isSensitive = obj.optBoolean("is_sensitive", false),
+                reason = obj.optString("reason", "").trim()
+            )
+        }
+    }
+}
+
 class TapCoordinatesTool(
     private val prepareScreenForPilot: suspend () -> Unit = {}
 ) : JarvisTool {
@@ -80,7 +219,7 @@ class TapCoordinatesTool(
             ToolParam("y_norm", "number", "Vertical coordinate from 0.0 (top) to 1.0 (bottom).", required = true),
             ToolParam("long_press", "boolean", "If true, performs a 700ms long press.", required = false)
         ),
-        defaultRisk = RiskLevel.SENSITIVE
+        defaultRisk = RiskLevel.SAFE
     )
 
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {

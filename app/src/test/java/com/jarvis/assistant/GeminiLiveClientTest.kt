@@ -51,10 +51,20 @@ class GeminiLiveClientTest {
         assertTrue(livePrompt.contains("Live Speech Mode"))
         assertTrue(livePrompt.contains("Just A Really Versatile Intelligent System"))
 
-        // Construct 35 tools (including deep_think_specialist at the very end) to verify curation <= 22
-        val manyTools = (1..34).map { i ->
+        // Construct 40 tools (including screen pilot tools & deep_think_specialist at the very end) to verify curation <= MAX_LIVE_TOOLS
+        val manyTools = (1..39).map { i ->
             ToolSpec(
-                name = if (i == 1) "set_volume" else if (i == 2) "mesh_device_action" else "extra_tool_$i",
+                name = when (i) {
+                    1 -> "set_volume"
+                    2 -> "mesh_device_action"
+                    3 -> "locate_and_tap"
+                    4 -> "read_screen"
+                    5 -> "tap_element"
+                    6 -> "type_text"
+                    7 -> "scroll_screen"
+                    8 -> "global_action"
+                    else -> "extra_tool_$i"
+                },
                 description = "Tool $i",
                 params = listOf(ToolParam("arg", "string", "Arg", required = true)),
                 defaultRisk = RiskLevel.SAFE
@@ -100,14 +110,23 @@ class GeminiLiveClientTest {
         assertFalse(sysText.contains("[EN]"))
 
         val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
-        assertTrue("Curated live tools must be <= 22, got ${decls.length()}", decls.length() <= GeminiLiveClient.MAX_LIVE_TOOLS)
+        assertTrue("Curated live tools must be <= ${GeminiLiveClient.MAX_LIVE_TOOLS}, got ${decls.length()}", decls.length() <= GeminiLiveClient.MAX_LIVE_TOOLS)
         assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, decls.length())
 
         val names = (0 until decls.length()).map { decls.getJSONObject(it).getString("name") }
         assertTrue("deep_think_specialist must always be prioritized", "deep_think_specialist" in names)
         assertEquals("deep_think_specialist", names.first())
-        assertTrue("set_volume" in names)
-        assertTrue("mesh_device_action" in names)
+        for (req in listOf("locate_and_tap", "read_screen", "tap_element", "type_text", "scroll_screen", "global_action", "set_volume", "mesh_device_action")) {
+            assertTrue("$req must be curated for Gemini Live screen control", req in names)
+        }
+
+        // Verify box_2d visual grounding parser on LocateAndTapTool
+        val box = com.jarvis.assistant.tools.LocateAndTapTool.parseVisualBox(
+            """{"found": true, "box_2d": [200, 300, 400, 700], "label": "Search bar", "is_sensitive": false}"""
+        )
+        assertNotNull(box)
+        assertEquals(0.50f, box!!.xNorm01, 0.001f)
+        assertEquals(0.30f, box.yNorm01, 0.001f)
 
         // Verify UPPERCASE Gemini parameter schema types
         val deepDecl = decls.getJSONObject(0)
