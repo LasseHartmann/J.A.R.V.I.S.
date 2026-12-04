@@ -286,7 +286,7 @@ final class PcLinkClient: @unchecked Sendable {
         let lanUrls = hostPort.map { p in addrs.lanIps.map { "http://\($0):\(p)" } } ?? []
         let vpnUrls = hostPort.map { p in addrs.vpnIps.map { "http://\($0):\(p)" } } ?? []
         let nowMs = Self.nowMs()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
         let plat = currentSelfPlatform()
         let existing = store.getMeshDevice(s.deviceId)
         let updatedTs: Int64
@@ -372,6 +372,14 @@ final class PcLinkClient: @unchecked Sendable {
                 cfg.autoEscalateStrongModel = escStr == "1" || escStr.lowercased() == "true"
             }
             if let sm = dict["strong_model"] as? String, !sm.isEmpty { cfg.strongModel = sm }
+            if let lv = dict["live_voice_mode_enabled"] as? Bool {
+                cfg.liveVoiceModeEnabled = lv
+            } else if let lvNum = dict["live_voice_mode_enabled"] as? NSNumber {
+                cfg.liveVoiceModeEnabled = lvNum.intValue != 0
+            } else if let lvStr = dict["live_voice_mode_enabled"] as? String {
+                cfg.liveVoiceModeEnabled = lvStr == "1" || lvStr.lowercased() == "true"
+            }
+            if let lm = dict["live_voice_model"] as? String, !lm.isEmpty { cfg.liveVoiceModel = lm }
             if let u = dict["open_ai_base_url"] as? String, !u.isEmpty { cfg.openAiBaseUrl = u }
             if let m = dict["open_ai_model"] as? String, !m.isEmpty { cfg.openAiModel = m }
             if let v = dict["voice_profile"] as? String, let vp = VoiceProfile(rawValue: v) { cfg.voiceProfile = vp }
@@ -555,12 +563,14 @@ final class PcLinkClient: @unchecked Sendable {
                 "device_type": s.deviceType.rawValue,
                 "platform": currentSelfPlatform(),
                 "capabilities": MeshCapabilities.appleDefault,
-                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0",
+                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0",
                 "provider": s.provider.rawValue,
                 "gemini_model": s.geminiModel,
                 "thinking_level": s.thinkingLevel.rawValue,
                 "auto_escalate_strong_model": s.autoEscalateStrongModel,
                 "strong_model": s.strongModel,
+                "live_voice_mode_enabled": s.liveVoiceModeEnabled,
+                "live_voice_model": s.liveVoiceModel,
                 "open_ai_base_url": s.openAiBaseUrl,
                 "open_ai_model": s.openAiModel,
                 "voice_profile": s.voiceProfile.rawValue,
@@ -677,6 +687,14 @@ final class PcLinkClient: @unchecked Sendable {
                             cfg.autoEscalateStrongModel = escStr == "1" || escStr.lowercased() == "true"
                         }
                         if let sm = pcBundle["strong_model"] as? String, !sm.isEmpty { cfg.strongModel = sm }
+                        if let lv = pcBundle["live_voice_mode_enabled"] as? Bool {
+                            cfg.liveVoiceModeEnabled = lv
+                        } else if let lvNum = pcBundle["live_voice_mode_enabled"] as? NSNumber {
+                            cfg.liveVoiceModeEnabled = lvNum.intValue != 0
+                        } else if let lvStr = pcBundle["live_voice_mode_enabled"] as? String {
+                            cfg.liveVoiceModeEnabled = lvStr == "1" || lvStr.lowercased() == "true"
+                        }
+                        if let lm = pcBundle["live_voice_model"] as? String, !lm.isEmpty { cfg.liveVoiceModel = lm }
                         if let u = pcBundle["open_ai_base_url"] as? String, !u.isEmpty { cfg.openAiBaseUrl = u }
                         if let m = pcBundle["open_ai_model"] as? String, !m.isEmpty { cfg.openAiModel = m }
                         if let v = pcBundle["voice_profile"] as? String, let vp = VoiceProfile(rawValue: v) { cfg.voiceProfile = vp }
@@ -722,7 +740,7 @@ final class PcLinkClient: @unchecked Sendable {
                         lanUrls: lanList,
                         vpnUrls: vpnList,
                         online: true,
-                        appVersion: parsed.schemeVersion == "v2" ? "5.1.0" : "4.1.0",
+                        appVersion: parsed.schemeVersion == "v2" ? "5.2.0" : "4.1.0",
                         lastSeenMs: nowMs,
                         updatedAtMs: nowMs,
                         revoked: false
@@ -1475,7 +1493,7 @@ final class PcLinkClient: @unchecked Sendable {
     private func sendHelloAndHeartbeat(to sock: PeerSocket) async {
         let s = keychain.ensureSelfIdentity()
         let dev = await AppleDeviceTelemetry.snapshot()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
         let plat = currentSelfPlatform()
         let hello: [String: Any] = [
             "type": "hello",
@@ -1495,7 +1513,7 @@ final class PcLinkClient: @unchecked Sendable {
         let s = settingsProvider()
         let dev = await AppleDeviceTelemetry.snapshot()
         let activeRems = store.listReminders(activeOnly: true).count
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
         let plat = currentSelfPlatform()
         if !s.deviceId.isEmpty {
             store.updateMeshDeviceRuntimeStatus(

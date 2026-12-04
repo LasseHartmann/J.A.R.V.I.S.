@@ -130,7 +130,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("5.1.0");
+  const [appVersion, setAppVersion] = useState("5.2.0");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [oaiKeyDraft, setOaiKeyDraft] = useState("");
   const [oaiBaseUrlDraft, setOaiBaseUrlDraft] = useState("https://api.openai.com/v1");
@@ -1323,6 +1323,38 @@ export const HudView: React.FC = () => {
 
                 <div className="setting-row">
                   <div>
+                    <div className="setting-label">Gemini 4 Live Voice (~0.39s WebSocket · auto-fallback)</div>
+                    <div className="setting-desc">
+                      On-demand bidirectional Speech-to-Speech via BidiGenerateContent (0 idle quota) with Stark Intercom DSP,
+                      native EN/DE audio, tool calling, and zero-repeat fallback to Tier 1B.
+                    </div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.live_voice_mode_enabled ? "on" : ""}`}
+                    onClick={() =>
+                      void patchSettings({
+                        live_voice_mode_enabled: !settings.live_voice_mode_enabled,
+                      })
+                    }
+                  />
+                </div>
+
+                {settings.live_voice_mode_enabled && (
+                  <div className="field-col">
+                    <label className="field-label">Live Voice Model (Tier 1A Speech-to-Speech)</label>
+                    <select
+                      className="select"
+                      value={settings.live_voice_model || "gemini-4-live"}
+                      onChange={(e) => void patchSettings({ live_voice_model: e.target.value })}
+                    >
+                      <option value="gemini-4-live">Gemini 4 Live (Fastest ~0.39s S2S)</option>
+                      <option value="gemini-3.8-live">Gemini 3.8 Live (Fallback S2S)</option>
+                    </select>
+                  </div>
+                )}
+
+                <div className="setting-row">
+                  <div>
                     <div className="setting-label">Auto-Escalate Complex Tasks → Gemini 4 Neon</div>
                     <div className="setting-desc">
                       Automatically routes complex coding, debugging, and multi-step planning to{" "}
@@ -1992,7 +2024,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 23}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 24}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">
@@ -2017,7 +2049,7 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Version &amp; Build</div>
                     <div className="stat-value">
-                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 23})
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 24})
                     </div>
                   </div>
                   <div className="stat-tile">
@@ -2043,8 +2075,16 @@ export const HudView: React.FC = () => {
                     </div>
                   </div>
                   <div className="stat-tile">
+                    <div className="stat-label">Gemini Live Voice Mode</div>
+                    <div className="stat-value">
+                      {(aboutInfo?.live_voice_mode_enabled ?? settings?.live_voice_mode_enabled ?? true)
+                        ? `ON · ${aboutInfo?.live_voice_model || settings?.live_voice_model || "gemini-4-live"} (~0.39s)`
+                        : "OFF · Tier 1B REST"}
+                    </div>
+                  </div>
+                  <div className="stat-tile">
                     <div className="stat-label">Voice Engine</div>
-                    <div className="stat-value">{aboutInfo?.voice_engine || "Gemini 3.8 Neural TTS"}</div>
+                    <div className="stat-value">{aboutInfo?.voice_engine || "Gemini 4 Live + Gemini 3.8 TTS"}</div>
                   </div>
                   <div className="stat-tile">
                     <div className="stat-label">Registered Tools</div>
@@ -2083,6 +2123,9 @@ export const HudView: React.FC = () => {
                   </span>
                   <span className="security-pill">
                     <Shield size={12} color="var(--accent)" /> Privacy Shield (Password &amp; Banking Redaction)
+                  </span>
+                  <span className="security-pill">
+                    <Zap size={12} color="var(--accent)" /> Gemini 4 Live (~0.39s Bidirectional S2S · 0 Idle Quota)
                   </span>
                   <span className="security-pill">
                     <Zap size={12} color="var(--accent)" /> Tier 0 Offline EN + DE Reflexes (&lt;50 ms)

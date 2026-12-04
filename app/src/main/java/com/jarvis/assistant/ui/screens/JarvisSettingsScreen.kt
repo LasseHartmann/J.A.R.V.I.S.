@@ -265,7 +265,8 @@ fun JarvisSettingsScreen(
                 )
                 GroupDivider()
                 val modelSummary = if (settings.provider == AiProvider.GEMINI) {
-                    "$activeModelLabel · ${ThinkingLevel.fromStored(settings.thinkingLevel).displayName}"
+                    val liveTag = if (settings.liveVoiceModeEnabled) " · Live" else ""
+                    "$activeModelLabel · ${ThinkingLevel.fromStored(settings.thinkingLevel).displayName}$liveTag"
                 } else {
                     activeModelLabel
                 }

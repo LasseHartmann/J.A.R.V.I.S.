@@ -88,6 +88,8 @@ export interface JarvisSettings {
   thinking_level: string;
   auto_escalate_strong_model: boolean;
   strong_model: string;
+  live_voice_mode_enabled: boolean;
+  live_voice_model: string;
   open_ai_api_key: string;
   open_ai_base_url: string;
   open_ai_model: string;
@@ -151,6 +153,8 @@ export interface AboutInfo {
   thinking_level: string;
   auto_escalate_strong_model: boolean;
   strong_model: string;
+  live_voice_mode_enabled?: boolean;
+  live_voice_model?: string;
   voice_engine: string;
   tools_count: number;
 }

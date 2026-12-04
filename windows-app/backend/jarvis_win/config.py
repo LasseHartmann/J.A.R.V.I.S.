@@ -63,6 +63,13 @@ GEMINI_MODELS: tuple[str, ...] = (
 
 THINKING_LEVELS: tuple[str, ...] = ("MINIMAL", "LOW", "MEDIUM")
 
+LIVE_VOICE_MODELS: tuple[str, ...] = (
+    "gemini-4-live",
+    "gemini-3.8-live",
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+    "gemini-2.5-flash-native-audio-preview-09-2025",
+)
+
 GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "provider",
     "gemini_api_key",
@@ -70,6 +77,8 @@ GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "thinking_level",
     "auto_escalate_strong_model",
     "strong_model",
+    "live_voice_mode_enabled",
+    "live_voice_model",
     "open_ai_api_key",
     "open_ai_base_url",
     "open_ai_model",
@@ -249,6 +258,8 @@ class JarvisWinSettings:
     thinking_level: str = "MINIMAL"  # MINIMAL | LOW | MEDIUM
     auto_escalate_strong_model: bool = True
     strong_model: str = "gemini-4-neon"
+    live_voice_mode_enabled: bool = True
+    live_voice_model: str = "gemini-4-live"
     open_ai_api_key: str = ""
     open_ai_base_url: str = "https://api.openai.com/v1"
     open_ai_model: str = "gpt-4o-mini"
@@ -380,8 +391,10 @@ class SettingsStore:
                 if k == "thinking_level":
                     norm = str(v).strip().upper()
                     v = norm if norm in THINKING_LEVELS else "MINIMAL"
-                elif k == "auto_escalate_strong_model":
+                elif k in ("auto_escalate_strong_model", "live_voice_mode_enabled"):
                     v = bool(v)
+                elif k == "live_voice_model":
+                    v = str(v).strip() or "gemini-4-live"
                 setattr(self._settings, k, v)
         self._save()
         return self._settings

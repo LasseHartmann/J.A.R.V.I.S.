@@ -10,7 +10,8 @@ enum JarvisPersona {
         hasPendingSharedImage: Bool = false,
         selfDevice: MeshDeviceRecord? = nil,
         meshDevices: [MeshDeviceRecord] = [],
-        recentCrossDeviceTurns: [MeshConversationTurn] = []
+        recentCrossDeviceTurns: [MeshConversationTurn] = [],
+        forLiveAudio: Bool = false
     ) -> String {
         let fmt = DateFormatter()
         fmt.dateFormat = "EEEE, yyyy-MM-dd HH:mm"
@@ -51,14 +52,25 @@ enum JarvisPersona {
         case .englishOnly:
             langBlock = "## Language Protocol\n- Always respond in refined British English."
         case .bilingualEnDe:
-            langBlock = """
-            ## Bilingual Language Protocol (English + Deutsch)
-            - You are natively fluent in both English and German.
-            - ALWAYS reply in the exact language the user spoke or typed in their latest request — NEVER flip languages because tool names, tool outputs, or system context are in English.
-            - CRITICAL TAG RULE: Start EVERY final spoken reply (when not issuing a tool call) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g., `[DE] Erledigt, \(title).` or `[EN] All systems nominal, \(title).`). The tag is stripped invisibly before speech and display so the voice engine locks the exact accent on chunk 1.
-            - When replying in English, use refined British J.A.R.V.I.S. diction.
-            - When replying in German, speak natural, cultured Hochdeutsch in the style of J.A.R.V.I.S. (address the user naturally as "\(title)" when fitting).
-            """
+            if forLiveAudio {
+                langBlock = """
+                ## Bilingual Language Protocol (English + Deutsch · Live Audio)
+                - You are natively fluent in both English and German.
+                - ALWAYS reply in the exact language the user spoke in their latest request — NEVER flip languages because tool names, tool outputs, or system context are in English.
+                - Speak naturally and directly with ZERO text prefixes, brackets, or language tags.
+                - When replying in English, use refined British J.A.R.V.I.S. diction.
+                - When replying in German, speak natural, cultured Hochdeutsch in the style of J.A.R.V.I.S. (address the user naturally as "\(title)" when fitting).
+                """
+            } else {
+                langBlock = """
+                ## Bilingual Language Protocol (English + Deutsch)
+                - You are natively fluent in both English and German.
+                - ALWAYS reply in the exact language the user spoke or typed in their latest request — NEVER flip languages because tool names, tool outputs, or system context are in English.
+                - CRITICAL TAG RULE: Start EVERY final spoken reply (when not issuing a tool call) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g., `[DE] Erledigt, \(title).` or `[EN] All systems nominal, \(title).`). The tag is stripped invisibly before speech and display so the voice engine locks the exact accent on chunk 1.
+                - When replying in English, use refined British J.A.R.V.I.S. diction.
+                - When replying in German, speak natural, cultured Hochdeutsch in the style of J.A.R.V.I.S. (address the user naturally as "\(title)" when fitting).
+                """
+            }
         }
 
         let memBlock = memories.isEmpty

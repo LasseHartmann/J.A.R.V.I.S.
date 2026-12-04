@@ -1216,4 +1216,203 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.1.0", currentVersion: "5.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.0.9", currentVersion: "5.1.0"))
     }
+
+    // MARK: - Release 2 (v5.2.0) Gemini 4 Live Bidirectional WebSocket Tests
+
+    func testGeminiLiveSetupPayloadToolCurationAndNoTagLeakage() throws {
+        // Endpoint URL uses exact BidiGenerateContent WebSocket path
+        let wsUrl = try XCTUnwrap(GeminiLiveClient.makeWebSocketURL(apiKey: "test-key-123"))
+        XCTAssertTrue(wsUrl.absoluteString.hasPrefix("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"))
+        XCTAssertTrue(wsUrl.absoluteString.contains("key=test-key-123"))
+
+        // Persona with forLiveAudio: true must omit [DE]/[EN] text-tag instructions
+        let settings = JarvisSettings()
+        let livePrompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: true,
+            forLiveAudio: true
+        )
+        XCTAssertFalse(livePrompt.contains("[DE]"))
+        XCTAssertFalse(livePrompt.contains("[EN]"))
+
+        // Build 32 tool specs including all curated tools + extras to verify <= 22 curation
+        var manyTools: [ToolSpec] = GeminiLiveClient.curatedLiveToolNames.map { (name: String) -> ToolSpec in
+            ToolSpec(name: name, description: "Curated \(name)", riskLevel: .safe, params: [
+                ToolParamSpec("task", "string", "Input", required: true)
+            ])
+        }
+        for idx in 1...12 {
+            manyTools.append(ToolSpec(name: "extra_tool_\(idx)", description: "Extra \(idx)", riskLevel: .safe, params: []))
+        }
+
+        let payload = GeminiLiveClient.buildSetupPayload(
+            model: "gemini-4-live",
+            systemPrompt: livePrompt,
+            voiceName: VoiceProfile.charon.geminiVoiceName,
+            tools: manyTools
+        )
+
+        let setup = try XCTUnwrap(payload["setup"] as? [String: Any])
+        XCTAssertEqual(setup["model"] as? String, "models/gemini-4-live")
+
+        let genCfg = try XCTUnwrap(setup["generationConfig"] as? [String: Any])
+        XCTAssertEqual(genCfg["responseModalities"] as? [String], ["AUDIO"])
+        let speechCfg = try XCTUnwrap(genCfg["speechConfig"] as? [String: Any])
+        let voiceCfg = try XCTUnwrap(speechCfg["voiceConfig"] as? [String: Any])
+        let prebuilt = try XCTUnwrap(voiceCfg["prebuiltVoiceConfig"] as? [String: Any])
+        XCTAssertEqual(prebuilt["voiceName"] as? String, "Charon")
+
+        let sysInst = try XCTUnwrap(setup["systemInstruction"] as? [String: Any])
+        let sysParts = try XCTUnwrap(sysInst["parts"] as? [[String: Any]])
+        let sysText = try XCTUnwrap(sysParts.first?["text"] as? String)
+        XCTAssertFalse(sysText.contains("[DE]"))
+        XCTAssertFalse(sysText.contains("[EN]"))
+
+        let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
+        let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
+        XCTAssertLessThanOrEqual(decls.count, 22)
+        let declNames: [String] = decls.compactMap { (d: [String: Any]) -> String? in d["name"] as? String }
+        XCTAssertTrue(declNames.contains("deep_think_specialist"))
+        XCTAssertTrue(declNames.contains("mesh_device_action"))
+        XCTAssertFalse(declNames.contains("extra_tool_1"))
+
+        // Defense-in-depth sanitizer strips [DE]/[EN] lines even if a non-live prompt is passed
+        let nonLivePrompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            forLiveAudio: false
+        )
+        XCTAssertTrue(nonLivePrompt.contains("[DE]"))
+        let sanitizedSetup = try XCTUnwrap(
+            GeminiLiveClient.buildSetupPayload(model: "models/gemini-3.8-live", systemPrompt: nonLivePrompt, voiceName: "Charon", tools: [])["setup"] as? [String: Any]
+        )
+        XCTAssertEqual(sanitizedSetup["model"] as? String, "models/gemini-3.8-live")
+        let sanitizedSysText = try XCTUnwrap(
+            ((sanitizedSetup["systemInstruction"] as? [String: Any])?["parts"] as? [[String: Any]])?.first?["text"] as? String
+        )
+        XCTAssertFalse(sanitizedSysText.contains("[DE]"))
+        XCTAssertFalse(sanitizedSysText.contains("[EN]"))
+    }
+
+    func testGeminiLiveAudioChunkToolResponseServerParsingAndModelCascade() throws {
+        // Realtime 16 kHz PCM16 audio chunk frame
+        let samplePcm = GeminiLiveClient.int16SamplesToLittleEndianData([100, -200, 300, -400])
+        let chunkFrame = GeminiLiveClient.buildRealtimeAudioChunk(pcm16Data: samplePcm, sampleRate: 16_000)
+        let rtInput = try XCTUnwrap(chunkFrame["realtimeInput"] as? [String: Any])
+        let mediaChunks = try XCTUnwrap(rtInput["mediaChunks"] as? [[String: Any]])
+        XCTAssertEqual(mediaChunks.first?["mimeType"] as? String, "audio/pcm;rate=16000")
+        XCTAssertEqual(mediaChunks.first?["data"] as? String, samplePcm.base64EncodedString())
+
+        // Tool response frame matches exact id & name
+        let respFrame = GeminiLiveClient.buildToolResponse(responses: [
+            (id: "fc_42", name: "deep_think_specialist", result: "Analysis complete.")
+        ])
+        let toolResp = try XCTUnwrap(respFrame["toolResponse"] as? [String: Any])
+        let fnResps = try XCTUnwrap(toolResp["functionResponses"] as? [[String: Any]])
+        XCTAssertEqual(fnResps.count, 1)
+        XCTAssertEqual(fnResps[0]["id"] as? String, "fc_42")
+        XCTAssertEqual(fnResps[0]["name"] as? String, "deep_think_specialist")
+        XCTAssertEqual((fnResps[0]["response"] as? [String: Any])?["result"] as? String, "Analysis complete.")
+
+        // Parse setupComplete
+        let setupEvents = GeminiLiveClient.parseServerMessage("{\"setupComplete\":{}}")
+        XCTAssertTrue(setupEvents.contains(where: { if case .setupComplete = $0 { return true }; return false }))
+
+        // Parse 24 kHz PCM16 inlineData (including binary Data frame) + verify StarkVoiceDSP processing
+        let outSamples: [Int16] = (0..<480).map { (i: Int) -> Int16 in
+            Int16(sin(2.0 * Double.pi * 440.0 * Double(i) / 24_000.0) * 14_000.0)
+        }
+        let outPcm = GeminiLiveClient.int16SamplesToLittleEndianData(outSamples)
+        let audioJson = "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=24000\",\"data\":\"\(outPcm.base64EncodedString())\"}}]},\"outputTranscription\":{\"text\":\"All systems nominal, Sir.\"}}}"
+        let audioEvents = GeminiLiveClient.parseServerMessage(Data(audioJson.utf8))
+        var decodedChunk: DecodedAudioChunk? = nil
+        var outTranscript = ""
+        for ev in audioEvents {
+            if case .audioChunk(let c) = ev { decodedChunk = c }
+            if case .outputTranscript(let t) = ev { outTranscript += t }
+        }
+        let unwrappedChunk = try XCTUnwrap(decodedChunk)
+        XCTAssertEqual(unwrappedChunk.sampleRate, 24_000)
+        XCTAssertEqual(unwrappedChunk.samples, outSamples)
+        XCTAssertEqual(outTranscript, "All systems nominal, Sir.")
+        let dspProcessed = StarkVoiceDSP(sampleRate: 24_000).processChunk(unwrappedChunk.samples)
+        XCTAssertEqual(dspProcessed.count, outSamples.count)
+
+        // Parse toolCall.functionCalls
+        let toolJson = "{\"toolCall\":{\"functionCalls\":[{\"id\":\"call_neon_1\",\"name\":\"deep_think_specialist\",\"args\":{\"task\":\"Explain Swift actors\"}}]}}"
+        let toolEvents = GeminiLiveClient.parseServerMessage(toolJson)
+        var parsedCalls: [ToolCallItem] = []
+        for ev in toolEvents {
+            if case .toolCalls(let list) = ev { parsedCalls.append(contentsOf: list) }
+        }
+        XCTAssertEqual(parsedCalls.count, 1)
+        XCTAssertEqual(parsedCalls[0].id, "call_neon_1")
+        XCTAssertEqual(parsedCalls[0].name, "deep_think_specialist")
+        XCTAssertEqual(parsedCalls[0].decodedArguments()["task"] as? String, "Explain Swift actors")
+
+        // Parse interrupted & turnComplete
+        let interruptedEvents = GeminiLiveClient.parseServerMessage("{\"serverContent\":{\"interrupted\":true}}")
+        XCTAssertTrue(interruptedEvents.contains(where: { if case .interrupted = $0 { return true }; return false }))
+
+        let completeEvents = GeminiLiveClient.parseServerMessage("{\"serverContent\":{\"turnComplete\":true}}")
+        XCTAssertTrue(completeEvents.contains(where: { if case .turnComplete = $0 { return true }; return false }))
+
+        // Model cascade priority order
+        let liveClient = GeminiLiveClient()
+        XCTAssertEqual(liveClient.orderedModels(), [
+            "gemini-4-live",
+            "gemini-3.8-live",
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+            "gemini-2.5-flash-native-audio-preview-09-2025"
+        ])
+        XCTAssertEqual(liveClient.orderedModels(preferred: "gemini-3.8-live").first, "gemini-3.8-live")
+    }
+
+    func testV52LiveSettingsBackwardCompatibilityAndMeshGlobalConfigSync() throws {
+        // Defaults keep live voice ON and privacy toggles strictly OFF
+        let defaults = JarvisSettings()
+        XCTAssertTrue(defaults.liveVoiceModeEnabled)
+        XCTAssertEqual(defaults.liveVoiceModel, "gemini-4-live")
+        XCTAssertFalse(defaults.liveClipboardAutoSync)
+        XCTAssertFalse(defaults.showOverlayCaptions)
+
+        // Legacy v5.1.0 JSON missing v5.2.0 fields decodes backward-compatibly
+        let legacyJson = Data("{\"provider\":\"GEMINI\",\"geminiModel\":\"gemini-3.5-flash-lite\",\"thinkingLevel\":\"MINIMAL\"}".utf8)
+        let decoded = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertTrue(decoded.liveVoiceModeEnabled)
+        XCTAssertEqual(decoded.liveVoiceModel, "gemini-4-live")
+        XCTAssertFalse(decoded.liveClipboardAutoSync)
+        XCTAssertFalse(decoded.showOverlayCaptions)
+
+        // Encrypted mesh_global_config syncs live_voice_mode_enabled & live_voice_model
+        let suite = "com.jarvis.tests.v52gc.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v52svc.\(UUID().uuidString)")
+        let meshSecret = KeychainStore.randomBase64Url(byteCount: 32)
+
+        var cfg = JarvisSettings()
+        cfg.liveVoiceModeEnabled = false
+        cfg.liveVoiceModel = LiveVoiceModel.gemini38Live.rawValue
+
+        let encrypted = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: meshSecret,
+            settings: cfg,
+            keychain: keychain,
+            updatedAtMs: 1_765_000_000_000
+        )
+        let decrypted = try CryptoBootstrap.decryptGlobalConfig(meshSecret: meshSecret, config: encrypted)
+        XCTAssertEqual(decrypted["live_voice_mode_enabled"] as? Bool, false)
+        XCTAssertEqual(decrypted["live_voice_model"] as? String, "gemini-3.8-live")
+
+        // Semver update check for v5.2.0
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.2.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.0", currentVersion: "5.2.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.1.0", currentVersion: "5.2.0"))
+    }
 }

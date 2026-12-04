@@ -19,6 +19,7 @@ import com.jarvis.assistant.device.InstalledAppsRepository
 import com.jarvis.assistant.link.JarvisPcLinkClient
 import com.jarvis.assistant.services.ReminderScheduler
 import com.jarvis.assistant.tools.ToolRegistry
+import com.jarvis.assistant.voice.GeminiLiveClient
 import com.jarvis.assistant.voice.JarvisVoiceEngine
 import com.jarvis.assistant.voice.StarkCue
 import com.jarvis.assistant.voice.StarkSoundEffects
@@ -32,6 +33,7 @@ class JarvisAppContainer(context: Context) {
     val installedAppsRepository = InstalledAppsRepository(appContext)
     val soundEffects = StarkSoundEffects { settingsStore.current().soundEffectsEnabled }
     val voiceEngine = JarvisVoiceEngine(appContext)
+    val geminiLiveClient = GeminiLiveClient()
 
     lateinit var taskCoordinator: JarvisTaskCoordinator
         private set
@@ -92,7 +94,8 @@ class JarvisAppContainer(context: Context) {
             repository = repository,
             settingsStore = settingsStore,
             voiceEngine = voiceEngine,
-            soundEffects = soundEffects
+            soundEffects = soundEffects,
+            geminiLiveClient = geminiLiveClient
         )
         ambientIndicator = JarvisAmbientIndicator(
             orchestrator = orchestrator,
@@ -184,6 +187,7 @@ class JarvisApplication : Application() {
     }
 
     override fun onTerminate() {
+        container.geminiLiveClient.stop()
         container.pcLinkClient.shutdown()
         container.voiceEngine.shutdown()
         super.onTerminate()

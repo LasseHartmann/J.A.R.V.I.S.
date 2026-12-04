@@ -192,6 +192,11 @@ class JarvisAssistController(
         dismissOverlayGracefully()
     }
 
+    override fun onLiveStateUpdate(state: JarvisState, tag: String, primary: String, secondary: String) {
+        if (!visible) return
+        overlayView.updateState(state, tag, primary, secondary)
+    }
+
     override fun onVoiceConfirmationPrompt(pending: PendingConfirmation, language: SpokenLanguage) {
         if (!visible) return
         awaitingVoiceConfirm = true
@@ -232,7 +237,16 @@ class JarvisAssistController(
     private fun bindReactiveFlows() {
         scope.launch {
             container.voiceEngine.rmsLevel.collectLatest { rms ->
-                if (visible) overlayView.setVoiceRms(rms)
+                if (visible && !container.taskCoordinator.isLiveVoiceActive.value) {
+                    overlayView.setVoiceRms(rms)
+                }
+            }
+        }
+        scope.launch {
+            container.taskCoordinator.liveRmsLevel.collectLatest { rms ->
+                if (visible && container.taskCoordinator.isLiveVoiceActive.value) {
+                    overlayView.setVoiceRms(rms)
+                }
             }
         }
         scope.launch {
@@ -296,6 +310,22 @@ class JarvisAssistController(
             ""
         )
 
+        // Tier 1A: Try Gemini 4 Live (~0.39s bidirectional WebSocket) first with seamless fallback to Tier 1B STT
+        if (container.taskCoordinator.isLiveVoiceEligible(settings)) {
+            container.taskCoordinator.startLiveVoiceSession(
+                onFallbackToStt = {
+                    if (visible) beginStandardSttListening(isFollowUp)
+                }
+            )
+            return
+        }
+
+        beginStandardSttListening(isFollowUp)
+    }
+
+    private fun beginStandardSttListening(isFollowUp: Boolean) {
+        if (!visible) return
+        val settings = container.settingsStore.current()
         container.voiceEngine.startListening(
             languageMode = settings.languageMode,
             onFinalResult = { spoken ->

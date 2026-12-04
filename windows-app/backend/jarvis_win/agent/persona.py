@@ -252,6 +252,7 @@ def build_system_prompt(
     mesh_devices: list[dict[str, Any]] | None = None,
     self_capabilities: list[str] | None = None,
     cross_device_history: list[dict[str, Any]] | None = None,
+    for_live_audio: bool = False,
 ) -> str:
     now_str = datetime.datetime.now().strftime("%A, %Y-%m-%d %H:%M")
     title = settings.user_title.strip() or "Sir"
@@ -289,12 +290,17 @@ def build_system_prompt(
     elif lang_mode == "ENGLISH_ONLY":
         lang_block = "## Language Protocol\n- Always respond in refined British English."
     else:
+        tag_rule = (
+            "- Speak naturally and directly in the exact language the user spoke — NEVER output or say any bracketed language tags.\n"
+            if for_live_audio
+            else "- CRITICAL LANGUAGE TAG: Begin EVERY final spoken response (whenever you are not calling a tool) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g. `[DE] Erledigt, Sir.` or `[EN] Done, Sir.`). Never output both tags and never mention the tag.\n"
+        )
         lang_block = (
             "## Bilingual Language Protocol (English + Deutsch)\n"
             "- You are natively fluent in both English and German.\n"
             "- ALWAYS reply in the exact language the user spoke or typed in their latest request — IGNORE the language of English tool names and tool outputs!\n"
-            "- CRITICAL LANGUAGE TAG: Begin EVERY final spoken response (whenever you are not calling a tool) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g. `[DE] Erledigt, Sir.` or `[EN] Done, Sir.`). Never output both tags and never mention the tag.\n"
-            "- When replying in English, use refined British J.A.R.V.I.S. diction.\n"
+            + tag_rule
+            + "- When replying in English, use refined British J.A.R.V.I.S. diction.\n"
             f'- When replying in German, speak natural, cultured Hochdeutsch inspired by the German cinema J.A.R.V.I.S. voice (address the user naturally as "{title}" when fitting).\n'
             "- Only switch languages if the user explicitly asks you to translate or switch."
         )

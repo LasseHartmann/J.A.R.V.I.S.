@@ -1889,15 +1889,15 @@ async def test_thinking_level_minimal_deep_think_specialist_and_escalation(
 
 
 def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> None:
-    """Tests GET /ui/about (Option D acronym + repo URL + diagnostics), semver helper, and v5.1.0 defaults."""
+    """Tests GET /ui/about (Option D acronym + repo URL + diagnostics), semver helper, and v5.2.0 defaults."""
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.1.0"
-    assert is_newer_version("5.2.0", "5.1.0") is True
+    assert __version__ == "5.2.0"
+    assert is_newer_version("5.3.0", "5.2.0") is True
     assert is_newer_version("5.10.0", "5.2.0") is True
-    assert is_newer_version("5.1.0", "5.1.0") is False
-    assert is_newer_version("5.0.9", "5.1.0") is False
+    assert is_newer_version("5.2.0", "5.2.0") is False
+    assert is_newer_version("5.1.9", "5.2.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1906,12 +1906,16 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     assert store.current.thinking_level == "MINIMAL"
     assert store.current.auto_escalate_strong_model is True
     assert store.current.strong_model == "gemini-4-neon"
+    assert store.current.live_voice_mode_enabled is True
+    assert store.current.live_voice_model == "gemini-4-live"
 
-    # Encrypted mesh_global_config includes new thinking/escalation keys
+    # Encrypted mesh_global_config includes thinking/escalation & Live Voice keys
     gcfg = store.current.global_config_dict()
     assert gcfg["thinking_level"] == "MINIMAL"
     assert gcfg["auto_escalate_strong_model"] is True
     assert gcfg["strong_model"] == "gemini-4-neon"
+    assert gcfg["live_voice_mode_enabled"] is True
+    assert gcfg["live_voice_model"] == "gemini-4-live"
 
     db = JarvisDatabase(tmp_path / "about.db")
     app = create_app(settings_store=store, db=db, enable_hardware=False)
@@ -1921,15 +1925,278 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.1.0"
-        assert body["build"] == 23
+        assert body["version"] == "5.2.0"
+        assert body["build"] == 24
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
         assert body["thinking_level"] == "MINIMAL"
         assert body["auto_escalate_strong_model"] is True
         assert body["strong_model"] == "gemini-4-neon"
+        assert body["live_voice_mode_enabled"] is True
+        assert body["live_voice_model"] == "gemini-4-live"
         assert body["tools_count"] >= 51
         assert body["mesh_devices_count"] >= 1
         assert body["voice_engine"]
+
+
+def test_gemini_live_protocol_builders_parser_and_dsp(tmp_path: Path) -> None:
+    """Verifies BidiGenerateContent setup schema, <=22 curated tools, no [DE]/[EN] leakage, chunk/tool builders, and server parser."""
+    import base64
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import GeminiLiveClient, select_live_tools
+
+    store = SettingsStore(tmp_path / "live_proto_settings.json")
+    db = JarvisDatabase(tmp_path / "live_proto.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    all_specs = app.state.runtime.registry.specs()
+
+    # 1) for_live_audio=True omits [DE]/[EN] prefix instructions cleanly
+    live_sys_prompt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [], for_live_audio=True)
+    assert "[DE]" not in live_sys_prompt and "[EN]" not in live_sys_prompt
+
+    # Even if a standard prompt containing [DE]/[EN] is passed, build_setup_payload sanitizes it defensively
+    rest_sys_prompt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [], for_live_audio=False)
+    assert "[DE]" in rest_sys_prompt
+    setup_msg = GeminiLiveClient.build_setup_payload(
+        model="gemini-4-live",
+        system_prompt=rest_sys_prompt,
+        voice_name="CHARON",
+        tools=all_specs,
+    )
+    assert "setup" in setup_msg
+    setup = setup_msg["setup"]
+    assert setup["model"] == "models/gemini-4-live"
+    assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+    assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Charon"
+    sys_txt = setup["systemInstruction"]["parts"][0]["text"]
+    assert "[DE]" not in sys_txt and "[EN]" not in sys_txt
+
+    decls = setup["tools"][0]["functionDeclarations"]
+    decl_names = [d["name"] for d in decls]
+    assert len(decls) <= 22
+    assert "deep_think_specialist" in decl_names
+    assert len(select_live_tools(all_specs, max_tools=22)) <= 22
+
+    # 2) Realtime audio chunk builder
+    pcm_in = (np.sin(np.linspace(0, 6.28, 640)) * 12000).astype(np.int16).tobytes()
+    chunk_msg = GeminiLiveClient.build_realtime_audio_chunk(pcm_in, 16_000)
+    mc = chunk_msg["realtimeInput"]["mediaChunks"][0]
+    assert mc["mimeType"] == "audio/pcm;rate=16000"
+    assert base64.b64decode(mc["data"]) == pcm_in
+
+    # 3) Tool response builder preserves exact id and name
+    tr_msg = GeminiLiveClient.build_tool_response(
+        [{"id": "call_42", "name": "deep_think_specialist", "response": {"result": "Analysis complete."}}]
+    )
+    fr = tr_msg["toolResponse"]["functionResponses"][0]
+    assert fr["id"] == "call_42"
+    assert fr["name"] == "deep_think_specialist"
+    assert fr["response"] == {"result": "Analysis complete."}
+
+    # 4) Server message parser: setupComplete, inlineData PCM + StarkVoiceDsp, toolCall, interrupted, turnComplete
+    assert GeminiLiveClient.parse_server_message({"setupComplete": {}}).setup_complete is True
+
+    out_pcm = (np.sin(np.linspace(0, 12.56, 2400)) * 15000).astype(np.int16)
+    ev_audio = GeminiLiveClient.parse_server_message(
+        json.dumps(
+            {
+                "serverContent": {
+                    "inputTranscription": {"text": "Wie spät ist es?"},
+                    "outputTranscription": {"text": "Es ist 17 Uhr, Sir."},
+                    "modelTurn": {
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "audio/pcm;rate=24000",
+                                    "data": base64.b64encode(out_pcm.tobytes()).decode("ascii"),
+                                }
+                            }
+                        ]
+                    },
+                }
+            }
+        )
+    )
+    assert ev_audio.input_transcription == "Wie spät ist es?"
+    assert ev_audio.output_transcription == "Es ist 17 Uhr, Sir."
+    assert len(ev_audio.audio_chunks) == 1
+    assert ev_audio.audio_chunks[0].sample_rate_hz == 24_000
+    dsp = StarkVoiceDsp(24_000)
+    processed = dsp.process_chunk(ev_audio.audio_chunks[0].samples)
+    assert processed.shape == out_pcm.shape and processed.dtype == np.int16
+
+    ev_tool = GeminiLiveClient.parse_server_message(
+        {
+            "toolCall": {
+                "functionCalls": [
+                    {"id": "fc_9", "name": "deep_think_specialist", "args": {"task": "Inspect deadlock"}}
+                ]
+            }
+        }
+    )
+    assert len(ev_tool.tool_calls) == 1
+    assert ev_tool.tool_calls[0].id == "fc_9"
+    assert ev_tool.tool_calls[0].name == "deep_think_specialist"
+    assert ev_tool.tool_calls[0].arguments == {"task": "Inspect deadlock"}
+
+    assert GeminiLiveClient.parse_server_message({"serverContent": {"interrupted": True}}).interrupted is True
+    assert GeminiLiveClient.parse_server_message({"serverContent": {"turnComplete": True}}).turn_complete is True
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_cascade_tool_loop_fallback_and_mesh_sync(tmp_path: Path) -> None:
+    """Tests Live model cascade caching, toolCall->toolResponse loop, zero-repeat Tier 1B fallback, and mesh_global_config sync."""
+    import base64
+    from jarvis_win.audio.gemini_live import GeminiLiveClient
+
+    # 1) Model cascade: gemini-4-live fails setup -> cascades to gemini-3.8-live -> caches working model & executes toolCall
+    attempted_models: list[str] = []
+    sent_frames_working: list[dict] = []
+
+    class _FakeWs:
+        def __init__(self, fail_setup: bool = False, drop_before_audio: bool = False) -> None:
+            self.fail_setup = fail_setup
+            self.drop_before_audio = drop_before_audio
+            self.recv_q: asyncio.Queue[str] = asyncio.Queue()
+            self.closed = False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            if "setup" in msg:
+                m = msg["setup"]["model"]
+                attempted_models.append(m)
+                if self.fail_setup:
+                    await self.recv_q.put(json.dumps({"error": {"message": f"{m} not found"}}))
+                else:
+                    await self.recv_q.put(json.dumps({"setupComplete": {}}))
+                return
+            sent_frames_working.append(msg)
+            if "realtimeInput" in msg and msg["realtimeInput"].get("audioStreamEnd"):
+                if self.drop_before_audio:
+                    await self.recv_q.put(json.dumps({"error": {"message": "live stream closed unexpectedly"}}))
+                else:
+                    await self.recv_q.put(
+                        json.dumps(
+                            {
+                                "toolCall": {
+                                    "functionCalls": [{"id": "fc_tel_1", "name": "pc_get_telemetry", "args": {}}]
+                                }
+                            }
+                        )
+                    )
+            elif "toolResponse" in msg:
+                pcm_bytes = np.zeros(1200, dtype=np.int16).tobytes()
+                await self.recv_q.put(
+                    json.dumps(
+                        {
+                            "serverContent": {
+                                "outputTranscription": {"text": "All systems nominal, Sir."},
+                                "modelTurn": {
+                                    "parts": [
+                                        {
+                                            "inlineData": {
+                                                "mimeType": "audio/pcm;rate=24000",
+                                                "data": base64.b64encode(pcm_bytes).decode("ascii"),
+                                            }
+                                        }
+                                    ]
+                                },
+                            }
+                        }
+                    )
+                )
+                await self.recv_q.put(json.dumps({"serverContent": {"turnComplete": True}}))
+
+        async def recv(self) -> str:
+            return await self.recv_q.get()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    conn_count = 0
+
+    async def _cascade_connector(_url: str, **_kw):
+        nonlocal conn_count
+        conn_count += 1
+        return _FakeWs(fail_setup=(conn_count == 1))
+
+    store = SettingsStore(tmp_path / "live_run_settings.json")
+    store.update(
+        {
+            "gemini_api_key": "fake-live-key",
+            "tts_enabled": True,
+            "sound_effects_enabled": False,
+            "continuous_conversation": False,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "live_run.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    app.state.runtime.live_client._ws_connector = _cascade_connector
+
+    await app.state.runtime.start(enable_hardware=False)
+    try:
+        # Synthetic 0.3s 16 kHz mic chunks
+        fake_mic = [np.full(640, 1200, dtype=np.int16) for _ in range(8)]
+        handled, fallback_wav = await app.state.runtime.orchestrator._run_live_voice_loop(
+            asyncio.get_running_loop(), mic_chunks_override=fake_mic
+        )
+        assert handled is True
+        assert fallback_wav is None
+        assert attempted_models == ["models/gemini-4-live", "models/gemini-3.8-live"]
+        assert app.state.runtime.live_client.cached_model == "gemini-3.8-live"
+        # Verify toolResponse was sent back with matching id & name
+        tool_resps = [f for f in sent_frames_working if "toolResponse" in f]
+        assert len(tool_resps) == 1
+        fr = tool_resps[0]["toolResponse"]["functionResponses"][0]
+        assert fr["id"] == "fc_tel_1" and fr["name"] == "pc_get_telemetry"
+        assert "CPU" in fr["response"]["result"]
+
+        # 2) Zero-repeat fallback: Live drops before emitting audio -> returns (False, fallback_wav) with RIFF WAV!
+        async def _dropping_connector(_url: str, **_kw):
+            return _FakeWs(fail_setup=False, drop_before_audio=True)
+
+        app.state.runtime.live_client._ws_connector = _dropping_connector
+        handled2, fallback_wav2 = await app.state.runtime.orchestrator._run_live_voice_loop(
+            asyncio.get_running_loop(), mic_chunks_override=fake_mic
+        )
+        assert handled2 is False
+        assert fallback_wav2 is not None and fallback_wav2[:4] == b"RIFF"
+
+        # 3) All Live models unavailable -> cleanly returns (False, None) so Tier 1B takes over
+        async def _dead_connector(_url: str, **_kw):
+            raise RuntimeError("503 unavailable")
+
+        dead_client = GeminiLiveClient(ws_connector=_dead_connector)
+        sess_none = await dead_client.open_session("fake-key", "gemini-4-live", "sys", setup_timeout_sec=1.0)
+        assert sess_none is None and "503" in dead_client.last_error
+
+        # 4) Encrypted mesh_global_config syncs live_voice_mode_enabled & live_voice_model cleanly
+        store_peer = SettingsStore(tmp_path / "live_peer_settings.json")
+        store_peer.update(
+            {
+                "mesh_id": store.current.mesh_id,
+                "mesh_secret": store.current.mesh_secret,
+                "live_voice_mode_enabled": True,
+                "live_voice_model": "gemini-4-live",
+            }
+        )
+        db_peer = JarvisDatabase(tmp_path / "live_peer.db")
+        app_peer = create_app(settings_store=store_peer, db=db_peer, enable_hardware=False)
+        await app_peer.state.runtime.start(enable_hardware=False)
+        try:
+            store.update({"live_voice_mode_enabled": False, "live_voice_model": "gemini-3.8-live"})
+            await app.state.runtime.phone_hub.publish_local_global_config(broadcast=False)
+            snap = db.export_sync_snapshot()
+            assert "gemini-3.8-live" not in snap["global_config"]["ciphertext"]
+            counts = await app_peer.state.runtime.phone_hub._apply_remote_sync_payload(snap, emit_ui=False)
+            assert counts["global_config"] == 1
+            assert store_peer.current.live_voice_mode_enabled is False
+            assert store_peer.current.live_voice_model == "gemini-3.8-live"
+        finally:
+            await app_peer.state.runtime.stop()
+    finally:
+        await app.state.runtime.stop()
+
 

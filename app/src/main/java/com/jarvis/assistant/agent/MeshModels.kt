@@ -308,6 +308,8 @@ object MeshCrypto {
         put("thinking_level", ThinkingLevel.fromStored(settings.thinkingLevel).apiValue)
         put("auto_escalate_strong_model", settings.autoEscalateStrongModel)
         put("strong_model", settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId })
+        put("live_voice_mode_enabled", settings.liveVoiceModeEnabled)
+        put("live_voice_model", settings.liveVoiceModel.trim().ifBlank { LiveVoiceModel.GEMINI_4_LIVE.apiId })
         put("open_ai_api_key", settings.openAiApiKey)
         put("open_ai_base_url", settings.openAiBaseUrl)
         put("open_ai_model", settings.openAiModel)
@@ -366,6 +368,15 @@ object MeshCrypto {
             current.autoEscalateStrongModel
         }
         val strongModel = optKey("strong_model", current.strongModel).ifBlank { GeminiModel.NEON.apiId }
+        val liveVoiceModeEnabled = if (
+            plaintext.has("live_voice_mode_enabled") && !plaintext.isNull("live_voice_mode_enabled")
+        ) {
+            plaintext.optBoolean("live_voice_mode_enabled", current.liveVoiceModeEnabled)
+        } else {
+            current.liveVoiceModeEnabled
+        }
+        val liveVoiceModel = optKey("live_voice_model", current.liveVoiceModel)
+            .ifBlank { LiveVoiceModel.GEMINI_4_LIVE.apiId }
 
         return current.copy(
             provider = provider,
@@ -374,6 +385,8 @@ object MeshCrypto {
             thinkingLevel = thinkingLevel,
             autoEscalateStrongModel = autoEscalateStrongModel,
             strongModel = strongModel,
+            liveVoiceModeEnabled = liveVoiceModeEnabled,
+            liveVoiceModel = liveVoiceModel,
             openAiApiKey = optKey("open_ai_api_key", current.openAiApiKey),
             openAiBaseUrl = optKey("open_ai_base_url", current.openAiBaseUrl).ifBlank { current.openAiBaseUrl },
             openAiModel = optKey("open_ai_model", current.openAiModel).ifBlank { current.openAiModel },
@@ -399,6 +412,8 @@ object MeshCrypto {
             prev.thinkingLevel != next.thinkingLevel ||
             prev.autoEscalateStrongModel != next.autoEscalateStrongModel ||
             prev.strongModel != next.strongModel ||
+            prev.liveVoiceModeEnabled != next.liveVoiceModeEnabled ||
+            prev.liveVoiceModel != next.liveVoiceModel ||
             prev.openAiApiKey != next.openAiApiKey ||
             prev.openAiBaseUrl != next.openAiBaseUrl ||
             prev.openAiModel != next.openAiModel ||

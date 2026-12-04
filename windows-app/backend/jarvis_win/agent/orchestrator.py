@@ -20,6 +20,12 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..audio.capture import capture_utterance_wav
+from ..audio.gemini_live import (
+    GeminiLiveClient,
+    GeminiLiveSession,
+    LiveToolCallItem,
+    select_live_tools,
+)
 from ..audio.sound_cues import StarkCue, StarkSoundEffects
 from ..audio.tts_dsp import GeminiTtsClient, SentenceChunker, SpeechStreamSession
 from ..config import JarvisWinSettings, SettingsStore
@@ -98,12 +104,14 @@ class JarvisOrchestrator:
         resume_wake_word: Callable[[], None],
         arm_cancel_monitor: Callable[[float], None] | None = None,
         disarm_cancel_monitor: Callable[[], None] | None = None,
+        live_client: GeminiLiveClient | None = None,
     ) -> None:
         self._settings_store = settings_store
         self._db = db
         self._registry = registry
         self._sound_fx = sound_fx
         self._tts_client = tts_client
+        self._live_client = live_client or GeminiLiveClient()
         self._telemetry_provider = telemetry_provider
         self._phone_hub = phone_hub
         self._emit_ui = emit_ui
@@ -120,6 +128,7 @@ class JarvisOrchestrator:
         self._capture_cancel = threading.Event()
         set_abort_event(self._capture_cancel)
         self._active_speech: SpeechStreamSession | None = None
+        self._active_live_session: GeminiLiveSession | None = None
         self._pending_confirm: PendingConfirmation | None = None
         self._from_phone_relay: bool = False
         self._lock = asyncio.Lock()
@@ -201,6 +210,8 @@ class JarvisOrchestrator:
     def cancel_active_turn(self) -> None:
         self._disarm_cancel_monitor()
         self._capture_cancel.set()
+        if self._active_live_session is not None:
+            self._active_live_session.cancel()
         if self._active_speech is not None:
             self._active_speech.stop()
             self._active_speech = None
@@ -290,15 +301,30 @@ class JarvisOrchestrator:
                 self._sound_fx.play(StarkCue.WAKE)
                 await self._set_state("LISTENING", "Listening...", overlay_visible=True)
 
-                wav_bytes = await asyncio.to_thread(
-                    capture_utterance_wav,
-                    self._capture_cancel,
-                    lambda lvl: self._emit_rms_threadsafe(loop, lvl),
-                    12.0,
-                    5.2,
-                    0.72,
-                    0.30,
+                # Tier 1A: Gemini 4 Live (~0.39s Bidirectional Speech-to-Speech WebSocket) with zero-repeat fallback
+                use_live = (
+                    (s.provider or "GEMINI").upper() == "GEMINI"
+                    and bool(s.live_voice_mode_enabled)
+                    and bool(s.gemini_api_key.strip())
                 )
+                fallback_wav: bytes | None = None
+                if use_live:
+                    live_handled, fallback_wav = await self._run_live_voice_loop(loop)
+                    if live_handled:
+                        return
+
+                if fallback_wav is not None:
+                    wav_bytes: bytes | None = fallback_wav
+                else:
+                    wav_bytes = await asyncio.to_thread(
+                        capture_utterance_wav,
+                        self._capture_cancel,
+                        lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                        12.0,
+                        5.2,
+                        0.72,
+                        0.30,
+                    )
 
                 if not wav_bytes or self._capture_cancel.is_set():
                     await self._set_state("IDLE", "", overlay_visible=False)
@@ -357,6 +383,234 @@ class JarvisOrchestrator:
             finally:
                 await self._set_state("IDLE", "", overlay_visible=False)
                 self._resume_wake_word()
+
+    async def _execute_single_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        tool_ctx: ToolContext,
+        speak: bool,
+        language: str,
+    ) -> ToolResult:
+        """Executes a tool with full Hard Safety Rails (confirmation prompt + audit logging)."""
+        s = self._settings_store.current
+        tool = self._registry.get(tool_name)
+        if tool is None:
+            return ToolResult.fail(f"Unknown tool '{tool_name}'.")
+
+        needs_confirm, confirm_summary = tool.requires_confirmation(arguments, s.safety_mode)
+        approved = True
+        if needs_confirm:
+            approved = await self._request_confirmation(
+                tool_name=tool_name,
+                summary=confirm_summary,
+                arguments=arguments,
+                speak=speak,
+                language=language,
+            )
+        if not approved:
+            self._sound_fx.play(StarkCue.ABORT)
+            self._db.log_audit(
+                tool_name,
+                json.dumps(arguments, ensure_ascii=False),
+                tool.spec.risk_level.value,
+                approved=False,
+                success=False,
+                summary="Cancelled by user.",
+            )
+            return ToolResult.fail("Action cancelled by the user.")
+
+        self._sound_fx.play(StarkCue.EXECUTE)
+        await self._set_state("EXECUTING", f"{tool_name}...")
+        try:
+            result = await tool.execute(arguments, tool_ctx)
+        except Exception as exc:
+            log.exception("Tool %s failed: %s", tool_name, exc)
+            result = ToolResult.fail(f"Tool '{tool_name}' error: {exc}")
+
+        self._db.log_audit(
+            tool_name,
+            json.dumps(arguments, ensure_ascii=False),
+            tool.spec.risk_level.value,
+            approved=True,
+            success=result.success,
+            summary=result.output[:300],
+        )
+        await self._set_state("THINKING", "Analyzing result...")
+        return result
+
+    async def _run_live_voice_loop(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        mic_chunks_override: list[Any] | None = None,
+    ) -> tuple[bool, bytes | None]:
+        """
+        Runs an on-demand Gemini 4 Live WebSocket session (0 idle quota when closed).
+        Returns (handled, fallback_wav):
+          - (True, None): Live completed the voice session cleanly (including follow-ups or silence).
+          - (False, fallback_wav): Live failed before emitting audio -> caller transparently falls back
+            to Tier 1B using `fallback_wav` (if buffered) so the user never repeats themselves!
+        """
+        s = self._settings_store.current
+        memories = self._db.list_memories()
+        protocols = self._db.list_protocols()
+        mesh_devices = self._phone_hub.list_mesh_devices_with_status() if self._phone_hub else []
+        phone_linked = bool(
+            (self._phone_hub and self._phone_hub.has_mesh_peers) or s.paired_phone_name.strip()
+        )
+        phone_ctx = self._phone_hub.phone_status_summary() if self._phone_hub else "Phone not linked."
+        cross_device_ctx: list[dict[str, Any]] | None = None
+        if s.conversation_continuity_enabled and self._phone_hub:
+            cross_device_ctx = self._phone_hub.get_recent_cross_device_context(max_age_sec=1800.0)
+
+        live_prompt = build_system_prompt(
+            s,
+            self._telemetry_provider(),
+            phone_ctx,
+            memories,
+            protocols,
+            phone_linked=phone_linked,
+            mesh_devices=mesh_devices,
+            cross_device_history=cross_device_ctx,
+            for_live_audio=True,
+        )
+        all_specs = self._registry.specs()
+        eligible_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
+        live_tools = select_live_tools(eligible_specs, max_tools=22)
+        tool_ctx = ToolContext(
+            settings_store=self._settings_store,
+            db=self._db,
+            gemini_factory=self.build_gemini_client,
+            phone_hub=self._phone_hub,
+            notify_ui=self._emit_ui,
+        )
+
+        session = await self._live_client.open_session(
+            api_key=s.gemini_api_key,
+            preferred_model=s.live_voice_model,
+            system_prompt=live_prompt,
+            voice_name=s.voice_profile,
+            tools=live_tools,
+            dsp_enabled=s.intercom_dsp_enabled,
+            on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+            setup_timeout_sec=3.5,
+        )
+        if session is None:
+            log.info("Gemini Live unavailable (%s) — falling back to Tier 1B", self._live_client.last_error)
+            return False, None
+
+        self._active_live_session = session
+        last_user_txt = ""
+
+        async def _handle_live_tool(fc: LiveToolCallItem) -> str:
+            lang = detect_spoken_language(last_user_txt, s.language_mode)
+            res = await self._execute_single_tool(
+                tool_name=fc.name,
+                arguments=fc.arguments,
+                tool_ctx=tool_ctx,
+                speak=s.tts_enabled,
+                language=lang,
+            )
+            return res.output
+
+        async def _handle_live_state(st: str, cap: str) -> None:
+            await self._set_state(st, cap, overlay_visible=True)
+
+        try:
+            turn_res = await session.run_turn(
+                on_tool_call=_handle_live_tool,
+                on_state=_handle_live_state,
+                on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                max_duration_sec=12.0,
+                no_speech_timeout_sec=5.2,
+                trailing_silence_sec=0.62,
+                min_speech_sec=0.28,
+                mic_chunks_override=mic_chunks_override,
+            )
+            if not turn_res.ok and not turn_res.emitted_audio:
+                log.warning("Gemini Live dropped before speaking (%s) — falling back to Tier 1B", turn_res.error)
+                return False, turn_res.fallback_wav
+
+            if self._capture_cancel.is_set() or turn_res.no_speech:
+                return True, None
+
+            last_user_txt = turn_res.user_transcript
+            if turn_res.assistant_transcript or turn_res.user_transcript:
+                if s.conversation_continuity_enabled and self._phone_hub:
+                    try:
+                        await self._phone_hub.publish_conversation_turns(
+                            [
+                                {"role": "user", "text": turn_res.user_transcript or "[Voice request]"},
+                                {"role": "assistant", "text": turn_res.assistant_transcript or "[Live audio reply]"},
+                            ],
+                            broadcast=True,
+                        )
+                    except Exception:
+                        pass
+                await self._emit_ui(
+                    {
+                        "type": "transcript",
+                        "user": turn_res.user_transcript,
+                        "assistant": turn_res.assistant_transcript,
+                    }
+                )
+
+            if not self._settings_store.current.continuous_conversation or mic_chunks_override is not None:
+                if not self._capture_cancel.is_set():
+                    self._sound_fx.play(StarkCue.DONE)
+                return True, None
+
+            # Multi-turn follow-up loop on the SAME live WebSocket
+            follow_turns = 0
+            while (
+                self._settings_store.current.continuous_conversation
+                and not self._capture_cancel.is_set()
+                and follow_turns < 6
+            ):
+                await asyncio.sleep(0.25)
+                if self._capture_cancel.is_set():
+                    break
+                await self._set_state("LISTENING", "Listening for follow-up...", overlay_visible=True)
+                f_res = await session.run_turn(
+                    on_tool_call=_handle_live_tool,
+                    on_state=_handle_live_state,
+                    on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                    max_duration_sec=12.0,
+                    no_speech_timeout_sec=4.5,
+                    trailing_silence_sec=0.62,
+                    min_speech_sec=0.28,
+                )
+                if f_res.no_speech or self._capture_cancel.is_set():
+                    break
+                if not f_res.ok and not f_res.emitted_audio:
+                    if f_res.fallback_wav:
+                        await session.close()
+                        self._active_live_session = None
+                        await self._set_state("THINKING", "Processing...", overlay_visible=True)
+                        await self._execute_turn(
+                            user_text="",
+                            audio_wav=f_res.fallback_wav,
+                            speak=self._settings_store.current.tts_enabled,
+                            play_done_cue=False,
+                        )
+                    break
+                follow_turns += 1
+                last_user_txt = f_res.user_transcript or last_user_txt
+                if f_res.assistant_transcript or f_res.user_transcript:
+                    await self._emit_ui(
+                        {
+                            "type": "transcript",
+                            "user": f_res.user_transcript,
+                            "assistant": f_res.assistant_transcript,
+                        }
+                    )
+
+            if not self._capture_cancel.is_set():
+                self._sound_fx.play(StarkCue.DONE)
+            return True, None
+        finally:
+            await session.close()
+            self._active_live_session = None
 
     async def _execute_turn(
         self, user_text: str, audio_wav: bytes | None, speak: bool, play_done_cue: bool = True
@@ -630,59 +884,12 @@ class JarvisOrchestrator:
                 for tc in resp.tool_calls:
                     if self._capture_cancel.is_set():
                         break
-                    tool = self._registry.get(tc.name)
-                    if tool is None:
-                        result = ToolResult.fail(f"Unknown tool '{tc.name}'.")
-                        self._history.append(
-                            LlmMessage(role="tool", tool_name=tc.name, tool_call_id=tc.id, content=result.output)
-                        )
-                        continue
-
-                    needs_confirm, confirm_summary = tool.requires_confirmation(tc.arguments, s.safety_mode)
-                    approved = True
-                    if needs_confirm:
-                        approved = await self._request_confirmation(
-                            tool_name=tc.name,
-                            summary=confirm_summary,
-                            arguments=tc.arguments,
-                            speak=speak,
-                            language=turn_lang or detected_lang,
-                        )
-                    if not approved:
-                        self._sound_fx.play(StarkCue.ABORT)
-                        self._db.log_audit(
-                            tc.name,
-                            json.dumps(tc.arguments, ensure_ascii=False),
-                            tool.spec.risk_level.value,
-                            approved=False,
-                            success=False,
-                            summary="Cancelled by user.",
-                        )
-                        self._history.append(
-                            LlmMessage(
-                                role="tool",
-                                tool_name=tc.name,
-                                tool_call_id=tc.id,
-                                content="Action cancelled by the user.",
-                            )
-                        )
-                        continue
-
-                    self._sound_fx.play(StarkCue.EXECUTE)
-                    await self._set_state("EXECUTING", f"{tc.name}...")
-                    try:
-                        result = await tool.execute(tc.arguments, tool_ctx)
-                    except Exception as exc:
-                        log.exception("Tool %s failed: %s", tc.name, exc)
-                        result = ToolResult.fail(f"Tool '{tc.name}' error: {exc}")
-
-                    self._db.log_audit(
-                        tc.name,
-                        json.dumps(tc.arguments, ensure_ascii=False),
-                        tool.spec.risk_level.value,
-                        approved=True,
-                        success=result.success,
-                        summary=result.output[:300],
+                    result = await self._execute_single_tool(
+                        tool_name=tc.name,
+                        arguments=tc.arguments,
+                        tool_ctx=tool_ctx,
+                        speak=speak,
+                        language=turn_lang or detected_lang,
                     )
                     self._history.append(
                         LlmMessage(
@@ -692,7 +899,6 @@ class JarvisOrchestrator:
                             content=result.output,
                         )
                     )
-                    await self._set_state("THINKING", "Analyzing result...")
 
             if speech_session is not None:
                 await speech_session.finish()

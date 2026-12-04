@@ -1,6 +1,7 @@
 package com.jarvis.assistant.assist
 
 import android.util.Log
+import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.ChatMessage
 import com.jarvis.assistant.agent.JarvisLanguageDetector
 import com.jarvis.assistant.agent.JarvisOrchestrator
@@ -11,8 +12,10 @@ import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.data.JarvisRepository
 import com.jarvis.assistant.data.SecureSettingsStore
+import com.jarvis.assistant.voice.GeminiLiveClient
 import com.jarvis.assistant.voice.JarvisSpeechOptions
 import com.jarvis.assistant.voice.JarvisVoiceEngine
+import com.jarvis.assistant.voice.LiveSessionConfig
 import com.jarvis.assistant.voice.SentenceChunker
 import com.jarvis.assistant.voice.StarkCue
 import com.jarvis.assistant.voice.StarkSoundEffects
@@ -36,6 +39,7 @@ interface OverlaySessionHandle {
     fun onDirectiveReplyReady(reply: String, shouldExitImmediately: Boolean, replyLanguage: SpokenLanguage)
     fun onDirectiveAborted()
     fun onVoiceConfirmationPrompt(pending: PendingConfirmation, language: SpokenLanguage)
+    fun onLiveStateUpdate(state: JarvisState, tag: String, primary: String, secondary: String) {}
 }
 
 /**
@@ -49,9 +53,13 @@ class JarvisTaskCoordinator(
     private val repository: JarvisRepository,
     private val settingsStore: SecureSettingsStore,
     private val voiceEngine: JarvisVoiceEngine,
-    private val soundEffects: StarkSoundEffects
+    private val soundEffects: StarkSoundEffects,
+    private val geminiLiveClient: GeminiLiveClient = GeminiLiveClient()
 ) {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val isLiveVoiceActive: StateFlow<Boolean> = geminiLiveClient.isActive
+    val liveRmsLevel: StateFlow<Float> = geminiLiveClient.rmsLevel
 
     @Volatile
     private var activeOverlay: OverlaySessionHandle? = null
@@ -111,6 +119,258 @@ class JarvisTaskCoordinator(
     }
 
     fun isTaskActive(): Boolean = activeTaskJob?.isActive == true
+
+    fun isLiveVoiceEligible(settings: JarvisSettings = settingsStore.current()): Boolean =
+        settings.provider == AiProvider.GEMINI &&
+            settings.liveVoiceModeEnabled &&
+            settings.geminiApiKey.isNotBlank() &&
+            settings.ttsEnabled
+
+    /**
+     * Runs a Gemini 4 Live (~0.39s WebSocket) bidirectional speech-to-speech voice turn.
+     * - Streams 16 kHz mic audio in, plays 24 kHz StarkVoiceDsp audio out with instant barge-in.
+     * - Executes curated core/mesh + deep_think_specialist (Gemini 4 Neon) tool calls through Hard Safety Rails.
+     * - If Live fails before emitting audio:
+     *   - When speech was already captured, transparently runs Tier 1B REST audio fallback (zero repeat!).
+     *   - Otherwise invokes [onFallbackToStt] seamlessly so standard STT + Tier 0/1B takes over.
+     */
+    fun startLiveVoiceSession(onFallbackToStt: () -> Unit) {
+        activeTaskJob?.cancel()
+        geminiLiveClient.stop()
+        voiceEngine.stopSpeaking()
+        voiceEngine.stopListening()
+        voiceEngine.stopCancelMonitor()
+
+        val settingsSnapshot = settingsStore.current()
+        if (!isLiveVoiceEligible(settingsSnapshot)) {
+            onFallbackToStt()
+            return
+        }
+
+        _taskActive.value = true
+        activeTaskJob = appScope.launch {
+            try {
+                val liveConfig = LiveSessionConfig(
+                    apiKey = settingsSnapshot.geminiApiKey,
+                    preferredModel = settingsSnapshot.liveVoiceModel,
+                    voiceName = settingsSnapshot.voiceProfile.geminiVoiceName,
+                    systemPrompt = orchestrator.buildLiveSystemPrompt(settingsSnapshot),
+                    tools = orchestrator.allToolSpecs(),
+                    intercomDspEnabled = settingsSnapshot.intercomDspEnabled
+                )
+
+                val result = geminiLiveClient.runVoiceSession(
+                    config = liveConfig,
+                    onStateChanged = { st, detail ->
+                        appScope.launch {
+                            val tag = when (st) {
+                                JarvisState.LISTENING -> "Listening"
+                                JarvisState.SPEAKING -> "Jarvis"
+                                JarvisState.EXECUTING -> "Working"
+                                JarvisState.AWAITING_AUTH -> "Confirmation"
+                                else -> "Thinking"
+                            }
+                            val secondary = if (st == JarvisState.EXECUTING) {
+                                detail.substringAfter("•").trim().replace('_', ' ').replaceFirstChar { it.uppercase() }
+                            } else ""
+                            activeOverlay?.takeIf { it.isOverlayVisible() }
+                                ?.onLiveStateUpdate(st, tag, "", secondary)
+                        }
+                    },
+                    onInputTranscript = { transcript ->
+                        appScope.launch {
+                            activeOverlay?.takeIf { it.isOverlayVisible() }
+                                ?.onLiveStateUpdate(JarvisState.LISTENING, "Listening", transcript, "")
+                        }
+                    },
+                    onOutputTranscript = { replyText ->
+                        appScope.launch {
+                            activeOverlay?.takeIf { it.isOverlayVisible() }
+                                ?.onDirectiveStreamingCaption(replyText, audioStarted = true)
+                        }
+                    },
+                    onExecuteTool = { call ->
+                        orchestrator.executeGuardedToolCallForLive(call)
+                    }
+                )
+
+                if (result.aborted) {
+                    soundEffects.play(StarkCue.ABORT)
+                    activeOverlay?.onDirectiveAborted()
+                    return@launch
+                }
+
+                if (result.handledByLive) {
+                    val userText = result.userTranscript.ifBlank { "[Voice]" }
+                    val assistantText = result.assistantTranscript
+                    if (result.userTranscript.isNotBlank()) {
+                        repository.addMessage(ChatMessage(role = MessageRole.USER, content = result.userTranscript))
+                    }
+                    if (assistantText.isNotBlank()) {
+                        lastSpokenLanguage = JarvisLanguageDetector.detectReplyLanguage(assistantText, fallback = lastSpokenLanguage)
+                        repository.addMessage(
+                            ChatMessage(
+                                role = MessageRole.ASSISTANT,
+                                content = assistantText,
+                                traces = result.traces
+                            )
+                        )
+                        onTurnCompleted?.invoke(userText, assistantText)
+                    }
+                    soundEffects.play(StarkCue.DONE)
+                    val usedScreenOrApp = result.traces.any { it.toolName in exitAfterTools && it.success }
+                    val ov = activeOverlay
+                    if (ov != null && ov.isOverlayVisible()) {
+                        ov.onStreamingSpeechComplete(assistantText, usedScreenOrApp)
+                    }
+                    return@launch
+                }
+
+                // Live failed before emitting audio — transparent zero-repeat Tier 1B fallback!
+                Log.i(TAG, "Gemini Live fallback triggered: ${result.fallbackReason ?: "unavailable"}")
+                val bufferedWav = result.bufferedMicWav
+                if (bufferedWav != null && bufferedWav.isNotEmpty()) {
+                    _taskActive.value = false
+                    submitBufferedAudioFallback(bufferedWav)
+                } else {
+                    _taskActive.value = false
+                    onFallbackToStt()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                geminiLiveClient.stop()
+                throw ce
+            } finally {
+                _taskActive.value = false
+            }
+        }
+    }
+
+    /**
+     * Feeds RAM-buffered 16 kHz WAV audio directly into Tier 1B Gemini + Gemini 3.8 Neural TTS
+     * when Gemini Live drops after speech began, so the user never has to repeat themselves.
+     */
+    fun submitBufferedAudioFallback(audioWav: ByteArray) {
+        activeTaskJob?.cancel()
+        val settingsSnapshot = settingsStore.current()
+        _taskActive.value = true
+        voiceEngine.startCancelMonitor(settingsSnapshot.languageMode) {
+            triggerInstantVoiceCancel()
+        }
+        activeTaskJob = appScope.launch {
+            val streamLock = Any()
+            var streamSession: JarvisVoiceEngine.SpeechStreamSession? = null
+            val sentenceChunker = SentenceChunker()
+            var streamExitImmediately = false
+            var streamFinalReply = ""
+            var streamAudioStarted = false
+
+            try {
+                val history = repository.messages.value
+                val outcome = orchestrator.processAudioInput(
+                    audioWav = audioWav,
+                    recentHistory = history,
+                    fallbackLanguage = lastSpokenLanguage,
+                    onStreamingText = { accumulated, delta, streamLang ->
+                        val started = synchronized(streamLock) { streamAudioStarted }
+                        appScope.launch {
+                            activeOverlay?.takeIf { it.isOverlayVisible() }
+                                ?.onDirectiveStreamingCaption(accumulated, started)
+                        }
+                        val s = settingsStore.current()
+                        if (!s.ttsEnabled) return@processAudioInput
+                        synchronized(streamLock) {
+                            val readySentences = sentenceChunker.append(delta)
+                            if (readySentences.isEmpty()) return@synchronized
+                            val session = streamSession ?: run {
+                                if (activeOverlay?.isOverlayVisible() != true) {
+                                    _headlessSpeechActive.value = true
+                                }
+                                voiceEngine.openSpeechStream(
+                                    options = buildSpeechOptions(s, language = streamLang),
+                                    onAudioStarted = {
+                                        val caption = synchronized(streamLock) {
+                                            streamAudioStarted = true
+                                            streamFinalReply.ifBlank { accumulated }
+                                        }
+                                        activeOverlay?.takeIf { it.isOverlayVisible() }
+                                            ?.onDirectiveStreamingCaption(caption, audioStarted = true)
+                                    },
+                                    onAllFinished = {
+                                        _headlessSpeechActive.value = false
+                                        voiceEngine.stopCancelMonitor()
+                                        val (replySnap, exitSnap) = synchronized(streamLock) {
+                                            streamFinalReply to streamExitImmediately
+                                        }
+                                        activeOverlay?.takeIf { it.isOverlayVisible() }
+                                            ?.onStreamingSpeechComplete(replySnap, exitSnap)
+                                    }
+                                ).also { streamSession = it }
+                            }
+                            readySentences.forEach { session.enqueueSentence(it) }
+                        }
+                    }
+                )
+                lastSpokenLanguage = outcome.replyLanguage
+                repository.addMessage(
+                    ChatMessage(role = MessageRole.ASSISTANT, content = outcome.reply, traces = outcome.traces)
+                )
+                if (!outcome.aborted) {
+                    onTurnCompleted?.invoke("[Voice]", outcome.reply)
+                }
+
+                val usedScreenOrApp = outcome.traces.any { it.toolName in exitAfterTools && it.success }
+                val overlay = activeOverlay
+                if (outcome.aborted) {
+                    voiceEngine.stopCancelMonitor()
+                    synchronized(streamLock) { streamSession?.cancel() }
+                    _headlessSpeechActive.value = false
+                    soundEffects.play(StarkCue.ABORT)
+                    overlay?.onDirectiveAborted()
+                    return@launch
+                }
+
+                soundEffects.play(StarkCue.DONE)
+                val activeStream = synchronized(streamLock) { streamSession }
+                if (activeStream != null) {
+                    val started = synchronized(streamLock) {
+                        streamFinalReply = outcome.reply
+                        streamExitImmediately = usedScreenOrApp
+                        sentenceChunker.flush()?.let { activeStream.enqueueSentence(it) }
+                        streamAudioStarted
+                    }
+                    overlay?.takeIf { it.isOverlayVisible() }?.onDirectiveStreamingCaption(outcome.reply, started)
+                    activeStream.finish()
+                } else if (overlay != null && overlay.isOverlayVisible()) {
+                    overlay.onDirectiveReplyReady(outcome.reply, usedScreenOrApp, outcome.replyLanguage)
+                } else {
+                    val s = settingsStore.current()
+                    if (s.ttsEnabled) {
+                        _headlessSpeechActive.value = true
+                        voiceEngine.speak(
+                            text = outcome.reply,
+                            options = buildSpeechOptions(s, language = outcome.replyLanguage),
+                            onFinished = {
+                                _headlessSpeechActive.value = false
+                                voiceEngine.stopCancelMonitor()
+                            }
+                        )
+                    } else {
+                        voiceEngine.stopCancelMonitor()
+                    }
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                voiceEngine.stopCancelMonitor()
+                synchronized(streamLock) { streamSession?.cancel() }
+                _headlessSpeechActive.value = false
+                throw ce
+            } finally {
+                _taskActive.value = false
+                if (!voiceEngine.isSpeaking.value && !_headlessSpeechActive.value) {
+                    voiceEngine.stopCancelMonitor()
+                }
+            }
+        }
+    }
 
     /**
      * Called by screen/app tools before inspecting or tapping the phone.
@@ -290,6 +550,7 @@ class JarvisTaskCoordinator(
     }
 
     fun abortActiveTask() {
+        geminiLiveClient.stop()
         voiceEngine.stopCancelMonitor()
         _taskActive.value = false
         _headlessSpeechActive.value = false
@@ -300,6 +561,7 @@ class JarvisTaskCoordinator(
 
     fun triggerInstantVoiceCancel(fromRemote: Boolean = false) {
         Log.i(TAG, "Instant voice cancel kill-switch engaged (fromRemote=$fromRemote)!")
+        geminiLiveClient.stop()
         voiceEngine.stopCancelMonitor()
         voiceEngine.stopSpeaking()
         abortActiveTask()

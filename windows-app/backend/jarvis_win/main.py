@@ -42,6 +42,7 @@ from . import (
 )
 from .agent.orchestrator import JarvisOrchestrator
 from .audio.cancel_monitor import VoiceCancelMonitor
+from .audio.gemini_live import GeminiLiveClient
 from .audio.sound_cues import StarkCue, StarkSoundEffects
 from .audio.tts_dsp import GeminiTtsClient
 from .audio.wake_word import SpeakerVoiceprintEngine, WakeWordService, record_enrollment_clip
@@ -182,6 +183,7 @@ class JarvisRuntime:
 
         self.sound_fx = StarkSoundEffects(lambda: self.settings_store.current.sound_effects_enabled)
         self.tts_client = GeminiTtsClient()
+        self.live_client = GeminiLiveClient()
         self.arbitrator = WakeArbitrator(window_ms=65)
         self.sync_engine = SyncEngine(self.db)
 
@@ -231,6 +233,7 @@ class JarvisRuntime:
             resume_wake_word=self.wake_service.resume,
             arm_cancel_monitor=self.cancel_monitor.arm,
             disarm_cancel_monitor=self.cancel_monitor.disarm,
+            live_client=self.live_client,
         )
 
         self._telemetry_task: asyncio.Task | None = None
@@ -775,6 +778,14 @@ def create_app(
 
         if not cur.tts_enabled:
             voice_engine = "TTS Muted"
+        elif (
+            (cur.provider or "GEMINI").upper() == "GEMINI"
+            and cur.live_voice_mode_enabled
+            and cur.gemini_api_key.strip()
+        ):
+            live_model = runtime.live_client.cached_model or cur.live_voice_model or "gemini-4-live"
+            dsp_suffix = " + Stark DSP" if cur.intercom_dsp_enabled else ""
+            voice_engine = f"Gemini Live ({live_model}) + Gemini 3.8 TTS{dsp_suffix}"
         elif cur.neural_jarvis_voice and cur.gemini_api_key.strip():
             tts_model = runtime.tts_client.cached_model or "gemini-3.8-flash-lite-tts"
             dsp_suffix = " + Stark DSP" if cur.intercom_dsp_enabled else ""
@@ -800,6 +811,8 @@ def create_app(
             "thinking_level": cur.thinking_level,
             "auto_escalate_strong_model": bool(cur.auto_escalate_strong_model),
             "strong_model": cur.strong_model,
+            "live_voice_mode_enabled": bool(cur.live_voice_mode_enabled),
+            "live_voice_model": runtime.live_client.cached_model or cur.live_voice_model,
             "voice_engine": voice_engine,
             "tools_count": len(runtime.registry.names()),
         }

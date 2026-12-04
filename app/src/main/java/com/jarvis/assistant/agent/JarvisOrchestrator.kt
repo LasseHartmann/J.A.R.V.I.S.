@@ -67,6 +67,209 @@ class JarvisOrchestrator(
         transition(JarvisState.IDLE, "Operation aborted by user")
     }
 
+    fun allToolSpecs() = toolExecutor.allSpecs()
+
+    fun buildLiveSystemPrompt(settings: JarvisSettings = settingsProvider()): String {
+        val toolSpecs = toolExecutor.allSpecs()
+        return JarvisPersona.buildSystemPrompt(
+            settings = settings,
+            telemetryContext = telemetrySummaryProvider(),
+            memories = store.getMemoriesSnapshot(),
+            replyLanguage = SpokenLanguage.ENGLISH,
+            hasIrBlaster = toolSpecs.any { it.name == "control_ir_device" },
+            pcLinked = toolSpecs.any { it.name == "pc_bridge_action" },
+            selfCapabilities = selfCapabilitiesProvider(),
+            meshDevices = meshDevicesProvider(),
+            recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
+            forLiveAudio = true
+        )
+    }
+
+    /**
+     * Executes a single tool call requested by Gemini Live through the exact same Hard Safety Rails
+     * (SafetyGuard + voice confirmation gate + audit log + live traces) as REST turns.
+     */
+    suspend fun executeGuardedToolCallForLive(call: ToolCall): Pair<ToolResult, ToolExecutionTrace> {
+        val settings = settingsProvider()
+        transition(JarvisState.EXECUTING, formatExecutingDetail(1, call))
+        val pair = runGuardedToolCall(call, settings)
+        _liveTraces.value = _liveTraces.value + pair.second
+        return pair
+    }
+
+    /**
+     * Zero-repeat Tier 1B audio fallback: feeds RAM-buffered 16 kHz WAV directly into Gemini
+     * (Flash-Lite / Hydrogen) when Gemini Live disconnects before emitting audio.
+     */
+    suspend fun processAudioInput(
+        audioWav: ByteArray,
+        recentHistory: List<ChatMessage>,
+        fallbackLanguage: SpokenLanguage = SpokenLanguage.ENGLISH,
+        onStreamingText: ((accumulated: String, delta: String, replyLanguage: SpokenLanguage) -> Unit)? = null
+    ): OrchestratorOutcome {
+        abortFlag.set(false)
+        _liveTraces.value = emptyList()
+        val settings = settingsProvider()
+        val traces = mutableListOf<ToolExecutionTrace>()
+        var lockedLang = when (settings.languageMode) {
+            JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
+            JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
+            JarvisLanguageMode.BILINGUAL_EN_DE -> fallbackLanguage
+        }
+
+        try {
+            val llmClient = llmClientFactory(settings)
+            if (llmClient == null) {
+                transition(JarvisState.IDLE, "Offline Reflex Core active")
+                val msg = if (lockedLang == SpokenLanguage.GERMAN) {
+                    "Mein Cloud-Kern ist nicht verbunden, ${settings.userTitle}."
+                } else {
+                    "My cloud neural core is not connected, ${settings.userTitle}."
+                }
+                return OrchestratorOutcome(reply = msg, traces = traces, replyLanguage = lockedLang)
+            }
+
+            val toolSpecs = toolExecutor.allSpecs()
+            val systemPrompt = JarvisPersona.buildSystemPrompt(
+                settings = settings,
+                telemetryContext = telemetrySummaryProvider(),
+                memories = store.getMemoriesSnapshot(),
+                replyLanguage = lockedLang,
+                hasIrBlaster = toolSpecs.any { it.name == "control_ir_device" },
+                pcLinked = toolSpecs.any { it.name == "pc_bridge_action" },
+                selfCapabilities = selfCapabilitiesProvider(),
+                meshDevices = meshDevicesProvider(),
+                recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
+                forLiveAudio = false
+            )
+
+            val messages = mutableListOf<LlmMessage>()
+            recentHistory.takeLast(12).forEach { m ->
+                when (m.role) {
+                    MessageRole.USER -> messages.add(LlmMessage.User(m.content))
+                    MessageRole.ASSISTANT -> messages.add(LlmMessage.Assistant(m.content))
+                    MessageRole.SYSTEM -> Unit
+                }
+            }
+            val audioMsgIdx = messages.size
+            messages.add(
+                LlmMessage.User(
+                    content = "Respond strictly in the exact language spoken in this voice recording.",
+                    audioWav = audioWav
+                )
+            )
+
+            val maxSteps = settings.maxAgentSteps.coerceIn(2, 20)
+            for (step in 1..maxSteps) {
+                if (abortFlag.get()) {
+                    transition(JarvisState.IDLE, "Aborted")
+                    return OrchestratorOutcome(
+                        reply = if (lockedLang == SpokenLanguage.GERMAN) "Auftrag abgebrochen, ${settings.userTitle}." else "Task aborted, ${settings.userTitle}.",
+                        traces = traces,
+                        aborted = true,
+                        replyLanguage = lockedLang
+                    )
+                }
+
+                transition(JarvisState.THINKING, "Neural cycle $step/$maxSteps...")
+                val tagFilter = StreamingLanguageTagFilter()
+                val response = llmClient.completeStreaming(systemPrompt, messages, toolSpecs) { delta ->
+                    if (!abortFlag.get() && delta.isNotEmpty()) {
+                        val cleanDelta = tagFilter.push(delta)
+                        if (cleanDelta.isNotEmpty()) {
+                            val accText = tagFilter.cleanText()
+                            tagFilter.detectedTag?.let { lockedLang = it }
+                            val streamLang = when (settings.languageMode) {
+                                JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
+                                JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
+                                JarvisLanguageMode.BILINGUAL_EN_DE -> {
+                                    tagFilter.detectedTag ?: if (accText.length >= 12) {
+                                        JarvisLanguageDetector.detectReplyLanguage(accText, fallback = lockedLang)
+                                    } else {
+                                        lockedLang
+                                    }
+                                }
+                            }
+                            onStreamingText?.invoke(accText, cleanDelta, streamLang)
+                        }
+                    }
+                }
+                val trailingFlush = tagFilter.flush()
+                if (!abortFlag.get() && trailingFlush.isNotEmpty() && response.toolCalls.isEmpty()) {
+                    val accText = tagFilter.cleanText()
+                    tagFilter.detectedTag?.let { lockedLang = it }
+                    val streamLang = when (settings.languageMode) {
+                        JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
+                        JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
+                        JarvisLanguageMode.BILINGUAL_EN_DE -> {
+                            tagFilter.detectedTag ?: JarvisLanguageDetector.detectReplyLanguage(accText, fallback = lockedLang)
+                        }
+                    }
+                    onStreamingText?.invoke(accText, trailingFlush, streamLang)
+                }
+
+                // Strip heavy WAV payload after step 1 without causing English-only language amnesia
+                if (step == 1 && audioMsgIdx < messages.size) {
+                    messages[audioMsgIdx] = LlmMessage.User(
+                        content = "[User spoke a voice command — reply strictly in the EXACT same language they spoke, ignoring English tool outputs]",
+                        audioWav = null
+                    )
+                }
+
+                if (response.toolCalls.isEmpty()) {
+                    val parsed = JarvisLanguageDetector.parseLanguageTag(response.text)
+                    val taggedLang = parsed.language ?: tagFilter.detectedTag
+                    val defaultDone = if (lockedLang == SpokenLanguage.GERMAN) "Erledigt, ${settings.userTitle}." else "Done, ${settings.userTitle}."
+                    val finalReply = parsed.text.trim().ifBlank { defaultDone }
+                    val replyLang = when (settings.languageMode) {
+                        JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
+                        JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
+                        JarvisLanguageMode.BILINGUAL_EN_DE -> {
+                            taggedLang ?: JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = lockedLang)
+                        }
+                    }
+                    transition(JarvisState.IDLE, "Standby")
+                    return OrchestratorOutcome(reply = finalReply, traces = traces, replyLanguage = replyLang)
+                }
+
+                messages.add(LlmMessage.Assistant(response.text, response.toolCalls, response.rawGeminiParts))
+                for (call in response.toolCalls) {
+                    if (abortFlag.get()) {
+                        transition(JarvisState.IDLE, "Aborted")
+                        return OrchestratorOutcome(
+                            reply = if (lockedLang == SpokenLanguage.GERMAN) "Vorgang gestoppt, ${settings.userTitle}." else "Operation halted, ${settings.userTitle}.",
+                            traces = traces,
+                            aborted = true,
+                            replyLanguage = lockedLang
+                        )
+                    }
+                    transition(JarvisState.EXECUTING, formatExecutingDetail(step, call))
+                    val (result, trace) = runGuardedToolCall(call, settings)
+                    traces.add(trace)
+                    _liveTraces.value = traces.toList()
+                    messages.add(LlmMessage.ToolOutput(call.id, call.name, result.output))
+                }
+            }
+
+            transition(JarvisState.IDLE, "Max pilot steps reached")
+            return OrchestratorOutcome(
+                reply = if (lockedLang == SpokenLanguage.GERMAN) "Sicherheitslimit erreicht, ${settings.userTitle}." else "Maximum autonomous step limit reached, ${settings.userTitle}.",
+                traces = traces,
+                replyLanguage = lockedLang
+            )
+        } catch (ce: CancellationException) {
+            transition(JarvisState.IDLE, "Cancelled")
+            throw ce
+        } catch (err: Throwable) {
+            transition(JarvisState.ERROR, err.message ?: "Execution error")
+            return OrchestratorOutcome(
+                reply = if (lockedLang == SpokenLanguage.GERMAN) "Systemfehler aufgetreten, ${settings.userTitle}: ${err.message ?: "Unbekannter Fehler"}" else "I encountered a systems fault, ${settings.userTitle}: ${err.message ?: "Unknown error"}",
+                traces = traces,
+                replyLanguage = lockedLang
+            )
+        }
+    }
+
     suspend fun processUserInput(
         rawInput: String,
         recentHistory: List<ChatMessage>,

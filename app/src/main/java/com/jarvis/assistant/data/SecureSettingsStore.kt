@@ -12,6 +12,7 @@ import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.JarvisVoiceProfile
+import com.jarvis.assistant.agent.LiveVoiceModel
 import com.jarvis.assistant.agent.MeshCrypto
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.PersonaStyle
@@ -145,6 +146,9 @@ class SecureSettingsStore(context: Context) {
             thinkingLevel = ThinkingLevel.fromStored(prefs.getString(KEY_THINKING_LEVEL, ThinkingLevel.MINIMAL.apiValue)).apiValue,
             autoEscalateStrongModel = prefs.getBoolean(KEY_AUTO_ESCALATE_STRONG_MODEL, true),
             strongModel = prefs.getString(KEY_STRONG_MODEL, GeminiModel.NEON.apiId).orEmpty().trim().ifBlank { GeminiModel.NEON.apiId },
+            liveVoiceModeEnabled = prefs.getBoolean(KEY_LIVE_VOICE_MODE_ENABLED, true),
+            liveVoiceModel = prefs.getString(KEY_LIVE_VOICE_MODEL, LiveVoiceModel.GEMINI_4_LIVE.apiId)
+                .orEmpty().trim().ifBlank { LiveVoiceModel.GEMINI_4_LIVE.apiId },
             openAiApiKey = decryptSecret(prefs.getString(KEY_OPENAI_API_KEY, "") ?: ""),
             openAiBaseUrl = prefs.getString(KEY_OPENAI_BASE_URL, AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl) ?: AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl,
             openAiModel = prefs.getString(KEY_OPENAI_MODEL, AiProvider.OPENAI_COMPATIBLE.defaultModel) ?: AiProvider.OPENAI_COMPATIBLE.defaultModel,
@@ -205,6 +209,8 @@ class SecureSettingsStore(context: Context) {
             .putString(KEY_THINKING_LEVEL, ThinkingLevel.fromStored(s.thinkingLevel).apiValue)
             .putBoolean(KEY_AUTO_ESCALATE_STRONG_MODEL, s.autoEscalateStrongModel)
             .putString(KEY_STRONG_MODEL, s.strongModel.trim().ifBlank { GeminiModel.NEON.apiId })
+            .putBoolean(KEY_LIVE_VOICE_MODE_ENABLED, s.liveVoiceModeEnabled)
+            .putString(KEY_LIVE_VOICE_MODEL, s.liveVoiceModel.trim().ifBlank { LiveVoiceModel.GEMINI_4_LIVE.apiId })
             .putString(KEY_OPENAI_API_KEY, encryptSecret(s.openAiApiKey.trim()))
             .putString(KEY_OPENAI_BASE_URL, s.openAiBaseUrl.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl })
             .putString(KEY_OPENAI_MODEL, s.openAiModel.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultModel })
@@ -321,6 +327,8 @@ class SecureSettingsStore(context: Context) {
         private const val KEY_THINKING_LEVEL = "thinking_level"
         private const val KEY_AUTO_ESCALATE_STRONG_MODEL = "auto_escalate_strong_model"
         private const val KEY_STRONG_MODEL = "strong_model"
+        private const val KEY_LIVE_VOICE_MODE_ENABLED = "live_voice_mode_enabled"
+        private const val KEY_LIVE_VOICE_MODEL = "live_voice_model"
         private const val KEY_OPENAI_API_KEY = "openai_api_key"
         private const val KEY_OPENAI_BASE_URL = "openai_base_url"
         private const val KEY_OPENAI_MODEL = "openai_model"

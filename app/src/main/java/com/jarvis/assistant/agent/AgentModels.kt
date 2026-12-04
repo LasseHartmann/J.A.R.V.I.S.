@@ -119,6 +119,28 @@ enum class ThinkingLevel(
     }
 }
 
+enum class LiveVoiceModel(
+    val apiId: String,
+    val displayName: String,
+    val description: String
+) {
+    GEMINI_4_LIVE(
+        apiId = "gemini-4-live",
+        displayName = "Gemini 4 Live",
+        description = "Fastest ~0.39s bidirectional speech-to-speech"
+    ),
+    GEMINI_38_LIVE(
+        apiId = "gemini-3.8-live",
+        displayName = "Gemini 3.8 Live",
+        description = "Low-latency native speech-to-speech fallback"
+    );
+
+    companion object {
+        fun fromApiId(id: String?): LiveVoiceModel =
+            entries.firstOrNull { it.apiId.equals(id?.trim(), ignoreCase = true) } ?: GEMINI_4_LIVE
+    }
+}
+
 enum class AiProvider(
     val displayName: String,
     val defaultModel: String,
@@ -319,6 +341,8 @@ data class JarvisSettings(
     val thinkingLevel: String = ThinkingLevel.MINIMAL.apiValue,
     val autoEscalateStrongModel: Boolean = true,
     val strongModel: String = GeminiModel.NEON.apiId,
+    val liveVoiceModeEnabled: Boolean = true,
+    val liveVoiceModel: String = LiveVoiceModel.GEMINI_4_LIVE.apiId,
     val openAiApiKey: String = "",
     val openAiBaseUrl: String = AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl,
     val openAiModel: String = AiProvider.OPENAI_COMPATIBLE.defaultModel,

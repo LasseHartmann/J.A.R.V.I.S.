@@ -370,10 +370,26 @@ class GeminiLlmClient(
         for (msg in messages) {
             when (msg) {
                 is LlmMessage.User -> {
+                    val userParts = JSONArray()
+                    val audioBytes = msg.audioWav
+                    if (audioBytes != null && audioBytes.isNotEmpty()) {
+                        val b64 = java.util.Base64.getEncoder().encodeToString(audioBytes)
+                        userParts.put(
+                            JSONObject().put(
+                                "inlineData",
+                                JSONObject()
+                                    .put("mimeType", "audio/wav")
+                                    .put("data", b64)
+                            )
+                        )
+                    }
+                    if (msg.content.isNotBlank() || userParts.length() == 0) {
+                        userParts.put(JSONObject().put("text", msg.content))
+                    }
                     contents.put(
                         JSONObject()
                             .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", msg.content)))
+                            .put("parts", userParts)
                     )
                 }
 

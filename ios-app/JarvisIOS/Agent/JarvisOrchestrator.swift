@@ -328,6 +328,7 @@ final class JarvisOrchestrator: ObservableObject {
     let store: JarvisStore
     let soundFX: StarkSoundEffects
     let tts: GeminiTTSClient
+    let liveClient: GeminiLiveClient
     let voiceCapture: VoiceCaptureEngine
     private(set) var registry: ToolRegistry!
     private(set) var pcLink: PcLinkClient!
@@ -355,6 +356,7 @@ final class JarvisOrchestrator: ObservableObject {
         self.settings = loaded
         self.soundFX = StarkSoundEffects { [keychain] in keychain.loadSettings().soundEffectsEnabled }
         self.tts = GeminiTTSClient()
+        self.liveClient = GeminiLiveClient()
         self.voiceCapture = VoiceCaptureEngine()
 
         self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
@@ -534,6 +536,8 @@ final class JarvisOrchestrator: ObservableObject {
             || prev.thinkingLevel != next.thinkingLevel
             || prev.autoEscalateStrongModel != next.autoEscalateStrongModel
             || prev.strongModel != next.strongModel
+            || prev.liveVoiceModeEnabled != next.liveVoiceModeEnabled
+            || prev.liveVoiceModel != next.liveVoiceModel
             || prev.openAiBaseUrl != next.openAiBaseUrl
             || prev.openAiModel != next.openAiModel
             || prev.voiceProfile != next.voiceProfile
@@ -647,6 +651,7 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     private func handleInboundMediaPause() {
+        liveClient.stop()
         activeSpeechBridge?.cancel()
         activeSpeechBridge = nil
         activeSpeechSession?.stop()
@@ -727,6 +732,7 @@ final class JarvisOrchestrator: ObservableObject {
         activeTurnToken &+= 1
         voiceCapture.stopMonitor()
         voiceCapture.cancelActiveCapture()
+        liveClient.stop()
         activeSpeechBridge?.cancel()
         activeSpeechBridge = nil
         activeSpeechSession?.stop()
@@ -786,6 +792,53 @@ final class JarvisOrchestrator: ObservableObject {
         state = .listening
         caption = "Listening..."
 
+        let geminiApiKey = keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
+        var useLiveMode = settings.provider == .gemini
+            && settings.liveVoiceModeEnabled
+            && settings.ttsEnabled
+            && !geminiApiKey.isEmpty
+
+        if useLiveMode {
+            var liveTurns = 0
+            while !cancelRequested && state != .error && liveTurns < 6 {
+                if liveTurns > 0 {
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    if cancelRequested { break }
+                    state = .listening
+                    caption = "Listening for follow-up (Gemini Live)..."
+                }
+
+                let liveResult = await executeLiveVoiceTurn(apiKey: geminiApiKey, isFollowUp: liveTurns > 0)
+                if cancelRequested { break }
+
+                if liveResult.succeeded {
+                    if !liveResult.emittedAudio {
+                        break
+                    }
+                    liveTurns += 1
+                    if !settings.continuousConversation {
+                        break
+                    }
+                    continue
+                }
+
+                // Transparent zero-repeat fallback to Tier 1B when Live fails before emitting audio
+                useLiveMode = false
+                if let bufferedWav = liveResult.bufferedAudioWav {
+                    _ = await executeTurn(userText: "", audioWav: bufferedWav, speak: settings.ttsEnabled)
+                    await runTier1BFollowUpLoop(startingTurnCount: liveTurns + 1)
+                    await finishVoiceLoopUI()
+                    return
+                }
+                break
+            }
+
+            if useLiveMode || cancelRequested {
+                await finishVoiceLoopUI()
+                return
+            }
+        }
+
         guard let wav = await voiceCapture.captureUtteranceWAV(
             maxDurationSec: 11.0,
             startTimeoutSec: 5.0,
@@ -805,8 +858,12 @@ final class JarvisOrchestrator: ObservableObject {
         }
 
         _ = await executeTurn(userText: "", audioWav: wav, speak: settings.ttsEnabled)
+        await runTier1BFollowUpLoop(startingTurnCount: 0)
+        await finishVoiceLoopUI()
+    }
 
-        var turns = 0
+    private func runTier1BFollowUpLoop(startingTurnCount: Int) async {
+        var turns = startingTurnCount
         while settings.continuousConversation && !cancelRequested && state != .error && turns < 5 {
             try? await Task.sleep(nanoseconds: 280_000_000)
             if cancelRequested { break }
@@ -825,7 +882,9 @@ final class JarvisOrchestrator: ObservableObject {
             turns += 1
             _ = await executeTurn(userText: "", audioWav: followWav, speak: settings.ttsEnabled)
         }
+    }
 
+    private func finishVoiceLoopUI() async {
         if state == .error && !cancelRequested {
             try? await Task.sleep(nanoseconds: 2_200_000_000)
         } else if !cancelRequested {
@@ -835,6 +894,196 @@ final class JarvisOrchestrator: ObservableObject {
         caption = ""
         rmsLevel = 0
         refreshForegroundWakeMonitor()
+    }
+
+    private func executeLiveVoiceTurn(apiKey: String, isFollowUp: Bool) async -> GeminiLiveTurnResult {
+        activeTurnToken &+= 1
+        let turnToken = activeTurnToken
+        lastTurnDate = Date()
+
+        let devSnap = AppleDeviceTelemetry.snapshot()
+        refreshMeshDevices()
+        let selfDev = meshDevices.first(where: { $0.deviceId == settings.deviceId })
+        let crossDeviceContext: [MeshConversationTurn] = (history.count <= 1 && settings.conversationContinuityEnabled)
+            ? pcLink.loadRecentCrossDeviceTurns(withinMinutes: 30.0)
+            : []
+
+        let livePrompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: devSnap.summary,
+            memories: store.listMemories(),
+            protocols: store.listProtocols(),
+            pcLinked: registry.isPcLinked,
+            hasPendingSharedImage: pendingSharedImage != nil,
+            selfDevice: selfDev,
+            meshDevices: meshDevices,
+            recentCrossDeviceTurns: crossDeviceContext,
+            forLiveAudio: true
+        )
+
+        let turnSettings = settings
+        let turnClient = buildGeminiClient()
+        let ctx = buildToolRuntimeContext(turnSettings: turnSettings, turnClient: turnClient)
+        let activeSpecs = registry.activeSpecs()
+        let linkRef = pcLink!
+
+        let result = await liveClient.runLiveTurn(
+            apiKey: apiKey,
+            preferredModel: turnSettings.liveVoiceModel,
+            voiceProfile: turnSettings.voiceProfile,
+            dspEnabled: turnSettings.intercomDspEnabled,
+            systemPrompt: livePrompt,
+            tools: activeSpecs,
+            maxListenSec: isFollowUp ? 10.0 : 12.0,
+            startTimeoutSec: isFollowUp ? 4.2 : 5.2,
+            silenceTailSec: isFollowUp ? 0.72 : 0.85,
+            onStateChange: { [weak self] newState, newCaption in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeTurnToken == turnToken, !self.cancelRequested else { return }
+                    self.state = newState
+                    if !newCaption.isEmpty {
+                        self.caption = newCaption
+                    }
+                }
+            },
+            onRms: { [weak self] lvl in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeTurnToken == turnToken, !self.cancelRequested else { return }
+                    self.rmsLevel = lvl
+                }
+            },
+            onOutputTranscript: { [weak self] text in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeTurnToken == turnToken, !self.cancelRequested else { return }
+                    if !text.isEmpty {
+                        self.caption = text
+                    }
+                }
+            },
+            onToolCalls: { [weak self] calls in
+                guard let self else {
+                    return calls.map { (tc: ToolCallItem) -> (id: String, name: String, result: String) in
+                        (id: tc.id, name: tc.name, result: "Orchestrator unavailable.")
+                    }
+                }
+                return await self.executeLiveToolCalls(calls, ctx: ctx)
+            }
+        )
+
+        if !liveClient.lastEngineSummary.isEmpty {
+            voiceEngineStatus = liveClient.lastEngineSummary
+            voiceEngineError = liveClient.lastDiagnosticError
+        }
+
+        if result.succeeded && !cancelRequested {
+            if !result.inputTranscript.isEmpty {
+                messages.append(ChatMessage(isUser: true, text: result.inputTranscript))
+                if turnSettings.conversationContinuityEnabled {
+                    linkRef.publishConversationTurn(role: "user", text: result.inputTranscript)
+                }
+            }
+            if !result.outputTranscript.isEmpty {
+                messages.append(ChatMessage(isUser: false, text: result.outputTranscript))
+                if turnSettings.conversationContinuityEnabled {
+                    linkRef.publishConversationTurn(role: "assistant", text: result.outputTranscript)
+                }
+            }
+            if messages.count > 40 {
+                messages.removeFirst(messages.count - 40)
+            }
+        }
+        return result
+    }
+
+    private func executeLiveToolCalls(
+        _ calls: [ToolCallItem],
+        ctx: ToolRuntimeContext
+    ) async -> [(id: String, name: String, result: String)] {
+        var responses: [(id: String, name: String, result: String)] = []
+        for tc in calls {
+            if cancelRequested {
+                responses.append((id: tc.id, name: tc.name, result: "Action cancelled by the user."))
+                continue
+            }
+            guard let tool = registry.tool(named: tc.name) else {
+                responses.append((id: tc.id, name: tc.name, result: "Unknown tool '\(tc.name)'."))
+                continue
+            }
+            let args = tc.decodedArguments()
+            let (needsConfirm, summary) = tool.requiresConfirmation(args: args, safetyMode: settings.safetyMode)
+            var approved = true
+            if needsConfirm {
+                approved = await requestConfirmation(toolName: tc.name, summary: summary, isRemotePc: false)
+            }
+            if !approved {
+                soundFX.play(.abort)
+                store.logAudit(toolName: tc.name, riskLevel: tool.spec.riskLevel, approved: false, success: false, summary: "Cancelled by user.")
+                responses.append((id: tc.id, name: tc.name, result: "Action cancelled by the user."))
+                continue
+            }
+            soundFX.play(.execute)
+            state = .executing
+            caption = tc.name
+            let res = await tool.execute(args: args, ctx: ctx)
+            store.logAudit(toolName: tc.name, riskLevel: tool.spec.riskLevel, approved: true, success: res.success, summary: res.message)
+            responses.append((id: tc.id, name: tc.name, result: res.message))
+            state = .thinking
+            caption = "Analyzing..."
+        }
+        return responses
+    }
+
+    private func buildToolRuntimeContext(
+        turnSettings: JarvisSettings,
+        turnClient: GeminiClient
+    ) -> ToolRuntimeContext {
+        let turnImage = pendingSharedImage
+        let linkRef = pcLink!
+        let turnPcUrl = linkRef.activeBaseUrl()
+        return ToolRuntimeContext(
+            keychain: keychain,
+            store: store,
+            settingsProvider: { turnSettings },
+            geminiFactory: { turnClient },
+            pcBaseUrlProvider: { turnPcUrl },
+            sharedImageProvider: { turnImage },
+            onReminderChanged: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    LocalReminderScheduler.syncAll(self.store.listReminders(activeOnly: true))
+                }
+            },
+            meshRelayHandler: { target, action, payload in
+                await linkRef.relayToDevice(target: target, action: action, payload: payload)
+            },
+            meshRenameHandler: { [weak self] target, newName, newType in
+                let result = await linkRef.renameDevice(target: target, newName: newName, newType: newType)
+                await MainActor.run { [weak self] in
+                    self?.refreshMeshDevices()
+                }
+                return result
+            },
+            onlineDeviceIdsProvider: {
+                linkRef.onlineDeviceIds()
+            },
+            intercomHandler: { target, message in
+                await linkRef.sendIntercom(target: target, message: message)
+            },
+            mediaHandoffHandler: { target, url, pauseLocal in
+                await linkRef.handoffMedia(target: target, url: url, pauseLocal: pauseLocal)
+            },
+            beamImageHandler: { target, filename in
+                guard let imgBytes = turnImage else {
+                    return (false, "No photo or screenshot is loaded yet. Attach an image or run the Screenshot Shortcut first.")
+                }
+                return await linkRef.beamFileToDevice(
+                    target: target,
+                    filename: filename,
+                    mimeType: "image/jpeg",
+                    bytes: imgBytes
+                )
+            }
+        )
     }
 
     @discardableResult

@@ -126,6 +126,8 @@ enum CryptoBootstrap {
             "thinking_level": settings.thinkingLevel.rawValue,
             "auto_escalate_strong_model": settings.autoEscalateStrongModel,
             "strong_model": settings.strongModel,
+            "live_voice_mode_enabled": settings.liveVoiceModeEnabled,
+            "live_voice_model": settings.liveVoiceModel,
             "open_ai_api_key": keychain.getSecret(.openAiApiKey),
             "open_ai_base_url": settings.openAiBaseUrl,
             "open_ai_model": settings.openAiModel,

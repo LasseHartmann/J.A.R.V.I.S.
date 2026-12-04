@@ -80,6 +80,7 @@ import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.JarvisVoiceProfile
+import com.jarvis.assistant.agent.LiveVoiceModel
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
@@ -520,6 +521,42 @@ private fun ModelPickerSheetContent(
     Spacer(Modifier.height(16.dp))
     SheetGroupBox {
         SheetToggleRow(
+            title = "Gemini 4 Live Voice (~0.39s WebSocket · auto-fallback)",
+            subtitle = "On-demand bidirectional speech-to-speech with StarkVoiceDSP, barge-in & instant Tier 1B fallback",
+            checked = settings.liveVoiceModeEnabled,
+            accent = accent,
+            onCheckedChange = { enabled -> onUpdateSettings { it.copy(liveVoiceModeEnabled = enabled) } }
+        )
+    }
+
+    if (settings.liveVoiceModeEnabled) {
+        val selectedLiveModel = LiveVoiceModel.fromApiId(settings.liveVoiceModel)
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "Live voice model",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = JarvisPalette.TextSecondary
+        )
+        Spacer(Modifier.height(6.dp))
+        SegmentedRow(
+            options = LiveVoiceModel.entries,
+            selected = selectedLiveModel,
+            labelOf = { it.displayName },
+            accent = accent,
+            onSelect = { lm -> onUpdateSettings { it.copy(liveVoiceModel = lm.apiId) } }
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = selectedLiveModel.description,
+            fontSize = 12.sp,
+            color = JarvisPalette.TextSecondary
+        )
+    }
+
+    Spacer(Modifier.height(16.dp))
+    SheetGroupBox {
+        SheetToggleRow(
             title = "Auto-escalate complex tasks → Gemini 4 Neon",
             subtitle = "Routes deep reasoning, coding, debugging & planning to ${GeminiModel.fromApiId(settings.strongModel).displayName} (MEDIUM)",
             checked = settings.autoEscalateStrongModel,
@@ -579,6 +616,12 @@ private fun AboutJarvisSheetContent(
             "Gemini Neural (${settings.voiceProfile.geminiVoiceName})"
         else -> "Offline System Voice"
     }
+    val liveVoiceLabel = when {
+        !settings.liveVoiceModeEnabled -> "Off (Tier 1B REST)"
+        settings.provider != AiProvider.GEMINI -> "Standby (Gemini only)"
+        settings.geminiApiKey.isBlank() -> "Standby (add Gemini key)"
+        else -> "Active · ${LiveVoiceModel.fromApiId(settings.liveVoiceModel).displayName} (~0.39s)"
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -628,6 +671,12 @@ private fun AboutJarvisSheetContent(
         SheetDivider()
         AboutDiagRow("Voice Engine", voiceEngineLabel)
         SheetDivider()
+        AboutDiagRow(
+            "Live Voice Mode",
+            liveVoiceLabel,
+            valueColor = if (liveVoiceLabel.startsWith("Active")) JarvisPalette.Success else JarvisPalette.TextSecondary
+        )
+        SheetDivider()
         AboutDiagRow("Registered Tools", "$registeredToolsCount tools")
     }
 
@@ -635,6 +684,8 @@ private fun AboutJarvisSheetContent(
     Text("Architecture & Security", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
     Spacer(Modifier.height(8.dp))
     SheetGroupBox {
+        AboutBadgeRow("Gemini 4 Live WebSocket · Auto-Fallback", "~0.39s bidirectional audio + StarkVoiceDSP + Neon Tier 2")
+        SheetDivider()
         AboutBadgeRow("On-Device Wake & Voiceprint", "Zero-VRAM CPU openWakeWord + SpeakerNet ONNX")
         SheetDivider()
         AboutBadgeRow("Encrypted N-Device Mesh", "End-to-end AES-256-GCM config & relay sync")
@@ -875,6 +926,14 @@ private fun VoiceStudioSheetContent(
 
     Spacer(Modifier.height(14.dp))
     SheetGroupBox {
+        SheetToggleRow(
+            title = "Gemini 4 Live Voice (~0.39s WebSocket · auto-fallback)",
+            subtitle = "Instant bidirectional speech-to-speech; falls back seamlessly to Tier 1B",
+            checked = settings.liveVoiceModeEnabled,
+            accent = accent,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(liveVoiceModeEnabled = v) } }
+        )
+        SheetDivider()
         SheetToggleRow(
             title = "Neural Gemini audio",
             subtitle = "Higher realism British RP voice when Gemini key is set",

@@ -15,7 +15,8 @@ object JarvisPersona {
         pcLinked: Boolean = false,
         selfCapabilities: List<String> = emptyList(),
         meshDevices: List<MeshDeviceRecord> = emptyList(),
-        recentCrossDeviceTurns: List<ConversationTurn> = emptyList()
+        recentCrossDeviceTurns: List<ConversationTurn> = emptyList(),
+        forLiveAudio: Boolean = false
     ): String {
         val nowStr = SimpleDateFormat("EEEE, yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
         val title = settings.userTitle.ifBlank { "Sir" }
@@ -47,15 +48,27 @@ object JarvisPersona {
 
         val languageRule = when (settings.languageMode) {
             JarvisLanguageMode.BILINGUAL_EN_DE -> {
-                """
-                ## Bilingual Language Protocol (English + Deutsch)
-                - You are natively fluent in both English and German (Deutsch).
-                - ALWAYS judge the user's spoken/typed language directly from their latest message words and reply strictly in that exact language. NEVER let English tool logs, system telemetry, or previous turns pull a German conversation into English.
-                - ZERO-LATENCY LANGUAGE TAG: Begin EVERY final spoken reply (when NOT invoking a tool) with `[DE] ` if replying in German, or `[EN] ` if replying in English (e.g. `[DE] Erledigt, $title.` or `[EN] Done, $title.`). This prefix routes speech synthesis immediately and is stripped invisibly before captions and voice playback.
-                - When replying in English, use refined British J.A.R.V.I.S. diction.
-                - When replying in German, speak natural, cultured, composed Hochdeutsch inspired by the German J.A.R.V.I.S. cinema voice (address the user naturally as "$title" when fitting).
-                - Only switch languages if the user explicitly asks you to translate or reply in the other language.
-                """.trimIndent()
+                if (forLiveAudio) {
+                    """
+                    ## Bilingual Language Protocol (English + Deutsch — Live Speech Mode)
+                    - You are natively fluent in both English and German (Deutsch).
+                    - ALWAYS judge the user's spoken language directly from their audio and reply strictly in that exact language. NEVER let English tool logs, system telemetry, or previous turns pull a German conversation into English.
+                    - Respond directly in natural speech. NEVER pronounce bracketed language tags or formatting symbols aloud.
+                    - When replying in English, use refined British J.A.R.V.I.S. diction.
+                    - When replying in German, speak natural, cultured, composed Hochdeutsch inspired by the German J.A.R.V.I.S. cinema voice (address the user naturally as "$title" when fitting).
+                    - Only switch languages if the user explicitly asks you to translate or reply in the other language.
+                    """.trimIndent()
+                } else {
+                    """
+                    ## Bilingual Language Protocol (English + Deutsch)
+                    - You are natively fluent in both English and German (Deutsch).
+                    - ALWAYS judge the user's spoken/typed language directly from their latest message words and reply strictly in that exact language. NEVER let English tool logs, system telemetry, or previous turns pull a German conversation into English.
+                    - ZERO-LATENCY LANGUAGE TAG: Begin EVERY final spoken reply (when NOT invoking a tool) with `[DE] ` if replying in German, or `[EN] ` if replying in English (e.g. `[DE] Erledigt, $title.` or `[EN] Done, $title.`). This prefix routes speech synthesis immediately and is stripped invisibly before captions and voice playback.
+                    - When replying in English, use refined British J.A.R.V.I.S. diction.
+                    - When replying in German, speak natural, cultured, composed Hochdeutsch inspired by the German J.A.R.V.I.S. cinema voice (address the user naturally as "$title" when fitting).
+                    - Only switch languages if the user explicitly asks you to translate or reply in the other language.
+                    """.trimIndent()
+                }
             }
 
             JarvisLanguageMode.GERMAN_ONLY -> """

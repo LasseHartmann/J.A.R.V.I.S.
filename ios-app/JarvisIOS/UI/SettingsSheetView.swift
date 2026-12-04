@@ -234,6 +234,19 @@ struct SettingsSheetView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
 
+                        Toggle("Gemini 4 Live Voice (~0.39s WebSocket · auto-fallback)", isOn: binding(\.liveVoiceModeEnabled))
+                            .tint(accent)
+                        if orchestrator.settings.liveVoiceModeEnabled {
+                            Picker("Live Voice Model", selection: binding(\.liveVoiceModel)) {
+                                ForEach(LiveVoiceModel.allCases) { lm in
+                                    Text(lm.displayName).tag(lm.rawValue)
+                                }
+                            }
+                        }
+                        Text("Streams 16 kHz mic & 24 kHz neural audio directly over WebSocket with Stark DSP, instant barge-in, and zero-repeat fallback to Tier 1B.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
                         HStack {
                             SecureField(
                                 orchestrator.keychain.getSecret(.geminiApiKey).isEmpty ? "Paste Gemini API key" : "Key stored in Keychain (replace)",
@@ -243,6 +256,7 @@ struct SettingsSheetView: View {
                                 orchestrator.keychain.setSecret(.geminiApiKey, value: geminiKeyDraft)
                                 geminiKeyDraft = ""
                                 orchestrator.tts.resetCachedModel()
+                                orchestrator.liveClient.resetCachedModel()
                                 orchestrator.voiceEngineStatus = ""
                                 orchestrator.voiceEngineError = ""
                                 orchestrator.notifyGlobalSecretUpdated()
@@ -536,7 +550,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.2.0"
     }
 
     private var activeVoiceEngineLabel: String {
@@ -546,6 +560,11 @@ struct SettingsSheetView: View {
         if !orchestrator.settings.ttsEnabled {
             return "Muted"
         }
+        if orchestrator.settings.provider == .gemini
+            && orchestrator.settings.liveVoiceModeEnabled
+            && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
+            return "Ready · Gemini 4 Live (~0.39s)"
+        }
         if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
             return "Ready · Gemini 3.8 Neural"
         }
@@ -553,10 +572,11 @@ struct SettingsSheetView: View {
     }
 
     private var activeVoiceEngineColor: Color {
-        if orchestrator.voiceEngineStatus.lowercased().contains("gemini neural") {
+        let lower = orchestrator.voiceEngineStatus.lowercased()
+        if lower.contains("gemini live") || lower.contains("gemini neural") {
             return orchestrator.voiceEngineError.isEmpty ? .green : .orange
         }
-        if !orchestrator.voiceEngineError.isEmpty || orchestrator.voiceEngineStatus.lowercased().contains("offline") {
+        if !orchestrator.voiceEngineError.isEmpty || lower.contains("offline") {
             return .orange
         }
         return .secondary
@@ -1008,11 +1028,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.2.0"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "23"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "24"
     }
 
     private var platformLabel: String {
@@ -1045,12 +1065,29 @@ struct AboutJarvisSheetView: View {
         }
     }
 
+    private var liveVoiceStatusLabel: String {
+        guard orchestrator.settings.provider == .gemini else {
+            return "Unavailable (OpenAI/Ollama)"
+        }
+        guard orchestrator.settings.liveVoiceModeEnabled else {
+            return "Disabled (Tier 1B REST)"
+        }
+        let modelName = LiveVoiceModel(rawValue: orchestrator.settings.liveVoiceModel)?.displayName
+            ?? orchestrator.settings.liveVoiceModel
+        return "Enabled · \(modelName)"
+    }
+
     private var activeVoiceLabel: String {
         if !orchestrator.voiceEngineStatus.isEmpty {
             return orchestrator.voiceEngineStatus
         }
         if !orchestrator.settings.ttsEnabled {
             return "Muted"
+        }
+        if orchestrator.settings.provider == .gemini
+            && orchestrator.settings.liveVoiceModeEnabled
+            && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
+            return "Gemini 4 Live (\(orchestrator.settings.voiceProfile.geminiVoiceName))"
         }
         if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
             return "Gemini 3.8 Neural (\(orchestrator.settings.voiceProfile.geminiVoiceName))"
@@ -1127,6 +1164,7 @@ struct AboutJarvisSheetView: View {
                     value: orchestrator.settings.autoEscalateStrongModel ? "Enabled → Gemini 4 Neon" : "Disabled"
                 )
             }
+            diagRow("Live Voice Mode", value: liveVoiceStatusLabel)
             diagRow("Active Voice Engine", value: activeVoiceLabel)
             diagRow("Registered Tools", value: "\(orchestrator.registry.totalToolCount)")
         }
