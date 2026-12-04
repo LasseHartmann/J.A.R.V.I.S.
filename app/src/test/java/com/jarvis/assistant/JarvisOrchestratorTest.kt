@@ -2,15 +2,18 @@ package com.jarvis.assistant
 
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.AuditLogEntry
+import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisMemory
 import com.jarvis.assistant.agent.JarvisOrchestrator
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.JarvisState
 import com.jarvis.assistant.agent.LlmClient
 import com.jarvis.assistant.agent.LlmMessage
 import com.jarvis.assistant.agent.LlmResponse
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.SafetyMode
+import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.agent.ToolCall
 import com.jarvis.assistant.agent.ToolResult
 import com.jarvis.assistant.data.JarvisStore
@@ -142,5 +145,73 @@ class JarvisOrchestratorTest {
         assertEquals(1, store.audits.size)
         assertFalse(store.audits.first().approved)
         assertTrue(outcome.reply.contains("cancelled", ignoreCase = true))
+    }
+
+    @Test
+    fun liveToolCallResetsOrchestratorStateBackToIdle() = runTest {
+        val store = FakeStore()
+        val executor = FakeToolExecutor(
+            specs = mapOf("locate_and_tap" to ToolSpec("locate_and_tap", "Tap target", defaultRisk = RiskLevel.SAFE))
+        ) { call -> ToolResult(call.id, call.name, true, "Tapped search bar") }
+
+        val orchestrator = JarvisOrchestrator(
+            toolExecutor = executor,
+            store = store,
+            settingsProvider = { JarvisSettings(provider = AiProvider.GEMINI, geminiApiKey = "key") },
+            telemetrySummaryProvider = { "Android Device" },
+            llmClientFactory = { null }
+        )
+
+        val (result, _) = orchestrator.executeGuardedToolCallForLive(
+            ToolCall("live_1", "locate_and_tap", JSONObject().put("target", "Search"))
+        )
+        assertTrue(result.success)
+        assertEquals(JarvisState.IDLE, orchestrator.state.value)
+        assertFalse(orchestrator.isBusy.value)
+    }
+
+    @Test
+    fun remoteDirectiveUpgradesFlashLiteToHydrogenLowAndSkipsComplexReflex() = runTest {
+        val store = FakeStore()
+        val executor = FakeToolExecutor(
+            specs = mapOf("open_app" to ToolSpec("open_app", "Open app", defaultRisk = RiskLevel.SAFE))
+        ) { call -> ToolResult(call.id, call.name, true, "Opened YouTube") }
+
+        var capturedSettings: JarvisSettings? = null
+        val fakeLlm = object : LlmClient {
+            override suspend fun complete(systemPrompt: String, messages: List<LlmMessage>, tools: List<ToolSpec>): LlmResponse {
+                return LlmResponse("Opened YouTube and searched on phone, Sir.")
+            }
+        }
+
+        val orchestrator = JarvisOrchestrator(
+            toolExecutor = executor,
+            store = store,
+            settingsProvider = {
+                JarvisSettings(
+                    provider = AiProvider.GEMINI,
+                    geminiApiKey = "key",
+                    geminiModel = GeminiModel.FLASH_LITE_35.apiId,
+                    thinkingLevel = ThinkingLevel.MINIMAL.apiValue,
+                    localReflexFirst = true
+                )
+            },
+            telemetrySummaryProvider = { "Android Device" },
+            llmClientFactory = { s ->
+                capturedSettings = s
+                fakeLlm
+            }
+        )
+
+        val outcome = orchestrator.processUserInput(
+            rawInput = "Open YouTube, search for ambient space music, and play the first video",
+            recentHistory = emptyList(),
+            isRemoteDirective = true
+        )
+        assertTrue(outcome.reply.contains("YouTube"))
+        assertEquals(GeminiModel.HYDROGEN.apiId, capturedSettings?.geminiModel)
+        assertEquals(ThinkingLevel.LOW.apiValue, capturedSettings?.thinkingLevel)
+        assertEquals(JarvisState.IDLE, orchestrator.state.value)
+        assertFalse(orchestrator.isBusy.value)
     }
 }

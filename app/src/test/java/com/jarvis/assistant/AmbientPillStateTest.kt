@@ -83,4 +83,38 @@ class AmbientPillStateTest {
         )
         assertFalse(idle.visible)
     }
+
+    @Test
+    fun hidesStaleExecutingOrThinkingPillWhenNoTaskIsActive() {
+        val staleExec = AmbientPillStateResolver.resolve(
+            overlayVisible = false,
+            orchestratorState = JarvisState.EXECUTING,
+            statusDetail = "Step 1 • Tapping screen",
+            isListening = false,
+            isSpeakingHeadless = false,
+            isAnyTaskRunning = false
+        )
+        assertFalse(staleExec.visible)
+
+        val staleThink = AmbientPillStateResolver.resolve(
+            overlayVisible = false,
+            orchestratorState = JarvisState.THINKING,
+            statusDetail = "Neural cycle 1/10...",
+            isListening = false,
+            isSpeakingHeadless = false,
+            isAnyTaskRunning = false
+        )
+        assertFalse(staleThink.visible)
+
+        val meshLabel = AmbientPillStateResolver.resolve(
+            overlayVisible = false,
+            orchestratorState = JarvisState.EXECUTING,
+            statusDetail = "Step 1 • mesh_device_action",
+            isListening = false,
+            isSpeakingHeadless = false,
+            isAnyTaskRunning = true
+        )
+        assertTrue(meshLabel.visible)
+        assertEquals("Mesh control", meshLabel.label)
+    }
 }

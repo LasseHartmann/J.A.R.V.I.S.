@@ -241,6 +241,8 @@ class JarvisTaskCoordinator(
                 throw ce
             } finally {
                 _taskActive.value = false
+                _headlessSpeechActive.value = false
+                orchestrator.resetToIdle()
             }
         }
     }

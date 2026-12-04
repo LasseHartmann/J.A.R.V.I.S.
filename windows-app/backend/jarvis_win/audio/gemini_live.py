@@ -343,6 +343,7 @@ class GeminiLiveSession:
         self._cancel_evt.clear()
         loop = asyncio.get_running_loop()
         emitted_audio = False
+        executed_any_tool = False
         ws_failed = False
         ws_error = ""
         turn_done_evt = asyncio.Event()
@@ -477,7 +478,7 @@ class GeminiLiveSession:
                 ws_error = str(exc)
 
         async def _receiver_loop() -> None:
-            nonlocal emitted_audio, speech_started, ws_failed, ws_error
+            nonlocal emitted_audio, speech_started, ws_failed, ws_error, executed_any_tool
             pending_post_tool_audio = False
             try:
                 while not self._cancel_evt.is_set() and not turn_done_evt.is_set():
@@ -513,6 +514,7 @@ class GeminiLiveSession:
 
                     if ev.tool_calls:
                         stop_mic_evt.set()
+                        executed_any_tool = True
                         pending_post_tool_audio = True
                         responses: list[dict[str, Any]] = []
                         for fc in ev.tool_calls:
@@ -607,7 +609,7 @@ class GeminiLiveSession:
             return LiveTurnResult(ok=True, emitted_audio=emitted_audio, model_used=self.model)
         if not speech_started and not emitted_audio:
             return LiveTurnResult(ok=True, no_speech=True, model_used=self.model)
-        if ws_failed and not emitted_audio:
+        if ws_failed and not emitted_audio and not executed_any_tool:
             return LiveTurnResult(
                 ok=False,
                 emitted_audio=False,

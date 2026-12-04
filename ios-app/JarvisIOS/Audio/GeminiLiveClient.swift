@@ -103,6 +103,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         let startTime = Date()
         var streamEnded = false
         var modelSpeaking = false
+        var pauseMicForTool = false
 
         init(converter: AVAudioConverter) {
             self.converter = converter
@@ -338,6 +339,7 @@ final class GeminiLiveClient: @unchecked Sendable {
             guard let self else { return }
             for await pcmChunk in micStream {
                 if self.isStopped() { break }
+                if micState.withLock({ $0.pauseMicForTool }) { continue }
                 let frame = Self.buildRealtimeAudioChunk(pcm16Data: pcmChunk, sampleRate: 16_000)
                 guard let jsonText = Self.serializeJson(frame) else { continue }
                 do {
@@ -357,6 +359,7 @@ final class GeminiLiveClient: @unchecked Sendable {
 
         // 4. Receive loop handling 24 kHz audio -> StarkVoiceDSP, barge-in, tool calls & turnComplete
         var emittedAudio = false
+        var executedAnyTool = false
         var turnCompleted = false
         var pendingPostToolAudio = false
         var inputTranscript = ""
@@ -382,7 +385,14 @@ final class GeminiLiveClient: @unchecked Sendable {
 
             let events: [GeminiLiveServerEvent]
             do {
-                let timeout = emittedAudio ? 15.0 : max(startTimeoutSec + 2.5, 8.0)
+                let timeout: Double
+                if pendingPostToolAudio {
+                    timeout = 18.0
+                } else if emittedAudio {
+                    timeout = 15.0
+                } else {
+                    timeout = max(startTimeoutSec + 2.5, 8.0)
+                }
                 events = try await receiveEventsWithTimeout(wsTask: wsTask, timeoutSec: timeout, cancelSocketOnTimeout: true)
             } catch {
                 if !isStopped() {
@@ -440,10 +450,13 @@ final class GeminiLiveClient: @unchecked Sendable {
 
                 case .toolCalls(let calls):
                     guard !calls.isEmpty else { continue }
+                    executedAnyTool = true
                     pendingPostToolAudio = true
+                    micState.withLock { $0.pauseMicForTool = true }
                     let firstName = calls.first?.name ?? "tool"
                     onStateChange(.executing, firstName)
                     let responses = await onToolCalls(calls)
+                    micState.withLock { $0.pauseMicForTool = false }
                     if isStopped() { break }
                     onStateChange(.thinking, "Analyzing...")
                     let respPayload = Self.buildToolResponse(responses: responses)
@@ -481,7 +494,7 @@ final class GeminiLiveClient: @unchecked Sendable {
             LanguageDetector.parseAndStripTag(outputTranscript).cleanedText
         )
 
-        if emittedAudio || (turnCompleted && failureReason.isEmpty) {
+        if emittedAudio || executedAnyTool || (turnCompleted && failureReason.isEmpty) {
             recordDiagnostics(summary: "Gemini Live (\(activeModel))", error: "")
             return GeminiLiveTurnResult(
                 succeeded: true,

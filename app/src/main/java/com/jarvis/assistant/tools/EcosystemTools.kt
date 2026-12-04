@@ -23,7 +23,7 @@ private val ecosystemHttpClient: OkHttpClient by lazy {
 private val pcBridgeHttpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(55, TimeUnit.SECONDS)
+        .readTimeout(115, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 }
@@ -318,7 +318,14 @@ class PcBridgeActionTool(
         }
 
         val payload = JSONObject().put("action", action)
-        args.optString("value").trim().takeIf { it.isNotEmpty() }?.let { payload.put("value", it) }
+        args.optString("value").trim().takeIf { it.isNotEmpty() }?.let { v ->
+            payload.put("value", v)
+            when (action) {
+                "run_directive" -> payload.put("directive", v)
+                "open_url" -> payload.put("url", v)
+                "set_clipboard" -> payload.put("text", v)
+            }
+        }
         args.optString("camera").trim().takeIf { it.isNotEmpty() }?.let { payload.put("camera", it) }
         args.optString("title").trim().takeIf { it.isNotEmpty() }?.let { payload.put("title", it) }
         args.optString("command").trim().takeIf { it.isNotEmpty() }?.let { payload.put("command", it) }
@@ -334,8 +341,8 @@ class PcBridgeActionTool(
             ?.firstOrNull()
         if (meshClient != null && windowsPeer != null && windowsPeer.online) {
             val meshRes = meshClient.executeActionOnDevice(windowsPeer, action, payload)
-            if (meshRes.success) {
-                return ToolExecutionOutput(true, meshRes.output, meshRes.data)
+            if (meshRes.success || action == "run_directive") {
+                return ToolExecutionOutput(meshRes.success, meshRes.output, meshRes.data)
             }
         }
 

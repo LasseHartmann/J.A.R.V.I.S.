@@ -1,5 +1,6 @@
 package com.jarvis.assistant.link
 
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -211,7 +212,7 @@ class JarvisPcLinkClient(
 
     private val actionHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(115, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
@@ -691,6 +692,11 @@ class JarvisPcLinkClient(
         }
 
         val normAction = action.trim().lowercase()
+        val relayTimeoutMs = when (normAction) {
+            "run_directive" -> DIRECTIVE_RELAY_TIMEOUT_MS
+            "analyze_screen", "look_with_camera", "camera_peek", "beam_screenshot", "receive_file" -> MEDIA_RELAY_TIMEOUT_MS
+            else -> RELAY_TIMEOUT_MS
+        }
         val links = allActiveLinks()
         if (links.isNotEmpty() && (target.online || links.any { it.peerDeviceId == target.deviceId })) {
             val reqId = "req_${UUID.randomUUID().toString().take(10)}"
@@ -704,11 +710,17 @@ class JarvisPcLinkClient(
             val sent = sendTargetedOrBroadcast(target.deviceId, msg)
             if (sent) {
                 val awaited = try {
-                    withTimeoutOrNull(RELAY_TIMEOUT_MS) { deferred.await() }
+                    withTimeoutOrNull(relayTimeoutMs) { deferred.await() }
                 } finally {
                     pendingRelayWaiters.remove(reqId)
                 }
                 if (awaited != null) return awaited
+                // Never fall through to HTTP POST /action after a directive/action was already transmitted over WS;
+                // falling back would double-execute multi-step tasks while the remote device is still working.
+                return MeshRelayOutcome(
+                    false,
+                    "Timed out waiting (${relayTimeoutMs / 1000}s) for ${target.displayName} to finish '$normAction'."
+                )
             } else {
                 pendingRelayWaiters.remove(reqId)
             }
@@ -2124,19 +2136,33 @@ class JarvisPcLinkClient(
             }
 
             "run_directive" -> {
-                val directive = payload.optString("directive").ifBlank { payload.optString("value") }.trim()
+                val directive = payload.optString("directive")
+                    .ifBlank { payload.optString("value") }
+                    .ifBlank { payload.optString("text") }
+                    .trim()
                 if (directive.isBlank()) return MeshRelayOutcome(false, "Empty directive.")
                 activeLaptopDirectiveCount.incrementAndGet()
                 if (senderDeviceId.isNotBlank() && senderDeviceId != settingsStore.current().deviceId) {
                     activeDirectiveSenderId.set(senderDeviceId)
                 }
+                val orch = orchestratorProvider()
                 try {
-                    val orch = orchestratorProvider()
-                    val outcome = orch.processUserInput(directive, emptyList())
-                    MeshRelayOutcome(true, outcome.reply.ifBlank { "Executed on $selfName." })
+                    val outcome = orch.processUserInput(directive, emptyList(), isRemoteDirective = true)
+                    val isLocked = runCatching {
+                        (context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
+                    }.getOrDefault(false)
+                    val screenToolFailed = outcome.traces.any {
+                        !it.success && it.toolName in setOf("locate_and_tap", "tap_element", "type_text", "read_screen", "scroll_screen", "analyze_screen_vision")
+                    }
+                    val lockedHint = if (isLocked && screenToolFailed) {
+                        " (Note: $selfName's screen is currently locked — unlock it to allow UI screen control.)"
+                    } else ""
+                    val replyText = (outcome.reply.ifBlank { "Executed on $selfName." } + lockedHint).trim()
+                    MeshRelayOutcome(success = !outcome.aborted, output = replyText)
                 } catch (err: Throwable) {
                     MeshRelayOutcome(false, "Execution error on $selfName: ${err.message}")
                 } finally {
+                    orch.resetToIdle()
                     activeLaptopDirectiveCount.decrementAndGet()
                     activeRemoteConfirmId.set(null)
                     activeDirectiveSenderId.set(null)
@@ -2650,7 +2676,9 @@ class JarvisPcLinkClient(
         const val MDNS_MESH_SERVICE_TYPE = "_jarvis-mesh._tcp."
         const val MDNS_LEGACY_SERVICE_TYPE = "_jarvis-link._tcp."
         private const val ARBITRATION_WINDOW_MS = 65L
-        private const val RELAY_TIMEOUT_MS = 45_000L
+        private const val RELAY_TIMEOUT_MS = 22_000L
+        private const val MEDIA_RELAY_TIMEOUT_MS = 45_000L
+        private const val DIRECTIVE_RELAY_TIMEOUT_MS = 110_000L
         private const val PEER_ONLINE_FRESHNESS_MS = 75_000L
         const val MAX_BEAM_FILE_BYTES = 25 * 1024 * 1024
         const val CONVERSATION_CONTINUITY_WINDOW_MS = 30L * 60L * 1000L

@@ -56,7 +56,7 @@ struct MeshListDevicesTool: JarvisTool {
 struct MeshDeviceActionTool: JarvisTool {
     let spec = ToolSpec(
         name: "mesh_device_action",
-        description: "Executes an action on any specific device in the J.A.R.V.I.S. mesh by name, device_id, device_type (desktop, laptop, phone, tablet, tv_hub), 'self', 'others', or 'all'. Runs locally if targeting this device, otherwise relays over Wi-Fi/Tailscale mesh.",
+        description: "Executes an action on any specific device in the J.A.R.V.I.S. mesh by name, device_id, device_type (desktop, laptop, phone, tablet, tv_hub), 'self', 'others', or 'all'. Runs locally if targeting this device, otherwise relays over Wi-Fi/Tailscale mesh. IMPORTANT: For ANY multi-step, screen-control, clicking, typing, searching, messaging, or complicated task on another device, ALWAYS delegate the ENTIRE complete goal in ONE single call using action='run_directive' with the full instructions in 'value' so the target device's own Gemini 4 visual pilot executes every step autonomously.",
         riskLevel: .safe,
         params: [
             ToolParamSpec("target_device", "string", "Target device ID, display name (or substring), device type (desktop, laptop, phone, tablet, tv_hub), 'self', 'others', or 'all'.", required: true),
@@ -71,7 +71,7 @@ struct MeshDeviceActionTool: JarvisTool {
                     "volume_mute", "volume_up", "volume_down", "notify"
                 ]
             ),
-            ToolParamSpec("value", "string", "URL, app name, Vision question, directive text, clipboard text, brightness %, or notification message."),
+            ToolParamSpec("value", "string", "URL, app name, Vision question, COMPLETE multi-step natural-language directive for run_directive (include every detail/step in one call), clipboard text, brightness %, or notification message."),
             ToolParamSpec("camera", "string", "Optional camera selector ('0', '1', name substring, or 'all')."),
             ToolParamSpec("title", "string", "Optional window title or notification title."),
             ToolParamSpec("command", "string", "Optional window_control command (focus, minimize, maximize, snap_left, snap_right, close)."),
@@ -213,7 +213,7 @@ struct PcBridgeActionTool: JarvisTool {
                     "volume_mute", "volume_up", "volume_down", "notify"
                 ]
             ),
-            ToolParamSpec("value", "string", "URL, app name, Vision question, directive text, clipboard text, brightness %, or notification message."),
+            ToolParamSpec("value", "string", "URL, app name, Vision question, COMPLETE multi-step natural-language directive for run_directive (include every detail/step in one call), clipboard text, brightness %, or notification message."),
             ToolParamSpec("camera", "string", "Optional PC camera selector ('0', '1', name substring, or 'all')."),
             ToolParamSpec("title", "string", "Optional window title or notification title."),
             ToolParamSpec("command", "string", "Optional window_control action (focus, minimize, maximize, snap_left, snap_right, close).")
@@ -241,8 +241,15 @@ struct PcBridgeActionTool: JarvisTool {
         for k in ["value", "camera", "title", "command"] {
             if let v = args[k] as? String, !v.isEmpty { payload[k] = v }
         }
+        if let val = payload["value"] as? String {
+            if action == "open_url" && payload["url"] == nil { payload["url"] = val }
+            if action == "run_directive" && payload["directive"] == nil { payload["directive"] = val }
+            if action == "set_clipboard" && payload["text"] == nil { payload["text"] = val }
+        }
         let (ok, msg) = await ctx.meshRelayHandler("pc", action, payload)
-        if ok { return .ok(msg) }
+        if ok || action == "run_directive" {
+            return ok ? .ok(msg) : .fail(msg)
+        }
 
         // Direct fallback for legacy single-PC setup without a registered device record
         let base = ctx.pcBaseUrlProvider().trimmingCharacters(in: CharacterSet(charactersIn: "/ "))

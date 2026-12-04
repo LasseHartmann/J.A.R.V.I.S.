@@ -292,6 +292,7 @@ class GeminiLiveClient(
             val hasEmittedAudio = AtomicBoolean(false)
             val hasDetectedSpeech = AtomicBoolean(false)
             val hasExecutedTool = AtomicBoolean(false)
+            val pauseMicForTool = AtomicBoolean(false)
             val lastActivityMs = AtomicLong(System.currentTimeMillis())
             val lastSpeechMs = AtomicLong(0L)
             val lastServerEventMs = AtomicLong(System.currentTimeMillis())
@@ -430,6 +431,12 @@ class GeminiLiveClient(
                                 }
                             }
 
+                            // While a tool (e.g. a multi-step cross-device run_directive) is running, do not stream
+                            // ambient room noise into Gemini Live so it never interrupts or cancels the in-flight tool call.
+                            if (pauseMicForTool.get()) {
+                                continue
+                            }
+
                             val msg = buildRealtimeAudioChunk(frameBytes, MIC_SAMPLE_RATE_HZ).toString()
                             if (!ws.send(msg)) {
                                 break
@@ -544,17 +551,22 @@ class GeminiLiveClient(
                             is LiveServerEvent.ToolCalls -> {
                                 hasExecutedTool.set(true)
                                 pendingPostToolAudio = true
+                                pauseMicForTool.set(true)
                                 val results = mutableListOf<ToolResult>()
-                                for (call in ev.calls) {
-                                    if (stopRequested.get()) break
-                                    onStateChanged(JarvisState.EXECUTING, "Live • ${call.name}")
-                                    val (res, trace) = onExecuteTool(call)
-                                    traces.add(trace)
-                                    results.add(res)
-                                }
-                                if (!stopRequested.get() && results.isNotEmpty()) {
-                                    val toolRespFrame = buildToolResponse(results).toString()
-                                    ws.send(toolRespFrame)
+                                try {
+                                    for (call in ev.calls) {
+                                        if (stopRequested.get()) break
+                                        onStateChanged(JarvisState.EXECUTING, "Live • ${call.name}")
+                                        val (res, trace) = onExecuteTool(call)
+                                        traces.add(trace)
+                                        results.add(res)
+                                    }
+                                    if (!stopRequested.get() && results.isNotEmpty()) {
+                                        val toolRespFrame = buildToolResponse(results).toString()
+                                        ws.send(toolRespFrame)
+                                    }
+                                } finally {
+                                    pauseMicForTool.set(false)
                                 }
                             }
 
@@ -612,11 +624,16 @@ class GeminiLiveClient(
                 } else null
             } else null
 
+            val cleanAssistant = JarvisLanguageDetector.stripLanguageTag(assistantTranscriptBuf.toString()).trim()
+                .ifBlank {
+                    if (hasExecutedTool.get() && traces.isNotEmpty()) traces.last().output.take(240) else ""
+                }
+
             LiveSessionResult(
                 handledByLive = handled,
                 modelUsed = connectedModel,
                 userTranscript = userTranscriptBuf.toString().trim(),
-                assistantTranscript = JarvisLanguageDetector.stripLanguageTag(assistantTranscriptBuf.toString()).trim(),
+                assistantTranscript = cleanAssistant,
                 traces = traces.toList(),
                 bufferedMicWav = bufferedWav,
                 fallbackReason = if (handled) null else sessionError,

@@ -298,8 +298,10 @@ class JarvisRuntime:
     async def _handle_remote_directive(self, directive: str) -> str:
         if not directive:
             return "Empty directive."
+        # Keep the J.A.R.V.I.S. HUD overlay hidden during remote mesh directives so it never
+        # covers browsers or desktop windows while the PC visual pilot clicks and types on screen.
         return await self.orchestrator.run_text_directive(
-            directive, speak=False, show_overlay=True, from_phone_relay=True
+            directive, speak=False, show_overlay=False, from_phone_relay=True
         )
 
     async def _handle_remote_confirm_prompt(self, confirm_id: str, tool_name: str, summary: str) -> bool:

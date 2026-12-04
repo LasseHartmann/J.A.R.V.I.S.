@@ -169,7 +169,12 @@ class JarvisOrchestrator:
         thinking = thinking_level_override if model_override else (thinking_level_override or s.thinking_level)
         return GeminiClient(api_key=s.gemini_api_key, model=model, thinking_level=thinking)
 
-    def build_llm_client(self, escalate: bool = False, require_gemini: bool = False) -> GeminiClient | OpenAICompatibleClient:
+    def build_llm_client(
+        self,
+        escalate: bool = False,
+        require_gemini: bool = False,
+        remote_directive: bool = False,
+    ) -> GeminiClient | OpenAICompatibleClient:
         s = self._settings_store.current
         if not require_gemini and (s.provider or "GEMINI").upper() == "OPENAI_COMPATIBLE":
             return OpenAICompatibleClient(
@@ -180,6 +185,10 @@ class JarvisOrchestrator:
         if escalate:
             strong = (s.strong_model or "gemini-4-neon").strip() or "gemini-4-neon"
             return self.build_gemini_client(model_override=strong, thinking_level_override="MEDIUM")
+        # Inbound cross-device directives need full Gemini 4 reasoning & multi-step UI tool-calling;
+        # automatically upgrade off Flash-Lite + MINIMAL to Gemini 4 Hydrogen (LOW).
+        if remote_directive and "flash-lite" in (s.gemini_model or "").lower():
+            return self.build_gemini_client(model_override="gemini-4-hydrogen", thinking_level_override="LOW")
         return self.build_gemini_client()
 
     async def _set_state(self, state: str, caption: str = "", overlay_visible: bool | None = None) -> None:
@@ -618,11 +627,12 @@ class JarvisOrchestrator:
         s = self._settings_store.current
         loop = asyncio.get_running_loop()
 
-        # Expire stale conversational context after 3 minutes of silence
-        now = time.monotonic()
-        if now - self._last_turn_ts > 180.0:
-            self._history.clear()
-        self._last_turn_ts = now
+        # Expire stale local conversational context after 3 minutes of silence (leave untouched for remote directives)
+        if not self._from_phone_relay:
+            now = time.monotonic()
+            if now - self._last_turn_ts > 180.0:
+                self._history.clear()
+            self._last_turn_ts = now
 
         tool_ctx = ToolContext(
             settings_store=self._settings_store,
@@ -647,8 +657,14 @@ class JarvisOrchestrator:
                     matched_protocol = True
                     break
 
-        # Tier 0: Local EN + DE Instant Reflexes (<50 ms, 100% offline, zero cloud calls)
-        if audio_wav is None and not matched_protocol and user_text.strip():
+        # Tier 0: Local EN + DE Instant Reflexes (<50 ms, 100% offline, zero cloud calls).
+        # Skip single-step reflexes for multi-clause/long remote mesh directives so Gemini 4 pilots every step cleanly.
+        skip_reflex_remote = self._from_phone_relay and (
+            "," in effective_text
+            or ";" in effective_text
+            or len(effective_text.strip()) > 42
+        )
+        if audio_wav is None and not matched_protocol and not skip_reflex_remote and user_text.strip():
             reflex = match_local_reflex(user_text, user_title=s.user_title, language_mode=s.language_mode)
             if reflex is not None:
                 self._sound_fx.play(StarkCue.EXECUTE)
@@ -722,10 +738,16 @@ class JarvisOrchestrator:
         else:
             user_msg = LlmMessage(role="user", content=effective_text)
 
-        self._history.append(user_msg)
-        # Keep conversation window compact (drop heavy audio_wav bytes from prior turns)
-        if len(self._history) > 12:
-            self._history = self._history[-12:]
+        is_remote_directive = bool(self._from_phone_relay and audio_wav is None)
+        if is_remote_directive:
+            # Isolate cross-device directives from unrelated prior local PC chat turns
+            turn_history: list[LlmMessage] = [user_msg]
+        else:
+            self._history.append(user_msg)
+            # Keep conversation window compact (drop heavy audio_wav bytes from prior turns)
+            if len(self._history) > 12:
+                self._history = self._history[-12:]
+            turn_history = self._history
 
         escalate = (audio_wav is None) and should_escalate_to_strong_model(effective_text, s)
         if escalate:
@@ -733,7 +755,13 @@ class JarvisOrchestrator:
                 "Auto-escalating complex turn to %s (thinkingLevel=MEDIUM)",
                 s.strong_model or "gemini-4-neon",
             )
-        llm_client = self.build_llm_client(escalate=escalate, require_gemini=(audio_wav is not None))
+        elif is_remote_directive and "flash-lite" in (s.gemini_model or "").lower():
+            log.info("Upgrading remote mesh directive from %s to gemini-4-hydrogen (LOW)", s.gemini_model)
+        llm_client = self.build_llm_client(
+            escalate=escalate,
+            require_gemini=(audio_wav is not None),
+            remote_directive=is_remote_directive,
+        )
         memories = self._db.list_memories()
         protocols = self._db.list_protocols()
         mesh_devices = self._phone_hub.list_mesh_devices_with_status() if self._phone_hub else []
@@ -742,7 +770,7 @@ class JarvisOrchestrator:
         )
         phone_ctx = self._phone_hub.phone_status_summary() if self._phone_hub else "Phone not linked."
         cross_device_ctx: list[dict[str, Any]] | None = None
-        if len(self._history) <= 1 and s.conversation_continuity_enabled and self._phone_hub:
+        if len(turn_history) <= 1 and s.conversation_continuity_enabled and self._phone_hub:
             cross_device_ctx = self._phone_hub.get_recent_cross_device_context(max_age_sec=1800.0)
         system_prompt = build_system_prompt(
             s,
@@ -770,8 +798,9 @@ class JarvisOrchestrator:
             turn_lang = None
         detected_lang = turn_lang or "en"
 
+        executed_traces: list[str] = []
         try:
-            for step in range(8):
+            for step in range(14):
                 if self._capture_cancel.is_set():
                     break
                 streamed_any_sentence = False
@@ -808,7 +837,7 @@ class JarvisOrchestrator:
                         if speech_session is not None:
                             speech_session.enqueue_nowait(sent)
 
-                resp = await llm_client.complete_streaming(system_prompt, self._history, tool_specs, _on_delta)
+                resp = await llm_client.complete_streaming(system_prompt, turn_history, tool_specs, _on_delta)
 
                 rem_tag = tag_filter.flush()
                 if tag_filter.detected_lang and lang_mode == "BILINGUAL_EN_DE":
@@ -850,7 +879,7 @@ class JarvisOrchestrator:
                         "ignoring English tool outputs]"
                     )
 
-                self._history.append(
+                turn_history.append(
                     LlmMessage(
                         role="assistant",
                         content=clean_resp_text,
@@ -891,7 +920,8 @@ class JarvisOrchestrator:
                         speak=speak,
                         language=turn_lang or detected_lang,
                     )
-                    self._history.append(
+                    executed_traces.append(f"{tc.name}: {str(result.output or '')[:90]}")
+                    turn_history.append(
                         LlmMessage(
                             role="tool",
                             tool_name=tc.name,
@@ -899,6 +929,9 @@ class JarvisOrchestrator:
                             content=result.output,
                         )
                     )
+
+            if not final_reply and executed_traces:
+                final_reply = "Completed steps on PC: " + "; ".join(executed_traces[-3:])
 
             if speech_session is not None:
                 await speech_session.finish()

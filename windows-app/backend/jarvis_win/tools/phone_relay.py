@@ -138,7 +138,10 @@ class MeshDeviceActionTool(JarvisTool):
             "Executes an action or directive on any device in the J.A.R.V.I.S. mesh. "
             "Resolves target_device by device_id, display_name (case-insensitive substring), device_type "
             "('desktop', 'laptop', 'phone', 'tablet', 'tv_hub', 'other'), 'self', 'others', or 'all'. "
-            "If target resolves to Self, runs locally without any network round-trip."
+            "If target resolves to Self, runs locally without any network round-trip. "
+            "IMPORTANT: For ANY multi-step, screen-control, clicking, typing, searching, messaging, or complicated task "
+            "on another device, ALWAYS delegate the ENTIRE complete goal in ONE single call using action='run_directive' "
+            "with all instructions in 'value' so the target device's own Gemini 4 visual pilot executes every step autonomously."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
@@ -154,7 +157,11 @@ class MeshDeviceActionTool(JarvisTool):
                 "Action to execute (e.g. 'run_directive', 'intercom', 'ring_locator', 'open_url', 'media_handoff', 'media_pause', 'navigate_to', 'set_clipboard', 'get_clipboard', 'get_active_url', 'camera_peek', 'analyze_screen', 'list_cameras', 'telemetry', 'status', 'volume', 'brightness', 'media_play_pause', 'media_next', 'media_prev', 'lock', 'notify', 'launch_app', 'beam_screenshot', 'beam_file', 'set_gaming_relay', 'cancel_pc').",
                 required=True,
             ),
-            ToolParam("value", "string", "Primary value, URL, directive text, question, or clipboard text."),
+            ToolParam(
+                "value",
+                "string",
+                "Primary value: URL, COMPLETE multi-step natural-language directive for run_directive (include every step/detail in one call), vision question, or clipboard text.",
+            ),
             ToolParam("camera", "string", "Camera name/index for PC camera tools."),
             ToolParam("title", "string", "Notification or window title."),
             ToolParam("command", "string", "Sub-command (e.g. media command or window action)."),
@@ -225,7 +232,7 @@ class MeshDeviceActionTool(JarvisTool):
             if action == "camera_peek":
                 payload.setdefault("lens", "back")
 
-        timeout_sec = 55.0 if action == "run_directive" else (30.0 if action in ("camera_peek", "beam_file", "beam_screenshot") else 20.0)
+        timeout_sec = 110.0 if action == "run_directive" else (35.0 if action in ("camera_peek", "beam_file", "beam_screenshot", "analyze_screen") else 22.0)
         results: list[str] = []
         any_ok = False
         last_data: dict[str, Any] | None = None
@@ -493,7 +500,7 @@ class PhoneRunDirectiveTool(JarvisTool):
         if hub is None or not hub.is_phone_connected:
             return ToolResult.fail("Smartphone is not currently connected. Open Jarvis on your phone or scan the QR code.")
         target = str(args.get("target_device") or "").strip() or None
-        ok, msg, _ = await hub.relay_to_device(target, "run_directive", {"directive": directive}, timeout_sec=55.0)
+        ok, msg, _ = await hub.relay_to_device(target, "run_directive", {"directive": directive}, timeout_sec=110.0)
         return ToolResult(success=ok, output=msg)
 
 

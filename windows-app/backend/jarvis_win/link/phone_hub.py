@@ -1981,6 +1981,8 @@ class PhoneLinkHub:
             # Multi-hop forward through connected mesh host sockets
             sent = await self._broadcast_companions(env)
 
+        if action == "run_directive":
+            timeout_sec = max(float(timeout_sec), 110.0)
         if not sent:
             self._pending_relays.pop(rid, None)
             return False, "Failed to send command to target mesh device.", None
@@ -1988,7 +1990,7 @@ class PhoneLinkHub:
             return await asyncio.wait_for(fut, timeout=timeout_sec)
         except asyncio.TimeoutError:
             self._pending_relays.pop(rid, None)
-            return False, "Timed out waiting for mesh device response.", None
+            return False, f"Timed out waiting ({int(timeout_sec)}s) for mesh device response.", None
 
     async def relay_to_phone_data(
         self, action: str, payload: dict[str, Any], timeout_sec: float = 20.0
@@ -2337,7 +2339,9 @@ class PhoneLinkHub:
     ) -> None:
         try:
             if action == "run_directive":
-                directive = str(payload.get("directive") or payload.get("text") or "").strip()
+                directive = str(
+                    payload.get("directive") or payload.get("value") or payload.get("text") or ""
+                ).strip()
                 reply = await self._handle_remote_directive(directive)
                 ok, out = True, reply or "Completed on PC."
             else:

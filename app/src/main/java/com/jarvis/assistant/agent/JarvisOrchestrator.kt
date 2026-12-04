@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class OrchestratorOutcome(
     val reply: String,
@@ -45,6 +46,11 @@ class JarvisOrchestrator(
     private val _liveTraces = MutableStateFlow<List<ToolExecutionTrace>>(emptyList())
     val liveTraces: StateFlow<List<ToolExecutionTrace>> = _liveTraces.asStateFlow()
 
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val activeRuns = AtomicInteger(0)
+
     @Volatile
     private var confirmationDeferred: CompletableDeferred<Boolean>? = null
     private val abortFlag = AtomicBoolean(false)
@@ -52,6 +58,25 @@ class JarvisOrchestrator(
     fun setStateExternal(newState: JarvisState, detail: String = newState.label) {
         _state.value = newState
         _statusDetail.value = detail
+    }
+
+    fun resetToIdle(detail: String = "Standby") {
+        if (activeRuns.get() <= 0) {
+            _isBusy.value = false
+        }
+        transition(JarvisState.IDLE, detail)
+    }
+
+    private fun enterRun() {
+        activeRuns.incrementAndGet()
+        _isBusy.value = true
+    }
+
+    private fun exitRun() {
+        if (activeRuns.decrementAndGet() <= 0) {
+            activeRuns.set(0)
+            _isBusy.value = false
+        }
     }
 
     fun resolveConfirmation(approved: Boolean) {
@@ -88,13 +113,21 @@ class JarvisOrchestrator(
     /**
      * Executes a single tool call requested by Gemini Live through the exact same Hard Safety Rails
      * (SafetyGuard + voice confirmation gate + audit log + live traces) as REST turns.
+     * Always resets orchestrator state back to IDLE in `finally` so the floating ambient pill
+     * never remains stuck on the last executed action.
      */
     suspend fun executeGuardedToolCallForLive(call: ToolCall): Pair<ToolResult, ToolExecutionTrace> {
         val settings = settingsProvider()
+        enterRun()
         transition(JarvisState.EXECUTING, formatExecutingDetail(1, call))
-        val pair = runGuardedToolCall(call, settings)
-        _liveTraces.value = _liveTraces.value + pair.second
-        return pair
+        return try {
+            val pair = runGuardedToolCall(call, settings)
+            _liveTraces.value = _liveTraces.value + pair.second
+            pair
+        } finally {
+            exitRun()
+            transition(JarvisState.IDLE, "Standby")
+        }
     }
 
     /**
@@ -117,6 +150,7 @@ class JarvisOrchestrator(
             JarvisLanguageMode.BILINGUAL_EN_DE -> fallbackLanguage
         }
 
+        enterRun()
         try {
             val llmClient = llmClientFactory(settings)
             if (llmClient == null) {
@@ -261,12 +295,14 @@ class JarvisOrchestrator(
             transition(JarvisState.IDLE, "Cancelled")
             throw ce
         } catch (err: Throwable) {
-            transition(JarvisState.ERROR, err.message ?: "Execution error")
+            transition(JarvisState.IDLE, err.message ?: "Execution error")
             return OrchestratorOutcome(
                 reply = if (lockedLang == SpokenLanguage.GERMAN) "Systemfehler aufgetreten, ${settings.userTitle}: ${err.message ?: "Unbekannter Fehler"}" else "I encountered a systems fault, ${settings.userTitle}: ${err.message ?: "Unknown error"}",
                 traces = traces,
                 replyLanguage = lockedLang
             )
+        } finally {
+            exitRun()
         }
     }
 
@@ -274,6 +310,7 @@ class JarvisOrchestrator(
         rawInput: String,
         recentHistory: List<ChatMessage>,
         detectedLanguageHint: String? = null,
+        isRemoteDirective: Boolean = false,
         onStreamingText: ((accumulated: String, delta: String, replyLanguage: SpokenLanguage) -> Unit)? = null
     ): OrchestratorOutcome {
         abortFlag.set(false)
@@ -289,9 +326,16 @@ class JarvisOrchestrator(
         // Expand custom/built-in protocols when triggered by name or trigger phrase
         val effectiveInput = expandProtocolIfMatched(rawInput, settings)
 
+        enterRun()
         try {
-            // 1. Try fast offline Local Reflex Router when enabled or when no cloud LLM is configured
-            val localPlan = if (settings.localReflexFirst || !settings.hasActiveCloudKey()) {
+            // 1. Try fast offline Local Reflex Router when enabled or when no cloud LLM is configured.
+            // Skip single-step reflexes for multi-clause/long remote mesh directives so Gemini 4 pilots every step cleanly.
+            val skipReflexForComplexRemote = isRemoteDirective && (
+                effectiveInput.contains(",") ||
+                    effectiveInput.contains(";") ||
+                    effectiveInput.length > 42
+                )
+            val localPlan = if (!skipReflexForComplexRemote && (settings.localReflexFirst || !settings.hasActiveCloudKey())) {
                 LocalCommandRouter.match(rawInput, userLang) ?: LocalCommandRouter.match(effectiveInput, userLang)
             } else null
 
@@ -318,15 +362,25 @@ class JarvisOrchestrator(
                 return OrchestratorOutcome(reply = reply, traces = traces, replyLanguage = finalLang)
             }
 
-            // 2. Escalate to Cloud / Local LLM Agentic Loop (with optional Tier 2 auto-escalation to Gemini 4 Neon)
+            // 2. Escalate to Cloud / Local LLM Agentic Loop:
+            //    - Auto-escalate deep reasoning/coding prompts to Tier 2 (Gemini 4 Neon, MEDIUM)
+            //    - Auto-upgrade inbound cross-device remote directives off Flash-Lite to Gemini 4 Hydrogen (LOW)
+            //      so multi-step visual screen-piloting & complex cross-device tasks match Gemini 4 Live quality.
             val escalatedToStrong = shouldAutoEscalate(effectiveInput, settings)
-            val turnSettings = if (escalatedToStrong) {
-                settings.copy(
+            val upgradedRemoteModel = isRemoteDirective &&
+                !escalatedToStrong &&
+                settings.provider == AiProvider.GEMINI &&
+                settings.geminiModel.contains("flash-lite", ignoreCase = true)
+            val turnSettings = when {
+                escalatedToStrong -> settings.copy(
                     geminiModel = settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId },
                     thinkingLevel = ThinkingLevel.MEDIUM.apiValue
                 )
-            } else {
-                settings
+                upgradedRemoteModel -> settings.copy(
+                    geminiModel = GeminiModel.HYDROGEN.apiId,
+                    thinkingLevel = ThinkingLevel.LOW.apiValue
+                )
+                else -> settings
             }
             val llmClient = llmClientFactory(turnSettings)
             if (llmClient == null) {
@@ -367,7 +421,11 @@ class JarvisOrchestrator(
             }
             messages.add(LlmMessage.User(effectiveInput))
 
-            val maxSteps = settings.maxAgentSteps.coerceIn(2, 20)
+            val maxSteps = if (isRemoteDirective) {
+                maxOf(12, settings.maxAgentSteps).coerceIn(2, 20)
+            } else {
+                settings.maxAgentSteps.coerceIn(2, 20)
+            }
 
             for (step in 1..maxSteps) {
                 if (abortFlag.get()) {
@@ -477,10 +535,13 @@ class JarvisOrchestrator(
             }
 
             transition(JarvisState.IDLE, "Max pilot steps reached")
+            val traceSummary = if (isRemoteDirective && traces.isNotEmpty()) {
+                " Last actions: " + traces.takeLast(3).joinToString("; ") { "${it.toolName}: ${it.output.take(70)}" }
+            } else ""
             val limitMsg = if (userLang == SpokenLanguage.GERMAN) {
-                "Ich habe das Sicherheitslimit von $maxSteps Schritten erreicht, ${settings.userTitle}. Sag Bescheid, falls ich weitermachen soll."
+                "Ich habe das Sicherheitslimit von $maxSteps Schritten erreicht, ${settings.userTitle}.$traceSummary"
             } else {
-                "I reached the maximum autonomous step limit ($maxSteps) for safety, ${settings.userTitle}. Let me know if you'd like me to continue."
+                "I reached the maximum autonomous step limit ($maxSteps) for safety, ${settings.userTitle}.$traceSummary"
             }
             return OrchestratorOutcome(
                 reply = limitMsg,
@@ -491,7 +552,7 @@ class JarvisOrchestrator(
             transition(JarvisState.IDLE, "Cancelled")
             throw ce
         } catch (err: Throwable) {
-            transition(JarvisState.ERROR, err.message ?: "Execution error")
+            transition(JarvisState.IDLE, err.message ?: "Execution error")
             val errReply = if (userLang == SpokenLanguage.GERMAN) {
                 "Systemfehler aufgetreten, ${settings.userTitle}: ${err.message ?: "Unbekannter Fehler"}"
             } else {
@@ -502,6 +563,8 @@ class JarvisOrchestrator(
                 traces = traces,
                 replyLanguage = userLang
             )
+        } finally {
+            exitRun()
         }
     }
 

@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.2.3"
-    assert is_newer_version("5.3.0", "5.2.3") is True
-    assert is_newer_version("5.10.0", "5.2.3") is True
-    assert is_newer_version("5.2.3", "5.2.3") is False
-    assert is_newer_version("5.2.2", "5.2.3") is False
+    assert __version__ == "5.2.4"
+    assert is_newer_version("5.3.0", "5.2.4") is True
+    assert is_newer_version("5.10.0", "5.2.4") is True
+    assert is_newer_version("5.2.4", "5.2.4") is False
+    assert is_newer_version("5.2.3", "5.2.4") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.2.3"
-        assert body["build"] == 27
+        assert body["version"] == "5.2.4"
+        assert body["build"] == 28
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -2217,5 +2217,87 @@ async def test_gemini_live_cascade_tool_loop_fallback_and_mesh_sync(tmp_path: Pa
             await app_peer.state.runtime.stop()
     finally:
         await app.state.runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_cross_device_remote_directive_model_upgrade_value_fallback_and_overlay_hidden(tmp_path: Path) -> None:
+    """Verifies v5.2.4 fixes: Flash-Lite -> Hydrogen LOW upgrade for remote directives, payload['value'] fallback, isolated history, show_overlay=False, and Cross-Device Multi-Step Rule."""
+    from jarvis_win.agent.gemini_client import LlmMessage, LlmResponse
+    from jarvis_win.agent.persona import build_system_prompt
+
+    store = SettingsStore(tmp_path / "remote_dir_settings.json")
+    store.update(
+        {
+            "gemini_api_key": "fake-key",
+            "gemini_model": "gemini-3.5-flash-lite",
+            "thinking_level": "MINIMAL",
+            "sound_effects_enabled": False,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "remote_dir.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    rt = app.state.runtime
+    orch = rt.orchestrator
+
+    # 1) Remote directive upgrades Flash-Lite + MINIMAL -> gemini-4-hydrogen + LOW; escalate still picks Neon MEDIUM
+    local_client = orch.build_llm_client(escalate=False, remote_directive=False)
+    assert local_client.model == "gemini-3.5-flash-lite"
+    remote_client = orch.build_llm_client(escalate=False, remote_directive=True)
+    assert remote_client.model == "gemini-4-hydrogen"
+    assert remote_client.thinking_level == "LOW"
+    strong_client = orch.build_llm_client(escalate=True, remote_directive=True)
+    assert strong_client.model == "gemini-4-neon"
+    assert strong_client.thinking_level == "MEDIUM"
+
+    # 2) Persona includes Cross-Device Multi-Step Delegation Rule when peers exist
+    prompt = build_system_prompt(store.current, "CPU 12%", "Android Online", [], [], phone_linked=True)
+    assert "Cross-Device Multi-Step Rule" in prompt
+    assert "action='run_directive'" in prompt
+
+    # 3) Inbound phone_hub relay_tool accepts payload['value'], runs with show_overlay=False, and does NOT pollute local history
+    orch._history.append(LlmMessage(role="user", content="Prior local PC chat"))
+    ui_events: list[dict] = []
+
+    async def _cap_ui(ev: dict) -> None:
+        ui_events.append(ev)
+
+    orch._emit_ui = _cap_ui
+
+    captured_msgs: list[list[LlmMessage]] = []
+
+    class _StubClient:
+        model = "gemini-4-hydrogen"
+        thinking_level = "LOW"
+
+        async def complete_streaming(self, _sys, messages, _tools, _on_delta):
+            captured_msgs.append(list(messages))
+            return LlmResponse(text="[EN] Done opening browser and searching on PC, Sir.", tool_calls=[])
+
+    orch.build_llm_client = lambda escalate=False, require_gemini=False, remote_directive=False: _StubClient()  # type: ignore[assignment]
+
+    sent_ws_msgs: list[dict] = []
+
+    class _FakeWs:
+        async def send_text(self, raw: str) -> None:
+            sent_ws_msgs.append(json.loads(raw))
+
+    await rt.phone_hub._execute_inbound_phone_relay(
+        _FakeWs(),
+        request_id="rel_val_1",
+        action="run_directive",
+        payload={"value": "Open Chrome, search weather in Berlin, and click the first link"},
+        reply_to="dev_phone_1",
+    )
+
+    assert len(sent_ws_msgs) == 1
+    assert sent_ws_msgs[0]["success"] is True
+    assert "Done opening browser" in sent_ws_msgs[0]["output"]
+    # Isolated turn history: remote directive saw only its own user prompt, not prior local PC chat
+    assert len(captured_msgs) == 1 and len(captured_msgs[0]) == 1
+    assert "Open Chrome" in captured_msgs[0][0].content
+    assert len(orch._history) == 1 and orch._history[0].content == "Prior local PC chat"
+    # Overlay was never popped over the desktop while executing the remote directive
+    assert all(ev.get("overlayVisible") is not True for ev in ui_events)
+    db.close()
 
 

@@ -74,7 +74,7 @@ class MeshDeviceActionTool(
 
     override val spec = ToolSpec(
         name = "mesh_device_action",
-        description = "Executes an action on any device in the J.A.R.V.I.S. Mesh (Windows Desktop/Laptop, iPad/iPhone, or Android Phone/Tablet). Resolves target_device by device_id, custom name, device_type (desktop/laptop/phone/tablet/tv_hub), 'self', 'others', or 'all'. Runs locally with zero network round-trip if targeting Self.",
+        description = "Executes an action on any device in the J.A.R.V.I.S. Mesh (Windows Desktop/Laptop, iPad/iPhone, or Android Phone/Tablet). Resolves target_device by device_id, custom name, device_type (desktop/laptop/phone/tablet/tv_hub), 'self', 'others', or 'all'. Runs locally with zero network round-trip if targeting Self. IMPORTANT: For ANY multi-step, screen-control, clicking, typing, searching, or complicated task on another device, ALWAYS delegate the ENTIRE complete goal in ONE single call using action='run_directive' with the full instructions in 'value' so the target device's own Gemini 4 visual pilot executes every step autonomously.",
         params = listOf(
             ToolParam(
                 name = "target_device",
@@ -91,7 +91,7 @@ class MeshDeviceActionTool(
             ToolParam(
                 name = "value",
                 type = "string",
-                description = "Primary argument: URL for open_url, directive text for run_directive, clipboard text for set_clipboard, app name for launch_app, vision question, brightness %, or notification message."
+                description = "Primary argument: URL for open_url, COMPLETE multi-step natural-language goal for run_directive (include every detail/step in one directive), clipboard text for set_clipboard, app name for launch_app, vision question, brightness %, or notification message."
             ),
             ToolParam(
                 name = "camera",

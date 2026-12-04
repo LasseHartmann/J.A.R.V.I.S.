@@ -1422,9 +1422,60 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(decrypted["live_voice_mode_enabled"] as? Bool, false)
         XCTAssertEqual(decrypted["live_voice_model"] as? String, "gemini-3.8-live")
 
-        // Semver update check for v5.2.0
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.2.0"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.0", currentVersion: "5.2.0"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.1.0", currentVersion: "5.2.0"))
+        // Semver update check for v5.2.4
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.2.4"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.4", currentVersion: "5.2.4"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.3", currentVersion: "5.2.4"))
+    }
+
+    func testV524RemoteDirectiveModelUpgradeAndDelegationRule() throws {
+        var settings = JarvisSettings()
+        settings.provider = .gemini
+        settings.geminiModel = GeminiModel.flashLite.rawValue
+        settings.thinkingLevel = .minimal
+        settings.autoEscalateStrongModel = true
+        settings.strongModel = GeminiModel.neon.rawValue
+
+        // Local simple prompt keeps Flash-Lite (no override)
+        XCTAssertNil(
+            JarvisOrchestrator.resolvedTurnModelOverride(
+                text: "Open Safari",
+                settings: settings,
+                isRemoteDirective: false
+            )
+        )
+
+        // Inbound remote directive upgrades Flash-Lite -> Gemini 4 Hydrogen (LOW)
+        let remoteOverride = try XCTUnwrap(
+            JarvisOrchestrator.resolvedTurnModelOverride(
+                text: "Open Chrome, search for space news, and read the headline",
+                settings: settings,
+                isRemoteDirective: true
+            )
+        )
+        XCTAssertEqual(remoteOverride.model, GeminiModel.hydrogen.rawValue)
+        XCTAssertEqual(remoteOverride.thinking, .low)
+
+        // Deep coding/debugging prompt escalates to Gemini 4 Neon (MEDIUM)
+        let strongOverride = try XCTUnwrap(
+            JarvisOrchestrator.resolvedTurnModelOverride(
+                text: "Debug this Swift concurrency deadlock step-by-step and refactor the actor",
+                settings: settings,
+                isRemoteDirective: true
+            )
+        )
+        XCTAssertEqual(strongOverride.model, GeminiModel.neon.rawValue)
+        XCTAssertEqual(strongOverride.thinking, .medium)
+
+        // Persona injects Cross-Device Multi-Step Delegation rule when mesh peers exist
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            pcLinked: true
+        )
+        XCTAssertTrue(prompt.contains("Cross-Device Multi-Step Rule"))
+        XCTAssertTrue(prompt.contains("action='run_directive'"))
     }
 }

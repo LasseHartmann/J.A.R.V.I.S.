@@ -286,7 +286,7 @@ final class PcLinkClient: @unchecked Sendable {
         let lanUrls = hostPort.map { p in addrs.lanIps.map { "http://\($0):\(p)" } } ?? []
         let vpnUrls = hostPort.map { p in addrs.vpnIps.map { "http://\($0):\(p)" } } ?? []
         let nowMs = Self.nowMs()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.3"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4"
         let plat = currentSelfPlatform()
         let existing = store.getMeshDevice(s.deviceId)
         let updatedTs: Int64
@@ -563,7 +563,7 @@ final class PcLinkClient: @unchecked Sendable {
                 "device_type": s.deviceType.rawValue,
                 "platform": currentSelfPlatform(),
                 "capabilities": MeshCapabilities.appleDefault,
-                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.3",
+                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4",
                 "provider": s.provider.rawValue,
                 "gemini_model": s.geminiModel,
                 "thinking_level": s.thinkingLevel.rawValue,
@@ -740,7 +740,7 @@ final class PcLinkClient: @unchecked Sendable {
                         lanUrls: lanList,
                         vpnUrls: vpnList,
                         online: true,
-                        appVersion: parsed.schemeVersion == "v2" ? "5.2.3" : "4.1.0",
+                        appVersion: parsed.schemeVersion == "v2" ? "5.2.4" : "4.1.0",
                         lastSeenMs: nowMs,
                         updatedAtMs: nowMs,
                         revoked: false
@@ -1213,7 +1213,14 @@ final class PcLinkClient: @unchecked Sendable {
                 "action": action,
                 "payload": payload
             ]
-            let timeoutSec: Double = ["analyze_screen", "look_with_camera", "camera_peek", "run_directive"].contains(action) ? 48.0 : 14.0
+            let timeoutSec: Double
+            if action == "run_directive" {
+                timeoutSec = 110.0
+            } else if ["analyze_screen", "look_with_camera", "camera_peek"].contains(action) {
+                timeoutSec = 48.0
+            } else {
+                timeoutSec = 18.0
+            }
             let (ok, out, _) = await sendMeshRelayAndAwaitResult(
                 requestId: reqId,
                 envelopeBody: msg,
@@ -1221,7 +1228,12 @@ final class PcLinkClient: @unchecked Sendable {
                 timeoutSec: timeoutSec
             )
             if ok { return (true, out) }
-            // If WS relay failed/timed out and this peer has direct HTTP endpoints (e.g. Windows host), try direct HTTP fallback
+            // Never fall back to HTTP POST /action for run_directive after already sending over WS,
+            // otherwise a slow multi-step task would execute twice on the target device.
+            if action == "run_directive" {
+                return (false, out)
+            }
+            // If WS relay failed/timed out for a read/simple action and peer has HTTP endpoints, try direct HTTP fallback
             let urls = (device.lanUrls + device.vpnUrls).map(Self.normalizeBaseUrl).filter { !$0.isEmpty }
             for u in urls {
                 if let httpRes = await executeDirectHttpAction(baseUrl: u, action: action, payload: payload) {
@@ -1290,7 +1302,7 @@ final class PcLinkClient: @unchecked Sendable {
         body["action"] = action
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 50
+        req.timeoutInterval = action == "run_directive" ? 115 : 50
         req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -1493,7 +1505,7 @@ final class PcLinkClient: @unchecked Sendable {
     private func sendHelloAndHeartbeat(to sock: PeerSocket) async {
         let s = keychain.ensureSelfIdentity()
         let dev = await AppleDeviceTelemetry.snapshot()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.3"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4"
         let plat = currentSelfPlatform()
         let hello: [String: Any] = [
             "type": "hello",
@@ -1513,7 +1525,7 @@ final class PcLinkClient: @unchecked Sendable {
         let s = settingsProvider()
         let dev = await AppleDeviceTelemetry.snapshot()
         let activeRems = store.listReminders(activeOnly: true).count
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.3"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4"
         let plat = currentSelfPlatform()
         if !s.deviceId.isEmpty {
             store.updateMeshDeviceRuntimeStatus(

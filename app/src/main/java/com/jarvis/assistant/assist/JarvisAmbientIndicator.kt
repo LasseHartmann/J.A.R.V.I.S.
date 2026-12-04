@@ -38,7 +38,8 @@ object AmbientPillStateResolver {
         orchestratorState: JarvisState,
         statusDetail: String,
         isListening: Boolean,
-        isSpeakingHeadless: Boolean
+        isSpeakingHeadless: Boolean,
+        isAnyTaskRunning: Boolean = true
     ): AmbientPillSnapshot {
         if (overlayVisible) {
             return AmbientPillSnapshot(visible = false)
@@ -51,10 +52,10 @@ object AmbientPillStateResolver {
             isListening ->
                 AmbientPillSnapshot(true, JarvisState.LISTENING, "Listening")
 
-            orchestratorState == JarvisState.EXECUTING ->
+            orchestratorState == JarvisState.EXECUTING && isAnyTaskRunning ->
                 AmbientPillSnapshot(true, JarvisState.EXECUTING, humanizeActionLabel(statusDetail))
 
-            orchestratorState == JarvisState.THINKING ->
+            orchestratorState == JarvisState.THINKING && isAnyTaskRunning ->
                 AmbientPillSnapshot(true, JarvisState.THINKING, "Thinking")
 
             isSpeakingHeadless ->
@@ -86,6 +87,7 @@ object AmbientPillStateResolver {
             lower.contains("control_ir_device") -> "IR blaster"
             lower.contains("smart_home") -> "Smart home"
             lower.contains("alexa") -> "Amazon Alexa"
+            lower.contains("mesh_device_action") || lower.contains("mesh_intercom") || lower.contains("mesh_handoff") -> "Mesh control"
             lower.contains("pc_bridge") -> "PC bridge"
             lower.contains("protocol") -> "Updating routine"
             lower.contains("reminder") -> "Scheduling"
@@ -178,19 +180,29 @@ class JarvisAmbientIndicator(
             CoreInputs(overlayVis, orchState, detail, listening, headlessSpeak)
         }
 
+        val activeTaskFlow = combine(
+            taskCoordinator.taskActive,
+            taskCoordinator.isLiveVoiceActive,
+            orchestrator.isBusy
+        ) { taskActive, liveActive, orchBusy ->
+            taskActive || liveActive || orchBusy
+        }
+
         collectJob = scope.launch {
             combine(
                 coreFlow,
+                activeTaskFlow,
                 voiceEngine.isSpeaking,
                 settingsStore.settings,
                 previewOverride
-            ) { core, speakingNow, settings, override ->
+            ) { core, anyTaskRunning, speakingNow, settings, override ->
                 val resolved = override ?: AmbientPillStateResolver.resolve(
                     overlayVisible = core.overlayVisible,
                     orchestratorState = core.state,
                     statusDetail = core.detail,
                     isListening = core.isListening,
-                    isSpeakingHeadless = core.isSpeakingHeadless && speakingNow
+                    isSpeakingHeadless = core.isSpeakingHeadless && speakingNow,
+                    isAnyTaskRunning = anyTaskRunning
                 )
                 resolved to settings.hudColorTheme
             }.collectLatest { (snapshot, theme) ->

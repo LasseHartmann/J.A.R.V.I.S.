@@ -1093,7 +1093,8 @@ final class JarvisOrchestrator: ObservableObject {
 
         let lowered = clean.lowercased()
         let matchesProtocol = store.listProtocols().contains { !$0.triggerPhrase.isEmpty && lowered.contains($0.triggerPhrase.lowercased()) }
-        if !matchesProtocol, let reflex = LocalReflexRouter.tryHandleLive(text: clean, settings: settings) {
+        let skipReflexForComplexRemote = fromPcRelay && (clean.contains(",") || clean.contains(";") || clean.count > 42)
+        if !matchesProtocol && !skipReflexForComplexRemote, let reflex = LocalReflexRouter.tryHandleLive(text: clean, settings: settings) {
             voiceCapture.stopMonitor()
             cancelRequested = false
             isFromPcRelay = fromPcRelay
@@ -1151,8 +1152,24 @@ final class JarvisOrchestrator: ObservableObject {
         return await executeTurn(userText: clean, audioWav: nil, speak: speak)
     }
 
-    /// Lightweight pre-flight complexity heuristic deciding when a typed prompt should automatically
-    /// escalate from the fast Tier 1 model to Tier 2 (`gemini-4-neon`, MEDIUM thinking).
+    /// Returns `(modelOverride, thinkingOverride)` when a turn should upgrade above `settings.geminiModel`
+    /// (either Tier 2 Neon escalation for deep prompts, or Gemini 4 Hydrogen `LOW` for inbound mesh directives
+    /// when the device defaults to Flash-Lite).
+    nonisolated static func resolvedTurnModelOverride(
+        text: String,
+        settings: JarvisSettings,
+        isRemoteDirective: Bool
+    ) -> (model: String, thinking: ThinkingLevel)? {
+        guard settings.provider == .gemini else { return nil }
+        if shouldEscalateToStrongModel(text: text, settings: settings) {
+            let strong = settings.strongModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (strong.isEmpty ? GeminiModel.neon.rawValue : strong, .medium)
+        }
+        if isRemoteDirective && settings.geminiModel.lowercased().contains("flash-lite") {
+            return (GeminiModel.hydrogen.rawValue, .low)
+        }
+        return nil
+    }
     nonisolated static func shouldEscalateToStrongModel(text: String, settings: JarvisSettings) -> Bool {
         guard settings.autoEscalateStrongModel, settings.provider == .gemini else { return false }
         let strong = settings.strongModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1222,10 +1239,12 @@ final class JarvisOrchestrator: ObservableObject {
         // right before neural TTS playback starts so AVAudioEngine never suffers session churn.
         armCancelMonitorForActiveTurn()
 
-        if Date().timeIntervalSince(lastTurnDate) > 180 {
-            history.removeAll()
+        if !isFromPcRelay {
+            if Date().timeIntervalSince(lastTurnDate) > 180 {
+                history.removeAll()
+            }
+            lastTurnDate = Date()
         }
-        lastTurnDate = Date()
 
         var effectiveText = userText
         if !effectiveText.isEmpty {
@@ -1255,13 +1274,21 @@ final class JarvisOrchestrator: ObservableObject {
         } else {
             userMsg = LlmTurnMessage(role: .user, content: effectiveText, imageJpeg: pendingSharedImage)
         }
-        history.append(userMsg)
-        if history.count > 12 { history.removeFirst(history.count - 12) }
+        let isRemoteDirective = isFromPcRelay && (audioWav == nil)
+        var turnMessages: [LlmTurnMessage]
+        if isRemoteDirective {
+            // Isolate remote mesh directives from unrelated prior local chat turns
+            turnMessages = [userMsg]
+        } else {
+            history.append(userMsg)
+            if history.count > 12 { history.removeFirst(history.count - 12) }
+            turnMessages = history
+        }
 
         let devSnap = AppleDeviceTelemetry.snapshot()
         refreshMeshDevices()
         let selfDev = meshDevices.first(where: { $0.deviceId == settings.deviceId })
-        let crossDeviceContext: [MeshConversationTurn] = (history.count <= 1 && settings.conversationContinuityEnabled)
+        let crossDeviceContext: [MeshConversationTurn] = (turnMessages.count <= 1 && settings.conversationContinuityEnabled)
             ? pcLink.loadRecentCrossDeviceTurns(withinMinutes: 30.0)
             : []
         let systemPrompt = JarvisPersona.buildSystemPrompt(
@@ -1277,12 +1304,11 @@ final class JarvisOrchestrator: ObservableObject {
         )
         let specs = registry.activeSpecs()
         let turnSettings = settings
-        let escalateTurn = (audioWav == nil) && Self.shouldEscalateToStrongModel(text: effectiveText, settings: turnSettings)
-        let resolvedStrongModel = turnSettings.strongModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? GeminiModel.neon.rawValue
-            : turnSettings.strongModel
-        let turnClient = escalateTurn
-            ? buildGeminiClient(modelOverride: resolvedStrongModel, thinkingLevelOverride: .medium)
+        let modelOverride = (audioWav == nil)
+            ? Self.resolvedTurnModelOverride(text: effectiveText, settings: turnSettings, isRemoteDirective: isRemoteDirective)
+            : nil
+        let turnClient = modelOverride != nil
+            ? buildGeminiClient(modelOverride: modelOverride!.model, thinkingLevelOverride: modelOverride!.thinking)
             : buildGeminiClient()
         let turnImage = pendingSharedImage
         let linkRef = pcLink!
@@ -1396,16 +1422,17 @@ final class JarvisOrchestrator: ObservableObject {
         var finalReply = ""
         var rawFinalReply = ""
         var encounteredError = false
+        var executedTraces: [String] = []
 
         do {
-            for _ in 0..<8 {
+            for _ in 0..<14 {
                 if cancelRequested {
                     speechBridge.cancel()
                     return "Cancelled."
                 }
                 let resp = try await llm.completeStreaming(
                     systemPrompt: systemPrompt,
-                    messages: history,
+                    messages: turnMessages,
                     tools: specs,
                     onTextDelta: { delta in
                         speechBridge.pushDelta(delta)
@@ -1414,16 +1441,16 @@ final class JarvisOrchestrator: ObservableObject {
 
                 // Strip heavy inline audio/image from prior turn once consumed, preserving a strict
                 // bilingual language lock so English tool outputs never flip a German voice turn.
-                if !history.isEmpty {
-                    let lastIdx = history.count - 1
-                    if history[lastIdx].audioWav != nil {
-                        history[lastIdx].audioWav = nil
-                        history[lastIdx].content = "[User spoke a voice command — reply strictly in the EXACT same language they spoke, ignoring English tool outputs]"
+                if !turnMessages.isEmpty {
+                    let lastIdx = turnMessages.count - 1
+                    if turnMessages[lastIdx].audioWav != nil {
+                        turnMessages[lastIdx].audioWav = nil
+                        turnMessages[lastIdx].content = "[User spoke a voice command — reply strictly in the EXACT same language they spoke, ignoring English tool outputs]"
                     }
-                    history[lastIdx].imageJpeg = nil
+                    turnMessages[lastIdx].imageJpeg = nil
                 }
 
-                history.append(LlmTurnMessage(
+                turnMessages.append(LlmTurnMessage(
                     role: .assistant,
                     content: resp.text,
                     toolCalls: resp.toolCalls,
@@ -1447,7 +1474,7 @@ final class JarvisOrchestrator: ObservableObject {
                         return "Cancelled."
                     }
                     guard let tool = registry.tool(named: tc.name) else {
-                        history.append(LlmTurnMessage(role: .tool, content: "Unknown tool '\(tc.name)'.", toolName: tc.name, toolCallId: tc.id))
+                        turnMessages.append(LlmTurnMessage(role: .tool, content: "Unknown tool '\(tc.name)'.", toolName: tc.name, toolCallId: tc.id))
                         continue
                     }
                     let args = tc.decodedArguments()
@@ -1462,7 +1489,7 @@ final class JarvisOrchestrator: ObservableObject {
                     if !approved {
                         soundFX.play(.abort)
                         store.logAudit(toolName: tc.name, riskLevel: tool.spec.riskLevel, approved: false, success: false, summary: "Cancelled by user.")
-                        history.append(LlmTurnMessage(role: .tool, content: "Action cancelled by the user.", toolName: tc.name, toolCallId: tc.id))
+                        turnMessages.append(LlmTurnMessage(role: .tool, content: "Action cancelled by the user.", toolName: tc.name, toolCallId: tc.id))
                         continue
                     }
 
@@ -1471,10 +1498,18 @@ final class JarvisOrchestrator: ObservableObject {
                     caption = tc.name
                     let res = await tool.execute(args: args, ctx: ctx)
                     store.logAudit(toolName: tc.name, riskLevel: tool.spec.riskLevel, approved: true, success: res.success, summary: res.message)
-                    history.append(LlmTurnMessage(role: .tool, content: res.message, toolName: tc.name, toolCallId: tc.id))
+                    executedTraces.append("\(tc.name): \(String(res.message.prefix(90)))")
+                    turnMessages.append(LlmTurnMessage(role: .tool, content: res.message, toolName: tc.name, toolCallId: tc.id))
                     state = .thinking
                     caption = "Analyzing..."
                 }
+            }
+            if !isRemoteDirective {
+                history = turnMessages
+                if history.count > 12 { history.removeFirst(history.count - 12) }
+            }
+            if finalReply.isEmpty && !executedTraces.isEmpty {
+                finalReply = "Completed steps: " + executedTraces.suffix(3).joined(separator: "; ")
             }
         } catch {
             speechBridge.cancel()
