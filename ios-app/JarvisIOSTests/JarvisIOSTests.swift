@@ -54,7 +54,7 @@ final class JarvisIOSTests: XCTestCase {
         let storeB = JarvisStore(fileURL: tmpB)
         storeA.upsertMemory(key: "coffee", content: "Espresso", category: "preference", updatedAtMs: 1_000)
         storeB.upsertMemory(key: "coffee", content: "Double Espresso", category: "preference", updatedAtMs: 2_000)
-        storeB.upsertProtocol(name: "Study Mode", triggerPhrase: "study mode", description: "Quiet focus", commandPrompt: "Focus")
+        storeB.upsertProtocol(name: "Deep Work Mode", triggerPhrase: "deep work mode", description: "Quiet focus", commandPrompt: "Focus")
 
         let merged = storeA.mergeSyncSnapshot(storeB.exportSyncSnapshot())
         XCTAssertGreaterThanOrEqual(merged, 2)
