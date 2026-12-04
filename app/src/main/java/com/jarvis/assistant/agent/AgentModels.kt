@@ -189,9 +189,23 @@ enum class JarvisVoiceProfile(
     val displayName: String,
     val subtitle: String
 ) {
-    CHARON("Charon", "J.A.R.V.I.S. Classic (Charon)", "Calm, refined British butler timbre"),
-    ORUS("Orus", "Stark Tactical (Orus)", "Firm, crisp mission-control cadence"),
-    ENCELADUS("Enceladus", "Deep Core (Enceladus)", "Smooth, resonant lower register")
+    CHARON("Charon", "Charon · Classic J.A.R.V.I.S.", "Calm, refined British butler timbre"),
+    FENRIR("Fenrir", "Fenrir · Deep Tactical", "Commanding, resonant tactical cadence"),
+    ORUS("Orus", "Orus · Stark Tactical", "Firm, crisp mission-control cadence"),
+    PUCK("Puck", "Puck · Crisp Energetic", "Quick, bright conversational delivery"),
+    ALNILAM("Alnilam", "Alnilam · Warm Authoritative", "Composed, warm executive register"),
+    ENCELADUS("Enceladus", "Enceladus · Deep Core", "Smooth, resonant lower register");
+
+    companion object {
+        fun fromStored(raw: String?, fallback: JarvisVoiceProfile = CHARON): JarvisVoiceProfile {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return fallback
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) ||
+                    it.geminiVoiceName.equals(clean, ignoreCase = true)
+            } ?: fallback
+        }
+    }
 }
 
 enum class WakeWordModel(
@@ -354,6 +368,8 @@ data class JarvisSettings(
     val ttsEnabled: Boolean = true,
     val neuralJarvisVoice: Boolean = true,
     val voiceProfile: JarvisVoiceProfile = JarvisVoiceProfile.CHARON,
+    val voiceProfileEn: JarvisVoiceProfile = voiceProfile,
+    val voiceProfileDe: JarvisVoiceProfile = voiceProfile,
     val intercomDspEnabled: Boolean = true,
     val ttsSpeechRate: Float = 1.03f,
     val ttsPitch: Float = 0.88f,
@@ -391,6 +407,12 @@ data class JarvisSettings(
     fun effectiveMeshToken(): String = pcBridgeToken.trim().ifBlank { meshSecret.trim() }
 
     fun effectiveDeviceName(): String = deviceName.trim().ifBlank { "Android Device" }
+
+    fun resolveVoiceForLanguage(lang: SpokenLanguage): JarvisVoiceProfile =
+        if (lang == SpokenLanguage.GERMAN) voiceProfileDe else voiceProfileEn
+
+    fun hasDistinctBilingualVoices(): Boolean =
+        languageMode == JarvisLanguageMode.BILINGUAL_EN_DE && voiceProfileEn != voiceProfileDe
 
     fun enrolledVoiceprintCount(): Int = runCatching {
         if (enrolledVoiceprintsJson.isBlank()) 0

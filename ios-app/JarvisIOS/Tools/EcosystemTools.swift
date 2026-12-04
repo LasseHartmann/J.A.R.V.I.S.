@@ -693,3 +693,19 @@ struct DeepThinkSpecialistTool: JarvisTool {
         }
     }
 }
+
+struct EndConversationTool: JarvisTool {
+    let spec = ToolSpec(
+        name: "end_conversation",
+        description: "Ends the current active voice conversation cleanly after your brief spoken sign-off so J.A.R.V.I.S. does not reopen the follow-up microphone. ALWAYS call this whenever the user indicates they are done, satisfied, thanking you to wrap up, or saying goodbye (e.g. 'that's it', 'that's all', 'thank you Jarvis', 'thanks, I'm good', 'danke', 'das war's', 'fertig', 'alles klar, danke', 'tschüss'). After calling it, deliver a brief polite sign-off and the session will close automatically.",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec("farewell_reason", "string", "Optional brief reason for ending the conversation (e.g. 'user_thanked', 'farewell', 'task_complete').", required: false)
+        ]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        ctx.onEndConversationRequested()
+        return .ok("Conversation marked to end cleanly after your brief sign-off.")
+    }
+}

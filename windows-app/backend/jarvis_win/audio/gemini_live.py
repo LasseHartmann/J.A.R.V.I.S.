@@ -51,6 +51,7 @@ DEFAULT_LIVE_MODELS: tuple[str, ...] = (
 MAX_LIVE_TOOLS = 38
 
 CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
+    "end_conversation",
     "deep_think_specialist",
     "pc_locate_and_click",
     "pc_type_text",

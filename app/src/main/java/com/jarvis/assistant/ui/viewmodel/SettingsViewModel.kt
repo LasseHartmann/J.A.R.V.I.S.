@@ -451,7 +451,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             options = JarvisSpeechOptions(
                 geminiApiKey = s.geminiApiKey,
                 neuralVoiceEnabled = s.neuralJarvisVoice,
-                neuralVoiceName = s.voiceProfile.geminiVoiceName,
+                neuralVoiceName = s.resolveVoiceForLanguage(lang).geminiVoiceName,
                 intercomDspEnabled = s.intercomDspEnabled,
                 speechRate = s.ttsSpeechRate,
                 pitch = s.ttsPitch,

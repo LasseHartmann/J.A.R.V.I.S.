@@ -427,10 +427,20 @@ fun JarvisSettingsScreen(
                     com.jarvis.assistant.agent.JarvisLanguageMode.ENGLISH_ONLY -> "English"
                     com.jarvis.assistant.agent.JarvisLanguageMode.GERMAN_ONLY -> "Deutsch"
                 }
+                val voiceSummary = if (settings.hasDistinctBilingualVoices()) {
+                    "EN: ${settings.voiceProfileEn.geminiVoiceName} · DE: ${settings.voiceProfileDe.geminiVoiceName}"
+                } else {
+                    val activeLang = if (settings.languageMode == com.jarvis.assistant.agent.JarvisLanguageMode.GERMAN_ONLY) {
+                        com.jarvis.assistant.agent.SpokenLanguage.GERMAN
+                    } else {
+                        com.jarvis.assistant.agent.SpokenLanguage.ENGLISH
+                    }
+                    "$shortLang · ${settings.resolveVoiceForLanguage(activeLang).geminiVoiceName}"
+                }
                 NavigationRow(
                     icon = JarvisIcons.Voice,
                     title = "Voice & language",
-                    value = "$shortLang · ${settings.voiceProfile.geminiVoiceName}",
+                    value = voiceSummary,
                     onClick = { activeSheet = ActiveSettingsSheet.VOICE }
                 )
                 GroupDivider()

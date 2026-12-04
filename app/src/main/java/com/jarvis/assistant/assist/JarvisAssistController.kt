@@ -20,6 +20,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 object VoiceCommandClassifier {
     private val dismissPhrases = setOf(
@@ -47,6 +48,33 @@ object VoiceCommandClassifier {
         "aufhören", "aufhoeren", "halt", "bitte abbrechen", "bitte stopp"
     )
 
+    private val conversationEndingPhrases = setOf(
+        // English wrap-ups, gratitude & farewells
+        "thats it", "that is it", "thats all", "that is all",
+        "thank you", "thanks", "thank you very much", "thanks a lot", "many thanks",
+        "im good", "all good", "all set", "im done", "were done",
+        "nothing else", "no thanks", "no thank you", "never mind", "nevermind",
+        "you can stop", "dismiss", "standby", "go to standby",
+        "goodbye", "bye", "bye bye", "see you", "good night", "goodnight", "cheers",
+        // German wrap-ups, gratitude & farewells
+        "danke", "danke sehr", "vielen dank", "dankeschön", "dankeschoen", "danke schön", "danke schoen",
+        "das wars", "das ist alles", "das reicht", "reicht", "reicht schon",
+        "fertig", "ich bin fertig", "alles klar", "alles gut", "passt", "passt schon",
+        "nichts weiter", "sonst nichts", "nein danke", "schon gut", "egal", "vergiss es",
+        "tschüss", "tschuess", "tschau", "ciao", "auf wiedersehen",
+        "bis dann", "bis später", "bis spaeter", "gute nacht"
+    )
+
+    private val followUpRequestMarkers = listOf(
+        " and ", " also ", " now ", " open ", " play ", " search ", " set ", " send ", " turn ",
+        " und ", " noch ", " öffne", " oeffne", " spiele", " suche", " stelle", " sende", " mach ", " schalte"
+    )
+
+    private val closingOptionalAffixes = listOf(
+        "hey jarvis", "ok jarvis", "okay jarvis", "hallo jarvis", "jarvis",
+        "alright", "okay", "ok", "alles klar"
+    )
+
     fun isDismissCommand(spoken: String): Boolean {
         val norm = normalize(spoken)
         return norm in dismissPhrases
@@ -60,6 +88,69 @@ object VoiceCommandClassifier {
     fun isQuickCancelPhrase(spoken: String): Boolean {
         val norm = normalize(spoken)
         return norm in quickCancelPhrases
+    }
+
+    /**
+     * Bilingual (EN + DE) natural closing-phrase detector.
+     * Returns true for standalone gratitude / wrap-up / farewell utterances so J.A.R.V.I.S.
+     * delivers a brief spoken sign-off and closes gracefully without reopening a follow-up mic.
+     */
+    fun isConversationEndingPhrase(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.contains('?')) return false
+
+        val normalized = trimmed
+            .lowercase(Locale.ROOT)
+            .replace('\u2019', '\'')
+            .replace('\u2018', '\'')
+            .replace("that's", "thats")
+            .replace("i'm", "im")
+            .replace("we're", "were")
+            .replace("war's", "wars")
+            .replace(Regex("[^a-z0-9äöüß\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        if (normalized.isEmpty()) return false
+        val words = normalized.split(' ')
+        if (words.size > 7) return false
+
+        val paddedLead = " $normalized"
+        val markerCheckTarget = paddedLead.replace(" all set", " all_set")
+        if (followUpRequestMarkers.any { markerCheckTarget.contains(it) }) return false
+
+        if (normalized in conversationEndingPhrases) return true
+
+        var candidate = normalized
+        var changed = true
+        while (changed && candidate.isNotEmpty()) {
+            changed = false
+            if (candidate in conversationEndingPhrases) return true
+            for (affix in closingOptionalAffixes) {
+                if (candidate.startsWith("$affix ")) {
+                    candidate = candidate.removePrefix("$affix ").trim()
+                    changed = true
+                    break
+                }
+                if (candidate.endsWith(" $affix")) {
+                    candidate = candidate.removeSuffix(" $affix").trim()
+                    changed = true
+                    break
+                }
+            }
+        }
+        if (candidate.isEmpty()) return false
+        if (candidate in conversationEndingPhrases) return true
+
+        val parts = candidate.split(' ')
+        for (splitIdx in 1 until parts.size) {
+            val left = parts.subList(0, splitIdx).joinToString(" ")
+            val right = parts.subList(splitIdx, parts.size).joinToString(" ")
+            if (left in conversationEndingPhrases && right in conversationEndingPhrases) {
+                return true
+            }
+        }
+        return false
     }
 
     /** Returns true for approve, false for deny, null if ambiguous. */

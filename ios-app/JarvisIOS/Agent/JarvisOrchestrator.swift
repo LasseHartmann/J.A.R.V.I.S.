@@ -4,6 +4,24 @@ import Speech
 import UIKit
 import UserNotifications
 
+/// Synchronous lock-protected flag safe to read/write across Sendable tool callbacks and async loops.
+private final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+}
+
 /// Thread-safe bridge incrementally streaming Gemini 4 text deltas through `StreamingLanguageTagFilter`
 /// and `SentenceChunker` into a pipelined `SpeechStreamSession` without capturing `@MainActor` state off-main.
 private final class TurnSpeechBridge: @unchecked Sendable {
@@ -19,7 +37,8 @@ private final class TurnSpeechBridge: @unchecked Sendable {
     private let speak: Bool
     private let apiKey: String
     private let neuralEnabled: Bool
-    private let voiceProfile: VoiceProfile
+    private let voiceProfileEn: VoiceProfile
+    private let voiceProfileDe: VoiceProfile
     private let languageMode: LanguageMode
     private let fallbackLanguage: SpokenLanguage
     private let dspEnabled: Bool
@@ -33,7 +52,8 @@ private final class TurnSpeechBridge: @unchecked Sendable {
         speak: Bool,
         apiKey: String,
         neuralEnabled: Bool,
-        voiceProfile: VoiceProfile,
+        voiceProfileEn: VoiceProfile,
+        voiceProfileDe: VoiceProfile,
         languageMode: LanguageMode,
         initialLanguage: SpokenLanguage? = nil,
         dspEnabled: Bool,
@@ -46,7 +66,8 @@ private final class TurnSpeechBridge: @unchecked Sendable {
         self.speak = speak
         self.apiKey = apiKey
         self.neuralEnabled = neuralEnabled
-        self.voiceProfile = voiceProfile
+        self.voiceProfileEn = voiceProfileEn
+        self.voiceProfileDe = voiceProfileDe
         self.languageMode = languageMode
         self.fallbackLanguage = initialLanguage ?? (languageMode == .germanOnly ? .german : .english)
         self.lockedLanguage = initialLanguage
@@ -56,6 +77,10 @@ private final class TurnSpeechBridge: @unchecked Sendable {
         self.onSpeakingStarted = onSpeakingStarted
         self.onCaptionUpdate = onCaptionUpdate
         self.onRms = onRms
+    }
+
+    private func resolvedVoice(for language: SpokenLanguage) -> VoiceProfile {
+        language == .german ? voiceProfileDe : voiceProfileEn
     }
 
     var resolvedLanguage: SpokenLanguage? {
@@ -129,7 +154,7 @@ private final class TurnSpeechBridge: @unchecked Sendable {
             let created = tts.createStreamSession(
                 apiKey: apiKey,
                 neuralEnabled: neuralEnabled,
-                voiceProfile: voiceProfile,
+                voiceProfile: resolvedVoice(for: plan.firstLang),
                 language: plan.firstLang,
                 dspEnabled: dspEnabled,
                 onRms: onRms
@@ -228,7 +253,7 @@ private final class TurnSpeechBridge: @unchecked Sendable {
             let created = tts.createStreamSession(
                 apiKey: apiKey,
                 neuralEnabled: neuralEnabled,
-                voiceProfile: voiceProfile,
+                voiceProfile: resolvedVoice(for: plan.lang),
                 language: plan.lang,
                 dspEnabled: dspEnabled,
                 onRms: onRms
@@ -366,6 +391,11 @@ final class JarvisOrchestrator: ObservableObject {
     private var activeSpeechSession: SpeechStreamSession?
     private var activeTurnToken: UInt64 = 0
     private var cancelRequested = false
+    private let endConversationFlag = AtomicFlag()
+    private var endConversationRequested: Bool {
+        get { endConversationFlag.get() }
+        set { endConversationFlag.set(newValue) }
+    }
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var isFromPcRelay = false
     private var isLiveTurnActive = false
@@ -437,6 +467,7 @@ final class JarvisOrchestrator: ObservableObject {
             CancelReminderTool(),
             DismissReminderTool(),
             DeepThinkSpecialistTool(),
+            EndConversationTool(),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
             MeshRemoteTool(),
@@ -649,6 +680,8 @@ final class JarvisOrchestrator: ObservableObject {
             || prev.openAiBaseUrl != next.openAiBaseUrl
             || prev.openAiModel != next.openAiModel
             || prev.voiceProfile != next.voiceProfile
+            || prev.voiceProfileEn != next.voiceProfileEn
+            || prev.voiceProfileDe != next.voiceProfileDe
             || prev.personaStyle != next.personaStyle
             || prev.languageMode != next.languageMode
             || prev.userTitle != next.userTitle
@@ -745,7 +778,7 @@ final class JarvisOrchestrator: ObservableObject {
             text: message,
             apiKey: keychain.getSecret(.geminiApiKey),
             neuralEnabled: settings.neuralJarvisVoice,
-            voiceProfile: settings.voiceProfile,
+            voiceProfile: settings.resolveVoice(for: lang),
             language: lang,
             dspEnabled: settings.intercomDspEnabled,
             onRms: { [weak self] lvl in
@@ -837,6 +870,7 @@ final class JarvisOrchestrator: ObservableObject {
 
     func instantVoiceCancel(propagateToPc: Bool = true) {
         cancelRequested = true
+        endConversationRequested = false
         activeTurnToken &+= 1
         voiceCapture.stopMonitor()
         voiceCapture.cancelActiveCapture()
@@ -1186,6 +1220,7 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     private func runVoiceLoop() async {
+        endConversationRequested = false
         voiceCapture.stopMonitor()
         soundFX.play(.wake)
         state = .listening
@@ -1202,6 +1237,7 @@ final class JarvisOrchestrator: ObservableObject {
             && settings.liveVoiceModeEnabled
             && settings.ttsEnabled
             && !geminiApiKey.isEmpty
+            && !settings.hasDistinctBilingualVoices
 
         if useLiveMode {
             var liveTurns = 0
@@ -1220,6 +1256,7 @@ final class JarvisOrchestrator: ObservableObject {
                     caption = "Listening for follow-up (Gemini Live)..."
                 }
 
+                endConversationRequested = false
                 let liveResult = await executeLiveVoiceTurn(apiKey: geminiApiKey, isFollowUp: liveTurns > 0)
                 if cancelRequested { break }
 
@@ -1228,6 +1265,10 @@ final class JarvisOrchestrator: ObservableObject {
                         break
                     }
                     liveTurns += 1
+                    if endConversationRequested || LanguageDetector.isConversationEndingPhrase(liveResult.inputTranscript) {
+                        endConversationRequested = false
+                        break
+                    }
                     if !settings.continuousConversation {
                         break
                     }
@@ -1242,8 +1283,12 @@ final class JarvisOrchestrator: ObservableObject {
                 // Transparent zero-repeat fallback to Tier 1B when Live fails before emitting audio
                 useLiveMode = false
                 if let bufferedWav = liveResult.bufferedAudioWav {
+                    endConversationRequested = false
                     _ = await executeTurn(userText: "", audioWav: bufferedWav, speak: settings.ttsEnabled)
-                    await runTier1BFollowUpLoop(startingTurnCount: liveTurns + 1)
+                    if !endConversationRequested {
+                        await runTier1BFollowUpLoop(startingTurnCount: liveTurns + 1)
+                    }
+                    endConversationRequested = false
                     await finishVoiceLoopUI()
                     return
                 }
@@ -1251,6 +1296,7 @@ final class JarvisOrchestrator: ObservableObject {
             }
 
             if useLiveMode || cancelRequested {
+                endConversationRequested = false
                 await finishVoiceLoopUI()
                 return
             }
@@ -1274,8 +1320,12 @@ final class JarvisOrchestrator: ObservableObject {
             return
         }
 
+        endConversationRequested = false
         _ = await executeTurn(userText: "", audioWav: wav, speak: settings.ttsEnabled)
-        await runTier1BFollowUpLoop(startingTurnCount: 0)
+        if !endConversationRequested {
+            await runTier1BFollowUpLoop(startingTurnCount: 0)
+        }
+        endConversationRequested = false
         await finishVoiceLoopUI()
     }
 
@@ -1312,9 +1362,11 @@ final class JarvisOrchestrator: ObservableObject {
             if cancelRequested || transcript.isEmpty {
                 break
             }
+            endConversationRequested = LanguageDetector.isConversationEndingPhrase(transcript)
             _ = await runTextDirective(transcript, speak: settings.ttsEnabled, fromPcRelay: false)
             turns += 1
-            if !settings.continuousConversation || activeRemoteTargetIfValid() == nil {
+            if endConversationRequested || !settings.continuousConversation || activeRemoteTargetIfValid() == nil {
+                endConversationRequested = false
                 break
             }
         }
@@ -1322,9 +1374,9 @@ final class JarvisOrchestrator: ObservableObject {
 
     private func runTier1BFollowUpLoop(startingTurnCount: Int) async {
         var turns = startingTurnCount
-        while settings.continuousConversation && !cancelRequested && state != .error && turns < 5 {
+        while settings.continuousConversation && !cancelRequested && !endConversationRequested && state != .error && turns < 5 {
             try? await Task.sleep(nanoseconds: 280_000_000)
-            if cancelRequested { break }
+            if cancelRequested || endConversationRequested { break }
             state = .listening
             caption = "Listening for follow-up..."
             guard let followWav = await voiceCapture.captureUtteranceWAV(
@@ -1338,7 +1390,11 @@ final class JarvisOrchestrator: ObservableObject {
                 break
             }
             turns += 1
+            endConversationRequested = false
             _ = await executeTurn(userText: "", audioWav: followWav, speak: settings.ttsEnabled)
+            if endConversationRequested {
+                break
+            }
         }
     }
 
@@ -1387,10 +1443,13 @@ final class JarvisOrchestrator: ObservableObject {
         let activeSpecs = registry.activeSpecs()
         let linkRef = pcLink!
 
+        let liveVoiceProfile = turnSettings.resolveVoice(
+            for: turnSettings.languageMode == .germanOnly ? .german : .english
+        )
         let result = await liveClient.runLiveTurn(
             apiKey: apiKey,
             preferredModel: turnSettings.liveVoiceModel,
-            voiceProfile: turnSettings.voiceProfile,
+            voiceProfile: liveVoiceProfile,
             dspEnabled: turnSettings.intercomDspEnabled,
             systemPrompt: livePrompt,
             tools: activeSpecs,
@@ -1501,6 +1560,7 @@ final class JarvisOrchestrator: ObservableObject {
         let turnImage = pendingSharedImage
         let linkRef = pcLink!
         let turnPcUrl = linkRef.activeBaseUrl()
+        let endFlag = endConversationFlag
         return ToolRuntimeContext(
             keychain: keychain,
             store: store,
@@ -1556,6 +1616,9 @@ final class JarvisOrchestrator: ObservableObject {
             remoteSessionHandler: { [weak self] action, target in
                 guard let self else { return (false, "Orchestrator unavailable.") }
                 return await self.handleRemoteSessionTool(action: action, targetDevice: target)
+            },
+            onEndConversationRequested: {
+                endFlag.set(true)
             }
         )
     }
@@ -1598,7 +1661,7 @@ final class JarvisOrchestrator: ObservableObject {
                         text: exitReply,
                         apiKey: keychain.getSecret(.geminiApiKey),
                         neuralEnabled: settings.neuralJarvisVoice,
-                        voiceProfile: settings.voiceProfile,
+                        voiceProfile: settings.resolveVoice(for: lang),
                         language: lang,
                         dspEnabled: settings.intercomDspEnabled,
                         onRms: { [weak self] lvl in
@@ -1657,7 +1720,7 @@ final class JarvisOrchestrator: ObservableObject {
                     text: finalReply,
                     apiKey: keychain.getSecret(.geminiApiKey),
                     neuralEnabled: settings.neuralJarvisVoice,
-                    voiceProfile: settings.voiceProfile,
+                    voiceProfile: settings.resolveVoice(for: replyLang),
                     language: replyLang,
                     dspEnabled: settings.intercomDspEnabled,
                     onRms: { [weak self] lvl in
@@ -1700,7 +1763,7 @@ final class JarvisOrchestrator: ObservableObject {
                     text: reflex.reply,
                     apiKey: keychain.getSecret(.geminiApiKey),
                     neuralEnabled: settings.neuralJarvisVoice,
-                    voiceProfile: settings.voiceProfile,
+                    voiceProfile: settings.resolveVoice(for: reflex.language),
                     language: reflex.language,
                     dspEnabled: settings.intercomDspEnabled,
                     onRms: { [weak self] lvl in
@@ -1828,6 +1891,9 @@ final class JarvisOrchestrator: ObservableObject {
     ) async -> String {
         activeTurnToken &+= 1
         let turnToken = activeTurnToken
+        if !userText.isEmpty && LanguageDetector.isConversationEndingPhrase(userText) {
+            endConversationRequested = true
+        }
 
         state = .thinking
         caption = userText.isEmpty ? "Processing..." : userText
@@ -1937,7 +2003,8 @@ final class JarvisOrchestrator: ObservableObject {
             speak: shouldSpeak,
             apiKey: keychain.getSecret(.geminiApiKey),
             neuralEnabled: turnSettings.neuralJarvisVoice,
-            voiceProfile: turnSettings.voiceProfile,
+            voiceProfileEn: turnSettings.voiceProfileEn,
+            voiceProfileDe: turnSettings.voiceProfileDe,
             languageMode: turnSettings.languageMode,
             initialLanguage: initialTypedLanguage,
             dspEnabled: turnSettings.intercomDspEnabled,
@@ -2187,7 +2254,7 @@ final class JarvisOrchestrator: ObservableObject {
                 text: prompt,
                 apiKey: keychain.getSecret(.geminiApiKey),
                 neuralEnabled: settings.neuralJarvisVoice,
-                voiceProfile: settings.voiceProfile,
+                voiceProfile: settings.resolveVoice(for: lang),
                 language: lang,
                 dspEnabled: settings.intercomDspEnabled,
                 onRms: { [weak self] lvl in

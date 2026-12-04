@@ -11,6 +11,7 @@ import com.jarvis.assistant.agent.JarvisOrchestrator
 import com.jarvis.assistant.agent.JarvisPersona
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.JarvisVoiceProfile
 import com.jarvis.assistant.agent.LlmClient
 import com.jarvis.assistant.agent.LlmMessage
 import com.jarvis.assistant.agent.LlmResponse
@@ -25,6 +26,7 @@ import com.jarvis.assistant.agent.ToolResult
 import com.jarvis.assistant.assist.AmbientPillStateResolver
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.tools.DeepThinkSpecialistTool
+import com.jarvis.assistant.tools.EndConversationTool
 import com.jarvis.assistant.tools.ToolExecutor
 import com.jarvis.assistant.tools.ToolSpec
 import com.jarvis.assistant.ui.viewmodel.JarvisAboutInfo
@@ -435,5 +437,68 @@ class Release51UpgradeTest {
         assertTrue(JarvisAboutInfo.isNewerSemver("5.1.1", "5.1.0"))
         assertFalse(JarvisAboutInfo.isNewerSemver("v5.1.0", "5.1.0"))
         assertFalse(JarvisAboutInfo.isNewerSemver("v5.0.0", "5.1.0"))
+    }
+
+    @Test
+    fun v531EndConversationToolAndSixUnifiedBilingualVoicesVerified() = runTest {
+        // 1. EndConversationTool spec, execution, registration & persona doctrine
+        val endTool = EndConversationTool()
+        assertEquals("end_conversation", endTool.spec.name)
+        assertEquals(RiskLevel.SAFE, endTool.spec.defaultRisk)
+        assertEquals(listOf("farewell_reason"), endTool.spec.params.map { it.name })
+        assertFalse(endTool.spec.params.first().required)
+        val out = endTool.execute(org.json.JSONObject().put("farewell_reason", "user_thanks"))
+        assertTrue(out.success)
+        assertEquals("Conversation marked to end cleanly after your brief sign-off.", out.message)
+        assertEquals("Standing by", AmbientPillStateResolver.humanizeActionLabel("end_conversation"))
+
+        val registryFile = File("src/main/java/com/jarvis/assistant/tools/ToolRegistry.kt")
+        assertTrue(registryFile.exists())
+        assertTrue(registryFile.readText().contains("EndConversationTool()"))
+
+        val prompt = JarvisPersona.buildSystemPrompt(
+            settings = JarvisSettings(),
+            telemetryContext = "Battery 90%",
+            memories = emptyList()
+        )
+        assertTrue(prompt.contains("end_conversation"))
+
+        // 2. All 6 unified Gemini neural voices
+        assertEquals(
+            listOf("Charon", "Fenrir", "Orus", "Puck", "Alnilam", "Enceladus"),
+            JarvisVoiceProfile.entries.map { it.geminiVoiceName }
+        )
+        assertEquals(JarvisVoiceProfile.FENRIR, JarvisVoiceProfile.fromStored("Fenrir"))
+        assertEquals(JarvisVoiceProfile.ALNILAM, JarvisVoiceProfile.fromStored("ALNILAM"))
+        assertEquals(JarvisVoiceProfile.PUCK, JarvisVoiceProfile.fromStored("puck"))
+        assertEquals(JarvisVoiceProfile.CHARON, JarvisVoiceProfile.fromStored("unknown_voice"))
+
+        // 3. Independent EN/DE voice resolution & distinct bilingual routing flag
+        val defaults = JarvisSettings()
+        assertEquals(JarvisVoiceProfile.CHARON, defaults.voiceProfileEn)
+        assertEquals(JarvisVoiceProfile.CHARON, defaults.voiceProfileDe)
+        assertFalse(defaults.hasDistinctBilingualVoices())
+        assertFalse(defaults.liveClipboardAutoSync)
+        assertFalse(defaults.showOverlayCaptions)
+
+        val bilingualDistinct = defaults.copy(
+            languageMode = JarvisLanguageMode.BILINGUAL_EN_DE,
+            voiceProfileEn = JarvisVoiceProfile.CHARON,
+            voiceProfileDe = JarvisVoiceProfile.FENRIR
+        )
+        assertTrue(bilingualDistinct.hasDistinctBilingualVoices())
+        assertEquals(JarvisVoiceProfile.CHARON, bilingualDistinct.resolveVoiceForLanguage(SpokenLanguage.ENGLISH))
+        assertEquals(JarvisVoiceProfile.FENRIR, bilingualDistinct.resolveVoiceForLanguage(SpokenLanguage.GERMAN))
+
+        val bilingualMatching = bilingualDistinct.copy(voiceProfileDe = JarvisVoiceProfile.CHARON)
+        assertFalse(bilingualMatching.hasDistinctBilingualVoices())
+
+        val germanOnly = bilingualDistinct.copy(languageMode = JarvisLanguageMode.GERMAN_ONLY)
+        assertFalse(germanOnly.hasDistinctBilingualVoices())
+        assertEquals(JarvisVoiceProfile.FENRIR, germanOnly.resolveVoiceForLanguage(SpokenLanguage.GERMAN))
+
+        val englishOnly = bilingualDistinct.copy(languageMode = JarvisLanguageMode.ENGLISH_ONLY)
+        assertFalse(englishOnly.hasDistinctBilingualVoices())
+        assertEquals(JarvisVoiceProfile.CHARON, englishOnly.resolveVoiceForLanguage(SpokenLanguage.ENGLISH))
     }
 }

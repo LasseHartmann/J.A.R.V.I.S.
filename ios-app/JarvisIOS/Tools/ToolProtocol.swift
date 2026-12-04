@@ -24,6 +24,7 @@ final class ToolRuntimeContext: @unchecked Sendable {
     let beamImageHandler: (String, String) async -> (Bool, String)
     let isLiveVoice: Bool
     let remoteSessionHandler: (String, String?) async -> (Bool, String)
+    let onEndConversationRequested: @Sendable () -> Void
 
     init(
         keychain: KeychainStore,
@@ -52,7 +53,8 @@ final class ToolRuntimeContext: @unchecked Sendable {
         isLiveVoice: Bool = false,
         remoteSessionHandler: @escaping (String, String?) async -> (Bool, String) = { _, _ in
             (false, "Remote control session unavailable.")
-        }
+        },
+        onEndConversationRequested: @escaping @Sendable () -> Void = {}
     ) {
         self.keychain = keychain
         self.store = store
@@ -69,6 +71,7 @@ final class ToolRuntimeContext: @unchecked Sendable {
         self.beamImageHandler = beamImageHandler
         self.isLiveVoice = isLiveVoice
         self.remoteSessionHandler = remoteSessionHandler
+        self.onEndConversationRequested = onEndConversationRequested
     }
 }
 

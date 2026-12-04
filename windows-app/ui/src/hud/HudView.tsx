@@ -61,6 +61,15 @@ const DEVICE_TYPE_OPTIONS: { value: DeviceType; label: string }[] = [
   { value: "other", label: "Other" },
 ];
 
+const VOICE_PROFILE_OPTIONS: { value: string; label: string }[] = [
+  { value: "CHARON", label: "Charon (Classic J.A.R.V.I.S.)" },
+  { value: "FENRIR", label: "Fenrir (Deep Tactical)" },
+  { value: "ORUS", label: "Orus (Measured British)" },
+  { value: "PUCK", label: "Puck (Crisp Energetic)" },
+  { value: "ALNILAM", label: "Alnilam (Warm Resonant)" },
+  { value: "ENCELADUS", label: "Enceladus (Smooth Cinematic)" },
+];
+
 function formatDeviceTypeLabel(dt: string): string {
   const found = DEVICE_TYPE_OPTIONS.find((o) => o.value === dt);
   return found ? found.label : dt || "Other";
@@ -142,7 +151,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("5.3.0");
+  const [appVersion, setAppVersion] = useState("5.3.1");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [oaiKeyDraft, setOaiKeyDraft] = useState("");
   const [oaiBaseUrlDraft, setOaiBaseUrlDraft] = useState("https://api.openai.com/v1");
@@ -1589,68 +1598,142 @@ export const HudView: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="grid-2">
-                  <div className="field-col">
-                    <label className="field-label">Neural Voice Profile</label>
-                    <select
-                      className="select"
-                      value={settings.voice_profile}
-                      onChange={(e) => void patchSettings({ voice_profile: e.target.value })}
-                    >
-                      <option value="CHARON">Charon (Classic J.A.R.V.I.S.)</option>
-                      <option value="FENRIR">Fenrir (Deep Tactical)</option>
-                      <option value="ORUS">Orus (Measured British)</option>
-                      <option value="PUCK">Puck (Crisp Energetic)</option>
-                    </select>
-                  </div>
+                {(() => {
+                  const langMode = (settings.language_mode || "BILINGUAL_EN_DE").toUpperCase();
+                  const voiceEn = (settings.voice_profile_en || settings.voice_profile || "CHARON").toUpperCase();
+                  const voiceDe = (settings.voice_profile_de || settings.voice_profile || "CHARON").toUpperCase();
+                  const distinctBilingual = langMode === "BILINGUAL_EN_DE" && voiceEn !== voiceDe;
+                  const hotkeyField = (
+                    <div className="field-col">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <label className="field-label" style={{ margin: 0 }}>
+                          Global Summon Hotkey ({settings.hotkey_enabled ? "On" : "Off"})
+                        </label>
+                        <button
+                          className={`toggle ${settings.hotkey_enabled ? "on" : ""}`}
+                          title="Toggle global summon hotkey"
+                          onClick={async () => {
+                            const nextEnabled = !settings.hotkey_enabled;
+                            const targetHotkey = hotkeyDraft.trim() || settings.hotkey || "Alt+Space";
+                            const ok = await window.jarvisDesktop?.setHotkey(targetHotkey, nextEnabled);
+                            if (nextEnabled && ok === false) {
+                              showToast("Could not register hotkey (occupied or invalid).");
+                              return;
+                            }
+                            await patchSettings({ hotkey_enabled: nextEnabled, hotkey: targetHotkey });
+                            showToast(nextEnabled ? `Hotkey enabled (${targetHotkey})` : "Global hotkey turned off");
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: "flex", gap: 8, opacity: settings.hotkey_enabled ? 1 : 0.5 }}>
+                        <input
+                          className="input"
+                          disabled={!settings.hotkey_enabled}
+                          value={hotkeyDraft}
+                          onChange={(e) => setHotkeyDraft(e.target.value)}
+                        />
+                        <button
+                          className="btn"
+                          disabled={!settings.hotkey_enabled}
+                          onClick={async () => {
+                            const targetHotkey = hotkeyDraft.trim() || "Alt+Space";
+                            const ok = await window.jarvisDesktop?.setHotkey(targetHotkey, true);
+                            if (ok) {
+                              await patchSettings({ hotkey_enabled: true, hotkey: targetHotkey });
+                              showToast(`Hotkey set to ${targetHotkey}`);
+                            } else {
+                              showToast("Invalid or occupied hotkey.");
+                            }
+                          }}
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+                  );
 
-                  <div className="field-col">
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <label className="field-label" style={{ margin: 0 }}>
-                        Global Summon Hotkey ({settings.hotkey_enabled ? "On" : "Off"})
-                      </label>
-                      <button
-                        className={`toggle ${settings.hotkey_enabled ? "on" : ""}`}
-                        title="Toggle global summon hotkey"
-                        onClick={async () => {
-                          const nextEnabled = !settings.hotkey_enabled;
-                          const targetHotkey = hotkeyDraft.trim() || settings.hotkey || "Alt+Space";
-                          const ok = await window.jarvisDesktop?.setHotkey(targetHotkey, nextEnabled);
-                          if (nextEnabled && ok === false) {
-                            showToast("Could not register hotkey (occupied or invalid).");
-                            return;
+                  if (langMode === "BILINGUAL_EN_DE") {
+                    return (
+                      <>
+                        <div className="grid-2">
+                          <div className="field-col">
+                            <label className="field-label">English Voice</label>
+                            <select
+                              className="select"
+                              value={voiceEn}
+                              onChange={(e) =>
+                                void patchSettings({
+                                  voice_profile_en: e.target.value,
+                                  voice_profile: e.target.value,
+                                })
+                              }
+                            >
+                              {VOICE_PROFILE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="field-col">
+                            <label className="field-label">German Voice (Deutsch)</label>
+                            <select
+                              className="select"
+                              value={voiceDe}
+                              onChange={(e) => void patchSettings({ voice_profile_de: e.target.value })}
+                            >
+                              {VOICE_PROFILE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        {distinctBilingual && (
+                          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                            Distinct EN/DE voices automatically use Neural Streaming TTS per turn so each language speaks
+                            in its chosen voice (matching voices use Gemini 4 Live).
+                          </div>
+                        )}
+
+                        {hotkeyField}
+                      </>
+                    );
+                  }
+
+                  const isGermanOnly = langMode === "GERMAN_ONLY";
+                  return (
+                    <div className="grid-2">
+                      <div className="field-col">
+                        <label className="field-label">
+                          {isGermanOnly ? "German Voice (Deutsch)" : "English Voice"}
+                        </label>
+                        <select
+                          className="select"
+                          value={isGermanOnly ? voiceDe : voiceEn}
+                          onChange={(e) =>
+                            void patchSettings(
+                              isGermanOnly
+                                ? { voice_profile_de: e.target.value, voice_profile: e.target.value }
+                                : { voice_profile_en: e.target.value, voice_profile: e.target.value }
+                            )
                           }
-                          await patchSettings({ hotkey_enabled: nextEnabled, hotkey: targetHotkey });
-                          showToast(nextEnabled ? `Hotkey enabled (${targetHotkey})` : "Global hotkey turned off");
-                        }}
-                      />
+                        >
+                          {VOICE_PROFILE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {hotkeyField}
                     </div>
-                    <div style={{ display: "flex", gap: 8, opacity: settings.hotkey_enabled ? 1 : 0.5 }}>
-                      <input
-                        className="input"
-                        disabled={!settings.hotkey_enabled}
-                        value={hotkeyDraft}
-                        onChange={(e) => setHotkeyDraft(e.target.value)}
-                      />
-                      <button
-                        className="btn"
-                        disabled={!settings.hotkey_enabled}
-                        onClick={async () => {
-                          const targetHotkey = hotkeyDraft.trim() || "Alt+Space";
-                          const ok = await window.jarvisDesktop?.setHotkey(targetHotkey, true);
-                          if (ok) {
-                            await patchSettings({ hotkey_enabled: true, hotkey: targetHotkey });
-                            showToast(`Hotkey set to ${targetHotkey}`);
-                          } else {
-                            showToast("Invalid or occupied hotkey.");
-                          }
-                        }}
-                      >
-                        Apply
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                  );
+                })()}
               </section>
 
               <section className="card">
@@ -2216,7 +2299,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 29}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 30}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">
@@ -2241,7 +2324,7 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Version &amp; Build</div>
                     <div className="stat-value">
-                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 29})
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 30})
                     </div>
                   </div>
                   <div className="stat-tile">
@@ -2269,9 +2352,13 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Gemini Live Voice Mode</div>
                     <div className="stat-value">
-                      {(aboutInfo?.live_voice_mode_enabled ?? settings?.live_voice_mode_enabled ?? true)
-                        ? `ON · ${aboutInfo?.live_voice_model || settings?.live_voice_model || "gemini-4-live"} (~0.39s)`
-                        : "OFF · Tier 1B REST"}
+                      {(settings?.language_mode || "BILINGUAL_EN_DE").toUpperCase() === "BILINGUAL_EN_DE" &&
+                      (settings?.voice_profile_en || settings?.voice_profile || "CHARON").toUpperCase() !==
+                        (settings?.voice_profile_de || settings?.voice_profile || "CHARON").toUpperCase()
+                        ? "Auto Neural TTS (Distinct EN/DE)"
+                        : (aboutInfo?.live_voice_mode_enabled ?? settings?.live_voice_mode_enabled ?? true)
+                          ? `ON · ${aboutInfo?.live_voice_model || settings?.live_voice_model || "gemini-4-live"} (~0.39s)`
+                          : "OFF · Tier 1B REST"}
                     </div>
                   </div>
                   <div className="stat-tile">

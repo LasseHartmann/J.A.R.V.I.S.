@@ -39,6 +39,7 @@ from .persona import (
     LanguageTagStreamFilter,
     build_system_prompt,
     detect_spoken_language,
+    is_conversation_ending_phrase,
     strip_language_tag,
 )
 
@@ -161,8 +162,13 @@ class JarvisOrchestrator:
         self._from_phone_relay: bool = False
         self._remote_origin_device_id: str | None = None
         self._remote_live_caller: bool = False
+        self._end_conversation_requested: bool = False
         self._lock = asyncio.Lock()
         self._reminder_task: asyncio.Task | None = None
+
+    def request_end_conversation(self) -> None:
+        """Marks the current voice conversation to close cleanly after the spoken sign-off."""
+        self._end_conversation_requested = True
 
     @property
     def state(self) -> str:
@@ -573,7 +579,7 @@ class JarvisOrchestrator:
         sp = SpeechStreamSession(
             tts_client=self._tts_client,
             api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-            voice_name=s.voice_profile,
+            voice_name=s.resolve_voice_for_language(lang),
             language=lang,
             dsp_enabled=s.intercom_dsp_enabled,
             on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -708,13 +714,24 @@ class JarvisOrchestrator:
                     await asyncio.sleep(2.4)
                     return
 
+                self._end_conversation_requested = False
                 self._sound_fx.play(StarkCue.WAKE)
                 await self._set_state("LISTENING", "Listening...", overlay_visible=True)
 
-                # Tier 1A: Gemini 4 Live (~0.39s Bidirectional Speech-to-Speech WebSocket) with zero-repeat fallback
+                # Tier 1A: Gemini 4 Live (~0.39s Bidirectional Speech-to-Speech WebSocket) with zero-repeat fallback.
+                # When distinct EN & DE voices are configured in BILINGUAL_EN_DE mode, automatically use
+                # Tier 1B + Neural Streaming TTS so every English & German turn speaks in its exact chosen voice.
+                distinct_bilingual = s.has_distinct_bilingual_voices()
+                if distinct_bilingual and s.live_voice_mode_enabled:
+                    log.info(
+                        "Using Neural Streaming TTS for distinct EN/DE voices (%s / %s)",
+                        s.resolve_voice_for_language("en"),
+                        s.resolve_voice_for_language("de"),
+                    )
                 use_live = (
                     (s.provider or "GEMINI").upper() == "GEMINI"
                     and bool(s.live_voice_mode_enabled)
+                    and not distinct_bilingual
                     and bool(s.gemini_api_key.strip())
                 )
                 fallback_wav: bytes | None = None
@@ -740,6 +757,7 @@ class JarvisOrchestrator:
                     await self._set_state("IDLE", "", overlay_visible=False)
                     return
 
+                self._end_conversation_requested = False
                 await self._set_state("THINKING", "Processing...", overlay_visible=True)
                 await self._execute_turn(
                     user_text="",
@@ -753,6 +771,7 @@ class JarvisOrchestrator:
                 while (
                     self._settings_store.current.continuous_conversation
                     and not self._capture_cancel.is_set()
+                    and not self._end_conversation_requested
                     and follow_turns < 6
                 ):
                     # Let laptop speaker tail decay cleanly before opening follow-up mic
@@ -772,6 +791,7 @@ class JarvisOrchestrator:
                     if not follow_wav or self._capture_cancel.is_set():
                         break
                     follow_turns += 1
+                    self._end_conversation_requested = False
                     await self._set_state("THINKING", "Processing...", overlay_visible=True)
                     await self._execute_turn(
                         user_text="",
@@ -779,6 +799,9 @@ class JarvisOrchestrator:
                         speak=self._settings_store.current.tts_enabled,
                         play_done_cue=not self._settings_store.current.continuous_conversation,
                     )
+                    if self._end_conversation_requested:
+                        log.info("Ending Tier 1B follow-up loop cleanly (end_conversation requested).")
+                        break
 
                 if self._settings_store.current.continuous_conversation and not self._capture_cancel.is_set():
                     self._sound_fx.play(StarkCue.DONE)
@@ -925,11 +948,12 @@ class JarvisOrchestrator:
             is_live_voice=True,
         )
 
+        live_lang = "de" if (s.language_mode or "BILINGUAL_EN_DE").upper() == "GERMAN_ONLY" else "en"
         session = await self._live_client.open_session(
             api_key=s.gemini_api_key,
             preferred_model=s.live_voice_model,
             system_prompt=live_prompt,
-            voice_name=s.voice_profile,
+            voice_name=s.resolve_voice_for_language(live_lang),
             tools=live_tools,
             dsp_enabled=s.intercom_dsp_enabled,
             on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -957,6 +981,7 @@ class JarvisOrchestrator:
             await self._set_state(st, cap, overlay_visible=True)
 
         try:
+            self._end_conversation_requested = False
             turn_res = await session.run_turn(
                 on_tool_call=_handle_live_tool,
                 on_state=_handle_live_state,
@@ -995,7 +1020,14 @@ class JarvisOrchestrator:
                     }
                 )
 
-            if not self._settings_store.current.continuous_conversation or mic_chunks_override is not None:
+            should_end = self._end_conversation_requested or is_conversation_ending_phrase(turn_res.user_transcript)
+            if should_end or not self._settings_store.current.continuous_conversation or mic_chunks_override is not None:
+                if should_end:
+                    log.info(
+                        "Ending Live voice session cleanly after initial turn (tool=%s, transcript=%r)",
+                        self._end_conversation_requested,
+                        turn_res.user_transcript,
+                    )
                 if not self._capture_cancel.is_set():
                     self._sound_fx.play(StarkCue.DONE)
                 return True, None
@@ -1010,6 +1042,7 @@ class JarvisOrchestrator:
                 await asyncio.sleep(0.25)
                 if self._capture_cancel.is_set():
                     break
+                self._end_conversation_requested = False
                 await self._set_state("LISTENING", "Listening for follow-up...", overlay_visible=True)
                 f_res = await session.run_turn(
                     on_tool_call=_handle_live_tool,
@@ -1044,6 +1077,13 @@ class JarvisOrchestrator:
                             "assistant": f_res.assistant_transcript,
                         }
                     )
+                if self._end_conversation_requested or is_conversation_ending_phrase(f_res.user_transcript):
+                    log.info(
+                        "Ending Live follow-up loop cleanly (tool=%s, transcript=%r)",
+                        self._end_conversation_requested,
+                        f_res.user_transcript,
+                    )
+                    break
 
             if not self._capture_cancel.is_set():
                 self._sound_fx.play(StarkCue.DONE)
@@ -1066,6 +1106,9 @@ class JarvisOrchestrator:
     ) -> str:
         s = self._settings_store.current
         loop = asyncio.get_running_loop()
+        self._end_conversation_requested = False
+        if user_text.strip() and is_conversation_ending_phrase(user_text):
+            self._end_conversation_requested = True
 
         # Expire stale local conversational context after 3 minutes of silence (leave untouched for remote directives)
         if not self._from_phone_relay:
@@ -1123,7 +1166,7 @@ class JarvisOrchestrator:
                     sp = SpeechStreamSession(
                         tts_client=self._tts_client,
                         api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                        voice_name=s.voice_profile,
+                        voice_name=s.resolve_voice_for_language(reflex.language),
                         language=reflex.language,
                         dsp_enabled=s.intercom_dsp_enabled,
                         on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -1285,7 +1328,7 @@ class JarvisOrchestrator:
                             speech_session = SpeechStreamSession(
                                 tts_client=self._tts_client,
                                 api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                                voice_name=s.voice_profile,
+                                voice_name=s.resolve_voice_for_language(detected_lang),
                                 language=detected_lang,
                                 dsp_enabled=s.intercom_dsp_enabled,
                                 on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -1311,7 +1354,7 @@ class JarvisOrchestrator:
                             speech_session = SpeechStreamSession(
                                 tts_client=self._tts_client,
                                 api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                                voice_name=s.voice_profile,
+                                voice_name=s.resolve_voice_for_language(detected_lang),
                                 language=detected_lang,
                                 dsp_enabled=s.intercom_dsp_enabled,
                                 on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -1358,7 +1401,7 @@ class JarvisOrchestrator:
                             speech_session = SpeechStreamSession(
                                 tts_client=self._tts_client,
                                 api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                                voice_name=s.voice_profile,
+                                voice_name=s.resolve_voice_for_language(detected_lang),
                                 language=detected_lang,
                                 dsp_enabled=s.intercom_dsp_enabled,
                                 on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -1493,7 +1536,7 @@ class JarvisOrchestrator:
             sp = SpeechStreamSession(
                 tts_client=self._tts_client,
                 api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                voice_name=s.voice_profile,
+                voice_name=s.resolve_voice_for_language(language),
                 language=language,
                 dsp_enabled=s.intercom_dsp_enabled,
                 on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -1573,7 +1616,7 @@ class JarvisOrchestrator:
             sp = SpeechStreamSession(
                 tts_client=self._tts_client,
                 api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                voice_name=s.voice_profile,
+                voice_name=s.resolve_voice_for_language(lang),
                 language=lang,
                 dsp_enabled=s.intercom_dsp_enabled,
                 on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
@@ -1667,11 +1710,12 @@ class JarvisOrchestrator:
         await self._set_state("SPEAKING", caption or clean, overlay_visible=True)
         try:
             if s.tts_enabled and s.gemini_api_key.strip():
+                lang = detect_spoken_language(clean, s.language_mode)
                 sp = SpeechStreamSession(
                     tts_client=self._tts_client,
                     api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                    voice_name=s.voice_profile,
-                    language=detect_spoken_language(clean, s.language_mode),
+                    voice_name=s.resolve_voice_for_language(lang),
+                    language=lang,
                     dsp_enabled=s.intercom_dsp_enabled,
                     on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
                 )
@@ -1690,11 +1734,12 @@ class JarvisOrchestrator:
         await self._set_state("SPEAKING", text, overlay_visible=True)
         try:
             if s.tts_enabled:
+                lang = detect_spoken_language(text, s.language_mode)
                 sp = SpeechStreamSession(
                     tts_client=self._tts_client,
                     api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
-                    voice_name=s.voice_profile,
-                    language=detect_spoken_language(text, s.language_mode),
+                    voice_name=s.resolve_voice_for_language(lang),
+                    language=lang,
                     dsp_enabled=s.intercom_dsp_enabled,
                     on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
                 )

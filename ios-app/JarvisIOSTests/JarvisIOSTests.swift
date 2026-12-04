@@ -1703,4 +1703,314 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(overrideInfo.model, GeminiModel.hydrogen.rawValue)
         XCTAssertEqual(overrideInfo.thinking, .low)
     }
+
+    // MARK: - v5.3.1 Natural Self-Ending Conversations & Independent EN/DE Voices Tests
+
+    func testV531BilingualConversationEndingPhraseClassifier() {
+        // Positive EN standalone wrap-ups, gratitude & farewells (with optional wrappers & punctuation)
+        let positiveEn: [String] = [
+            "that's it",
+            "thats it",
+            "That is it.",
+            "That's all, Jarvis!",
+            "thats all",
+            "that is all",
+            "Thank you",
+            "Thanks!",
+            "Hey Jarvis, thank you very much",
+            "Thanks a lot",
+            "Many thanks",
+            "I'm good",
+            "im good",
+            "Thanks, I'm good",
+            "All good",
+            "All set",
+            "All set, Jarvis!",
+            "I'm done",
+            "We're done",
+            "Nothing else",
+            "No thanks",
+            "No thank you",
+            "Never mind",
+            "nevermind",
+            "You can stop",
+            "Dismiss",
+            "Standby",
+            "Go to standby",
+            "Goodbye",
+            "Bye",
+            "Bye bye",
+            "See you",
+            "Good night",
+            "Goodnight",
+            "Cheers",
+            "Ok, thanks, that's all, Jarvis"
+        ]
+        for phrase in positiveEn {
+            XCTAssertTrue(
+                LanguageDetector.isConversationEndingPhrase(phrase),
+                "Expected EN closing phrase to match: \(phrase)"
+            )
+        }
+
+        // Positive DE standalone wrap-ups, gratitude & farewells
+        let positiveDe: [String] = [
+            "Danke",
+            "Danke sehr!",
+            "Vielen Dank, Jarvis",
+            "Dankeschön",
+            "Dankeschoen",
+            "Das war's",
+            "Das wars.",
+            "Das ist alles",
+            "Das reicht",
+            "Reicht",
+            "Reicht schon",
+            "Fertig",
+            "Ich bin fertig",
+            "Alles klar",
+            "Alles klar, Jarvis",
+            "Alles klar, danke",
+            "Alles gut",
+            "Passt",
+            "Passt schon",
+            "Nichts weiter",
+            "Sonst nichts",
+            "Nein danke",
+            "Schon gut",
+            "Egal",
+            "Vergiss es",
+            "Tschüss",
+            "Tschuess",
+            "Tschau",
+            "Ciao",
+            "Auf Wiedersehen",
+            "Bis dann",
+            "Bis später",
+            "Bis spaeter",
+            "Gute Nacht",
+            "Okay, danke, das war's"
+        ]
+        for phrase in positiveDe {
+            XCTAssertTrue(
+                LanguageDetector.isConversationEndingPhrase(phrase),
+                "Expected DE closing phrase to match: \(phrase)"
+            )
+        }
+
+        // Negative guards: empty, questions, bare wake/wrapper, > 7 words, follow-up requests
+        let negativeCases: [String] = [
+            "",
+            "   ",
+            "Hey Jarvis",
+            "Jarvis",
+            "Okay",
+            "Ok Jarvis",
+            "Thanks, what time is it?",
+            "Danke?",
+            "Thanks and open Spotify",
+            "Thanks, also check the weather",
+            "Thanks, now play jazz",
+            "Thanks, open Safari",
+            "Thanks, play music",
+            "Thanks, search for coffee shops",
+            "Thanks, set a timer for five minutes",
+            "Thanks, send a message to Alex",
+            "Thanks, turn off the lights",
+            "Danke und mach das Licht aus",
+            "Danke, noch eine Frage",
+            "Alles klar, öffne Safari",
+            "Alles klar, oeffne Safari",
+            "Danke, spiele Musik",
+            "Danke, suche nach dem Wetter",
+            "Danke, stelle einen Wecker",
+            "Danke, sende eine Nachricht",
+            "Danke, mach das Licht an",
+            "Danke, schalte die Heizung aus",
+            "Thank you very much for helping me review all my calendar events today"
+        ]
+        for phrase in negativeCases {
+            XCTAssertFalse(
+                LanguageDetector.isConversationEndingPhrase(phrase),
+                "Expected non-closing / follow-up phrase to be rejected: \(phrase)"
+            )
+        }
+    }
+
+    func testV531EndConversationToolLiveCurationAndPersona() async throws {
+        let suite = "com.jarvis.tests.v531end.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v531_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v531svc.\(UUID().uuidString)")
+        let store = JarvisStore(fileURL: tmp)
+
+        final class CallbackBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func mark() {
+                lock.lock()
+                defer { lock.unlock() }
+                fired = true
+            }
+            func wasFired() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return fired
+            }
+        }
+        let box = CallbackBox()
+
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: store,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {},
+            onEndConversationRequested: {
+                box.mark()
+            }
+        )
+
+        let endTool = EndConversationTool()
+        XCTAssertEqual(endTool.spec.name, "end_conversation")
+        XCTAssertEqual(endTool.spec.riskLevel, .safe)
+        XCTAssertEqual(endTool.spec.params.first?.name, "farewell_reason")
+        XCTAssertEqual(endTool.spec.params.first?.required, false)
+
+        let res = await endTool.execute(args: ["farewell_reason": "user_thanked"], ctx: ctx)
+        XCTAssertTrue(res.success)
+        XCTAssertTrue(box.wasFired())
+        XCTAssertTrue(res.message.lowercased().contains("sign-off"))
+
+        // Curated Gemini Live tool list includes end_conversation and respects <= 30 cap
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertTrue(curatedNames.contains("end_conversation"))
+        XCTAssertLessThanOrEqual(curatedNames.count, 30)
+
+        var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
+            ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
+        }
+        for i in 1...6 {
+            allSpecs.append(ToolSpec(name: "extra_tool_\(i)", description: "Extra \(i)", riskLevel: .safe, params: []))
+        }
+        let selected = GeminiLiveClient.selectLiveTools(allSpecs)
+        XCTAssertLessThanOrEqual(selected.count, 30)
+        let selectedNames: [String] = selected.map { (spec: ToolSpec) -> String in spec.name }
+        XCTAssertTrue(selectedNames.contains("end_conversation"))
+        XCTAssertFalse(selectedNames.contains("extra_tool_1"))
+
+        // Persona Operating Doctrine instructs calling end_conversation
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: []
+        )
+        XCTAssertTrue(prompt.contains("end_conversation"))
+    }
+
+    func testV531UnifiedVoicesDualBilingualRoutingSyncAndSemver() throws {
+        // All 6 unified Gemini Neural Voices
+        XCTAssertEqual(VoiceProfile.allCases.count, 6)
+        let rawValues: [String] = VoiceProfile.allCases.map { (v: VoiceProfile) -> String in v.rawValue }
+        XCTAssertEqual(rawValues, ["CHARON", "FENRIR", "ORUS", "PUCK", "ALNILAM", "ENCELADUS"])
+        XCTAssertEqual(VoiceProfile.alnilam.geminiVoiceName, "Alnilam")
+        XCTAssertEqual(VoiceProfile.enceladus.geminiVoiceName, "Enceladus")
+        XCTAssertEqual(VoiceProfile.fromWire("enceladus"), .enceladus)
+        XCTAssertEqual(VoiceProfile.fromWire("ALNILAM"), .alnilam)
+
+        // Independent EN & DE voice resolution and distinct-voice Live bypass detection
+        var settings = JarvisSettings()
+        XCTAssertFalse(settings.liveClipboardAutoSync)
+        XCTAssertFalse(settings.showOverlayCaptions)
+        XCTAssertEqual(settings.languageMode, .bilingualEnDe)
+        XCTAssertEqual(settings.resolveVoice(for: .english), .charon)
+        XCTAssertEqual(settings.resolveVoice(for: .german), .charon)
+        XCTAssertFalse(settings.hasDistinctBilingualVoices)
+
+        settings.voiceProfileEn = .charon
+        settings.voiceProfileDe = .fenrir
+        XCTAssertEqual(settings.resolveVoice(for: .english), .charon)
+        XCTAssertEqual(settings.resolveVoice(for: .german), .fenrir)
+        XCTAssertTrue(settings.hasDistinctBilingualVoices)
+
+        settings.languageMode = .englishOnly
+        XCTAssertFalse(settings.hasDistinctBilingualVoices)
+        settings.languageMode = .germanOnly
+        XCTAssertFalse(settings.hasDistinctBilingualVoices)
+        settings.languageMode = .bilingualEnDe
+        settings.voiceProfileEn = .enceladus
+        settings.voiceProfileDe = .enceladus
+        XCTAssertFalse(settings.hasDistinctBilingualVoices)
+
+        // Backward-compatible JSON decode defaults missing voiceProfileEn/De to legacy voiceProfile
+        let legacyJson = Data("{\"voiceProfile\":\"ORUS\",\"languageMode\":\"BILINGUAL_EN_DE\"}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertEqual(decodedLegacy.voiceProfile, .orus)
+        XCTAssertEqual(decodedLegacy.voiceProfileEn, .orus)
+        XCTAssertEqual(decodedLegacy.voiceProfileDe, .orus)
+        XCTAssertFalse(decodedLegacy.hasDistinctBilingualVoices)
+        XCTAssertFalse(decodedLegacy.liveClipboardAutoSync)
+        XCTAssertFalse(decodedLegacy.showOverlayCaptions)
+
+        // Modern JSON decode preserves independent EN & DE voices
+        let modernJson = Data("{\"voiceProfile\":\"CHARON\",\"voiceProfileEn\":\"ALNILAM\",\"voiceProfileDe\":\"ENCELADUS\",\"languageMode\":\"BILINGUAL_EN_DE\"}".utf8)
+        let decodedModern = try JSONDecoder().decode(JarvisSettings.self, from: modernJson)
+        XCTAssertEqual(decodedModern.voiceProfileEn, .alnilam)
+        XCTAssertEqual(decodedModern.voiceProfileDe, .enceladus)
+        XCTAssertEqual(decodedModern.resolveVoice(for: .english), .alnilam)
+        XCTAssertEqual(decodedModern.resolveVoice(for: .german), .enceladus)
+        XCTAssertTrue(decodedModern.hasDistinctBilingualVoices)
+
+        // Encrypted mesh_global_config syncs voice_profile_en & voice_profile_de
+        let suite = "com.jarvis.tests.v531gc.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v531gcsvc.\(UUID().uuidString)")
+        let meshSecret = KeychainStore.randomBase64Url(byteCount: 32)
+
+        var syncCfg = JarvisSettings()
+        syncCfg.languageMode = .bilingualEnDe
+        syncCfg.voiceProfile = .alnilam
+        syncCfg.voiceProfileEn = .alnilam
+        syncCfg.voiceProfileDe = .enceladus
+
+        let encrypted = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: meshSecret,
+            settings: syncCfg,
+            keychain: keychain,
+            updatedAtMs: 1_765_500_000_000
+        )
+        let decrypted = try CryptoBootstrap.decryptGlobalConfig(meshSecret: meshSecret, config: encrypted)
+        XCTAssertEqual(decrypted["voice_profile"] as? String, VoiceProfile.alnilam.rawValue)
+        XCTAssertEqual(decrypted["voice_profile_en"] as? String, VoiceProfile.alnilam.rawValue)
+        XCTAssertEqual(decrypted["voice_profile_de"] as? String, VoiceProfile.enceladus.rawValue)
+
+        // Apply encrypted global config via PcLinkClient on a clean receiver
+        let rxSuite = "com.jarvis.tests.v531rx.\(UUID().uuidString)"
+        let rxUd = try XCTUnwrap(UserDefaults(suiteName: rxSuite))
+        defer { rxUd.removePersistentDomain(forName: rxSuite) }
+        let rxTmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v531rx_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: rxTmp) }
+        let rxKeychain = KeychainStore(defaults: rxUd, serviceName: "com.jarvis.tests.v531rxsvc.\(UUID().uuidString)")
+        rxKeychain.setSecret(.meshSecret, value: meshSecret)
+        let rxStore = JarvisStore(fileURL: rxTmp)
+        let rxClient = PcLinkClient(keychain: rxKeychain, store: rxStore, soundFX: StarkSoundEffects(isEnabled: { false }))
+        rxClient.applyRemoteGlobalConfig(encrypted)
+        let applied = rxKeychain.loadSettings()
+        XCTAssertEqual(applied.voiceProfileEn, .alnilam)
+        XCTAssertEqual(applied.voiceProfileDe, .enceladus)
+        XCTAssertTrue(applied.hasDistinctBilingualVoices)
+
+        // Semver checks for v5.3.1
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.3.1"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.2", currentVersion: "5.3.1"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.1", currentVersion: "5.3.1"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.3.1"))
+    }
 }

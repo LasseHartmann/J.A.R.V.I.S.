@@ -340,9 +340,33 @@ struct SettingsSheetView: View {
                             Text(p.displayName).tag(p)
                         }
                     }
-                    Picker("Neural Voice", selection: binding(\.voiceProfile)) {
-                        ForEach(VoiceProfile.allCases) { v in
-                            Text(v.displayName).tag(v)
+                    if orchestrator.settings.languageMode == .bilingualEnDe {
+                        Picker("English Voice", selection: englishVoiceBinding) {
+                            ForEach(VoiceProfile.allCases) { (v: VoiceProfile) in
+                                Text(v.displayName).tag(v)
+                            }
+                        }
+                        Picker("German Voice (Deutsch)", selection: germanVoiceBinding) {
+                            ForEach(VoiceProfile.allCases) { (v: VoiceProfile) in
+                                Text(v.displayName).tag(v)
+                            }
+                        }
+                        if orchestrator.settings.hasDistinctBilingualVoices {
+                            Text("Distinct EN/DE voices automatically use Neural Streaming TTS per turn so each language speaks in its chosen voice (matching voices use Gemini 4 Live).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if orchestrator.settings.languageMode == .englishOnly {
+                        Picker("English Voice", selection: englishVoiceBinding) {
+                            ForEach(VoiceProfile.allCases) { (v: VoiceProfile) in
+                                Text(v.displayName).tag(v)
+                            }
+                        }
+                    } else {
+                        Picker("German Voice (Deutsch)", selection: germanVoiceBinding) {
+                            ForEach(VoiceProfile.allCases) { (v: VoiceProfile) in
+                                Text(v.displayName).tag(v)
+                            }
                         }
                     }
                     TextField("Address Me As", text: binding(\.userTitle))
@@ -550,7 +574,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.3.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.3.1"
     }
 
     private var activeVoiceEngineLabel: String {
@@ -560,13 +584,22 @@ struct SettingsSheetView: View {
         if !orchestrator.settings.ttsEnabled {
             return "Muted"
         }
+        if orchestrator.settings.hasDistinctBilingualVoices {
+            if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
+                return "Ready · Gemini 3.8 Neural (EN: \(orchestrator.settings.voiceProfileEn.geminiVoiceName) · DE: \(orchestrator.settings.voiceProfileDe.geminiVoiceName))"
+            }
+            return "Offline System Voice"
+        }
+        let primaryVoice = orchestrator.settings.resolveVoice(
+            for: orchestrator.settings.languageMode == .germanOnly ? .german : .english
+        )
         if orchestrator.settings.provider == .gemini
             && orchestrator.settings.liveVoiceModeEnabled
             && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
-            return "Ready · Gemini 4 Live (~0.39s)"
+            return "Ready · Gemini 4 Live (\(primaryVoice.geminiVoiceName))"
         }
         if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
-            return "Ready · Gemini 3.8 Neural"
+            return "Ready · Gemini 3.8 Neural (\(primaryVoice.geminiVoiceName))"
         }
         return "Offline System Voice"
     }
@@ -589,6 +622,34 @@ struct SettingsSheetView: View {
         return orchestrator.isWakeMonitorActive
             ? "Listening for \"\(orchestrator.settings.wakePhrase.displayName)\""
             : "Standby"
+    }
+
+    private var englishVoiceBinding: Binding<VoiceProfile> {
+        Binding(
+            get: { orchestrator.settings.voiceProfileEn },
+            set: { (newVal: VoiceProfile) in
+                orchestrator.updateSettings { cfg in
+                    cfg.voiceProfileEn = newVal
+                    if cfg.languageMode != .germanOnly {
+                        cfg.voiceProfile = newVal
+                    }
+                }
+            }
+        )
+    }
+
+    private var germanVoiceBinding: Binding<VoiceProfile> {
+        Binding(
+            get: { orchestrator.settings.voiceProfileDe },
+            set: { (newVal: VoiceProfile) in
+                orchestrator.updateSettings { cfg in
+                    cfg.voiceProfileDe = newVal
+                    if cfg.languageMode == .germanOnly {
+                        cfg.voiceProfile = newVal
+                    }
+                }
+            }
+        )
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<JarvisSettings, Value>) -> Binding<Value> {
@@ -1028,11 +1089,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.3.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.3.1"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "29"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "30"
     }
 
     private var platformLabel: String {
@@ -1072,6 +1133,9 @@ struct AboutJarvisSheetView: View {
         guard orchestrator.settings.liveVoiceModeEnabled else {
             return "Disabled (Tier 1B REST)"
         }
+        if orchestrator.settings.hasDistinctBilingualVoices {
+            return "Auto-Routed to Neural TTS (Dual EN/DE Voices)"
+        }
         let modelName = LiveVoiceModel(rawValue: orchestrator.settings.liveVoiceModel)?.displayName
             ?? orchestrator.settings.liveVoiceModel
         return "Enabled · \(modelName)"
@@ -1084,13 +1148,22 @@ struct AboutJarvisSheetView: View {
         if !orchestrator.settings.ttsEnabled {
             return "Muted"
         }
+        if orchestrator.settings.hasDistinctBilingualVoices {
+            if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
+                return "Gemini 3.8 Neural (EN: \(orchestrator.settings.voiceProfileEn.geminiVoiceName) · DE: \(orchestrator.settings.voiceProfileDe.geminiVoiceName))"
+            }
+            return "Offline System Voice"
+        }
+        let primaryVoice = orchestrator.settings.resolveVoice(
+            for: orchestrator.settings.languageMode == .germanOnly ? .german : .english
+        )
         if orchestrator.settings.provider == .gemini
             && orchestrator.settings.liveVoiceModeEnabled
             && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
-            return "Gemini 4 Live (\(orchestrator.settings.voiceProfile.geminiVoiceName))"
+            return "Gemini 4 Live (\(primaryVoice.geminiVoiceName))"
         }
         if orchestrator.settings.neuralJarvisVoice && !orchestrator.keychain.getSecret(.geminiApiKey).isEmpty {
-            return "Gemini 3.8 Neural (\(orchestrator.settings.voiceProfile.geminiVoiceName))"
+            return "Gemini 3.8 Neural (\(primaryVoice.geminiVoiceName))"
         }
         return "Offline System Voice"
     }

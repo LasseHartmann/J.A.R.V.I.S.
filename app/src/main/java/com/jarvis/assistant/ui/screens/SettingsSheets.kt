@@ -610,16 +610,27 @@ private fun AboutJarvisSheetContent(
     }
     val thinkingLabel = ThinkingLevel.fromStored(settings.thinkingLevel).apiValue
     val strongLabel = GeminiModel.fromApiId(settings.strongModel).displayName
+    val voiceSummaryLabel = if (settings.hasDistinctBilingualVoices()) {
+        "EN: ${settings.voiceProfileEn.geminiVoiceName} · DE: ${settings.voiceProfileDe.geminiVoiceName}"
+    } else {
+        val activeLang = if (settings.languageMode == JarvisLanguageMode.GERMAN_ONLY) {
+            SpokenLanguage.GERMAN
+        } else {
+            SpokenLanguage.ENGLISH
+        }
+        settings.resolveVoiceForLanguage(activeLang).geminiVoiceName
+    }
     val voiceEngineLabel = when {
         !settings.ttsEnabled -> "Muted"
         settings.neuralJarvisVoice && settings.geminiApiKey.isNotBlank() ->
-            "Gemini Neural (${settings.voiceProfile.geminiVoiceName})"
+            "Gemini Neural ($voiceSummaryLabel)"
         else -> "Offline System Voice"
     }
     val liveVoiceLabel = when {
         !settings.liveVoiceModeEnabled -> "Off (Tier 1B REST)"
         settings.provider != AiProvider.GEMINI -> "Standby (Gemini only)"
         settings.geminiApiKey.isBlank() -> "Standby (add Gemini key)"
+        settings.hasDistinctBilingualVoices() -> "Auto Neural TTS (distinct EN/DE voices)"
         else -> "Active · ${LiveVoiceModel.fromApiId(settings.liveVoiceModel).displayName} (~0.39s)"
     }
 
@@ -904,23 +915,103 @@ private fun VoiceStudioSheetContent(
     )
 
     Spacer(Modifier.height(16.dp))
-    SheetGroupBox {
-        JarvisVoiceProfile.entries.forEachIndexed { idx, profile ->
-            val selected = settings.voiceProfile == profile
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onUpdateSettings { it.copy(voiceProfile = profile) } }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(profile.displayName, fontSize = 14.5.sp, color = if (selected) accent else JarvisPalette.TextPrimary)
-                    Text(profile.subtitle, fontSize = 12.sp, color = JarvisPalette.TextSecondary)
+    if (settings.languageMode == JarvisLanguageMode.BILINGUAL_EN_DE) {
+        Text(
+            text = "English Voice",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = JarvisPalette.TextSecondary
+        )
+        Spacer(Modifier.height(8.dp))
+        SheetGroupBox {
+            JarvisVoiceProfile.entries.forEachIndexed { idx, profile ->
+                val selected = settings.voiceProfileEn == profile
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            onUpdateSettings { it.copy(voiceProfileEn = profile, voiceProfile = profile) }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(profile.displayName, fontSize = 14.5.sp, color = if (selected) accent else JarvisPalette.TextPrimary)
+                        Text(profile.subtitle, fontSize = 12.sp, color = JarvisPalette.TextSecondary)
+                    }
+                    if (selected) Icon(JarvisIcons.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
                 }
-                if (selected) Icon(JarvisIcons.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                if (idx < JarvisVoiceProfile.entries.lastIndex) SheetDivider()
             }
-            if (idx < JarvisVoiceProfile.entries.lastIndex) SheetDivider()
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text(
+            text = "German Voice (Deutsch)",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = JarvisPalette.TextSecondary
+        )
+        Spacer(Modifier.height(8.dp))
+        SheetGroupBox {
+            JarvisVoiceProfile.entries.forEachIndexed { idx, profile ->
+                val selected = settings.voiceProfileDe == profile
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            onUpdateSettings { it.copy(voiceProfileDe = profile) }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(profile.displayName, fontSize = 14.5.sp, color = if (selected) accent else JarvisPalette.TextPrimary)
+                        Text(profile.subtitle, fontSize = 12.sp, color = JarvisPalette.TextSecondary)
+                    }
+                    if (selected) Icon(JarvisIcons.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                }
+                if (idx < JarvisVoiceProfile.entries.lastIndex) SheetDivider()
+            }
+        }
+
+        if (settings.hasDistinctBilingualVoices()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Distinct EN/DE voices automatically use Neural Streaming TTS per turn (matching voices use Gemini 4 Live).",
+                fontSize = 11.5.sp,
+                color = JarvisPalette.TextSecondary
+            )
+        }
+    } else {
+        val isGermanOnly = settings.languageMode == JarvisLanguageMode.GERMAN_ONLY
+        val activeVoice = if (isGermanOnly) settings.voiceProfileDe else settings.voiceProfileEn
+        SheetGroupBox {
+            JarvisVoiceProfile.entries.forEachIndexed { idx, profile ->
+                val selected = activeVoice == profile
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            onUpdateSettings {
+                                if (isGermanOnly) {
+                                    it.copy(voiceProfileDe = profile, voiceProfile = profile)
+                                } else {
+                                    it.copy(voiceProfileEn = profile, voiceProfile = profile)
+                                }
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(profile.displayName, fontSize = 14.5.sp, color = if (selected) accent else JarvisPalette.TextPrimary)
+                        Text(profile.subtitle, fontSize = 12.sp, color = JarvisPalette.TextSecondary)
+                    }
+                    if (selected) Icon(JarvisIcons.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                }
+                if (idx < JarvisVoiceProfile.entries.lastIndex) SheetDivider()
+            }
         }
     }
 

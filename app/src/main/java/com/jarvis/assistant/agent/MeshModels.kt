@@ -314,6 +314,8 @@ object MeshCrypto {
         put("open_ai_base_url", settings.openAiBaseUrl)
         put("open_ai_model", settings.openAiModel)
         put("voice_profile", settings.voiceProfile.name)
+        put("voice_profile_en", settings.voiceProfileEn.name)
+        put("voice_profile_de", settings.voiceProfileDe.name)
         put("persona_style", settings.personaStyle.name)
         put("language_mode", settings.languageMode.name)
         put("user_title", settings.userTitle)
@@ -335,9 +337,24 @@ object MeshCrypto {
             runCatching { AiProvider.valueOf(raw.uppercase()) }.getOrNull()
         } ?: current.provider
 
-        val voiceProfile = plaintext.optString("voice_profile").trim().takeIf { it.isNotEmpty() }?.let { raw ->
-            runCatching { JarvisVoiceProfile.valueOf(raw.uppercase()) }.getOrNull()
-        } ?: current.voiceProfile
+        val parsedLegacyVoice = plaintext.optString("voice_profile").trim().takeIf { it.isNotEmpty() }?.let { raw ->
+            JarvisVoiceProfile.entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) || it.geminiVoiceName.equals(raw, ignoreCase = true)
+            }
+        }
+        val voiceProfile = parsedLegacyVoice ?: current.voiceProfile
+
+        val voiceProfileEn = plaintext.optString("voice_profile_en").trim().takeIf { it.isNotEmpty() }?.let { raw ->
+            JarvisVoiceProfile.entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) || it.geminiVoiceName.equals(raw, ignoreCase = true)
+            }
+        } ?: (parsedLegacyVoice ?: current.voiceProfileEn)
+
+        val voiceProfileDe = plaintext.optString("voice_profile_de").trim().takeIf { it.isNotEmpty() }?.let { raw ->
+            JarvisVoiceProfile.entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) || it.geminiVoiceName.equals(raw, ignoreCase = true)
+            }
+        } ?: (parsedLegacyVoice ?: current.voiceProfileDe)
 
         val personaStyle = plaintext.optString("persona_style").trim().takeIf { it.isNotEmpty() }?.let { raw ->
             runCatching { PersonaStyle.valueOf(raw.uppercase()) }.getOrNull()
@@ -391,6 +408,8 @@ object MeshCrypto {
             openAiBaseUrl = optKey("open_ai_base_url", current.openAiBaseUrl).ifBlank { current.openAiBaseUrl },
             openAiModel = optKey("open_ai_model", current.openAiModel).ifBlank { current.openAiModel },
             voiceProfile = voiceProfile,
+            voiceProfileEn = voiceProfileEn,
+            voiceProfileDe = voiceProfileDe,
             personaStyle = personaStyle,
             languageMode = languageMode,
             userTitle = optKey("user_title", current.userTitle).ifBlank { "Sir" },
@@ -418,6 +437,8 @@ object MeshCrypto {
             prev.openAiBaseUrl != next.openAiBaseUrl ||
             prev.openAiModel != next.openAiModel ||
             prev.voiceProfile != next.voiceProfile ||
+            prev.voiceProfileEn != next.voiceProfileEn ||
+            prev.voiceProfileDe != next.voiceProfileDe ||
             prev.personaStyle != next.personaStyle ||
             prev.languageMode != next.languageMode ||
             prev.userTitle != next.userTitle ||

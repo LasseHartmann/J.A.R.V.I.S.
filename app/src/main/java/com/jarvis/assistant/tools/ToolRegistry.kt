@@ -35,6 +35,7 @@ class ToolRegistry(
     init {
         val list: List<JarvisTool> = listOf(
             // System Hardware & OS Controls
+            EndConversationTool(),
             SetFlashlightTool(context),
             SetVolumeTool(context),
             SetRingerModeTool(context),

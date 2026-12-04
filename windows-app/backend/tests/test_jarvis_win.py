@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.3.0"
-    assert is_newer_version("5.4.0", "5.3.0") is True
-    assert is_newer_version("5.10.0", "5.3.0") is True
-    assert is_newer_version("5.3.0", "5.3.0") is False
-    assert is_newer_version("5.2.4", "5.3.0") is False
+    assert __version__ == "5.3.1"
+    assert is_newer_version("5.4.0", "5.3.1") is True
+    assert is_newer_version("5.10.0", "5.3.1") is True
+    assert is_newer_version("5.3.1", "5.3.1") is False
+    assert is_newer_version("5.3.0", "5.3.1") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.3.0"
-        assert body["build"] == 29
+        assert body["version"] == "5.3.1"
+        assert body["build"] == 30
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -3026,6 +3026,503 @@ async def test_v530_relay_progress_resets_idle_timeout_and_live_directive_parks_
     assert "CONFIRMATION_REQUIRED [confirm_id=" in reply
     assert "action='confirm_action'" in reply
     db.close()
+
+
+def test_v531_bilingual_closing_phrase_classifier() -> None:
+    """Tests pure EN + DE closing-phrase classifier: positive wrap-ups & negative multi-clause follow-ups."""
+    from jarvis_win.agent.persona import is_conversation_ending_phrase
+
+    # Positive EN standalone closing / gratitude / dismissal phrases
+    for phrase in (
+        "that's it",
+        "thats it",
+        "That is it!",
+        "that's all",
+        "thats all",
+        "that is all",
+        "thank you",
+        "Thanks!",
+        "thank you very much",
+        "thanks a lot",
+        "many thanks",
+        "I'm good",
+        "im good",
+        "all good",
+        "all set",
+        "All set, Jarvis.",
+        "I'm done",
+        "im done",
+        "we're done",
+        "nothing else",
+        "no thanks",
+        "no thank you",
+        "never mind",
+        "nevermind",
+        "you can stop",
+        "dismiss",
+        "standby",
+        "go to standby",
+        "goodbye",
+        "bye",
+        "bye bye",
+        "see you",
+        "good night",
+        "goodnight",
+        "cheers",
+        "Hey Jarvis, thank you!",
+        "Okay, that's all, Jarvis",
+        "Alright, thanks, I'm good",
+        "No, that's all",
+    ):
+        assert is_conversation_ending_phrase(phrase) is True, f"Expected True for EN closing {phrase!r}"
+
+    # Positive DE standalone closing / gratitude / dismissal phrases
+    for phrase in (
+        "danke",
+        "Danke sehr!",
+        "vielen dank",
+        "dankeschön",
+        "dankeschoen",
+        "das war's",
+        "das wars",
+        "das ist alles",
+        "das reicht",
+        "reicht",
+        "reicht schon",
+        "fertig",
+        "ich bin fertig",
+        "alles klar",
+        "alles gut",
+        "passt",
+        "passt schon",
+        "nichts weiter",
+        "sonst nichts",
+        "nein danke",
+        "schon gut",
+        "egal",
+        "vergiss es",
+        "tschüss",
+        "tschuess",
+        "tschau",
+        "ciao",
+        "auf wiedersehen",
+        "bis dann",
+        "bis später",
+        "bis spaeter",
+        "gute nacht",
+        "Alles klar, danke",
+        "Alles klar, danke Jarvis!",
+        "Ok, das war's, danke!",
+        "Hey Jarvis, tschüss",
+    ):
+        assert is_conversation_ending_phrase(phrase) is True, f"Expected True for DE closing {phrase!r}"
+
+    # Negative cases: empty, questions, >7 words, bare wrappers, and multi-clause follow-up requests
+    for phrase in (
+        "",
+        "   ",
+        "Is that all?",
+        "Alles klar?",
+        "Fertig?",
+        "okay",
+        "ok",
+        "alright",
+        "jarvis",
+        "hey jarvis",
+        "Thanks Jarvis, also open Spotify",
+        "Danke, öffne noch Chrome",
+        "Thank you and play some music",
+        "Danke und mach das Licht aus",
+        "Okay, now set a timer for 5 minutes",
+        "Thanks, please open VS Code",
+        "Thanks, search YouTube for jazz",
+        "Danke, stelle einen Wecker",
+        "Danke, sende eine Nachricht",
+        "Thanks, send an email",
+        "Thanks, turn off the desk lamp",
+        "Danke, schalte die Musik ein",
+        "Alles klar, spiele Spotify",
+        "Danke, suche nach dem Wetter",
+        "Thanks, tell me the weather in Berlin",
+        "thank you so very much for all of your help today jarvis",
+    ):
+        assert is_conversation_ending_phrase(phrase) is False, f"Expected False for non-closing {phrase!r}"
+
+
+@pytest.mark.asyncio
+async def test_v531_end_conversation_tool_live_and_rest_graceful_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests end_conversation tool registration, Gemini Live curation, and clean follow-up loop exit in Live & Tier 1B."""
+    from jarvis_win.agent.gemini_client import LlmResponse, ToolCall
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, LiveToolCallItem, LiveTurnResult, select_live_tools
+    from jarvis_win.tools.base import RiskLevel, ToolContext
+    import jarvis_win.agent.orchestrator as orch_mod
+
+    store = SettingsStore(tmp_path / "v531_end_settings.json")
+    store.update(
+        {
+            "gemini_api_key": "fake-key",
+            "tts_enabled": False,
+            "sound_effects_enabled": False,
+            "continuous_conversation": True,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "v531_end.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    rt = app.state.runtime
+    orch = rt.orchestrator
+
+    # 1) Tool registration, SAFE + zero-confirm in STRICT, curated in Gemini Live, and persona rule
+    end_tool = rt.registry.get("end_conversation")
+    assert end_tool is not None
+    assert end_tool.spec.risk_level == RiskLevel.SAFE
+    assert end_tool.requires_confirmation({}, "STRICT") == (False, "")
+    assert "end_conversation" in CURATED_LIVE_TOOL_NAMES
+    curated_names = [sp.name for sp in select_live_tools(rt.registry.specs())]
+    assert "end_conversation" in curated_names
+
+    sys_prompt = build_system_prompt(store.current, "CPU 5%", "Not connected.", [], [], for_live_audio=True)
+    assert "end_conversation" in sys_prompt
+    assert "[DE]" not in sys_prompt and "[EN]" not in sys_prompt
+
+    # Direct execute marks orchestrator
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=orch.build_gemini_client,
+        phone_hub=rt.phone_hub,
+        orchestrator=orch,
+    )
+    orch._end_conversation_requested = False
+    res = await end_tool.execute({"farewell_reason": "user_done"}, ctx)
+    assert res.success is True
+    assert orch._end_conversation_requested is True
+
+    # 2) Live follow-up loop exits cleanly when end_conversation tool is invoked on follow-up turn (never opens Turn 3!)
+    cues_played: list[StarkCue] = []
+    monkeypatch.setattr(rt.sound_fx, "play", lambda cue: cues_played.append(cue))
+
+    live_turns_called = 0
+
+    class _FakeLiveSessionToolExit:
+        model = "gemini-4-live"
+
+        def cancel(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def run_turn(self, on_tool_call, **_kw) -> LiveTurnResult:
+            nonlocal live_turns_called
+            live_turns_called += 1
+            if live_turns_called == 1:
+                return LiveTurnResult(
+                    ok=True,
+                    emitted_audio=True,
+                    user_transcript="What is my CPU usage?",
+                    assistant_transcript="CPU load is 12 percent, Sir.",
+                    model_used="gemini-4-live",
+                )
+            # Follow-up turn invokes end_conversation tool!
+            out = await on_tool_call(LiveToolCallItem(id="fc_end_1", name="end_conversation", arguments={"farewell_reason": "gratitude"}))
+            assert "marked to end cleanly" in out
+            return LiveTurnResult(
+                ok=True,
+                emitted_audio=True,
+                user_transcript="Thank you, Jarvis.",
+                assistant_transcript="Very good, Sir.",
+                model_used="gemini-4-live",
+            )
+
+    async def _open_tool_exit(**_kw):
+        return _FakeLiveSessionToolExit()
+
+    monkeypatch.setattr(orch._live_client, "open_session", _open_tool_exit)
+    await rt.start(enable_hardware=False)
+    try:
+        handled, fb = await orch._run_live_voice_loop(asyncio.get_running_loop())
+        assert handled is True and fb is None
+        assert live_turns_called == 2  # Initial + 1 follow-up; did NOT open a 3rd follow-up mic!
+        assert StarkCue.DONE in cues_played
+
+        # 3) Live initial turn exits immediately on bilingual closing phrase transcript without opening follow-up mic!
+        cues_played.clear()
+        init_turns_called = 0
+
+        class _FakeLiveSessionPhraseExit:
+            model = "gemini-4-live"
+
+            def cancel(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def run_turn(self, **_kw) -> LiveTurnResult:
+                nonlocal init_turns_called
+                init_turns_called += 1
+                return LiveTurnResult(
+                    ok=True,
+                    emitted_audio=True,
+                    user_transcript="Alles klar, danke Jarvis!",
+                    assistant_transcript="Sehr gerne, Sir.",
+                    model_used="gemini-4-live",
+                )
+
+        async def _open_phrase_exit(**_kw):
+            return _FakeLiveSessionPhraseExit()
+
+        monkeypatch.setattr(orch._live_client, "open_session", _open_phrase_exit)
+        handled2, fb2 = await orch._run_live_voice_loop(asyncio.get_running_loop())
+        assert handled2 is True and fb2 is None
+        assert init_turns_called == 1
+        assert StarkCue.DONE in cues_played
+
+        # 4) Tier 1B REST voice loop exits cleanly without reopening follow-up mic when end_conversation tool runs
+        store.update({"live_voice_mode_enabled": False})
+        cues_played.clear()
+        capture_calls = 0
+
+        def _fake_capture(*_a, **_kw) -> bytes:
+            nonlocal capture_calls
+            capture_calls += 1
+            return b"RIFFxxxxWAVEfmt "
+
+        monkeypatch.setattr(orch_mod, "capture_utterance_wav", _fake_capture)
+
+        step_n = 0
+
+        class _RestEndClient:
+            async def complete_streaming(self, _sys, _msgs, _tools, _on_delta=None):
+                nonlocal step_n
+                step_n += 1
+                if step_n == 1:
+                    return LlmResponse(
+                        text="",
+                        tool_calls=[ToolCall(id="tc_end", name="end_conversation", arguments={"farewell_reason": "done"})],
+                    )
+                return LlmResponse(text="[EN] Standing by, Sir.", tool_calls=[])
+
+        monkeypatch.setattr(orch, "build_llm_client", lambda **_kw: _RestEndClient())
+        await orch._run_voice_session("test")
+        assert capture_calls == 1  # Never reopened follow-up capture!
+        assert StarkCue.DONE in cues_played
+
+        # 5) _execute_turn marks _end_conversation_requested on text closing phrase
+        class _SimpleReplyClient:
+            async def complete_streaming(self, _sys, _msgs, _tools, _on_delta=None):
+                return LlmResponse(text="[EN] Anytime, Sir.", tool_calls=[])
+
+        monkeypatch.setattr(orch, "build_llm_client", lambda **_kw: _SimpleReplyClient())
+        await orch._execute_turn(user_text="Thanks, I'm good!", audio_wav=None, speak=False)
+        assert orch._end_conversation_requested is True
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_v531_independent_bilingual_voices_routing_and_mesh_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests voice_profile_en/de defaults, legacy migration, resolvers, Smart Live vs Tier 1B routing, /ui/about, and mesh sync."""
+    from jarvis_win.agent.gemini_client import LlmResponse
+    from jarvis_win.audio.gemini_live import LiveTurnResult
+    import jarvis_win.agent.orchestrator as orch_mod
+
+    # 1) Legacy settings.json migration (only voice_profile present -> populates voice_profile_en & voice_profile_de)
+    legacy_path = tmp_path / "legacy_voice_settings.json"
+    legacy_path.write_text(
+        json.dumps({"voice_profile": "FENRIR", "language_mode": "BILINGUAL_EN_DE"}),
+        encoding="utf-8",
+    )
+    store_legacy = SettingsStore(legacy_path)
+    assert store_legacy.current.voice_profile == "FENRIR"
+    assert store_legacy.current.voice_profile_en == "FENRIR"
+    assert store_legacy.current.voice_profile_de == "FENRIR"
+    assert store_legacy.current.has_distinct_bilingual_voices() is False
+
+    # Updating legacy voice_profile alone updates both EN & DE
+    store_legacy.update({"voice_profile": "ORUS"})
+    assert store_legacy.current.voice_profile_en == "ORUS"
+    assert store_legacy.current.voice_profile_de == "ORUS"
+
+    # Setting independent EN & DE voices
+    store_legacy.update({"voice_profile_en": "CHARON", "voice_profile_de": "FENRIR"})
+    assert store_legacy.current.voice_profile == "CHARON"
+    assert store_legacy.current.resolve_voice_for_language("en") == "CHARON"
+    assert store_legacy.current.resolve_voice_for_language("de") == "FENRIR"
+    assert store_legacy.current.resolve_voice_for_language("de-DE") == "FENRIR"
+    assert store_legacy.current.has_distinct_bilingual_voices() is True
+
+    # Single-language modes never trigger distinct bilingual voice bypass
+    store_legacy.update({"language_mode": "GERMAN_ONLY"})
+    assert store_legacy.current.has_distinct_bilingual_voices() is False
+    assert store_legacy.current.resolve_voice_for_language(None) == "FENRIR"
+    store_legacy.update({"language_mode": "ENGLISH_ONLY"})
+    assert store_legacy.current.has_distinct_bilingual_voices() is False
+    assert store_legacy.current.resolve_voice_for_language(None) == "CHARON"
+    store_legacy.update({"language_mode": "BILINGUAL_EN_DE"})
+
+    # 2) /ui/about reports distinct EN/DE Neural voice engine clearly
+    store = SettingsStore(tmp_path / "v531_voice_settings.json")
+    store.update(
+        {
+            "gemini_api_key": "fake-key",
+            "live_voice_mode_enabled": True,
+            "voice_profile_en": "CHARON",
+            "voice_profile_de": "FENRIR",
+            "language_mode": "BILINGUAL_EN_DE",
+            "tts_enabled": True,
+            "sound_effects_enabled": False,
+            "continuous_conversation": False,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "v531_voice.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        about_distinct = client.get("/ui/about").json()
+        assert "EN: Charon / DE: Fenrir" in about_distinct["voice_engine"]
+        assert "Gemini 3.8 Neural" in about_distinct["voice_engine"]
+
+        # When EN & DE match, /ui/about shows Gemini Live again
+        client.patch("/ui/settings", json={"voice_profile_de": "CHARON"})
+        about_live = client.get("/ui/about").json()
+        assert "Gemini Live" in about_live["voice_engine"]
+
+        # QR bootstrap round-trip includes voice_profile_en & voice_profile_de
+        client.patch("/ui/settings", json={"voice_profile_en": "ORUS", "voice_profile_de": "ENCELADUS"})
+        client.get("/ui/pairing-qr")
+        ek = app.state.runtime.phone_hub._pairing.ephemeral_key_bytes
+        iv, ct = encrypt_bootstrap_bundle(ek, {"device_name": "Peer Phone", "sync_snapshot": {"memories": []}})
+        boot = client.post(
+            "/pair/bootstrap",
+            headers={"Authorization": f"Bearer {store.current.pc_bridge_token}"},
+            json={"iv": iv, "ciphertext": ct},
+        ).json()
+        pc_plain = decrypt_bootstrap_bundle(ek, boot["pc_bootstrap"]["iv"], boot["pc_bootstrap"]["ciphertext"])
+        assert pc_plain["voice_profile_en"] == "ORUS"
+        assert pc_plain["voice_profile_de"] == "ENCELADUS"
+
+    # 3) Smart Gemini 4 Live vs Tier 1B routing + language-specific TTS voices
+    store2 = SettingsStore(tmp_path / "v531_route_settings.json")
+    store2.update(
+        {
+            "gemini_api_key": "fake-key",
+            "live_voice_mode_enabled": True,
+            "voice_profile_en": "CHARON",
+            "voice_profile_de": "FENRIR",
+            "language_mode": "BILINGUAL_EN_DE",
+            "tts_enabled": True,
+            "sound_effects_enabled": False,
+            "continuous_conversation": False,
+        }
+    )
+    db2 = JarvisDatabase(tmp_path / "v531_route.db")
+    app2 = create_app(settings_store=store2, db=db2, enable_hardware=False)
+    rt2 = app2.state.runtime
+    orch2 = rt2.orchestrator
+
+    live_opened_voices: list[str] = []
+
+    class _FakeLiveStub:
+        model = "gemini-4-live"
+
+        def cancel(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def run_turn(self, **_kw) -> LiveTurnResult:
+            return LiveTurnResult(ok=True, emitted_audio=True, user_transcript="Hi", assistant_transcript="Hello", model_used="gemini-4-live")
+
+    async def _fake_open_session(**kw):
+        live_opened_voices.append(str(kw.get("voice_name") or ""))
+        return _FakeLiveStub()
+
+    monkeypatch.setattr(orch2._live_client, "open_session", _fake_open_session)
+    monkeypatch.setattr(orch_mod, "capture_utterance_wav", lambda *_a, **_kw: b"RIFFxxxxWAVEfmt ")
+
+    tts_calls: list[tuple[str, str]] = []
+
+    class _RecordingSpeechSession:
+        def __init__(self, voice_name: str = "Charon", language: str = "en", **_kw) -> None:
+            tts_calls.append((voice_name, language))
+
+        def start(self) -> None:
+            pass
+
+        def enqueue_nowait(self, _s: str) -> None:
+            pass
+
+        async def enqueue(self, _s: str) -> None:
+            pass
+
+        async def finish(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(orch_mod, "SpeechStreamSession", _RecordingSpeechSession)
+
+    replies_seq = iter(["[DE] Alles erledigt, Sir.", "[EN] All systems nominal, Sir."])
+
+    class _BilingualStubClient:
+        async def complete_streaming(self, _sys, _msgs, _tools, on_delta=None):
+            txt = next(replies_seq)
+            if on_delta:
+                on_delta(txt)
+            return LlmResponse(text=txt, tool_calls=[])
+
+    monkeypatch.setattr(orch2, "build_llm_client", lambda **_kw: _BilingualStubClient())
+
+    await rt2.start(enable_hardware=False)
+    try:
+        # Distinct EN/DE voices -> skips Gemini Live and speaks DE with FENRIR, EN with CHARON!
+        await orch2._run_voice_session("test_de")
+        await orch2._run_voice_session("test_en")
+        assert live_opened_voices == []
+        assert ("FENRIR", "de") in tts_calls
+        assert ("CHARON", "en") in tts_calls
+
+        # Switch to GERMAN_ONLY -> uses Gemini Live with German voice (FENRIR)!
+        store2.update({"language_mode": "GERMAN_ONLY"})
+        await orch2._run_voice_session("test_live_de")
+        assert live_opened_voices == ["FENRIR"]
+
+        # 4) Encrypted mesh_global_config sync round-trip preserves voice_profile_en & voice_profile_de
+        store_peer = SettingsStore(tmp_path / "v531_peer_settings.json")
+        store_peer.update({"mesh_id": store2.current.mesh_id, "mesh_secret": store2.current.mesh_secret})
+        db_peer = JarvisDatabase(tmp_path / "v531_peer.db")
+        app_peer = create_app(settings_store=store_peer, db=db_peer, enable_hardware=False)
+        await app_peer.state.runtime.start(enable_hardware=False)
+        try:
+            store2.update(
+                {
+                    "language_mode": "BILINGUAL_EN_DE",
+                    "voice_profile_en": "ALNILAM",
+                    "voice_profile_de": "ENCELADUS",
+                }
+            )
+            await rt2.phone_hub.publish_local_global_config(broadcast=False)
+            snap = db2.export_sync_snapshot()
+            assert "ALNILAM" not in snap["global_config"]["ciphertext"]
+            assert "ENCELADUS" not in snap["global_config"]["ciphertext"]
+            counts = await app_peer.state.runtime.phone_hub._apply_remote_sync_payload(snap, emit_ui=False)
+            assert counts["global_config"] == 1
+            assert store_peer.current.voice_profile_en == "ALNILAM"
+            assert store_peer.current.voice_profile_de == "ENCELADUS"
+            assert store_peer.current.has_distinct_bilingual_voices() is True
+        finally:
+            await app_peer.state.runtime.stop()
+    finally:
+        await rt2.stop()
+
 
 
 

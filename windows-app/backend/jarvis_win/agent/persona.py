@@ -113,6 +113,199 @@ _NON_GERMAN_SUFFIX_EXCLUSIONS: frozenset[str] = frozenset(
     {"young", "slung", "flung", "swung", "clung", "stung", "wrung", "strung", "sprung", "kitchen", "lichen", "ashen"}
 )
 
+_CLOSING_OUTER_PUNCT = " \t\r\n.!?,;:…—–-\"'“”„()[]"
+
+_CLOSING_FOLLOWUP_RE = re.compile(
+    r"(?:^|[\s,;:\-])(?:"
+    r"(?:and|also|now|open|play|search|send|turn|und|noch|mach)\s+"
+    r"|(?<!\ball\s)set\s+"
+    r"|please\s+open\b"
+    r"|öffne|oeffne|spiele|suche|stelle|sende|schalte"
+    r")",
+    re.IGNORECASE,
+)
+
+_CLOSING_PHRASES: frozenset[str] = frozenset(
+    {
+        # English wrap-ups, gratitude & dismissals
+        "that's it",
+        "thats it",
+        "that is it",
+        "that's all",
+        "thats all",
+        "that is all",
+        "that will be all",
+        "that'll be all",
+        "thank you",
+        "thanks",
+        "thank you very much",
+        "thanks a lot",
+        "many thanks",
+        "i'm good",
+        "im good",
+        "all good",
+        "all set",
+        "i'm done",
+        "im done",
+        "we're done",
+        "nothing else",
+        "no thanks",
+        "no thank you",
+        "never mind",
+        "nevermind",
+        "you can stop",
+        "dismiss",
+        "standby",
+        "go to standby",
+        "goodbye",
+        "bye",
+        "bye bye",
+        "see you",
+        "good night",
+        "goodnight",
+        "cheers",
+        # German wrap-ups, gratitude & dismissals
+        "danke",
+        "danke sehr",
+        "vielen dank",
+        "dankeschön",
+        "dankeschoen",
+        "das war's",
+        "das wars",
+        "das ist alles",
+        "das reicht",
+        "das reicht schon",
+        "reicht",
+        "reicht schon",
+        "fertig",
+        "ich bin fertig",
+        "alles klar",
+        "alles gut",
+        "passt",
+        "passt schon",
+        "nichts weiter",
+        "sonst nichts",
+        "nein danke",
+        "schon gut",
+        "egal",
+        "vergiss es",
+        "tschüss",
+        "tschuess",
+        "tschau",
+        "ciao",
+        "auf wiedersehen",
+        "bis dann",
+        "bis später",
+        "bis spaeter",
+        "gute nacht",
+    }
+)
+
+_CLOSING_WRAPPERS: tuple[str, ...] = (
+    "hey jarvis",
+    "alles klar",
+    "all right",
+    "alright",
+    "jarvis",
+    "okay",
+    "ok",
+)
+
+# Longest-first sequence of all recognizable segments (closing phrases + optional address/filler wrappers)
+_CLOSING_ALL_SEGMENTS: tuple[str, ...] = tuple(
+    sorted(_CLOSING_PHRASES | set(_CLOSING_WRAPPERS), key=len, reverse=True)
+)
+
+
+def _normalize_closing_text(raw: str) -> str:
+    txt = (raw or "").replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
+    txt = txt.strip(_CLOSING_OUTER_PUNCT).lower()
+    txt = re.sub(r"\bthats\b", "that's", txt)
+    txt = re.sub(r"\bim\b", "i'm", txt)
+    txt = re.sub(r"\bwars\b", "war's", txt)
+    txt = re.sub(r"\bwere\s+done\b", "we're done", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt
+
+
+def is_conversation_ending_phrase(text: str) -> bool:
+    """
+    Bilingual EN + DE closing-phrase classifier.
+    Returns True only for short, standalone wrap-up / gratitude / dismissal utterances
+    (<= 7 words, no question mark, no follow-up request markers).
+    """
+    if not text or not text.strip():
+        return False
+    if "?" in text:
+        return False
+
+    norm = _normalize_closing_text(text)
+    if not norm:
+        return False
+
+    # Enforce strict <= 7 word cap
+    word_tokens = [w for w in re.split(r"[\s,;:!.\-–—]+", norm) if w]
+    if not word_tokens or len(word_tokens) > 7:
+        return False
+
+    # Reject any follow-up request marker
+    if _CLOSING_FOLLOWUP_RE.search(norm):
+        return False
+
+    # Flatten internal pause punctuation (commas, semicolons, periods, exclamation marks) to spaces
+    flat = re.sub(r"[,;:!.\-–—]+", " ", norm)
+    flat = re.sub(r"\s+", " ", flat).strip()
+    if not flat:
+        return False
+
+    if flat in _CLOSING_PHRASES:
+        return True
+
+    # Strip optional leading/trailing address & acknowledgement wrappers
+    trimmed = flat
+    changed = True
+    while changed and trimmed:
+        if trimmed in _CLOSING_PHRASES:
+            return True
+        changed = False
+        for w in _CLOSING_WRAPPERS:
+            if trimmed == w:
+                trimmed = ""
+                changed = True
+                break
+            if trimmed.startswith(w + " "):
+                trimmed = trimmed[len(w) + 1 :].strip()
+                changed = True
+                break
+            if trimmed.endswith(" " + w):
+                trimmed = trimmed[: -(len(w) + 1)].strip()
+                changed = True
+                break
+
+    if trimmed in _CLOSING_PHRASES:
+        return True
+
+    # Allow natural combinations of 2+ closing phrases + wrappers (e.g. "thanks, i'm good", "alles klar, danke jarvis")
+    rem = flat
+    matched_closing = False
+    while rem:
+        progressed = False
+        for seg in _CLOSING_ALL_SEGMENTS:
+            if rem == seg or rem.startswith(seg + " "):
+                if seg in _CLOSING_PHRASES:
+                    matched_closing = True
+                rem = rem[len(seg) :].strip()
+                progressed = True
+                break
+        if not progressed:
+            # Allow a leading 'no' / 'nein' before a closing phrase (e.g. "no, that's all")
+            if not matched_closing and (rem.startswith("no ") or rem.startswith("nein ")):
+                rem = rem.split(" ", 1)[1].strip()
+                continue
+            return False
+
+    return matched_closing
+
 
 def strip_language_tag(text: str) -> tuple[str | None, str]:
     """
@@ -427,6 +620,7 @@ def build_system_prompt(
         f"7. Proactive Butler: Use remember_fact / recall_memories / forget_memory, create_protocol / delete_protocol, and schedule_reminder / list_reminders / dismiss_reminder / cancel_reminder.{' All of these automatically stay in sync across the mesh (dismissing a reminder silences it everywhere).' if has_mesh_peers else ''}",
         "8. Never fabricate actions. If a tool fails or an integration isn't configured yet, clearly explain what to set up in Jarvis Settings.",
         "9. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.",
+        "10. Natural Conversation Wrap-Up: Whenever the user indicates they are done, satisfied, thanking you to wrap up, or saying goodbye (e.g. 'that's it', 'that's all', 'thank you', 'I'm good', 'danke', 'das war's', 'fertig', 'alles klar, danke', 'tschüss'), ALWAYS call end_conversation first and then give a brief, warm sign-off so the follow-up microphone closes cleanly.",
     ]
     if cross_device_history:
         hist_lines = [

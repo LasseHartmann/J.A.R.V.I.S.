@@ -44,7 +44,7 @@ from .agent.orchestrator import JarvisOrchestrator
 from .audio.cancel_monitor import VoiceCancelMonitor
 from .audio.gemini_live import GeminiLiveClient
 from .audio.sound_cues import StarkCue, StarkSoundEffects
-from .audio.tts_dsp import GeminiTtsClient
+from .audio.tts_dsp import VOICE_NAME_MAP, GeminiTtsClient
 from .audio.wake_word import SpeakerVoiceprintEngine, WakeWordService, record_enrollment_clip
 from .config import GLOBAL_CONFIG_KEYS, PER_DEVICE_SETTING_KEYS, SettingsStore
 from .db import JarvisDatabase
@@ -870,19 +870,27 @@ def create_app(
         is_oai = (cur.provider or "GEMINI").upper() == "OPENAI_COMPATIBLE"
         active_model = cur.open_ai_model if is_oai else cur.gemini_model
 
+        en_voice = cur.resolve_voice_for_language("en")
+        de_voice = cur.resolve_voice_for_language("de")
+        en_label = VOICE_NAME_MAP.get(en_voice, en_voice)
+        de_label = VOICE_NAME_MAP.get(de_voice, de_voice)
+        dsp_suffix = " + Stark DSP" if cur.intercom_dsp_enabled else ""
+
         if not cur.tts_enabled:
             voice_engine = "TTS Muted"
+        elif cur.has_distinct_bilingual_voices() and cur.neural_jarvis_voice and cur.gemini_api_key.strip():
+            voice_engine = f"Gemini 3.8 Neural (EN: {en_label} / DE: {de_label}){dsp_suffix}"
         elif (
             (cur.provider or "GEMINI").upper() == "GEMINI"
             and cur.live_voice_mode_enabled
+            and not cur.has_distinct_bilingual_voices()
             and cur.gemini_api_key.strip()
         ):
             live_model = runtime.live_client.cached_model or cur.live_voice_model or "gemini-4-live"
-            dsp_suffix = " + Stark DSP" if cur.intercom_dsp_enabled else ""
-            voice_engine = f"Gemini Live ({live_model}) + Gemini 3.8 TTS{dsp_suffix}"
+            single_label = de_label if (cur.language_mode or "").upper() == "GERMAN_ONLY" else en_label
+            voice_engine = f"Gemini Live ({live_model}, {single_label}) + Gemini 3.8 TTS{dsp_suffix}"
         elif cur.neural_jarvis_voice and cur.gemini_api_key.strip():
             tts_model = runtime.tts_client.cached_model or "gemini-3.8-flash-lite-tts"
-            dsp_suffix = " + Stark DSP" if cur.intercom_dsp_enabled else ""
             voice_engine = f"Gemini Neural ({tts_model}){dsp_suffix}"
         else:
             voice_engine = "Offline Windows SAPI"

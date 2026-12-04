@@ -62,9 +62,18 @@ class SecureSettingsStore(context: Context) {
 
         val hudTheme = HudColorTheme.fromStored(prefs.getString(KEY_HUD_THEME, HudColorTheme.JARVIS_AMBER.name))
 
-        val voiceProfile = runCatching {
-            JarvisVoiceProfile.valueOf(prefs.getString(KEY_VOICE_PROFILE, JarvisVoiceProfile.CHARON.name) ?: JarvisVoiceProfile.CHARON.name)
-        }.getOrDefault(JarvisVoiceProfile.CHARON)
+        val voiceProfile = JarvisVoiceProfile.fromStored(
+            prefs.getString(KEY_VOICE_PROFILE, JarvisVoiceProfile.CHARON.name),
+            fallback = JarvisVoiceProfile.CHARON
+        )
+        val voiceProfileEn = JarvisVoiceProfile.fromStored(
+            prefs.getString(KEY_VOICE_PROFILE_EN, null),
+            fallback = voiceProfile
+        )
+        val voiceProfileDe = JarvisVoiceProfile.fromStored(
+            prefs.getString(KEY_VOICE_PROFILE_DE, null),
+            fallback = voiceProfile
+        )
 
         val languageMode = runCatching {
             JarvisLanguageMode.valueOf(
@@ -160,6 +169,8 @@ class SecureSettingsStore(context: Context) {
             ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true),
             neuralJarvisVoice = prefs.getBoolean(KEY_NEURAL_VOICE, true),
             voiceProfile = voiceProfile,
+            voiceProfileEn = voiceProfileEn,
+            voiceProfileDe = voiceProfileDe,
             intercomDspEnabled = prefs.getBoolean(KEY_INTERCOM_DSP, true),
             ttsSpeechRate = prefs.getFloat(KEY_TTS_RATE, 1.03f),
             ttsPitch = prefs.getFloat(KEY_TTS_PITCH, 0.88f),
@@ -222,6 +233,8 @@ class SecureSettingsStore(context: Context) {
             .putBoolean(KEY_TTS_ENABLED, s.ttsEnabled)
             .putBoolean(KEY_NEURAL_VOICE, s.neuralJarvisVoice)
             .putString(KEY_VOICE_PROFILE, s.voiceProfile.name)
+            .putString(KEY_VOICE_PROFILE_EN, s.voiceProfileEn.name)
+            .putString(KEY_VOICE_PROFILE_DE, s.voiceProfileDe.name)
             .putBoolean(KEY_INTERCOM_DSP, s.intercomDspEnabled)
             .putFloat(KEY_TTS_RATE, s.ttsSpeechRate.coerceIn(0.6f, 1.6f))
             .putFloat(KEY_TTS_PITCH, s.ttsPitch.coerceIn(0.6f, 1.4f))
@@ -340,6 +353,8 @@ class SecureSettingsStore(context: Context) {
         private const val KEY_TTS_ENABLED = "tts_enabled"
         private const val KEY_NEURAL_VOICE = "neural_jarvis_voice"
         private const val KEY_VOICE_PROFILE = "jarvis_voice_profile"
+        private const val KEY_VOICE_PROFILE_EN = "jarvis_voice_profile_en"
+        private const val KEY_VOICE_PROFILE_DE = "jarvis_voice_profile_de"
         private const val KEY_INTERCOM_DSP = "intercom_dsp_enabled"
         private const val KEY_TTS_RATE = "tts_rate"
         private const val KEY_TTS_PITCH = "tts_pitch"

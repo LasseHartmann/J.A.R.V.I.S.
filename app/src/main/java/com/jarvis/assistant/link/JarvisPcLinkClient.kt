@@ -1187,6 +1187,8 @@ class JarvisPcLinkClient(
                     if (s.openAiBaseUrl.isNotBlank()) put("open_ai_base_url", s.openAiBaseUrl)
                     if (s.openAiModel.isNotBlank()) put("open_ai_model", s.openAiModel)
                     put("voice_profile", s.voiceProfile.name)
+                    put("voice_profile_en", s.voiceProfileEn.name)
+                    put("voice_profile_de", s.voiceProfileDe.name)
                     put("hud_color_theme", s.hudColorTheme.name)
                     put("persona_style", s.personaStyle.name)
                     put("language_mode", s.languageMode.name)
@@ -1366,9 +1368,25 @@ class JarvisPcLinkClient(
                     }
                     if (curr.geminiApiKey.isBlank()) {
                         remoteBundle.optString("voice_profile").trim().takeIf { it.isNotEmpty() }?.let { raw ->
-                            runCatching { JarvisVoiceProfile.valueOf(raw.uppercase()) }.getOrNull()?.let {
-                                next = next.copy(voiceProfile = it)
+                            JarvisVoiceProfile.entries.firstOrNull {
+                                it.name.equals(raw, ignoreCase = true) || it.geminiVoiceName.equals(raw, ignoreCase = true)
+                            }?.let {
+                                next = next.copy(
+                                    voiceProfile = it,
+                                    voiceProfileEn = it,
+                                    voiceProfileDe = it
+                                )
                             }
+                        }
+                        remoteBundle.optString("voice_profile_en").trim().takeIf { it.isNotEmpty() }?.let { raw ->
+                            JarvisVoiceProfile.entries.firstOrNull {
+                                it.name.equals(raw, ignoreCase = true) || it.geminiVoiceName.equals(raw, ignoreCase = true)
+                            }?.let { next = next.copy(voiceProfileEn = it) }
+                        }
+                        remoteBundle.optString("voice_profile_de").trim().takeIf { it.isNotEmpty() }?.let { raw ->
+                            JarvisVoiceProfile.entries.firstOrNull {
+                                it.name.equals(raw, ignoreCase = true) || it.geminiVoiceName.equals(raw, ignoreCase = true)
+                            }?.let { next = next.copy(voiceProfileDe = it) }
                         }
                         remoteBundle.optString("persona_style").trim().takeIf { it.isNotEmpty() }?.let { raw ->
                             runCatching { PersonaStyle.valueOf(raw.uppercase()) }.getOrNull()?.let {

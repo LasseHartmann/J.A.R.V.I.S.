@@ -186,6 +186,99 @@ enum LanguageDetector {
         "ung", "keit", "heit", "chen", "lein", "schaft", "ieren", "iert", "lich", "isch"
     ]
 
+    /// Standalone EN & DE wrap-up, gratitude, and farewell phrases (apostrophes stripped).
+    private static let conversationEndingPhrases: Set<String> = [
+        // English
+        "thats it", "that is it", "thats all", "that is all",
+        "thank you", "thanks", "thank you very much", "thanks a lot", "many thanks",
+        "im good", "all good", "all set", "im done", "were done",
+        "nothing else", "no thanks", "no thank you", "never mind", "nevermind",
+        "you can stop", "dismiss", "standby", "go to standby",
+        "goodbye", "bye", "bye bye", "see you", "good night", "goodnight", "cheers",
+        // German
+        "danke", "danke sehr", "vielen dank", "dankeschön", "dankeschoen",
+        "das wars", "das ist alles", "das reicht", "reicht", "reicht schon",
+        "fertig", "ich bin fertig", "alles klar", "alles gut", "passt", "passt schon",
+        "nichts weiter", "sonst nichts", "nein danke", "schon gut", "egal", "vergiss es",
+        "tschüss", "tschuess", "tschau", "ciao", "auf wiedersehen", "bis dann",
+        "bis später", "bis spaeter", "gute nacht"
+    ]
+
+    /// Optional polite address / acknowledgement wrappers around a closing phrase.
+    private static let closingWrappers: Set<String> = [
+        "hey jarvis", "jarvis", "alright", "okay", "ok"
+    ]
+
+    /// Word-leading follow-up request markers (matched with trailing space).
+    private static let followUpSpacedMarkers: [String] = [
+        "and ", "also ", "now ", "open ", "play ", "search ", "set ", "send ", "turn ",
+        "und ", "noch ", "mach "
+    ]
+
+    /// Substring follow-up action stems in German.
+    private static let followUpStemMarkers: [String] = [
+        "öffne", "oeffne", "spiele", "suche", "stelle", "sende", "schalte"
+    ]
+
+    /// Pure bilingual EN/DE classifier detecting standalone wrap-up, gratitude, and farewell
+    /// utterances so J.A.R.V.I.S. can close the follow-up microphone cleanly without false positives.
+    static func isConversationEndingPhrase(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("?") else { return false }
+
+        let lowered = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "j.a.r.v.i.s.", with: "jarvis")
+            .replacingOccurrences(of: "j.a.r.v.i.s", with: "jarvis")
+
+        // Normalize contractions & strip apostrophes, then replace other punctuation with spaces.
+        let noApostrophes = lowered.replacingOccurrences(of: "'", with: "")
+        let tokens: [String] = noApostrophes
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { (tok: String) -> Bool in !tok.isEmpty }
+
+        guard !tokens.isEmpty, tokens.count <= 7 else { return false }
+        let normalized = tokens.joined(separator: " ")
+
+        // Reject follow-up action stems immediately.
+        for stem in followUpStemMarkers {
+            if normalized.contains(stem) {
+                return false
+            }
+        }
+
+        // Reject follow-up word markers (allowing the closing phrase "all set").
+        let guardBasis = normalized.replacingOccurrences(of: "all set", with: "all_set")
+        for marker in followUpSpacedMarkers {
+            if guardBasis.hasPrefix(marker) || guardBasis.contains(" " + marker) {
+                return false
+            }
+        }
+
+        // Partition tokens into 1+ closing phrases with optional wrappers (requiring at least 1 real closing phrase).
+        let n = tokens.count
+        var dpNoClosing = [Bool](repeating: false, count: n + 1)
+        var dpWithClosing = [Bool](repeating: false, count: n + 1)
+        dpNoClosing[0] = true
+
+        for i in 0..<n {
+            guard dpNoClosing[i] || dpWithClosing[i] else { continue }
+            let upper = min(n, i + 4)
+            for j in (i + 1)...upper {
+                let phrase = tokens[i..<j].joined(separator: " ")
+                if conversationEndingPhrases.contains(phrase) {
+                    dpWithClosing[j] = true
+                } else if closingWrappers.contains(phrase) {
+                    if dpWithClosing[i] { dpWithClosing[j] = true }
+                    if dpNoClosing[i] { dpNoClosing[j] = true }
+                }
+            }
+        }
+        return dpWithClosing[n]
+    }
+
     /// Parses and strips a leading `[DE]` or `[EN]` response tag (case-insensitive).
     static func parseAndStripTag(_ raw: String) -> (language: SpokenLanguage?, cleanedText: String) {
         var working = raw

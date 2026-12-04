@@ -259,8 +259,39 @@ class PcPowerActionTool(JarvisTool):
         return ToolResult.fail(f"Unknown power action '{act}'.")
 
 
+class EndConversationTool(JarvisTool):
+    spec = ToolSpec(
+        name="end_conversation",
+        description=(
+            "Ends the current active voice conversation cleanly after your brief spoken sign-off so J.A.R.V.I.S. "
+            "does not reopen the follow-up microphone. ALWAYS call this when the user indicates they are done, "
+            "satisfied, thanking you to wrap up, or saying goodbye (e.g. 'that's it', 'that's all', "
+            "'thank you Jarvis', 'thanks, I'm good', 'danke', 'das war's', 'fertig', 'alles klar, danke', 'tschüss'). "
+            "After calling this tool, deliver a brief polite sign-off and the session will close automatically."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "farewell_reason",
+                "string",
+                "Optional short reason for ending the conversation (e.g. 'user_done', 'gratitude', 'goodbye').",
+                required=False,
+            )
+        ],
+    )
+
+    def requires_confirmation(self, args: dict[str, Any], safety_mode: str = "AUTONOMOUS") -> tuple[bool, str]:
+        return False, ""
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if ctx.orchestrator is not None and hasattr(ctx.orchestrator, "request_end_conversation"):
+            ctx.orchestrator.request_end_conversation()
+        return ToolResult.ok("Conversation marked to end cleanly after your brief sign-off.")
+
+
 def core_windows_tools() -> list[JarvisTool]:
     return [
+        EndConversationTool(),
         PcOpenUrlTool(),
         PcMediaControlTool(),
         PcSetVolumeTool(),

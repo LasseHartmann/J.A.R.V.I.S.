@@ -83,6 +83,8 @@ GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "open_ai_base_url",
     "open_ai_model",
     "voice_profile",
+    "voice_profile_en",
+    "voice_profile_de",
     "persona_style",
     "language_mode",
     "user_title",
@@ -271,6 +273,8 @@ class JarvisWinSettings:
     tts_enabled: bool = True
     neural_jarvis_voice: bool = True
     voice_profile: str = "CHARON"
+    voice_profile_en: str = "CHARON"
+    voice_profile_de: str = "CHARON"
     intercom_dsp_enabled: bool = True
     sound_effects_enabled: bool = True
     show_overlay_captions: bool = False  # Off by default matching Android v2.2.1
@@ -302,6 +306,23 @@ class JarvisWinSettings:
     alexa_default_device: str = ""
     alexa_webhook_url: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def resolve_voice_for_language(self, language: str | None = None) -> str:
+        fallback = (self.voice_profile or "CHARON").strip().upper() or "CHARON"
+        lang_norm = (language or "").strip().lower()
+        use_de = lang_norm.startswith("de") or (
+            not lang_norm and (self.language_mode or "BILINGUAL_EN_DE").upper() == "GERMAN_ONLY"
+        )
+        chosen = (self.voice_profile_de if use_de else self.voice_profile_en) or ""
+        chosen = chosen.strip().upper()
+        return chosen or fallback
+
+    def has_distinct_bilingual_voices(self) -> bool:
+        if (self.language_mode or "BILINGUAL_EN_DE").upper() != "BILINGUAL_EN_DE":
+            return False
+        en = (self.voice_profile_en or self.voice_profile or "CHARON").strip().upper()
+        de = (self.voice_profile_de or self.voice_profile or "CHARON").strip().upper()
+        return en != de
 
     def enrolled_voiceprint_count(self) -> int:
         if not self.enrolled_voiceprints_json.strip():
@@ -377,6 +398,13 @@ class SettingsStore:
         if not self._settings.mesh_secret.strip():
             self._settings.mesh_secret = generate_mesh_secret()
             dirty = True
+        legacy_vp = (self._settings.voice_profile or "CHARON").strip().upper() or "CHARON"
+        if not self._settings.voice_profile_en.strip():
+            self._settings.voice_profile_en = legacy_vp
+            dirty = True
+        if not self._settings.voice_profile_de.strip():
+            self._settings.voice_profile_de = legacy_vp
+            dirty = True
         if dirty:
             self._save()
 
@@ -386,6 +414,9 @@ class SettingsStore:
 
     def update(self, patch: dict[str, Any]) -> JarvisWinSettings:
         valid_fields = {f.name for f in JarvisWinSettings.__dataclass_fields__.values()}
+        has_legacy_vp = "voice_profile" in patch and patch["voice_profile"] is not None
+        has_en_vp = "voice_profile_en" in patch and patch["voice_profile_en"] is not None
+        has_de_vp = "voice_profile_de" in patch and patch["voice_profile_de"] is not None
         for k, v in patch.items():
             if k in valid_fields and v is not None:
                 if k == "thinking_level":
@@ -395,7 +426,14 @@ class SettingsStore:
                     v = bool(v)
                 elif k == "live_voice_model":
                     v = str(v).strip() or "gemini-4-live"
+                elif k in ("voice_profile", "voice_profile_en", "voice_profile_de"):
+                    v = str(v).strip().upper() or "CHARON"
                 setattr(self._settings, k, v)
+        if has_legacy_vp and not has_en_vp and not has_de_vp:
+            self._settings.voice_profile_en = self._settings.voice_profile
+            self._settings.voice_profile_de = self._settings.voice_profile
+        elif has_en_vp and not has_legacy_vp:
+            self._settings.voice_profile = self._settings.voice_profile_en
         self._save()
         return self._settings
 
@@ -413,6 +451,12 @@ class SettingsStore:
                     kwargs[k] = _dpapi_decrypt(v)
                 else:
                     kwargs[k] = v
+            legacy_vp = str(kwargs.get("voice_profile") or "").strip().upper()
+            if legacy_vp:
+                if not str(kwargs.get("voice_profile_en") or "").strip():
+                    kwargs["voice_profile_en"] = legacy_vp
+                if not str(kwargs.get("voice_profile_de") or "").strip():
+                    kwargs["voice_profile_de"] = legacy_vp
             return JarvisWinSettings(**kwargs)
         except Exception:
             return JarvisWinSettings()

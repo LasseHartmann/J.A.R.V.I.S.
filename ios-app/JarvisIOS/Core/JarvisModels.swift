@@ -202,6 +202,8 @@ enum VoiceProfile: String, Codable, CaseIterable, Identifiable, Sendable {
     case fenrir = "FENRIR"
     case orus = "ORUS"
     case puck = "PUCK"
+    case alnilam = "ALNILAM"
+    case enceladus = "ENCELADUS"
 
     var id: String { rawValue }
     var geminiVoiceName: String {
@@ -210,6 +212,8 @@ enum VoiceProfile: String, Codable, CaseIterable, Identifiable, Sendable {
         case .fenrir: return "Fenrir"
         case .orus: return "Orus"
         case .puck: return "Puck"
+        case .alnilam: return "Alnilam"
+        case .enceladus: return "Enceladus"
         }
     }
     var displayName: String {
@@ -218,7 +222,14 @@ enum VoiceProfile: String, Codable, CaseIterable, Identifiable, Sendable {
         case .fenrir: return "Fenrir (Deep Tactical)"
         case .orus: return "Orus (Measured British)"
         case .puck: return "Puck (Crisp Energetic)"
+        case .alnilam: return "Alnilam (Firm Command)"
+        case .enceladus: return "Enceladus (Deep Core)"
         }
+    }
+
+    static func fromWire(_ raw: String) -> VoiceProfile? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return VoiceProfile(rawValue: clean)
     }
 }
 
@@ -580,7 +591,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
     var batteryPct: Int = -1
     var charging: Bool = false
     var online: Bool = false
-    var appVersion: String = "5.3.0"
+    var appVersion: String = "5.3.1"
     var lastSeenMs: Int64 = 0
     var updatedAtMs: Int64 = 0
     var revoked: Bool = false
@@ -615,7 +626,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct: Int = -1,
         charging: Bool = false,
         online: Bool = false,
-        appVersion: String = "5.3.0",
+        appVersion: String = "5.3.1",
         lastSeenMs: Int64 = 0,
         updatedAtMs: Int64 = 0,
         revoked: Bool = false
@@ -656,7 +667,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
         charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
-        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.3.0"
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.3.1"
         lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
         updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         if let b = try? c.decode(Bool.self, forKey: .revoked) {
@@ -737,7 +748,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
             batteryPct: batt,
             charging: boolVal("charging"),
             online: boolVal("online"),
-            appVersion: (dict["app_version"] as? String) ?? "5.3.0",
+            appVersion: (dict["app_version"] as? String) ?? "5.3.1",
             lastSeenMs: int64Val("last_seen_ms"),
             updatedAtMs: int64Val("updated_at_ms"),
             revoked: boolVal("revoked")
@@ -883,6 +894,8 @@ struct JarvisSettings: Codable, Equatable, Sendable {
     var ttsEnabled: Bool = true
     var neuralJarvisVoice: Bool = true
     var voiceProfile: VoiceProfile = .charon
+    var voiceProfileEn: VoiceProfile = .charon
+    var voiceProfileDe: VoiceProfile = .charon
     var intercomDspEnabled: Bool = true
     var soundEffectsEnabled: Bool = true
     var showOverlayCaptions: Bool = false
@@ -908,7 +921,7 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         case provider, geminiModel, thinkingLevel, autoEscalateStrongModel, strongModel
         case liveVoiceModeEnabled, liveVoiceModel
         case openAiBaseUrl, openAiModel, safetyMode, personaStyle, hudTheme
-        case userTitle, customSystemNotes, ttsEnabled, neuralJarvisVoice, voiceProfile, intercomDspEnabled
+        case userTitle, customSystemNotes, ttsEnabled, neuralJarvisVoice, voiceProfile, voiceProfileEn, voiceProfileDe, intercomDspEnabled
         case soundEffectsEnabled, showOverlayCaptions, continuousConversation, languageMode
         case foregroundWakeEnabled, wakePhrase, pcBridgeUrl, homeAssistantUrl, alexaDefaultDevice
         case alexaWebhookUrl, deviceId, deviceName, deviceType, meshId
@@ -941,7 +954,10 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         customSystemNotes = try c.decodeIfPresent(String.self, forKey: .customSystemNotes) ?? ""
         ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? true
         neuralJarvisVoice = try c.decodeIfPresent(Bool.self, forKey: .neuralJarvisVoice) ?? true
-        voiceProfile = try c.decodeIfPresent(VoiceProfile.self, forKey: .voiceProfile) ?? .charon
+        let decodedVoice = try c.decodeIfPresent(VoiceProfile.self, forKey: .voiceProfile) ?? .charon
+        voiceProfile = decodedVoice
+        voiceProfileEn = try c.decodeIfPresent(VoiceProfile.self, forKey: .voiceProfileEn) ?? decodedVoice
+        voiceProfileDe = try c.decodeIfPresent(VoiceProfile.self, forKey: .voiceProfileDe) ?? decodedVoice
         intercomDspEnabled = try c.decodeIfPresent(Bool.self, forKey: .intercomDspEnabled) ?? true
         soundEffectsEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEffectsEnabled) ?? true
         showOverlayCaptions = try c.decodeIfPresent(Bool.self, forKey: .showOverlayCaptions) ?? false
@@ -960,6 +976,14 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         liveClipboardAutoSync = try c.decodeIfPresent(Bool.self, forKey: .liveClipboardAutoSync) ?? false
         conversationContinuityEnabled = try c.decodeIfPresent(Bool.self, forKey: .conversationContinuityEnabled) ?? true
         meshGlobalConfigUpdatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .meshGlobalConfigUpdatedAtMs) ?? 0
+    }
+
+    func resolveVoice(for language: SpokenLanguage) -> VoiceProfile {
+        language == .german ? voiceProfileDe : voiceProfileEn
+    }
+
+    var hasDistinctBilingualVoices: Bool {
+        languageMode == .bilingualEnDe && voiceProfileEn != voiceProfileDe
     }
 }
 

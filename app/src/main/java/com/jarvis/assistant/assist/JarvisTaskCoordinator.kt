@@ -4,6 +4,7 @@ import android.util.Log
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.ChatMessage
 import com.jarvis.assistant.agent.JarvisLanguageDetector
+import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisOrchestrator
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.JarvisState
@@ -160,6 +161,7 @@ class JarvisTaskCoordinator(
     var onTurnCompleted: ((userText: String, assistantReply: String) -> Unit)? = null
 
     private val exitAfterTools = setOf(
+        "end_conversation",
         "open_app", "navigate_to", "send_whatsapp", "play_music", "switch_spotify_device",
         "analyze_screen_vision", "alexa_app_command", "open_url", "web_search", "open_system_panel",
         "make_call", "global_action", "locate_and_tap", "read_screen", "tap_element", "tap_coordinates", "type_text", "scroll_screen"
@@ -304,7 +306,8 @@ class JarvisTaskCoordinator(
         settings.provider == AiProvider.GEMINI &&
             settings.liveVoiceModeEnabled &&
             settings.geminiApiKey.isNotBlank() &&
-            settings.ttsEnabled
+            settings.ttsEnabled &&
+            !settings.hasDistinctBilingualVoices()
 
     /**
      * Runs a Gemini 4 Live (~0.39s WebSocket) bidirectional speech-to-speech voice turn.
@@ -330,10 +333,15 @@ class JarvisTaskCoordinator(
         _taskActive.value = true
         activeTaskJob = appScope.launch {
             try {
+                val liveVoiceLang = if (settingsSnapshot.languageMode == JarvisLanguageMode.GERMAN_ONLY) {
+                    SpokenLanguage.GERMAN
+                } else {
+                    SpokenLanguage.ENGLISH
+                }
                 val liveConfig = LiveSessionConfig(
                     apiKey = settingsSnapshot.geminiApiKey,
                     preferredModel = settingsSnapshot.liveVoiceModel,
-                    voiceName = settingsSnapshot.voiceProfile.geminiVoiceName,
+                    voiceName = settingsSnapshot.resolveVoiceForLanguage(liveVoiceLang).geminiVoiceName,
                     systemPrompt = orchestrator.buildLiveSystemPrompt(settingsSnapshot),
                     tools = orchestrator.allToolSpecs(),
                     intercomDspEnabled = settingsSnapshot.intercomDspEnabled
@@ -399,9 +407,12 @@ class JarvisTaskCoordinator(
                     }
                     soundEffects.play(StarkCue.DONE)
                     val usedScreenOrApp = result.traces.any { it.toolName in exitAfterTools && it.success }
+                    val shouldEndSession = usedScreenOrApp ||
+                        result.traces.any { it.toolName == "end_conversation" } ||
+                        VoiceCommandClassifier.isConversationEndingPhrase(userText)
                     val ov = activeOverlay
                     if (ov != null && ov.isOverlayVisible()) {
-                        ov.onStreamingSpeechComplete(assistantText, usedScreenOrApp)
+                        ov.onStreamingSpeechComplete(assistantText, shouldEndSession)
                     }
                     return@launch
                 }
@@ -501,6 +512,8 @@ class JarvisTaskCoordinator(
                 }
 
                 val usedScreenOrApp = outcome.traces.any { it.toolName in exitAfterTools && it.success }
+                val shouldEndSession = usedScreenOrApp ||
+                    outcome.traces.any { it.toolName == "end_conversation" }
                 val overlay = activeOverlay
                 if (outcome.aborted) {
                     voiceEngine.stopCancelMonitor()
@@ -516,14 +529,14 @@ class JarvisTaskCoordinator(
                 if (activeStream != null) {
                     val started = synchronized(streamLock) {
                         streamFinalReply = outcome.reply
-                        streamExitImmediately = usedScreenOrApp
+                        streamExitImmediately = shouldEndSession
                         sentenceChunker.flush()?.let { activeStream.enqueueSentence(it) }
                         streamAudioStarted
                     }
                     overlay?.takeIf { it.isOverlayVisible() }?.onDirectiveStreamingCaption(outcome.reply, started)
                     activeStream.finish()
                 } else if (overlay != null && overlay.isOverlayVisible()) {
-                    overlay.onDirectiveReplyReady(outcome.reply, usedScreenOrApp, outcome.replyLanguage)
+                    overlay.onDirectiveReplyReady(outcome.reply, shouldEndSession, outcome.replyLanguage)
                 } else {
                     val s = settingsStore.current()
                     if (s.ttsEnabled) {
@@ -645,9 +658,10 @@ class JarvisTaskCoordinator(
                         repository.addMessage(ChatMessage(role = MessageRole.ASSISTANT, content = replyText))
                         onTurnCompleted?.invoke(spoken, replyText)
                         soundEffects.play(StarkCue.DONE)
+                        val shouldEndRemote = VoiceCommandClassifier.isConversationEndingPhrase(spoken)
                         val ov = activeOverlay
                         if (ov != null && ov.isOverlayVisible()) {
-                            ov.onDirectiveReplyReady(replyText, shouldExitImmediately = false, replyLanguage = replyLang)
+                            ov.onDirectiveReplyReady(replyText, shouldExitImmediately = shouldEndRemote, replyLanguage = replyLang)
                         } else if (settingsStore.current().ttsEnabled) {
                             _headlessSpeechActive.value = true
                             voiceEngine.speak(
@@ -686,7 +700,7 @@ class JarvisTaskCoordinator(
             val streamLock = Any()
             var streamSession: JarvisVoiceEngine.SpeechStreamSession? = null
             val sentenceChunker = SentenceChunker()
-            var streamExitImmediately = false
+            var streamExitImmediately = VoiceCommandClassifier.isConversationEndingPhrase(spoken)
             var streamFinalReply = ""
             var streamAudioStarted = false
 
@@ -757,6 +771,9 @@ class JarvisTaskCoordinator(
                 }
 
                 val usedScreenOrApp = outcome.traces.any { it.toolName in exitAfterTools && it.success }
+                val shouldEndSession = usedScreenOrApp ||
+                    outcome.traces.any { it.toolName == "end_conversation" } ||
+                    VoiceCommandClassifier.isConversationEndingPhrase(spoken)
                 val overlay = activeOverlay
 
                 if (outcome.aborted) {
@@ -774,7 +791,7 @@ class JarvisTaskCoordinator(
                     // Streamed sentence TTS already running — flush final fragment and finish cleanly!
                     val started = synchronized(streamLock) {
                         streamFinalReply = outcome.reply
-                        streamExitImmediately = usedScreenOrApp
+                        streamExitImmediately = shouldEndSession
                         sentenceChunker.flush()?.let { activeStream.enqueueSentence(it) }
                         streamAudioStarted
                     }
@@ -785,7 +802,7 @@ class JarvisTaskCoordinator(
                 } else if (overlay != null && overlay.isOverlayVisible()) {
                     overlay.onDirectiveReplyReady(
                         reply = outcome.reply,
-                        shouldExitImmediately = usedScreenOrApp,
+                        shouldExitImmediately = shouldEndSession,
                         replyLanguage = outcome.replyLanguage
                     )
                 } else {
@@ -956,7 +973,7 @@ class JarvisTaskCoordinator(
     ): JarvisSpeechOptions = JarvisSpeechOptions(
         geminiApiKey = s.geminiApiKey,
         neuralVoiceEnabled = s.neuralJarvisVoice,
-        neuralVoiceName = s.voiceProfile.geminiVoiceName,
+        neuralVoiceName = s.resolveVoiceForLanguage(language).geminiVoiceName,
         intercomDspEnabled = s.intercomDspEnabled,
         speechRate = s.ttsSpeechRate,
         pitch = s.ttsPitch,

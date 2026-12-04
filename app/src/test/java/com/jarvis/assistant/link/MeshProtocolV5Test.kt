@@ -794,4 +794,50 @@ class MeshProtocolV5Test {
         assertTrue(prompt.contains("## Active Remote Control Mode"))
         assertTrue(prompt.contains("Desk PC"))
     }
+
+    @Test
+    fun v531MeshGlobalConfigSyncsIndependentEnglishAndGermanVoices() {
+        val secret = MeshCrypto.generateMeshSecret()
+        val baseline = JarvisSettings(meshSecret = secret)
+
+        val distinct = baseline.copy(
+            languageMode = JarvisLanguageMode.BILINGUAL_EN_DE,
+            voiceProfile = JarvisVoiceProfile.ALNILAM,
+            voiceProfileEn = JarvisVoiceProfile.ALNILAM,
+            voiceProfileDe = JarvisVoiceProfile.FENRIR
+        )
+        assertTrue(MeshCrypto.hasGlobalConfigDifference(baseline, distinct))
+        assertTrue(
+            MeshCrypto.hasGlobalConfigDifference(
+                distinct,
+                distinct.copy(voiceProfileDe = JarvisVoiceProfile.PUCK)
+            )
+        )
+        assertTrue(
+            MeshCrypto.hasGlobalConfigDifference(
+                distinct,
+                distinct.copy(voiceProfileEn = JarvisVoiceProfile.ENCELADUS)
+            )
+        )
+
+        val encrypted = MeshCrypto.encryptGlobalConfig(distinct, updatedAtMs = 1_790_000_000_000L)
+        assertNotNull(encrypted)
+        val decrypted = MeshCrypto.decryptAesGcm(secret, encrypted!!.iv, encrypted.ciphertext)
+        assertNotNull(decrypted)
+        assertEquals("ALNILAM", decrypted!!.getString("voice_profile_en"))
+        assertEquals("FENRIR", decrypted.getString("voice_profile_de"))
+
+        val applied = MeshCrypto.applyGlobalConfigPlaintext(baseline, decrypted, encrypted.updatedAtMs)
+        assertEquals(JarvisVoiceProfile.ALNILAM, applied.voiceProfile)
+        assertEquals(JarvisVoiceProfile.ALNILAM, applied.voiceProfileEn)
+        assertEquals(JarvisVoiceProfile.FENRIR, applied.voiceProfileDe)
+        assertTrue(applied.hasDistinctBilingualVoices())
+
+        // Backward-compatible legacy peer sending only voice_profile populates both EN & DE
+        val legacyPayload = JSONObject().put("voice_profile", "PUCK")
+        val appliedLegacy = MeshCrypto.applyGlobalConfigPlaintext(baseline, legacyPayload, 1_790_000_001_000L)
+        assertEquals(JarvisVoiceProfile.PUCK, appliedLegacy.voiceProfile)
+        assertEquals(JarvisVoiceProfile.PUCK, appliedLegacy.voiceProfileEn)
+        assertEquals(JarvisVoiceProfile.PUCK, appliedLegacy.voiceProfileDe)
+    }
 }

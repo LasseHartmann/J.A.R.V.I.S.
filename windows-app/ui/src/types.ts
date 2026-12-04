@@ -119,6 +119,8 @@ export interface JarvisSettings {
   tts_enabled: boolean;
   neural_jarvis_voice: boolean;
   voice_profile: string;
+  voice_profile_en: string;
+  voice_profile_de: string;
   intercom_dsp_enabled: boolean;
   sound_effects_enabled: boolean;
   show_overlay_captions: boolean;

@@ -132,6 +132,8 @@ enum CryptoBootstrap {
             "open_ai_base_url": settings.openAiBaseUrl,
             "open_ai_model": settings.openAiModel,
             "voice_profile": settings.voiceProfile.rawValue,
+            "voice_profile_en": settings.voiceProfileEn.rawValue,
+            "voice_profile_de": settings.voiceProfileDe.rawValue,
             "persona_style": settings.personaStyle.rawValue,
             "language_mode": settings.languageMode.rawValue,
             "user_title": settings.userTitle,
