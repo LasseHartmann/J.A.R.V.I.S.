@@ -1431,7 +1431,7 @@ final class JarvisIOSTests: XCTestCase {
     func testV524RemoteDirectiveModelUpgradeAndDelegationRule() throws {
         var settings = JarvisSettings()
         settings.provider = .gemini
-        settings.geminiModel = GeminiModel.flashLite.rawValue
+        settings.geminiModel = GeminiModel.flashLite35.rawValue
         settings.thinkingLevel = .minimal
         settings.autoEscalateStrongModel = true
         settings.strongModel = GeminiModel.neon.rawValue
