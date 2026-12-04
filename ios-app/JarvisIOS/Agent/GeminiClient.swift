@@ -174,6 +174,19 @@ final class GeminiClient: @unchecked Sendable {
         return payload
     }
 
+    /// Only Flash-Lite models accept `thinkingLevel = "MINIMAL"`; Gemini 4 models (Hydrogen, Argon, Neon, Carbon)
+    /// require `LOW`, `MEDIUM`, or `HIGH` and return HTTP 400 on `MINIMAL`.
+    static func supportsMinimalThinking(model: String) -> Bool {
+        model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("flash-lite")
+    }
+
+    static func effectiveThinkingLevel(model: String, requested: ThinkingLevel) -> ThinkingLevel {
+        if requested == .minimal && !supportsMinimalThinking(model: model) {
+            return .low
+        }
+        return requested
+    }
+
     private func buildGenerationConfig(
         temperature: Double,
         maxOutputTokens: Int,
@@ -185,7 +198,7 @@ final class GeminiClient: @unchecked Sendable {
         ]
         let lower = model.lowercased()
         if lower.hasPrefix("gemini-4") || lower.hasPrefix("gemini-3") {
-            let level = thinkingLevelOverride ?? thinkingLevel
+            let level = Self.effectiveThinkingLevel(model: lower, requested: thinkingLevelOverride ?? thinkingLevel)
             genConfig["thinkingConfig"] = ["thinkingLevel": level.rawValue]
         }
         return genConfig
@@ -206,81 +219,101 @@ final class GeminiClient: @unchecked Sendable {
             throw NSError(domain: "JarvisLLM", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Gemini endpoint URL."])
         }
 
-        let payload = buildGeminiRequestPayload(systemPrompt: systemPrompt, messages: messages, tools: tools)
+        var payload = buildGeminiRequestPayload(systemPrompt: systemPrompt, messages: messages, tools: tools)
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        for attempt in 0..<2 {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (bytes, response) = try await session.bytes(for: req)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            var errBody = ""
-            for try await line in bytes.lines { errBody += line }
-            throw NSError(domain: "JarvisLLM", code: http.statusCode, userInfo: [
-                NSLocalizedDescriptionKey: "Gemini HTTP \(http.statusCode): \(String(errBody.prefix(240)))"
-            ])
+            let (bytes, response) = try await session.bytes(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                var errBody = ""
+                for try await line in bytes.lines { errBody += line }
+                let lowerErr = errBody.lowercased()
+                if attempt == 0,
+                   http.statusCode == 400,
+                   lowerErr.contains("thinking"),
+                   lowerErr.contains("not supported"),
+                   var genCfg = payload["generationConfig"] as? [String: Any],
+                   let tCfg = genCfg["thinkingConfig"] as? [String: Any] {
+                    let curLevel = (tCfg["thinkingLevel"] as? String)?.uppercased() ?? ""
+                    if curLevel != ThinkingLevel.low.rawValue {
+                        genCfg["thinkingConfig"] = ["thinkingLevel": ThinkingLevel.low.rawValue]
+                    } else {
+                        genCfg.removeValue(forKey: "thinkingConfig")
+                    }
+                    payload["generationConfig"] = genCfg
+                    continue
+                }
+                throw NSError(domain: "JarvisLLM", code: http.statusCode, userInfo: [
+                    NSLocalizedDescriptionKey: "Gemini HTTP \(http.statusCode): \(String(errBody.prefix(240)))"
+                ])
+            }
+
+            var fullText = ""
+            var calls: [ToolCallItem] = []
+            var rawParts: [[String: Any]] = []
+            var blockReason = ""
+
+            for try await line in bytes.lines {
+                guard line.hasPrefix("data:") else { continue }
+                let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if jsonStr.isEmpty || jsonStr == "[DONE]" { continue }
+                guard let data = jsonStr.data(using: .utf8),
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
+                }
+                guard let candidates = root["candidates"] as? [[String: Any]],
+                      let first = candidates.first else {
+                    if let pf = root["promptFeedback"] as? [String: Any],
+                       let br = pf["blockReason"] as? String, !br.isEmpty {
+                        blockReason = br
+                    }
+                    continue
+                }
+                guard let content = first["content"] as? [String: Any],
+                      let parts = content["parts"] as? [[String: Any]] else {
+                    continue
+                }
+
+                var chunkDelta = ""
+                for part in parts {
+                    rawParts.append(part)
+                    if let isThought = part["thought"] as? Bool, isThought { continue }
+                    if let t = part["text"] as? String, !t.isEmpty {
+                        fullText += t
+                        chunkDelta += t
+                    }
+                    if let fc = part["functionCall"] as? [String: Any],
+                       let name = fc["name"] as? String {
+                        let argsObj = (fc["args"] as? [String: Any]) ?? [:]
+                        let argsData = (try? JSONSerialization.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
+                        let argsJson = String(data: argsData, encoding: .utf8) ?? "{}"
+                        let callId = "call_\(UUID().uuidString.prefix(8))"
+                        calls.append(ToolCallItem(id: callId, name: name, argumentsJson: argsJson))
+                    }
+                }
+
+                if !chunkDelta.isEmpty && calls.isEmpty {
+                    onTextDelta(chunkDelta)
+                }
+            }
+
+            let trimmedText = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedText.isEmpty && calls.isEmpty && !blockReason.isEmpty {
+                return LlmTurnResponse(
+                    text: "Request blocked by Gemini safety filter (\(blockReason)).",
+                    toolCalls: [],
+                    rawGeminiParts: rawParts.isEmpty ? nil : rawParts
+                )
+            }
+            return LlmTurnResponse(text: trimmedText, toolCalls: calls, rawGeminiParts: rawParts.isEmpty ? nil : rawParts)
         }
 
-        var fullText = ""
-        var calls: [ToolCallItem] = []
-        var rawParts: [[String: Any]] = []
-        var blockReason = ""
-
-        for try await line in bytes.lines {
-            guard line.hasPrefix("data:") else { continue }
-            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if jsonStr.isEmpty || jsonStr == "[DONE]" { continue }
-            guard let data = jsonStr.data(using: .utf8),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
-            guard let candidates = root["candidates"] as? [[String: Any]],
-                  let first = candidates.first else {
-                if let pf = root["promptFeedback"] as? [String: Any],
-                   let br = pf["blockReason"] as? String, !br.isEmpty {
-                    blockReason = br
-                }
-                continue
-            }
-            guard let content = first["content"] as? [String: Any],
-                  let parts = content["parts"] as? [[String: Any]] else {
-                continue
-            }
-
-            var chunkDelta = ""
-            for part in parts {
-                rawParts.append(part)
-                if let isThought = part["thought"] as? Bool, isThought { continue }
-                if let t = part["text"] as? String, !t.isEmpty {
-                    fullText += t
-                    chunkDelta += t
-                }
-                if let fc = part["functionCall"] as? [String: Any],
-                   let name = fc["name"] as? String {
-                    let argsObj = (fc["args"] as? [String: Any]) ?? [:]
-                    let argsData = (try? JSONSerialization.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
-                    let argsJson = String(data: argsData, encoding: .utf8) ?? "{}"
-                    let callId = "call_\(UUID().uuidString.prefix(8))"
-                    calls.append(ToolCallItem(id: callId, name: name, argumentsJson: argsJson))
-                }
-            }
-
-            if !chunkDelta.isEmpty && calls.isEmpty {
-                onTextDelta(chunkDelta)
-            }
-        }
-
-        let trimmedText = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedText.isEmpty && calls.isEmpty && !blockReason.isEmpty {
-            return LlmTurnResponse(
-                text: "Request blocked by Gemini safety filter (\(blockReason)).",
-                toolCalls: [],
-                rawGeminiParts: rawParts.isEmpty ? nil : rawParts
-            )
-        }
-        return LlmTurnResponse(text: trimmedText, toolCalls: calls, rawGeminiParts: rawParts.isEmpty ? nil : rawParts)
+        return LlmTurnResponse(text: "", toolCalls: [], rawGeminiParts: nil)
     }
 
     private func buildGeminiContents(_ messages: [LlmTurnMessage]) -> [[String: Any]] {

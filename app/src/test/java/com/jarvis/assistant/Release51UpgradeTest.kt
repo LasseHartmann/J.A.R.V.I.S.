@@ -152,12 +152,30 @@ class Release51UpgradeTest {
         assertEquals(ThinkingLevel.MINIMAL, ThinkingLevel.fromStored("minimal"))
         assertEquals(ThinkingLevel.MEDIUM, ThinkingLevel.fromStored("MEDIUM"))
 
-        // Verify default thinkingConfig per model tier
+        // Verify default thinkingConfig per model tier + MINIMAL -> LOW clamping on Gemini 4 models
         val flashLiteClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.FLASH_LITE_35.apiId)
         val flashLiteBody = flashLiteClient.buildRequestBody("sys", listOf(LlmMessage.User("Hi")), emptyList())
         assertEquals(
             "MINIMAL",
             flashLiteBody.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
+        )
+
+        val hydrogenDefaultClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.HYDROGEN.apiId)
+        val hydrogenDefaultBody = hydrogenDefaultClient.buildRequestBody("sys", listOf(LlmMessage.User("Hi")), emptyList())
+        assertEquals(
+            "LOW",
+            hydrogenDefaultBody.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
+        )
+
+        val hydrogenMinimalClamped = GeminiLlmClient(
+            apiKey = "k",
+            model = GeminiModel.HYDROGEN.apiId,
+            thinkingLevel = ThinkingLevel.MINIMAL.apiValue
+        )
+        val hydrogenMinimalBody = hydrogenMinimalClamped.buildRequestBody("sys", listOf(LlmMessage.User("Hi")), emptyList())
+        assertEquals(
+            "LOW",
+            hydrogenMinimalBody.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
         )
 
         val neonClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.NEON.apiId)

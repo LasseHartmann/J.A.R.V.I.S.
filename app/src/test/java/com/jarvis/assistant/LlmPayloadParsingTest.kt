@@ -44,9 +44,9 @@ class LlmPayloadParsingTest {
         assertEquals("OBJECT", decl.getJSONObject("parameters").getString("type"))
         assertEquals("INTEGER", decl.getJSONObject("parameters").getJSONObject("properties").getJSONObject("percent").getString("type"))
 
-        // Gemini 4 Hydrogen defaults to thinkingLevel=MINIMAL for turbo voice responsiveness
+        // Gemini 4 Hydrogen uses thinkingLevel=LOW (MINIMAL is Flash-Lite only and returns HTTP 400 on Gemini 4)
         val thinkingCfg = body.getJSONObject("generationConfig").getJSONObject("thinkingConfig")
-        assertEquals("MINIMAL", thinkingCfg.getString("thinkingLevel"))
+        assertEquals("LOW", thinkingCfg.getString("thinkingLevel"))
 
         val mockResponse = """
             {

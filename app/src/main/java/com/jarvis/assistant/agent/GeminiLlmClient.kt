@@ -60,41 +60,60 @@ class GeminiLlmClient(
         val payload = buildRequestBody(systemPrompt, messages, tools)
         val startMs = System.currentTimeMillis()
 
-        val request = Request.Builder()
-            .url(url)
-            .header("Accept", "text/event-stream")
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        for (attempt in 0..1) {
+            val request = Request.Builder()
+                .url(url)
+                .header("Accept", "text/event-stream")
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                val bodyStr = response.body?.string().orEmpty()
-                val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${response.code}" }
-                throw IOException("Gemini API error (${response.code}): $errMsg")
-            }
-            val source = response.body?.source()
-                ?: return@use LlmResponse(text = "No response returned by Gemini.")
-
-            val acc = StreamAccumulator()
-            var firstTokenLogged = false
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val line = source.readUtf8Line() ?: break
-                if (!line.startsWith("data:")) continue
-                val dataJson = line.removePrefix("data:").trim()
-                if (dataJson.isEmpty() || dataJson == "[DONE]") continue
-
-                val delta = consumeSseChunk(dataJson, acc)
-                if (delta.isNotEmpty() && acc.toolCalls.isEmpty()) {
-                    if (!firstTokenLogged) {
-                        firstTokenLogged = true
-                        Log.i(TAG, "LLM stream first-token=${System.currentTimeMillis() - startMs}ms model=$cleanModel")
+            var shouldRetry = false
+            val result = httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val bodyStr = response.body?.string().orEmpty()
+                    val lowErr = bodyStr.lowercase()
+                    if (attempt == 0 && response.code == 400 && lowErr.contains("thinking") && lowErr.contains("not supported")) {
+                        val genCfg = payload.optJSONObject("generationConfig")
+                        val tCfg = genCfg?.optJSONObject("thinkingConfig")
+                        if (genCfg != null && tCfg != null) {
+                            if (!tCfg.optString("thinkingLevel").equals("LOW", ignoreCase = true)) {
+                                genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+                            } else {
+                                genCfg.remove("thinkingConfig")
+                            }
+                            shouldRetry = true
+                            return@use null
+                        }
                     }
-                    onTextDelta(delta)
+                    val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${response.code}" }
+                    throw IOException("Gemini API error (${response.code}): $errMsg")
                 }
+                val source = response.body?.source()
+                    ?: return@use LlmResponse(text = "No response returned by Gemini.")
+
+                val acc = StreamAccumulator()
+                var firstTokenLogged = false
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = source.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val dataJson = line.removePrefix("data:").trim()
+                    if (dataJson.isEmpty() || dataJson == "[DONE]") continue
+
+                    val delta = consumeSseChunk(dataJson, acc)
+                    if (delta.isNotEmpty() && acc.toolCalls.isEmpty()) {
+                        if (!firstTokenLogged) {
+                            firstTokenLogged = true
+                            Log.i(TAG, "LLM stream first-token=${System.currentTimeMillis() - startMs}ms model=$cleanModel")
+                        }
+                        onTextDelta(delta)
+                    }
+                }
+                acc.toResponse()
             }
-            acc.toResponse()
+            if (!shouldRetry && result != null) return@withContext result
         }
+        LlmResponse(text = "No response returned by Gemini.")
     }
 
     /**
@@ -186,8 +205,13 @@ class GeminiLlmClient(
             .put("temperature", 0.25)
             .put("maxOutputTokens", 2048)
         if (cleanModel.startsWith("gemini-4") || cleanModel.startsWith("gemini-3")) {
-            val level = thinkingLevel?.trim()?.takeIf { it.isNotBlank() }?.let { ThinkingLevel.fromStored(it).apiValue }
+            val rawLevel = thinkingLevel?.trim()?.takeIf { it.isNotBlank() }?.let { ThinkingLevel.fromStored(it).apiValue }
                 ?: ThinkingLevel.MEDIUM.apiValue
+            val level = if (rawLevel == ThinkingLevel.MINIMAL.apiValue && !supportsMinimalThinking(cleanModel)) {
+                ThinkingLevel.LOW.apiValue
+            } else {
+                rawLevel
+            }
             genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", level))
         }
 
@@ -218,7 +242,12 @@ class GeminiLlmClient(
     internal fun resolveThinkingLevel(cleanModel: String): String {
         val explicit = thinkingLevel?.trim().orEmpty()
         if (explicit.isNotBlank()) {
-            return ThinkingLevel.fromStored(explicit).apiValue
+            val resolved = ThinkingLevel.fromStored(explicit).apiValue
+            return if (resolved == ThinkingLevel.MINIMAL.apiValue && !supportsMinimalThinking(cleanModel)) {
+                ThinkingLevel.LOW.apiValue
+            } else {
+                resolved
+            }
         }
         return defaultThinkingLevelForModel(cleanModel)
     }
@@ -566,11 +595,16 @@ class GeminiLlmClient(
         private const val TAG = "GeminiLlm"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        fun supportsMinimalThinking(modelId: String): Boolean {
+            val lower = modelId.trim().removePrefix("models/").lowercase()
+            return lower.contains("flash-lite")
+        }
+
         fun defaultThinkingLevelForModel(modelId: String): String {
             val lower = modelId.trim().removePrefix("models/").lowercase()
             return when {
                 lower.contains("neon") || lower.contains("carbon") -> ThinkingLevel.MEDIUM.apiValue
-                lower.contains("flash-lite") || lower.contains("hydrogen") -> ThinkingLevel.MINIMAL.apiValue
+                lower.contains("flash-lite") -> ThinkingLevel.MINIMAL.apiValue
                 else -> ThinkingLevel.LOW.apiValue
             }
         }

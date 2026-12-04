@@ -160,10 +160,22 @@ final class JarvisIOSTests: XCTestCase {
     }
 
     func testGeminiClientThinkingConfigLowToolGroupingAndMusicDeepLinks() throws {
-        // Gemini 4 Hydrogen defaults to thinkingConfig.thinkingLevel = MINIMAL and supports explicit LOW/MEDIUM
+        // Flash-Lite supports MINIMAL; Gemini 4 (Hydrogen/Argon/Neon/Carbon) clamps MINIMAL -> LOW to prevent HTTP 400
+        let flashLite = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.flashLite35.rawValue, thinkingLevel: .minimal)
+        let flashLiteCfg = try XCTUnwrap(flashLite.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        XCTAssertEqual((flashLiteCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "MINIMAL")
+
         let hydrogenDefault = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue)
         let defaultCfg = try XCTUnwrap(hydrogenDefault.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
-        XCTAssertEqual((defaultCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "MINIMAL")
+        XCTAssertEqual((defaultCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "LOW")
+
+        let hydrogenMinimalClamped = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue, thinkingLevel: .minimal)
+        let clampedCfg = try XCTUnwrap(hydrogenMinimalClamped.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        XCTAssertEqual((clampedCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "LOW")
+
+        let neonMedium = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.neon.rawValue, thinkingLevel: .medium)
+        let neonCfg = try XCTUnwrap(neonMedium.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        XCTAssertEqual((neonCfg["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "MEDIUM")
 
         let hydrogen = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue, thinkingLevel: .low)
         let messages: [LlmTurnMessage] = [

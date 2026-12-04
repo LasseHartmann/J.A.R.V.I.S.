@@ -1793,7 +1793,7 @@ async def test_thinking_level_minimal_deep_think_specialist_and_escalation(
     from jarvis_win.tools.base import ToolContext
     from jarvis_win.tools.ecosystem import DeepThinkSpecialistTool
 
-    # 1) thinkingLevel defaults: MINIMAL for Flash-Lite & Hydrogen, MEDIUM for Neon
+    # 1) thinkingLevel defaults & clamping: MINIMAL for Flash-Lite only; Gemini 4 clamps MINIMAL -> LOW (MEDIUM for Neon)
     c_lite = GeminiClient("fake-key", model="gemini-3.5-flash-lite")
     assert c_lite.thinking_level == "MINIMAL"
     body_lite = c_lite.build_request_body(
@@ -1812,10 +1812,16 @@ async def test_thinking_level_minimal_deep_think_specialist_and_escalation(
     assert body_lite["contents"][1]["parts"][0]["thoughtSignature"] == "sig_abc"
 
     c_hydro = GeminiClient("fake-key", model="gemini-4-hydrogen")
-    assert c_hydro.thinking_level == "MINIMAL"
+    assert c_hydro.thinking_level == "LOW"
+    c_hydro_clamped = GeminiClient("fake-key", model="gemini-4-hydrogen", thinking_level="MINIMAL")
+    assert c_hydro_clamped.thinking_level == "LOW"
+    body_hydro = c_hydro_clamped.build_request_body("sys", [LlmMessage(role="user", content="Hi")], [])
+    assert body_hydro["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
 
     c_neon = GeminiClient("fake-key", model="gemini-4-neon")
     assert c_neon.thinking_level == "MEDIUM"
+    c_neon_clamped = GeminiClient("fake-key", model="gemini-4-neon", thinking_level="MINIMAL")
+    assert c_neon_clamped.thinking_level == "LOW"
     body_neon = c_neon.build_request_body("sys", [LlmMessage(role="user", content="Analyze")], [])
     assert body_neon["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM"}
 
@@ -1893,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.2.0"
-    assert is_newer_version("5.3.0", "5.2.0") is True
-    assert is_newer_version("5.10.0", "5.2.0") is True
-    assert is_newer_version("5.2.0", "5.2.0") is False
-    assert is_newer_version("5.1.9", "5.2.0") is False
+    assert __version__ == "5.2.1"
+    assert is_newer_version("5.3.0", "5.2.1") is True
+    assert is_newer_version("5.10.0", "5.2.1") is True
+    assert is_newer_version("5.2.1", "5.2.1") is False
+    assert is_newer_version("5.2.0", "5.2.1") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1925,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.2.0"
-        assert body["build"] == 24
+        assert body["version"] == "5.2.1"
+        assert body["build"] == 25
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"

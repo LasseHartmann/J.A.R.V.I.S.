@@ -22,18 +22,26 @@ GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 VALID_THINKING_LEVELS = ("MINIMAL", "LOW", "MEDIUM")
 
 
+def supports_minimal_thinking(model: str) -> bool:
+    """Only Flash-Lite models accept thinkingLevel='MINIMAL'; Gemini 4 models require LOW/MEDIUM/HIGH."""
+    return "flash-lite" in (model or "").strip().lower()
+
+
 def resolve_thinking_level(model: str, thinking_level: str | None = None) -> str:
     """
     Resolves Gemini thinkingConfig.thinkingLevel ('MINIMAL' | 'LOW' | 'MEDIUM').
-    Defaults to 'MINIMAL' for Flash-Lite & Hydrogen, 'MEDIUM' for Neon & Carbon, and 'LOW' otherwise.
+    Clamps 'MINIMAL' -> 'LOW' for models that do not support MINIMAL (e.g. gemini-4-hydrogen/argon/neon/carbon).
+    Defaults to 'MINIMAL' for Flash-Lite, 'MEDIUM' for Neon & Carbon, and 'LOW' for Hydrogen & others.
     """
     raw = (thinking_level or "").strip().upper()
     if raw in VALID_THINKING_LEVELS:
+        if raw == "MINIMAL" and not supports_minimal_thinking(model):
+            return "LOW"
         return raw
     low = (model or "").strip().lower()
     if "neon" in low or "carbon" in low:
         return "MEDIUM"
-    if "flash-lite" in low or "hydrogen" in low:
+    if "flash-lite" in low:
         return "MINIMAL"
     return "LOW"
 
@@ -183,51 +191,69 @@ class GeminiClient:
         block_reason = ""
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
-            async with client.stream(
-                "POST", url, json=payload, headers={"Accept": "text/event-stream"}
-            ) as resp:
-                if resp.status_code >= 400:
-                    err_body = (await resp.aread()).decode("utf-8", errors="ignore")
-                    raise RuntimeError(f"Gemini API error ({resp.status_code}): {_extract_error(err_body)}")
+            for attempt in range(2):
+                async with client.stream(
+                    "POST", url, json=payload, headers={"Accept": "text/event-stream"}
+                ) as resp:
+                    if resp.status_code >= 400:
+                        err_body = (await resp.aread()).decode("utf-8", errors="ignore")
+                        low_err = err_body.lower()
+                        if (
+                            attempt == 0
+                            and resp.status_code == 400
+                            and "thinking" in low_err
+                            and "not supported" in low_err
+                            and isinstance(payload.get("generationConfig"), dict)
+                            and "thinkingConfig" in payload["generationConfig"]
+                        ):
+                            cur_lvl = str(payload["generationConfig"]["thinkingConfig"].get("thinkingLevel", "")).upper()
+                            if cur_lvl != "LOW":
+                                payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                            else:
+                                payload["generationConfig"].pop("thinkingConfig", None)
+                            log.warning("Retrying %s with fallback thinkingConfig after HTTP 400", self.model)
+                            continue
+                        raise RuntimeError(f"Gemini API error ({resp.status_code}): {_extract_error(err_body)}")
 
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
-                        continue
-                    try:
-                        chunk = json.loads(data_str)
-                    except Exception:
-                        continue
-                    cands = chunk.get("candidates") or []
-                    if not cands:
-                        br = (chunk.get("promptFeedback") or {}).get("blockReason") or ""
-                        if br:
-                            block_reason = br
-                        continue
-                    parts = (cands[0].get("content") or {}).get("parts") or []
-                    delta_text: list[str] = []
-                    for part in parts:
-                        raw_parts.append(part)
-                        is_thought = bool(part.get("thought", False))
-                        txt = part.get("text") or ""
-                        if txt and not is_thought:
-                            spoken_parts.append(txt)
-                            delta_text.append(txt)
-                        fn = part.get("functionCall")
-                        if isinstance(fn, dict) and fn.get("name"):
-                            sig = part.get("thoughtSignature") or part.get("thought_signature")
-                            tool_calls.append(
-                                ToolCall(
-                                    id=f"gem_{uuid.uuid4().hex[:8]}",
-                                    name=str(fn["name"]),
-                                    arguments=dict(fn.get("args") or {}),
-                                    thought_signature=str(sig) if sig else None,
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(data_str)
+                        except Exception:
+                            continue
+                        cands = chunk.get("candidates") or []
+                        if not cands:
+                            br = (chunk.get("promptFeedback") or {}).get("blockReason") or ""
+                            if br:
+                                block_reason = br
+                            continue
+                        parts = (cands[0].get("content") or {}).get("parts") or []
+                        delta_text: list[str] = []
+                        for part in parts:
+                            raw_parts.append(part)
+                            is_thought = bool(part.get("thought", False))
+                            txt = part.get("text") or ""
+                            if txt and not is_thought:
+                                spoken_parts.append(txt)
+                                delta_text.append(txt)
+                            fn = part.get("functionCall")
+                            if isinstance(fn, dict) and fn.get("name"):
+                                sig = part.get("thoughtSignature") or part.get("thought_signature")
+                                tool_calls.append(
+                                    ToolCall(
+                                        id=f"gem_{uuid.uuid4().hex[:8]}",
+                                        name=str(fn["name"]),
+                                        arguments=dict(fn.get("args") or {}),
+                                        thought_signature=str(sig) if sig else None,
+                                    )
                                 )
-                            )
-                    if delta_text and not tool_calls and on_text_delta is not None:
-                        on_text_delta("".join(delta_text))
+                        if delta_text and not tool_calls and on_text_delta is not None:
+                            on_text_delta("".join(delta_text))
+                    break
 
         full_text = "".join(spoken_parts).strip()
         if not full_text and not tool_calls and block_reason:
@@ -364,7 +390,7 @@ class GeminiClient:
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
         gen_config: dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 16}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
-            gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+            gen_config["thinkingConfig"] = {"thinkingLevel": resolve_thinking_level(self.model, "MINIMAL")}
 
         body = {
             "contents": [

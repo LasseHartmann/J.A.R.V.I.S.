@@ -130,7 +130,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("5.2.0");
+  const [appVersion, setAppVersion] = useState("5.2.1");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [oaiKeyDraft, setOaiKeyDraft] = useState("");
   const [oaiBaseUrlDraft, setOaiBaseUrlDraft] = useState("https://api.openai.com/v1");
