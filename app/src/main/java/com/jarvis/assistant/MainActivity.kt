@@ -42,6 +42,8 @@ class MainActivity : ComponentActivity() {
             val reminders by viewModel.reminders.collectAsState()
             val voiceprintUi by viewModel.voiceprintUi.collectAsState()
             val pcLinkState by viewModel.pcLinkState.collectAsState()
+            val meshDevices by viewModel.meshDevices.collectAsState()
+            val meshStatusMessage by viewModel.meshStatusMessage.collectAsState()
 
             StarkTheme(finish = settings.hudColorTheme) {
                 Scaffold(
@@ -57,6 +59,8 @@ class MainActivity : ComponentActivity() {
                         reminders = reminders,
                         voiceprintUi = voiceprintUi,
                         pcLinkState = pcLinkState,
+                        meshDevices = meshDevices,
+                        meshStatusMessage = meshStatusMessage,
                         onUpdateSettings = viewModel::updateSettings,
                         onTestVoice = viewModel::testVoiceSample,
                         onPermissionsUpdated = viewModel::refreshTelemetry,
@@ -65,6 +69,11 @@ class MainActivity : ComponentActivity() {
                         onClearVoiceprints = viewModel::clearVoiceprints,
                         onPairPcQr = viewModel::pairWithPcQr,
                         onReconnectPc = viewModel::reconnectPcLink,
+                        onGetHostQrSession = viewModel::getHostQrSession,
+                        onUpdateMeshDevice = viewModel::updateMeshDevice,
+                        onPingMeshDevice = viewModel::pingMeshDevice,
+                        onLeaveMesh = viewModel::leaveMesh,
+                        onClearMeshStatus = viewModel::clearMeshStatusMessage,
                         onDeleteMemory = viewModel::deleteMemory,
                         onDeleteProtocol = viewModel::deleteProtocol,
                         onCancelReminder = viewModel::cancelReminder,

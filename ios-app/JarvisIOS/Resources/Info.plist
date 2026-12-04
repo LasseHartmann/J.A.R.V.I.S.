@@ -103,6 +103,7 @@
 	</dict>
 	<key>NSBonjourServices</key>
 	<array>
+		<string>_jarvis-mesh._tcp</string>
 		<string>_jarvis-link._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>

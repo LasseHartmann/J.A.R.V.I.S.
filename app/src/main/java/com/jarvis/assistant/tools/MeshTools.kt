@@ -1,0 +1,375 @@
+package com.jarvis.assistant.tools
+
+import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.MeshDeviceRecord
+import com.jarvis.assistant.agent.MeshDeviceType
+import com.jarvis.assistant.agent.RiskLevel
+import com.jarvis.assistant.link.JarvisPcLinkClient
+import com.jarvis.assistant.link.MeshTargetResolver
+import org.json.JSONArray
+import org.json.JSONObject
+
+class MeshListDevicesTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_list_devices",
+        description = "Lists this device ([THIS DEVICE]) and all other registered devices in the user's J.A.R.V.I.S. N-Device Mesh, including display name, device type, platform, live online/offline status, battery level, and capabilities.",
+        params = listOf(
+            ToolParam(
+                name = "include_offline",
+                type = "boolean",
+                description = "Whether to include offline devices (default true)."
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val includeOffline = if (args.has("include_offline") && !args.isNull("include_offline")) {
+            args.optBoolean("include_offline", true)
+        } else true
+
+        val client = meshClientProvider()
+        val settings = settingsProvider()
+        val devices = client?.meshDevices?.value?.takeIf { it.isNotEmpty() } ?: listOf(
+            MeshDeviceRecord(
+                deviceId = settings.deviceId.ifBlank { "dev_local" },
+                displayName = settings.effectiveDeviceName(),
+                deviceType = MeshDeviceType.normalizeWire(settings.deviceType),
+                platform = "android",
+                online = true,
+                isSelf = true
+            )
+        )
+
+        val visible = devices.filter { !it.revoked && (includeOffline || it.online || it.isSelf) }
+        val lines = visible.map { d ->
+            val tag = if (d.isSelf || d.deviceId == settings.deviceId) "[THIS DEVICE]" else if (d.online) "[ONLINE]" else "[OFFLINE]"
+            val batt = if (d.batteryPct in 0..100) {
+                val chg = if (d.charging) " charging" else ""
+                " | battery=${d.batteryPct}%$chg"
+            } else ""
+            val caps = if (d.capabilities.isNotEmpty()) " | caps=${d.capabilities.joinToString(",")}" else ""
+            "$tag ${d.displayName} (id=${d.deviceId}, type=${d.deviceType}, platform=${d.platform}$batt$caps)"
+        }
+        val arr = JSONArray()
+        visible.forEach { d ->
+            arr.put(d.toWireJson().put("online", d.online).put("is_self", d.isSelf))
+        }
+        return ToolExecutionOutput(
+            success = true,
+            message = "J.A.R.V.I.S. Mesh Devices (${visible.size}):\n" + lines.joinToString("\n"),
+            data = JSONObject().put("devices", arr)
+        )
+    }
+}
+
+class MeshDeviceActionTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_device_action",
+        description = "Executes an action on any device in the J.A.R.V.I.S. Mesh (Windows Desktop/Laptop, iPad/iPhone, or Android Phone/Tablet). Resolves target_device by device_id, custom name, device_type (desktop/laptop/phone/tablet/tv_hub), 'self', 'others', or 'all'. Runs locally with zero network round-trip if targeting Self.",
+        params = listOf(
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Target device selector: device_id, display name (or substring), device_type (desktop, laptop, phone, tablet, tv_hub), 'self', 'others', or 'all'.",
+                required = true
+            ),
+            ToolParam(
+                name = "action",
+                type = "string",
+                description = "Action to execute: ping, ring_locator, intercom, status, telemetry, open_url, get_active_url, navigate_to, launch_app, window_control, analyze_screen, list_cameras, look_with_camera, camera_peek, receive_file, beam_screenshot, media_pause, media_handoff, run_directive, set_clipboard, get_clipboard, cancel, lock_pc, brightness, media_play_pause, media_next, media_prev, volume_mute, volume_up, volume_down, notify.",
+                required = true
+            ),
+            ToolParam(
+                name = "value",
+                type = "string",
+                description = "Primary argument: URL for open_url, directive text for run_directive, clipboard text for set_clipboard, app name for launch_app, vision question, brightness %, or notification message."
+            ),
+            ToolParam(
+                name = "camera",
+                type = "string",
+                description = "Optional camera selector (e.g. '0', 'webcam', 'all')."
+            ),
+            ToolParam(
+                name = "title",
+                type = "string",
+                description = "Optional notification title or window title."
+            ),
+            ToolParam(
+                name = "command",
+                type = "string",
+                description = "Optional sub-command (e.g. window_control: focus, minimize, maximize, snap_left, snap_right, close)."
+            ),
+            ToolParam(
+                name = "lens",
+                type = "string",
+                description = "Optional mobile camera lens: 'back' or 'front'."
+            ),
+            ToolParam(
+                name = "destination",
+                type = "string",
+                description = "Optional navigation destination address/place for navigate_to."
+            ),
+            ToolParam(
+                name = "travel_mode",
+                type = "string",
+                description = "Optional travel mode for navigate_to: driving, walking, transit, bicycling."
+            ),
+            ToolParam(
+                name = "monitor",
+                type = "string",
+                description = "Optional desktop monitor selector for analyze_screen."
+            ),
+            ToolParam(
+                name = "path",
+                type = "string",
+                description = "Optional file path for file operations or handoff."
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val client = meshClientProvider()
+            ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+        val selector = args.optString("target_device").trim()
+        val action = args.optString("action").trim().lowercase()
+        if (selector.isBlank() || action.isBlank()) {
+            return ToolExecutionOutput(false, "Both 'target_device' and 'action' are required.")
+        }
+
+        val settings = settingsProvider()
+        val allDevices = client.meshDevices.value
+        val targets = MeshTargetResolver.resolve(selector, settings.deviceId, allDevices)
+        if (targets.isEmpty()) {
+            val available = allDevices.filter { !it.revoked }.joinToString(", ") { "${it.displayName} (${it.deviceType})" }
+            return ToolExecutionOutput(
+                false,
+                "No mesh device matched '$selector'. Available devices: ${available.ifBlank { "none" }}."
+            )
+        }
+
+        val payload = JSONObject().apply {
+            listOf("value", "camera", "title", "command", "lens", "destination", "travel_mode", "monitor", "path")
+                .forEach { key ->
+                    val v = args.optString(key).trim()
+                    if (v.isNotEmpty()) put(key, v)
+                }
+            if (args.has("value")) {
+                val v = args.optString("value").trim()
+                if (v.isNotEmpty()) {
+                    when (action) {
+                        "run_directive" -> put("directive", v)
+                        "open_url" -> put("url", v)
+                        "set_clipboard" -> put("text", v)
+                        "navigate_to" -> if (!has("destination")) put("destination", v)
+                    }
+                }
+            }
+        }
+
+        val localPath = args.optString("path").trim()
+        val openAfter = args.optBoolean("open_after", false)
+
+        if (targets.size == 1) {
+            val target = targets.first()
+            val res = if (action == "receive_file" && localPath.isNotBlank() && !args.has("data_b64")) {
+                client.sendFileToDevice(target, localPath, openAfter = openAfter)
+            } else {
+                client.executeActionOnDevice(target, action, payload)
+            }
+            return ToolExecutionOutput(res.success, res.output, res.data)
+        }
+
+        val outcomes = mutableListOf<String>()
+        var anySuccess = false
+        for (target in targets) {
+            val res = if (action == "receive_file" && localPath.isNotBlank() && !args.has("data_b64")) {
+                client.sendFileToDevice(target, localPath, openAfter = openAfter)
+            } else {
+                client.executeActionOnDevice(target, action, payload)
+            }
+            if (res.success) anySuccess = true
+            val prefix = if (res.success) "OK" else "FAIL"
+            outcomes.add("${target.displayName} [$prefix]: ${res.output}")
+        }
+        return ToolExecutionOutput(
+            success = anySuccess,
+            message = outcomes.joinToString("\n")
+        )
+    }
+}
+
+class MeshIntercomAnnounceTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_intercom_announce",
+        description = "Broadcasts a spoken Intercom announcement (with Stark chime + notification + Neural TTS) to a specific device, device type, 'others', or 'all' devices on the J.A.R.V.I.S. Mesh.",
+        params = listOf(
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Target device selector: display name, device_type (desktop, laptop, phone, tablet, tv_hub), device_id, 'others', or 'all'.",
+                required = true
+            ),
+            ToolParam(
+                name = "message",
+                type = "string",
+                description = "Spoken announcement text to broadcast on the target device(s).",
+                required = true
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val client = meshClientProvider()
+            ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+        val selector = args.optString("target_device").trim()
+        val message = args.optString("message").trim()
+        if (selector.isBlank() || message.isBlank()) {
+            return ToolExecutionOutput(false, "Both 'target_device' and 'message' are required.")
+        }
+        val targets = MeshTargetResolver.resolve(selector, settingsProvider().deviceId, client.meshDevices.value)
+        if (targets.isEmpty()) {
+            return ToolExecutionOutput(false, "No mesh device matched '$selector' for intercom announcement.")
+        }
+        val lines = mutableListOf<String>()
+        var anyOk = false
+        for (target in targets) {
+            val res = client.sendIntercom(target, message)
+            if (res.success) anyOk = true
+            lines.add("${target.displayName}: ${res.output}")
+        }
+        return ToolExecutionOutput(anyOk, lines.joinToString("\n"))
+    }
+}
+
+class MeshHandoffMediaTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_handoff_media",
+        description = "Hands off the current media/video/webpage URL from this device to another mesh device (e.g., move a YouTube video or article to a Tablet or Desktop), optionally pausing local media playback automatically.",
+        params = listOf(
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Target device selector: display name, device_type (desktop, laptop, tablet, phone, tv_hub), or device_id.",
+                required = true
+            ),
+            ToolParam(
+                name = "url",
+                type = "string",
+                description = "Optional media or webpage URL to open on the target device (if omitted, uses a URL from the local clipboard)."
+            ),
+            ToolParam(
+                name = "pause_local",
+                type = "boolean",
+                description = "Whether to pause media playback on this device when handing off (default true)."
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val client = meshClientProvider()
+            ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+        val selector = args.optString("target_device").trim()
+        if (selector.isBlank()) {
+            return ToolExecutionOutput(false, "'target_device' is required.")
+        }
+        val url = args.optString("url").trim().takeIf { it.isNotEmpty() }
+        val pauseLocal = if (args.has("pause_local") && !args.isNull("pause_local")) {
+            args.optBoolean("pause_local", true)
+        } else true
+
+        val targets = MeshTargetResolver.resolve(selector, settingsProvider().deviceId, client.meshDevices.value)
+        val target = targets.firstOrNull()
+            ?: return ToolExecutionOutput(false, "No mesh device matched '$selector' for media handoff.")
+
+        val res = client.handoffMediaToDevice(target, explicitUrl = url, pauseLocal = pauseLocal)
+        return ToolExecutionOutput(res.success, res.output, res.data)
+    }
+}
+
+class MeshRenameDeviceTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_rename_device",
+        description = "Renames and/or updates the device_type of ANY device in the J.A.R.V.I.S. Mesh (including 'self') and synchronizes the change across all devices via CRDT.",
+        params = listOf(
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Device to edit: 'self', device_id, current display name, or device_type.",
+                required = true
+            ),
+            ToolParam(
+                name = "new_name",
+                type = "string",
+                description = "New human-friendly display name for the device."
+            ),
+            ToolParam(
+                name = "new_type",
+                type = "string",
+                description = "New device type classification.",
+                enumValues = listOf("desktop", "laptop", "phone", "tablet", "tv_hub", "other")
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val client = meshClientProvider()
+            ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+        val selector = args.optString("target_device").trim()
+        val newName = args.optString("new_name").trim().takeIf { it.isNotEmpty() }
+        val newType = args.optString("new_type").trim().takeIf { it.isNotEmpty() }
+            ?.let { MeshDeviceType.normalizeWire(it) }
+
+        if (selector.isBlank()) {
+            return ToolExecutionOutput(false, "'target_device' is required.")
+        }
+        if (newName == null && newType == null) {
+            return ToolExecutionOutput(false, "Provide at least 'new_name' or 'new_type'.")
+        }
+
+        val settings = settingsProvider()
+        val matched = MeshTargetResolver.resolve(selector, settings.deviceId, client.meshDevices.value)
+        val target = matched.firstOrNull()
+            ?: return ToolExecutionOutput(false, "Could not find a mesh device matching '$selector'.")
+
+        val updated = client.updateDeviceProfile(
+            deviceId = target.deviceId,
+            displayName = newName,
+            deviceType = newType
+        ) ?: return ToolExecutionOutput(false, "Failed to update profile for '${target.displayName}'.")
+
+        val summary = buildString {
+            append("Updated '${target.displayName}' -> '${updated.displayName}' (type: ${updated.deviceType})")
+            append(" and synced across the J.A.R.V.I.S. Mesh.")
+        }
+        return ToolExecutionOutput(
+            success = true,
+            message = summary,
+            data = updated.toWireJson()
+        )
+    }
+}

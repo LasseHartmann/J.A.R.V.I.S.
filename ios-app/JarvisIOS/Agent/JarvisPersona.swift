@@ -7,13 +7,27 @@ enum JarvisPersona {
         memories: [JarvisMemory],
         protocols: [JarvisProtocol],
         pcLinked: Bool = false,
-        hasPendingSharedImage: Bool = false
+        hasPendingSharedImage: Bool = false,
+        selfDevice: MeshDeviceRecord? = nil,
+        meshDevices: [MeshDeviceRecord] = [],
+        recentCrossDeviceTurns: [MeshConversationTurn] = []
     ) -> String {
         let fmt = DateFormatter()
         fmt.dateFormat = "EEEE, yyyy-MM-dd HH:mm"
         let nowStr = fmt.string(from: Date())
         let title = settings.userTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Sir" : settings.userTitle
-        let companionSuffix = pcLinked ? " and linked Windows PC" : ""
+
+        let resolvedSelf = selfDevice ?? MeshDeviceRecord(
+            deviceId: settings.deviceId.isEmpty ? "dev_local" : settings.deviceId,
+            displayName: settings.deviceName.isEmpty ? (settings.deviceType == .tablet ? "Apple Tablet" : "Apple Phone") : settings.deviceName,
+            deviceType: settings.deviceType,
+            platform: settings.deviceType == .tablet ? "ipados" : "ios",
+            capabilities: MeshCapabilities.appleDefault,
+            online: true
+        )
+        let activePeers = meshDevices.filter { !$0.revoked && $0.deviceId != resolvedSelf.deviceId }
+        let hasMeshOrPc = pcLinked || !activePeers.isEmpty
+        let companionSuffix = hasMeshOrPc ? " and connected J.A.R.V.I.S. mesh devices" : ""
 
         let styleBlock: String
         switch settings.personaStyle {
@@ -54,15 +68,48 @@ enum JarvisPersona {
             ? "None."
             : protocols.prefix(12).map { "- \($0.name) (trigger: \"\($0.triggerPhrase)\"): \($0.commandPrompt)" }.joined(separator: "\n")
 
+        let selfCaps = resolvedSelf.capabilities.isEmpty
+            ? MeshCapabilities.appleDefault.joined(separator: ", ")
+            : resolvedSelf.capabilities.joined(separator: ", ")
+
+        let meshRosterLines: [String]
+        if activePeers.isEmpty {
+            meshRosterLines = [
+                "- [THIS DEVICE] \(resolvedSelf.displayName) (\(resolvedSelf.deviceType.rawValue) · \(resolvedSelf.platform) · \(resolvedSelf.deviceId)) — ONLINE | capabilities: \(selfCaps)",
+                "No other mesh devices are currently linked."
+            ]
+        } else {
+            var rows: [String] = [
+                "- [THIS DEVICE] \(resolvedSelf.displayName) (\(resolvedSelf.deviceType.rawValue) · \(resolvedSelf.platform) · \(resolvedSelf.deviceId)) — ONLINE | capabilities: \(selfCaps)"
+            ]
+            for peer in activePeers.prefix(16) {
+                let status = peer.online ? "ONLINE" : "OFFLINE"
+                let batt = peer.batteryPct >= 0 ? " | battery: \(peer.batteryPct)%\(peer.charging ? " charging" : "")" : ""
+                let caps = peer.capabilities.isEmpty ? "standard" : peer.capabilities.joined(separator: ", ")
+                rows.append("- \(peer.displayName) (\(peer.deviceType.rawValue) · \(peer.platform) · \(peer.deviceId)) — \(status)\(batt) | capabilities: \(caps)")
+            }
+            meshRosterLines = rows
+        }
+
         var lines: [String] = [
             styleBlock,
             "",
             langBlock,
             "",
+            "## Current Device (Self)",
+            "Display Name: \(resolvedSelf.displayName)",
+            "Device Type: \(resolvedSelf.deviceType.rawValue)",
+            "Platform: \(resolvedSelf.platform)",
+            "Device ID: \(resolvedSelf.deviceId)",
+            "Local Capabilities: \(selfCaps)",
+            "",
+            "## Connected Mesh Devices",
+            meshRosterLines.joined(separator: "\n"),
+            "",
             "## Live Device Context",
             "Local Time: \(nowStr)",
             deviceContext,
-            pcLinked ? "Windows PC Link: Connected/Configured" : "Mode: Standalone Apple Device (no Windows PC linked)",
+            hasMeshOrPc ? "Mesh Status: Connected/Configured (\(activePeers.filter(\.online).count) peer(s) online)" : "Mode: Standalone Apple Device (no Windows PC linked)",
             "",
             "## Operating Doctrine",
             "1. Native Apple Tools: Use get_calendar_events, create_calendar_event, list_apple_reminders, create_apple_reminder, find_contact, compose_message, open_url, navigate_to, play_music, clipboard_read, clipboard_write, get_device_diagnostics, and run_apple_shortcut (for system brightness, Focus/DND, timers, or user Shortcuts).",
@@ -71,14 +118,35 @@ enum JarvisPersona {
             "4. Proactive Butler: Use remember_fact / recall_memories / forget_memory, create_protocol / delete_protocol, and schedule_reminder / list_reminders / cancel_reminder."
         ]
 
-        if pcLinked {
-            lines.append("5. Linked Windows PC Control: Use pc_bridge_action to operate the user's linked Windows PC: launch apps, manage windows, open URLs, pull active PC browser URL (get_active_url), beam clipboard (set_clipboard / get_clipboard), inspect all PC monitors (analyze_screen), view all PC cameras (list_cameras / look_with_camera), adjust PC volume/media/brightness, lock PC, cancel_pc, or run full natural-language PC directives via run_directive (sensitive PC confirmations automatically prompt on this device).")
+        if hasMeshOrPc {
+            lines.append("5. Unified N-Device Mesh Control: Use mesh_list_devices to inspect all linked devices, mesh_device_action to run commands on ANY specific device by name, device_type (desktop, laptop, phone, tablet), device_id, 'self', 'others', or 'all' (open URLs, launch apps, manage windows, analyze screens, camera peek, clipboard sync, beam_image up to 25 MB, media_pause, media_handoff, volume/media/brightness, lock, ping/ring, or run full directives), mesh_intercom_announce for spoken Intercom broadcasts across devices, mesh_handoff_media to hand off a video/tab and pause local playback, mesh_rename_device to rename/retype any device, and dismiss_reminder to dismiss a reminder everywhere across the mesh. pc_bridge_action remains available as a Windows PC alias.")
+            let onlinePeers = activePeers.filter(\.online)
+            var routingHints: [String] = []
+            if let androidPeer = onlinePeers.first(where: { $0.capabilities.contains("whatsapp") || $0.capabilities.contains("ir_blaster") || $0.capabilities.contains("sms") || $0.capabilities.contains("dnd") }) {
+                routingHints.append("Auto-route WhatsApp, SMS, phone calls, DND, or IR blaster requests to online peer '\(androidPeer.displayName)' (\(androidPeer.deviceId)) via mesh_device_action(action='run_directive').")
+            }
+            if let winPeer = onlinePeers.first(where: { $0.capabilities.contains("screen_vision") || $0.capabilities.contains("powershell") || $0.capabilities.contains("mouse_keyboard_pilot") }) {
+                routingHints.append("Auto-route PowerShell, Windows apps, multi-monitor screen Vision, or Mouse/Keyboard pilot requests to online peer '\(winPeer.displayName)' (\(winPeer.deviceId)).")
+            }
+            if !routingHints.isEmpty {
+                lines.append("   Smart Capability Auto-Routing: " + routingHints.joined(separator: " "))
+            }
         } else {
-            lines.append("5. Standalone Mode: No Windows PC is linked. Operate completely standalone on this device; if the user asks to control a Windows PC, briefly mention they can optionally scan the QR code in Settings -> Ecosystem.")
+            lines.append("5. Standalone Mode: No peer mesh device is linked yet. Use mesh_list_devices / mesh_rename_device for this device and dismiss_reminder for reminders; if the user asks to control another PC, phone, or tablet, briefly mention they can add or scan a Mesh QR code in Settings -> Mesh Devices.")
         }
 
         lines.append("6. Never fabricate actions. If a permission or integration is not configured yet, concisely tell \(title) how to enable it in Settings.")
         lines.append("7. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.")
+
+        if !recentCrossDeviceTurns.isEmpty {
+            lines.append("")
+            lines.append("## Recent Cross-Device Conversation Context")
+            for turn in recentCrossDeviceTurns.suffix(8) {
+                let speaker = turn.role == "assistant" ? "J.A.R.V.I.S." : "User"
+                let devLabel = turn.deviceName.isEmpty ? "Mesh" : turn.deviceName
+                lines.append("- [\(devLabel)] \(speaker): \(turn.text)")
+            }
+        }
 
         if !settings.customSystemNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("")

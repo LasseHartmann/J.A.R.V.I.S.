@@ -78,6 +78,9 @@ class JarvisTaskCoordinator(
     @Volatile
     var onInterceptRemoteConfirmation: ((PendingConfirmation) -> Boolean)? = null
 
+    @Volatile
+    var onTurnCompleted: ((userText: String, assistantReply: String) -> Unit)? = null
+
     private val exitAfterTools = setOf(
         "open_app", "navigate_to", "send_whatsapp", "play_music", "switch_spotify_device",
         "analyze_screen_vision", "alexa_app_command", "open_url", "web_search", "open_system_panel",
@@ -218,6 +221,10 @@ class JarvisTaskCoordinator(
                         traces = outcome.traces
                     )
                 )
+
+                if (!outcome.aborted) {
+                    onTurnCompleted?.invoke(spoken, outcome.reply)
+                }
 
                 val usedScreenOrApp = outcome.traces.any { it.toolName in exitAfterTools && it.success }
                 val overlay = activeOverlay

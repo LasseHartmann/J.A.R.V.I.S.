@@ -179,7 +179,8 @@ def test_qr_bootstrap_encryption_and_api(tmp_path: Path) -> None:
 
         # Request QR pairing session from localhost UI endpoint
         qr = client.get("/ui/pairing-qr").json()
-        assert qr["uri"].startswith("jarvis-pair://v1?")
+        assert qr["uri"].startswith("jarvis-mesh://v2?")
+        assert qr["legacy_uri"].startswith("jarvis-pair://v1?")
         assert qr["qr_svg_data_url"].startswith("data:image/svg+xml;base64,")
 
         # Encrypt mock phone bootstrap bundle using ephemeral key from active session
@@ -474,7 +475,8 @@ def test_multi_companion_simultaneous_and_bidirectional_bootstrap(tmp_path: Path
 
         # 1) Fresh tablet scans Windows QR without its own Gemini key -> receives encrypted pc_bootstrap
         qr = client.get("/ui/pairing-qr").json()
-        assert qr["uri"].startswith("jarvis-pair://v1?")
+        assert qr["uri"].startswith("jarvis-mesh://v2?")
+        assert qr["legacy_uri"].startswith("jarvis-pair://v1?")
         ek = app.state.runtime.phone_hub._pairing.ephemeral_key_bytes
         iv, ct = encrypt_bootstrap_bundle(ek, {"device_name": "Apple Tablet", "sync_snapshot": {"memories": []}})
         boot = client.post(
@@ -538,3 +540,1121 @@ def test_multi_companion_simultaneous_and_bidirectional_bootstrap(tmp_path: Path
             android_ws.send_text(json.dumps({"type": "relay_tool", "request_id": "req_a1", "action": "cancel_pc", "payload": {}}))
             res_a = json.loads(android_ws.receive_text())
             assert res_a["type"] == "relay_result" and res_a["request_id"] == "req_a1" and res_a["success"] is True
+
+
+def test_mesh_identity_persistence_and_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies persistent mesh identity, DPAPI-encrypted mesh_secret, auto device_type, and safe defaults."""
+    import psutil
+    from jarvis_win.config import decode_mesh_secret, detect_default_device_type
+
+    # Verify laptop vs desktop auto-detection from battery sensor
+    class _FakeBattery:
+        percent = 88
+        power_plugged = True
+
+    monkeypatch.setattr(psutil, "sensors_battery", lambda: _FakeBattery())
+    assert detect_default_device_type() == "laptop"
+
+    monkeypatch.setattr(psutil, "sensors_battery", lambda: None)
+    assert detect_default_device_type() == "desktop"
+
+    cfg_path = tmp_path / "mesh_settings.json"
+    s1 = SettingsStore(cfg_path)
+    cur = s1.current
+    assert cur.device_id.startswith("dev_") and len(cur.device_id) == 16
+    assert cur.mesh_id.startswith("mesh_") and len(cur.mesh_id) == 17
+    assert cur.device_type == "desktop"
+    assert len(decode_mesh_secret(cur.mesh_secret)) == 32
+    assert cur.hotkey_enabled is False
+    assert cur.show_overlay_captions is False
+    assert cur.live_clipboard_auto_sync is False
+    assert cur.conversation_continuity_enabled is True
+
+    # Verify mesh_secret is encrypted on disk and never leaked in public_dict()
+    raw_disk = cfg_path.read_text(encoding="utf-8")
+    assert cur.mesh_secret not in raw_disk
+    pub = cur.public_dict()
+    assert pub["device_id"] == cur.device_id
+    assert pub["device_name"] == cur.device_name
+    assert pub["device_type"] == "desktop"
+    assert pub["mesh_id"] == cur.mesh_id
+    assert pub["live_clipboard_auto_sync"] is False
+    assert pub["conversation_continuity_enabled"] is True
+    assert pub["has_mesh_secret"] is True
+    assert pub["mesh_secret"] == ""
+
+    # Verify identity persists identically across restarts
+    s2 = SettingsStore(cfg_path)
+    assert s2.current.device_id == cur.device_id
+    assert s2.current.mesh_id == cur.mesh_id
+    assert s2.current.mesh_secret == cur.mesh_secret
+    assert s2.current.device_type == cur.device_type
+
+    # Verify safe reminders.dismissed_at_ms migration on a pre-v5 SQLite DB
+    import sqlite3
+
+    legacy_db_path = tmp_path / "legacy_v4.db"
+    conn = sqlite3.connect(str(legacy_db_path))
+    conn.execute(
+        """
+        CREATE TABLE reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sync_uid TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            trigger_at_ms INTEGER NOT NULL,
+            repeat_daily INTEGER NOT NULL DEFAULT 0,
+            is_briefing INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            updated_at_ms INTEGER NOT NULL,
+            deleted INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+    migrated_db = JarvisDatabase(legacy_db_path)
+    cols = {r["name"] for r in migrated_db._conn.execute("PRAGMA table_info(reminders)").fetchall()}
+    assert "dismissed_at_ms" in cols
+    migrated_db.close()
+
+
+def test_mesh_crdt_device_rename_and_per_device_settings_sync(tmp_path: Path) -> None:
+    """Verifies CRDT mesh_devices rename, remote per_device_settings propagation to self, LWW, and revocation."""
+    store = SettingsStore(tmp_path / "settings.json")
+    store.update({"tts_enabled": True, "wake_word_enabled": True, "live_clipboard_auto_sync": False})
+    db = JarvisDatabase(tmp_path / "jarvis.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        tok = store.current.pc_bridge_token
+        self_id = store.current.device_id
+
+        with client.websocket_connect("/ws/ui") as ui_ws, client.websocket_connect(f"/ws/mesh?token={tok}") as peer_ws:
+            init_ev = json.loads(ui_ws.receive_text())
+            assert init_ev["type"] == "init"
+            assert any(d["device_id"] == self_id and d["is_self"] for d in init_ev["mesh_devices"])
+
+            assert json.loads(peer_ws.receive_text())["type"] == "hello"
+            init_sync = json.loads(peer_ws.receive_text())
+            assert init_sync["type"] == "sync_delta"
+            assert any(d["device_id"] == self_id for d in init_sync["payload"]["devices"])
+
+            # Peer introduces itself over /ws/mesh
+            peer_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "msg_id": "m_peer_hello_1",
+                        "device_id": "dev_phone111111",
+                        "device_name": "Pocket Phone",
+                        "device_type": "phone",
+                        "platform": "android",
+                        "capabilities": ["whatsapp", "camera_peek", "clipboard"],
+                        "battery_pct": 77,
+                        "charging": False,
+                    }
+                )
+            )
+
+            # Query /ui/mesh/devices
+            roster = client.get("/ui/mesh/devices").json()
+            assert roster["ok"] is True
+            ids = {d["device_id"]: d for d in roster["devices"]}
+            assert self_id in ids and "dev_phone111111" in ids
+            assert ids["dev_phone111111"]["online"] is True
+
+            # Edit remote peer's name & per_device_settings from Windows HUD -> sync_delta pushed to peer
+            upd = client.post(
+                "/ui/mesh/device/update",
+                json={
+                    "device_id": "dev_phone111111",
+                    "display_name": "Field Phone",
+                    "device_type": "phone",
+                    "per_device_settings": {"wake_word_enabled": False, "live_clipboard_auto_sync": False},
+                },
+            )
+            assert upd.status_code == 200 and upd.json()["ok"] is True
+            delta_to_peer = json.loads(peer_ws.receive_text())
+            assert delta_to_peer["type"] == "sync_delta"
+            peer_rec = next(d for d in delta_to_peer["payload"]["devices"] if d["device_id"] == "dev_phone111111")
+            assert peer_rec["display_name"] == "Field Phone"
+            assert peer_rec["per_device_settings"]["wake_word_enabled"] is False
+
+            # Remote peer sends a newer CRDT record editing THIS Windows device's name, type & per_device_settings
+            future_ts = int(db.get_mesh_device(self_id)["updated_at_ms"]) + 10_000
+            peer_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "sync_delta",
+                        "msg_id": "m_remote_edit_self",
+                        "from_device_id": "dev_phone111111",
+                        "to_device_id": "*",
+                        "ttl": 3,
+                        "payload": {
+                            "devices": [
+                                {
+                                    "device_id": self_id,
+                                    "display_name": "Workstation Prime",
+                                    "device_type": "desktop",
+                                    "platform": "windows",
+                                    "capabilities": ["screen_vision", "local_host"],
+                                    "lan_urls": [],
+                                    "vpn_urls": [],
+                                    "per_device_settings": {
+                                        "wake_word_enabled": False,
+                                        "wake_word_model": "JARVIS",
+                                        "tts_enabled": False,
+                                        "show_overlay_captions": True,
+                                        "hotkey_enabled": True,
+                                        "safety_mode": "STRICT",
+                                        "live_clipboard_auto_sync": True,
+                                        "conversation_continuity_enabled": False,
+                                    },
+                                    "updated_at_ms": future_ts,
+                                    "revoked": 0,
+                                }
+                            ]
+                        },
+                    }
+                )
+            )
+            # Drain UI events until settings update arrives
+            saw_settings_update = False
+            for _ in range(10):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "settings" and ev["settings"].get("device_name") == "Workstation Prime":
+                    saw_settings_update = True
+                    break
+            assert saw_settings_update is True
+            assert store.current.device_name == "Workstation Prime"
+            assert store.current.device_type == "desktop"
+            assert store.current.wake_word_enabled is False
+            assert store.current.wake_word_model == "JARVIS"
+            assert store.current.tts_enabled is False
+            assert store.current.show_overlay_captions is True
+            assert store.current.hotkey_enabled is True
+            assert store.current.safety_mode == "STRICT"
+            assert store.current.live_clipboard_auto_sync is True
+            assert store.current.conversation_continuity_enabled is False
+
+            # Stale remote update MUST NOT overwrite newer local settings (LWW)
+            peer_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "sync_delta",
+                        "msg_id": "m_stale_edit_self",
+                        "from_device_id": "dev_phone111111",
+                        "to_device_id": "*",
+                        "ttl": 3,
+                        "payload": {
+                            "devices": [
+                                {
+                                    "device_id": self_id,
+                                    "display_name": "Stale Name",
+                                    "device_type": "laptop",
+                                    "platform": "windows",
+                                    "per_device_settings": {"tts_enabled": True},
+                                    "updated_at_ms": future_ts - 5000,
+                                    "revoked": 0,
+                                }
+                            ]
+                        },
+                    }
+                )
+            )
+            # Ping heartbeat to flush message loop
+            peer_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_phone111111"}))
+            assert json.loads(peer_ws.receive_text())["type"] == "heartbeat_ack"
+            assert store.current.device_name == "Workstation Prime"
+            assert store.current.tts_enabled is False
+
+            # Remote revocation of self cleanly leaves mesh & rotates mesh_id + mesh_secret + token
+            old_mesh_id = store.current.mesh_id
+            old_secret = store.current.mesh_secret
+            peer_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "sync_delta",
+                        "msg_id": "m_revoke_self",
+                        "from_device_id": "dev_phone111111",
+                        "to_device_id": "*",
+                        "ttl": 3,
+                        "payload": {
+                            "devices": [
+                                {
+                                    "device_id": self_id,
+                                    "display_name": "Workstation Prime",
+                                    "device_type": "desktop",
+                                    "platform": "windows",
+                                    "updated_at_ms": future_ts + 5000,
+                                    "revoked": 1,
+                                }
+                            ]
+                        },
+                    }
+                )
+            )
+            # Wait briefly for leave_mesh_cleanly to complete
+            saw_rotated = False
+            for _ in range(10):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "settings" and ev["settings"].get("mesh_id") != old_mesh_id:
+                    saw_rotated = True
+                    break
+            assert saw_rotated is True
+            assert store.current.mesh_id != old_mesh_id
+            assert store.current.mesh_secret != old_secret
+
+
+@pytest.mark.asyncio
+async def test_mesh_encrypted_global_config_e2e_sync_and_join_uri(tmp_path: Path) -> None:
+    """Verifies jarvis-mesh://v2 + v1 URI parsing, join_mesh_from_uri bootstrap, and AES-256-GCM global_config sync."""
+    import httpx
+    from jarvis_win.link.phone_hub import parse_pairing_uri
+
+    # 1) Parse both v2 and legacy v1 URIs
+    v1_parsed = parse_pairing_uri("jarvis-pair://v1?host=192.0.2.10&port=8765&tok=abc123&ek=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert v1_parsed["scheme"] == "jarvis-pair" and v1_parsed["host"] == "192.0.2.10" and v1_parsed["port"] == 8765
+
+    # 2) Node A configures global settings and generates jarvis-mesh://v2 QR
+    store_a = SettingsStore(tmp_path / "node_a_settings.json")
+    db_a = JarvisDatabase(tmp_path / "node_a.db")
+    app_a = create_app(settings_store=store_a, db=db_a, enable_hardware=False)
+
+    store_b = SettingsStore(tmp_path / "node_b_settings.json")
+    db_b = JarvisDatabase(tmp_path / "node_b.db")
+    app_b = create_app(settings_store=store_b, db=db_b, enable_hardware=False)
+
+    await app_a.state.runtime.start(enable_hardware=False)
+    await app_b.state.runtime.start(enable_hardware=False)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_a), base_url="http://127.0.0.1:8765") as client_a:
+            # Update Node A global config via PATCH /ui/settings
+            res_patch = await client_a.patch(
+                "/ui/settings",
+                json={
+                    "gemini_api_key": "mesh-e2e-gemini-key",
+                    "hud_color_theme": "STARK_FROST",
+                    "home_assistant_url": "http://homeassistant.local:8123",
+                    "user_title": "Director",
+                },
+            )
+            assert res_patch.status_code == 200
+            gc_row = db_a.get_mesh_global_config()
+            assert gc_row is not None and gc_row["iv"] and gc_row["ciphertext"]
+            assert "mesh-e2e-gemini-key" not in gc_row["ciphertext"]
+
+            qr = (await client_a.get("/ui/pairing-qr")).json()
+            assert qr["uri"].startswith("jarvis-mesh://v2?")
+            v2_parsed = parse_pairing_uri(qr["uri"])
+            assert v2_parsed["mid"] == store_a.current.mesh_id
+            assert v2_parsed["id"] == store_a.current.device_id
+            assert v2_parsed["plat"] == "windows"
+
+            # Rewrite URI host to 127.0.0.1 so ASGI transport routes it to Node A cleanly
+            join_uri = qr["uri"].replace(f"host={qr['host']}", "host=127.0.0.1")
+            joined = await app_b.state.runtime.phone_hub.join_mesh_from_uri(
+                join_uri, auto_connect=False, http_client=client_a
+            )
+            assert joined["mesh_id"] == store_a.current.mesh_id
+            assert store_b.current.mesh_id == store_a.current.mesh_id
+            assert store_b.current.mesh_secret == store_a.current.mesh_secret
+            assert store_b.current.pc_bridge_token == store_a.current.pc_bridge_token
+            assert store_b.current.gemini_api_key == "mesh-e2e-gemini-key"
+            assert store_b.current.hud_color_theme == "STARK_FROST"
+            assert store_b.current.home_assistant_url == "http://homeassistant.local:8123"
+            assert store_b.current.user_title == "Director"
+            assert db_b.get_mesh_device(store_a.current.device_id) is not None
+
+            # Now Node A updates global config again -> encrypted sync_delta propagates to Node B
+            res_patch2 = await client_a.patch(
+                "/ui/settings",
+                json={"hud_color_theme": "JARVIS_AMBER", "user_title": "Commander"},
+            )
+            assert res_patch2.status_code == 200
+            snap_a = db_a.export_sync_snapshot()
+            assert snap_a["global_config"] is not None
+            assert "Commander" not in snap_a["global_config"]["ciphertext"]
+
+            counts = await app_b.state.runtime.phone_hub._apply_remote_sync_payload(snap_a, emit_ui=False)
+            assert counts["global_config"] == 1
+            assert store_b.current.hud_color_theme == "JARVIS_AMBER"
+            assert store_b.current.user_title == "Commander"
+    finally:
+        await app_a.state.runtime.stop()
+        await app_b.state.runtime.stop()
+
+
+def test_mesh_three_devices_loop_free_routing_and_unified_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests 3 simultaneous devices (PC + Phone + Tablet), msg_id dedup, multi-hop forwarding, unified mesh tools & persona."""
+    import jarvis_win.main as main_mod
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.link.phone_hub import MeshHub, PhoneLinkHub
+    from jarvis_win.tools.base import ToolContext
+
+    assert MeshHub is PhoneLinkHub
+    monkeypatch.setattr(main_mod, "_show_windows_toast_sync", lambda title, msg: f"Toast: {title} - {msg}")
+
+    store = SettingsStore(tmp_path / "settings.json")
+    store.update(
+        {
+            "device_name": "Desk Tower",
+            "device_type": "desktop",
+            "tts_enabled": False,
+            "sound_effects_enabled": False,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "jarvis.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        runtime = app.state.runtime
+        hub = runtime.phone_hub
+        tok = store.current.pc_bridge_token
+
+        # Unified mesh tools are registered
+        tool_names = set(runtime.registry.names())
+        assert {"mesh_list_devices", "mesh_device_action", "mesh_rename_device"}.issubset(tool_names)
+
+        with client.websocket_connect(f"/ws/mesh?token={tok}") as phone_ws, client.websocket_connect(
+            f"/ws/mesh?token={tok}"
+        ) as tablet_ws:
+            # Consume initial hello + sync_delta for both peers
+            assert json.loads(phone_ws.receive_text())["type"] == "hello"
+            assert json.loads(phone_ws.receive_text())["type"] == "sync_delta"
+            assert json.loads(tablet_ws.receive_text())["type"] == "hello"
+            assert json.loads(tablet_ws.receive_text())["type"] == "sync_delta"
+
+            phone_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "msg_id": "m_ph_hello",
+                        "device_id": "dev_phone000001",
+                        "device_name": "Pocket Phone",
+                        "device_type": "phone",
+                        "platform": "android",
+                        "capabilities": ["whatsapp", "sms", "camera_peek"],
+                        "battery_pct": 82,
+                        "charging": False,
+                    }
+                )
+            )
+            tablet_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "msg_id": "m_tb_hello",
+                        "device_id": "dev_tablet00001",
+                        "device_name": "Desk Tablet",
+                        "device_type": "tablet",
+                        "platform": "ipados",
+                        "capabilities": ["apple_calendar", "camera_peek"],
+                        "battery_pct": 95,
+                        "charging": True,
+                    }
+                )
+            )
+            # Sync via heartbeat acks so both hellos are processed
+            phone_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_phone000001"}))
+            assert json.loads(phone_ws.receive_text())["type"] == "heartbeat_ack"
+            tablet_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_tablet00001"}))
+            assert json.loads(tablet_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 1) Loop-free msg_id deduplication: sending same msg_id twice forwards only ONCE
+            dup_msg = {
+                "type": "cancel_relay",
+                "msg_id": "m_dedup_cancel_99",
+                "from_device_id": "dev_tablet00001",
+                "to_device_id": "*",
+                "ttl": 3,
+                "ts_ms": 111111,
+            }
+            tablet_ws.send_text(json.dumps(dup_msg))
+            tablet_ws.send_text(json.dumps(dup_msg))  # Duplicate -> must be dropped!
+            forwarded = json.loads(phone_ws.receive_text())
+            assert forwarded["type"] == "cancel_relay"
+            assert forwarded["msg_id"] == "m_dedup_cancel_99"
+            assert forwarded["ttl"] == 2
+            # Verify no second cancel_relay was queued on phone_ws by sending a heartbeat and immediately getting ack
+            phone_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_phone000001"}))
+            assert json.loads(phone_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 2) Multi-hop targeted forwarding: Tablet -> Windows Hub -> Phone -> relay_result back to Tablet
+            tablet_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "msg_id": "m_hop_req_1",
+                        "from_device_id": "dev_tablet00001",
+                        "to_device_id": "dev_phone000001",
+                        "ttl": 3,
+                        "request_id": "hop_1",
+                        "action": "ring_locator",
+                        "payload": {},
+                    }
+                )
+            )
+            hopped = json.loads(phone_ws.receive_text())
+            assert hopped["type"] == "relay_tool"
+            assert hopped["request_id"] == "hop_1"
+            assert hopped["to_device_id"] == "dev_phone000001"
+            assert hopped["ttl"] == 2
+
+            phone_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_result",
+                        "msg_id": "m_hop_res_1",
+                        "from_device_id": "dev_phone000001",
+                        "to_device_id": "dev_tablet00001",
+                        "ttl": 3,
+                        "request_id": "hop_1",
+                        "success": True,
+                        "output": "Phone locator rang!",
+                    }
+                )
+            )
+            hop_reply = json.loads(tablet_ws.receive_text())
+            assert hop_reply["type"] == "relay_result"
+            assert hop_reply["request_id"] == "hop_1"
+            assert hop_reply["success"] is True
+            assert "Phone locator rang!" in hop_reply["output"]
+
+            # 3) Unified tools: mesh_list_devices, mesh_device_action (self local + targeted peer), mesh_rename_device
+            ctx = ToolContext(
+                settings_store=store,
+                db=db,
+                gemini_factory=runtime.orchestrator.build_gemini_client,
+                phone_hub=hub,
+                notify_ui=runtime.broadcast_ui,
+            )
+            list_res = asyncio.run(runtime.registry.get("mesh_list_devices").execute({}, ctx))  # type: ignore[union-attr]
+            assert list_res.success is True
+            assert "Desk Tower [THIS DEVICE]" in list_res.output
+            assert "Pocket Phone" in list_res.output
+            assert "Desk Tablet" in list_res.output
+            assert len(list_res.data["devices"]) == 3  # type: ignore[index]
+
+            # Self-targeted mesh_device_action executes locally without touching WebSockets!
+            self_res = asyncio.run(
+                runtime.registry.get("mesh_device_action").execute({"target_device": "self", "action": "telemetry"}, ctx)  # type: ignore[union-attr]
+            )
+            assert self_res.success is True and "CPU" in self_res.output
+
+            # Local ping endpoint on Self works directly
+            ping_self = client.post("/ui/mesh/device/ping", json={"device_id": store.current.device_id})
+            assert ping_self.status_code == 200 and ping_self.json()["ok"] is True
+
+            # mesh_rename_device renames Tablet and syncs delta to both peers
+            ren_res = asyncio.run(
+                runtime.registry.get("mesh_rename_device").execute(  # type: ignore[union-attr]
+                    {"target_device": "Desk Tablet", "new_name": "Studio Pad", "new_type": "tablet"}, ctx
+                )
+            )
+            assert ren_res.success is True and "Studio Pad" in ren_res.output
+            sync_ph = json.loads(phone_ws.receive_text())
+            sync_tb = json.loads(tablet_ws.receive_text())
+            assert sync_ph["type"] == "sync_delta" and sync_tb["type"] == "sync_delta"
+            assert any(d["display_name"] == "Studio Pad" for d in sync_tb["payload"]["devices"])
+
+            # Targeted mesh_device_action to Studio Pad relays ONLY to tablet_ws (not phone_ws!)
+            import threading
+
+            def _reply_from_tablet() -> None:
+                req = json.loads(tablet_ws.receive_text())
+                assert req["type"] == "relay_tool" and req["action"] == "ring_locator"
+                assert req["to_device_id"] == "dev_tablet00001"
+                tablet_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "relay_result",
+                            "msg_id": "m_tb_ring_ok",
+                            "from_device_id": "dev_tablet00001",
+                            "to_device_id": store.current.device_id,
+                            "request_id": req["request_id"],
+                            "success": True,
+                            "output": "Studio Pad chimed!",
+                        }
+                    )
+                )
+
+            t_responder = threading.Thread(target=_reply_from_tablet, daemon=True)
+            t_responder.start()
+            ping_tab = client.post("/ui/mesh/device/ping", json={"device_id": "dev_tablet00001"})
+            t_responder.join(timeout=5.0)
+            assert ping_tab.status_code == 200
+            assert ping_tab.json()["ok"] is True
+            assert "Studio Pad chimed!" in ping_tab.json()["message"]
+
+            # Verify phone_ws did NOT receive the tablet-only ring_locator
+            phone_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_phone000001"}))
+            assert json.loads(phone_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 4) Verify Self-Awareness Persona injects Current Device (Self) + Connected Mesh Devices
+            roster_now = hub.list_mesh_devices_with_status()
+            prompt = build_system_prompt(
+                store.current,
+                "CPU 10%",
+                hub.phone_status_summary(),
+                [],
+                [],
+                phone_linked=True,
+                mesh_devices=roster_now,
+            )
+            assert "## Current Device (Self)" in prompt
+            assert "Desk Tower [THIS DEVICE]" in prompt
+            assert "Device Type: desktop" in prompt
+            assert f"Device ID: {store.current.device_id}" in prompt
+            assert "## Connected Mesh Devices" in prompt
+            assert "Pocket Phone" in prompt
+            assert "Studio Pad" in prompt
+
+
+@pytest.mark.asyncio
+async def test_nway_four_device_wake_arbitration() -> None:
+    """Tests N-way (<65ms) deterministic wake arbitration across 4 simultaneous mesh devices."""
+    from jarvis_win.link.arbitration import WakeArbitrator, WakeClaim, resolve_winner_many
+
+    # 1) Unlocked beats locked regardless of louder mic on locked device
+    claims_1 = [
+        WakeClaim("phone", peak_rms=0.85, screen_unlocked=False, user_active_last_30s=False, ts_ms=100, device_id="dev_0001"),
+        WakeClaim("tablet", peak_rms=0.70, screen_unlocked=False, user_active_last_30s=False, ts_ms=100, device_id="dev_0002"),
+        WakeClaim("desktop", peak_rms=0.22, screen_unlocked=True, user_active_last_30s=False, ts_ms=100, device_id="dev_0003"),
+        WakeClaim("laptop", peak_rms=0.35, screen_unlocked=True, user_active_last_30s=False, ts_ms=100, device_id="dev_0004"),
+    ]
+    assert resolve_winner_many(claims_1) == "dev_0004"
+    assert resolve_winner_many(list(reversed(claims_1))) == "dev_0004"
+
+    # 2) Close RMS tie (<= 0.015) broken by user_active_last_30s
+    claims_2 = [
+        WakeClaim("desktop", peak_rms=0.40, screen_unlocked=True, user_active_last_30s=False, ts_ms=200, device_id="dev_a"),
+        WakeClaim("laptop", peak_rms=0.39, screen_unlocked=True, user_active_last_30s=True, ts_ms=200, device_id="dev_b"),
+        WakeClaim("phone", peak_rms=0.395, screen_unlocked=True, user_active_last_30s=False, ts_ms=200, device_id="dev_c"),
+        WakeClaim("tablet", peak_rms=0.20, screen_unlocked=True, user_active_last_30s=True, ts_ms=200, device_id="dev_d"),
+    ]
+    assert resolve_winner_many(claims_2) == "dev_b"
+
+    # 3) Exact tie across all 4 devices -> deterministic lexicographic device_id winner regardless of order
+    claims_3 = [
+        WakeClaim("phone", peak_rms=0.30, screen_unlocked=True, user_active_last_30s=True, ts_ms=300, device_id="dev_zzzz"),
+        WakeClaim("tablet", peak_rms=0.30, screen_unlocked=True, user_active_last_30s=True, ts_ms=300, device_id="dev_aaaa"),
+        WakeClaim("desktop", peak_rms=0.30, screen_unlocked=True, user_active_last_30s=True, ts_ms=300, device_id="dev_mmmm"),
+        WakeClaim("laptop", peak_rms=0.30, screen_unlocked=True, user_active_last_30s=True, ts_ms=300, device_id="dev_bbbb"),
+    ]
+    assert resolve_winner_many(claims_3) == "dev_aaaa"
+    assert resolve_winner_many(list(reversed(claims_3))) == "dev_aaaa"
+
+    # 4) Async WakeArbitrator collects 3 simultaneous peer claims within the 65ms window
+    arb = WakeArbitrator(window_ms=50)
+    local = WakeClaim("desktop", peak_rms=0.25, screen_unlocked=True, user_active_last_30s=False, ts_ms=500, device_id="dev_pc1")
+
+    async def _send_and_simulate_peers(_c: WakeClaim) -> None:
+        arb.on_peer_claim(WakeClaim("phone", 0.18, True, False, 501, device_id="dev_ph1"))
+        arb.on_peer_claim(WakeClaim("tablet", 0.42, True, True, 502, device_id="dev_tb1"))
+        arb.on_peer_claim(WakeClaim("laptop", 0.24, False, False, 503, device_id="dev_lp1"))
+
+    should_wake, reason = await arb.arbitrate_local_wake(local, is_peer_connected=True, send_claim_to_peer=_send_and_simulate_peers)
+    assert should_wake is False
+    assert "dev_tb1" in reason and "_of_4" in reason
+
+
+def test_intercom_announce_and_inbound_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests mesh_intercom_announce (targeted & broadcast) and inbound intercom chime/toast/speech handling."""
+    import jarvis_win.main as main_mod
+    from jarvis_win.tools.base import ToolContext
+
+    toasts: list[tuple[str, str]] = []
+    monkeypatch.setattr(main_mod, "_show_windows_toast_sync", lambda t, m: toasts.append((t, m)) or "ok")
+
+    store = SettingsStore(tmp_path / "settings.json")
+    store.update({"device_name": "Studio Desktop", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "jarvis.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    spoken: list[str] = []
+
+    with TestClient(app) as client:
+        runtime = app.state.runtime
+        hub = runtime.phone_hub
+        tok = store.current.pc_bridge_token
+
+        async def _fake_speak(msg: str, caption: str | None = None) -> None:
+            spoken.append(msg)
+
+        monkeypatch.setattr(runtime.orchestrator, "speak_announcement", _fake_speak)
+
+        with client.websocket_connect("/ws/ui") as ui_ws, client.websocket_connect(
+            f"/ws/mesh?token={tok}"
+        ) as ph_ws, client.websocket_connect(f"/ws/mesh?token={tok}") as tb_ws:
+            assert json.loads(ui_ws.receive_text())["type"] == "init"
+            for peer_ws, did, name, dtype, plat in (
+                (ph_ws, "dev_ph_ic1", "Pocket Phone", "phone", "android"),
+                (tb_ws, "dev_tb_ic2", "Desk Tablet", "tablet", "ipados"),
+            ):
+                assert json.loads(peer_ws.receive_text())["type"] == "hello"
+                assert json.loads(peer_ws.receive_text())["type"] == "sync_delta"
+                peer_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "hello",
+                            "device_id": did,
+                            "device_name": name,
+                            "device_type": dtype,
+                            "platform": plat,
+                        }
+                    )
+                )
+                peer_ws.send_text(json.dumps({"type": "heartbeat", "device_id": did}))
+                assert json.loads(peer_ws.receive_text())["type"] == "heartbeat_ack"
+
+            ctx = ToolContext(
+                settings_store=store,
+                db=db,
+                gemini_factory=runtime.orchestrator.build_gemini_client,
+                phone_hub=hub,
+                notify_ui=runtime.broadcast_ui,
+            )
+            ic_tool = runtime.registry.get("mesh_intercom_announce")
+            assert ic_tool is not None
+
+            # 1) Broadcast to 'others' -> reaches BOTH phone and tablet
+            res_all = asyncio.run_coroutine_threadsafe(
+                ic_tool.execute({"target_device": "others", "message": "Dinner is ready"}, ctx), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert res_all.success is True
+            m_ph = json.loads(ph_ws.receive_text())
+            m_tb = json.loads(tb_ws.receive_text())
+            assert m_ph["type"] == "intercom" and m_ph["message"] == "Dinner is ready" and m_ph["sender_name"] == "Studio Desktop"
+            assert m_tb["type"] == "intercom" and m_tb["message"] == "Dinner is ready"
+
+            # 2) Targeted to 'Desk Tablet' -> ONLY tablet receives it
+            res_one = asyncio.run_coroutine_threadsafe(
+                ic_tool.execute({"target_device": "Desk Tablet", "message": "Check your notes"}, ctx), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert res_one.success is True
+            m_tb2 = json.loads(tb_ws.receive_text())
+            assert m_tb2["type"] == "intercom" and m_tb2["message"] == "Check your notes"
+            ph_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_ph_ic1"}))
+            assert json.loads(ph_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 3) Inbound intercom from Pocket Phone -> Windows emits UI toast + speaks announcement
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "intercom",
+                        "msg_id": "m_ic_in_1",
+                        "from_device_id": "dev_ph_ic1",
+                        "to_device_id": store.current.device_id,
+                        "sender_name": "Pocket Phone",
+                        "message": "Meeting starts in 5 minutes",
+                        "speak": True,
+                    }
+                )
+            )
+            saw_intercom = False
+            for _ in range(12):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "intercom":
+                    assert ev["sender_name"] == "Pocket Phone"
+                    assert "Meeting starts in 5 minutes" in ev["toast"]
+                    saw_intercom = True
+                    break
+            assert saw_intercom is True
+            assert "Meeting starts in 5 minutes" in spoken
+            assert any("Pocket Phone" in t and "Meeting starts in 5 minutes" in m for t, m in toasts)
+
+            # 4) Inbound relay_tool(action="intercom") also works cleanly
+            tb_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "ic_rel_1",
+                        "from_device_id": "dev_tb_ic2",
+                        "action": "intercom",
+                        "payload": {"message": "Coffee ready", "speak": True},
+                    }
+                )
+            )
+            rr = json.loads(tb_ws.receive_text())
+            assert rr["type"] == "relay_result" and rr["request_id"] == "ic_rel_1" and rr["success"] is True
+            assert "Coffee ready" in spoken
+
+
+def test_reminders_dismiss_everywhere_and_builtin_protocols(tmp_path: Path) -> None:
+    """Tests built-in Study Mode + Bedtime protocols and Dismiss-Everywhere CRDT reminder sync."""
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.ecosystem import DismissReminderTool
+
+    db_a = JarvisDatabase(tmp_path / "rem_a.db")
+    db_b = JarvisDatabase(tmp_path / "rem_b.db")
+
+    # Verify all 6 multi-device built-in protocols exist
+    proto_triggers = {p["trigger_phrase"] for p in db_a.list_protocols()}
+    assert {"focus protocol", "study mode", "gaming mode", "bedtime", "leaving home", "morning briefing"}.issubset(
+        proto_triggers
+    )
+
+    # Create active reminder on A and sync to B
+    rem = db_a.add_reminder(
+        title="Take Medication",
+        message="Take evening vitamins",
+        trigger_at_ms=9_999_999_999_000,
+        sync_uid="rem_vitamins_1",
+        updated_at_ms=10_000,
+    )
+    assert rem["active"] == 1 and rem["dismissed_at_ms"] == 0
+    db_b.merge_sync_snapshot(db_a.export_sync_snapshot())
+    assert len(db_b.list_reminders(active_only=True)) == 1
+
+    # Dismiss on A via DismissReminderTool -> stamps dismissed_at_ms & active=0
+    store_a = SettingsStore(tmp_path / "s_a.json")
+    ctx = ToolContext(settings_store=store_a, db=db_a, gemini_factory=lambda: None, phone_hub=None)
+    res = asyncio.run(DismissReminderTool().execute({"sync_uid": "rem_vitamins_1"}, ctx))
+    assert res.success is True
+    assert db_a.list_reminders(active_only=True) == []
+    all_a = db_a.list_reminders(active_only=False)
+    assert all_a[0]["dismissed_at_ms"] > 0 and all_a[0]["active"] == 0
+
+    # Sync snapshot to B -> B silences & deactivates reminder immediately
+    merged = db_b.merge_sync_snapshot(db_a.export_sync_snapshot())
+    assert merged["reminders"] >= 1
+    assert db_b.list_reminders(active_only=True) == []
+    all_b = db_b.list_reminders(active_only=False)
+    assert all_b[0]["dismissed_at_ms"] == all_a[0]["dismissed_at_ms"]
+    assert all_b[0]["active"] == 0
+
+    db_a.close()
+    db_b.close()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_conversation_continuity_tail_roundtrip(tmp_path: Path) -> None:
+    """Tests AES-256-GCM encrypted rolling 8-turn conversation_tail sync & persona prompt injection."""
+    from jarvis_win.agent.persona import build_system_prompt
+
+    store_a = SettingsStore(tmp_path / "cont_a.json")
+    store_a.update({"device_name": "Desk PC", "conversation_continuity_enabled": True})
+    db_a = JarvisDatabase(tmp_path / "cont_a.db")
+    app_a = create_app(settings_store=store_a, db=db_a, enable_hardware=False)
+
+    store_b = SettingsStore(tmp_path / "cont_b.json")
+    store_b.update(
+        {
+            "device_name": "Travel Laptop",
+            "mesh_id": store_a.current.mesh_id,
+            "mesh_secret": store_a.current.mesh_secret,
+            "conversation_continuity_enabled": True,
+        }
+    )
+    db_b = JarvisDatabase(tmp_path / "cont_b.db")
+    app_b = create_app(settings_store=store_b, db=db_b, enable_hardware=False)
+
+    await app_a.state.runtime.start(enable_hardware=False)
+    await app_b.state.runtime.start(enable_hardware=False)
+    try:
+        # Publish 10 turns on Node A -> rolling tail retains only the latest 8 turns, encrypted under mesh_secret
+        turns = [{"role": "user" if i % 2 == 0 else "assistant", "text": f"Turn number {i} about Q3 roadmap"} for i in range(10)]
+        pub = await app_a.state.runtime.phone_hub.publish_conversation_turns(turns, broadcast=False)
+        assert pub is not None and pub["count"] == 8
+        assert "Q3 roadmap" not in pub["ciphertext"]
+
+        snap_a = db_a.export_sync_snapshot()
+        assert snap_a["conversation_tail"] is not None
+        assert "Q3 roadmap" not in snap_a["conversation_tail"]["ciphertext"]
+
+        counts = await app_b.state.runtime.phone_hub._apply_remote_sync_payload(snap_a, emit_ui=False)
+        assert counts["conversation_tail"] == 1
+
+        ctx_turns = app_b.state.runtime.phone_hub.get_recent_cross_device_context(max_age_sec=1800.0)
+        assert len(ctx_turns) == 8
+        assert ctx_turns[0]["text"] == "Turn number 2 about Q3 roadmap"
+        assert ctx_turns[-1]["text"] == "Turn number 9 about Q3 roadmap"
+        assert ctx_turns[-1]["device_name"] == "Desk PC"
+
+        prompt = build_system_prompt(
+            store_b.current,
+            "CPU 5%",
+            "Online",
+            [],
+            [],
+            phone_linked=True,
+            cross_device_history=ctx_turns,
+        )
+        assert "## Recent Cross-Device Conversation Context" in prompt
+        assert "[Desk PC] Assistant: Turn number 9 about Q3 roadmap" in prompt
+
+        # Disabling conversation_continuity_enabled returns empty context
+        store_b.update({"conversation_continuity_enabled": False})
+        assert app_b.state.runtime.phone_hub.get_recent_cross_device_context() == []
+    finally:
+        await app_a.state.runtime.stop()
+        await app_b.state.runtime.stop()
+
+
+def test_live_clipboard_auto_sync_privacy_and_loop_guard(tmp_path: Path) -> None:
+    """Verifies live_clipboard_auto_sync is OFF by default, respects Privacy Shield, and prevents echo loops."""
+    from jarvis_win.link.phone_hub import compute_clipboard_sha256
+
+    store = SettingsStore(tmp_path / "clip_settings.json")
+    assert store.current.live_clipboard_auto_sync is False
+    db = JarvisDatabase(tmp_path / "clip.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    written_clips: list[str] = []
+    app.state.runtime.phone_hub._set_clipboard_fn = lambda txt: (written_clips.append(txt) or True)
+
+    with TestClient(app) as client:
+        runtime = app.state.runtime
+        hub = runtime.phone_hub
+        tok = store.current.pc_bridge_token
+
+        with client.websocket_connect(f"/ws/mesh?token={tok}") as ph_ws:
+            assert json.loads(ph_ws.receive_text())["type"] == "hello"
+            assert json.loads(ph_ws.receive_text())["type"] == "sync_delta"
+            ph_ws.send_text(json.dumps({"type": "hello", "device_id": "dev_clip_ph", "device_name": "Phone"}))
+            ph_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_clip_ph"}))
+            assert json.loads(ph_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 1) OFF by default -> local changes NOT pushed and inbound clipboard_push IGNORED
+            pushed_off = asyncio.run_coroutine_threadsafe(
+                hub.process_local_clipboard_change("should not send", "Notepad"), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert pushed_off is False
+
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "clipboard_push",
+                        "msg_id": "m_clip_ignored_1",
+                        "from_device_id": "dev_clip_ph",
+                        "to_device_id": "*",
+                        "text": "from phone while off",
+                        "sha256": compute_clipboard_sha256("from phone while off"),
+                        "auto_sync": True,
+                    }
+                )
+            )
+            ph_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_clip_ph"}))
+            assert json.loads(ph_ws.receive_text())["type"] == "heartbeat_ack"
+            assert written_clips == []
+
+            # 2) Opt-in ON -> Privacy Shield still blocks password managers & banking apps
+            store.update({"live_clipboard_auto_sync": True})
+            blocked_pw = asyncio.run_coroutine_threadsafe(
+                hub.process_local_clipboard_change("s3cr3t-pass", "Bitwarden - Vault"), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            blocked_bank = asyncio.run_coroutine_threadsafe(
+                hub.process_local_clipboard_change("IBAN-1234", "Sparkasse Online Banking - Edge"), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert blocked_pw is False and blocked_bank is False
+
+            # 3) Normal window -> broadcasts clipboard_push with sha256; duplicate suppressed
+            sent_ok = asyncio.run_coroutine_threadsafe(
+                hub.process_local_clipboard_change("hello mesh clip", "Visual Studio Code"), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert sent_ok is True
+            clip_frame = json.loads(ph_ws.receive_text())
+            assert clip_frame["type"] == "clipboard_push"
+            assert clip_frame["text"] == "hello mesh clip"
+            assert clip_frame["sha256"] == compute_clipboard_sha256("hello mesh clip")
+            assert clip_frame["auto_sync"] is True
+
+            dup_send = asyncio.run_coroutine_threadsafe(
+                hub.process_local_clipboard_change("hello mesh clip", "Visual Studio Code"), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert dup_send is False
+
+            # 4) Inbound clipboard_push applies ONCE and arms anti-loop cache so watcher never bounces it back
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "clipboard_push",
+                        "msg_id": "m_clip_in_2",
+                        "from_device_id": "dev_clip_ph",
+                        "to_device_id": "*",
+                        "text": "synced from phone",
+                        "sha256": compute_clipboard_sha256("synced from phone"),
+                        "auto_sync": True,
+                    }
+                )
+            )
+            ph_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_clip_ph"}))
+            assert json.loads(ph_ws.receive_text())["type"] == "heartbeat_ack"
+            assert written_clips == ["synced from phone"]
+
+            echo_attempt = asyncio.run_coroutine_threadsafe(
+                hub.process_local_clipboard_change("synced from phone", "Notepad"), runtime.loop  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert echo_attempt is False
+
+
+def test_stark_drop_handoff_media_vision_alert_and_roaming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests inbound 25MB Stark Drop receiver, mesh_handoff_media, vision privacy toast, capability routing, and LAN+VPN roaming."""
+    import base64
+    import threading
+    import jarvis_win.main as main_mod
+    from jarvis_win.tools.base import ToolContext
+
+    toasts: list[tuple[str, str]] = []
+    monkeypatch.setattr(main_mod, "_show_windows_toast_sync", lambda t, m: toasts.append((t, m)) or "ok")
+    drop_dir = tmp_path / "jarvis_drops"
+    monkeypatch.setenv("JARVIS_DOWNLOADS_DIR", str(drop_dir))
+
+    store = SettingsStore(tmp_path / "stage_c_settings.json")
+    store.update({"device_name": "Main Desktop", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "stage_c.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        runtime = app.state.runtime
+        hub = runtime.phone_hub
+        tok = store.current.pc_bridge_token
+
+        # Mock pc_media_control so media_pause doesn't send real OS media key events during test
+        paused_calls: list[str] = []
+
+        class _FakeMediaTool:
+            spec = runtime.registry.get("pc_media_control").spec  # type: ignore[union-attr]
+
+            async def execute(self, args: dict, _ctx: ToolContext):
+                from jarvis_win.tools.base import ToolResult
+
+                paused_calls.append(str(args.get("command")))
+                return ToolResult.ok("Paused local media.")
+
+        runtime.registry.register(_FakeMediaTool())  # type: ignore[arg-type]
+
+        # 1) LAN + Tailscale VPN endpoint priority ordering (mDNS LAN -> stored LAN -> stored VPN 100.64.x.x)
+        db.upsert_mesh_device(
+            {
+                "device_id": "dev_remote_pc",
+                "display_name": "Remote PC",
+                "device_type": "desktop",
+                "platform": "windows",
+                "capabilities": ["local_host", "screen_vision"],
+                "lan_urls": ["http://192.0.2.20:8765"],
+                "vpn_urls": ["http://100.64.0.42:8765"],
+                "updated_at_ms": 50_000,
+            }
+        )
+        hub._mdns_peer_urls["dev_remote_pc"] = "ws://192.0.2.25:8765/ws/mesh"
+        ordered_urls = hub.candidate_peer_ws_urls("dev_remote_pc")
+        assert ordered_urls == [
+            "ws://192.0.2.25:8765/ws/mesh",
+            "ws://192.0.2.20:8765/ws/mesh",
+            "ws://100.64.0.42:8765/ws/mesh",
+        ]
+
+        with client.websocket_connect("/ws/ui") as ui_ws, client.websocket_connect(
+            f"/ws/mesh?token={tok}"
+        ) as ph_ws, client.websocket_connect(f"/ws/mesh?token={tok}") as tb_ws:
+            assert json.loads(ui_ws.receive_text())["type"] == "init"
+            for p_ws, did, name, dtype, plat, caps in (
+                (ph_ws, "dev_ph_sc", "Pocket Phone", "phone", "android", ["whatsapp", "ir_blaster", "camera_peek"]),
+                (tb_ws, "dev_tb_sc", "Desk Tablet", "tablet", "ipados", ["apple_calendar", "apple_shortcuts"]),
+            ):
+                assert json.loads(p_ws.receive_text())["type"] == "hello"
+                assert json.loads(p_ws.receive_text())["type"] == "sync_delta"
+                p_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "hello",
+                            "device_id": did,
+                            "device_name": name,
+                            "device_type": dtype,
+                            "platform": plat,
+                            "capabilities": caps,
+                        }
+                    )
+                )
+                p_ws.send_text(json.dumps({"type": "heartbeat", "device_id": did}))
+                assert json.loads(p_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 2) Smart Capability Auto-Routing lookup
+            wa_dev = hub.find_device_with_capability("whatsapp")
+            assert wa_dev is not None and wa_dev["device_id"] == "dev_ph_sc"
+            cal_dev = hub.find_device_with_capability("apple_calendar")
+            assert cal_dev is not None and cal_dev["device_id"] == "dev_tb_sc"
+
+            # 3) Inbound Stark Drop receive_file sanitizes filename & saves cleanly in Downloads/Jarvis
+            raw_payload = b"Stark Drop test payload bytes 12345"
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "drop_1",
+                        "from_device_id": "dev_ph_sc",
+                        "action": "receive_file",
+                        "payload": {
+                            "filename": "../../bad:file?.txt",
+                            "data_b64": base64.b64encode(raw_payload).decode("ascii"),
+                        },
+                    }
+                )
+            )
+            drop_res = json.loads(ph_ws.receive_text())
+            assert drop_res["type"] == "relay_result" and drop_res["request_id"] == "drop_1" and drop_res["success"] is True
+            saved_files = list(drop_dir.glob("*.txt"))
+            assert len(saved_files) == 1
+            assert saved_files[0].read_bytes() == raw_payload
+            assert ".." not in saved_files[0].name and ":" not in saved_files[0].name
+            assert any("Received" in m and "Pocket Phone" in m for _t, m in toasts)
+
+            # 4) Inbound remote camera/vision inspection triggers clear non-silent privacy toast
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "vis_1",
+                        "from_device_id": "dev_ph_sc",
+                        "action": "list_cameras",
+                        "payload": {},
+                    }
+                )
+            )
+            vis_res = json.loads(ph_ws.receive_text())
+            assert vis_res["type"] == "relay_result" and vis_res["request_id"] == "vis_1"
+            assert any("Camera/Screen inspected via Mesh by Pocket Phone" in m for _t, m in toasts)
+
+            # 5) mesh_handoff_media pauses local playback and relays open_url to Desk Tablet
+            ctx = ToolContext(
+                settings_store=store,
+                db=db,
+                gemini_factory=runtime.orchestrator.build_gemini_client,
+                phone_hub=hub,
+                notify_ui=runtime.broadcast_ui,
+            )
+            handoff_tool = runtime.registry.get("mesh_handoff_media")
+            assert handoff_tool is not None
+
+            def _tablet_open_url_responder() -> None:
+                req = json.loads(tb_ws.receive_text())
+                assert req["type"] == "relay_tool" and req["action"] == "open_url"
+                assert req["payload"]["url"] == "https://example.com/watch?v=42"
+                tb_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "relay_result",
+                            "from_device_id": "dev_tb_sc",
+                            "to_device_id": store.current.device_id,
+                            "request_id": req["request_id"],
+                            "success": True,
+                            "output": "Opened URL on Desk Tablet.",
+                        }
+                    )
+                )
+
+            t_resp = threading.Thread(target=_tablet_open_url_responder, daemon=True)
+            t_resp.start()
+            h_res = asyncio.run_coroutine_threadsafe(
+                handoff_tool.execute(
+                    {"target_device": "Desk Tablet", "url": "https://example.com/watch?v=42", "pause_local": True}, ctx
+                ),
+                runtime.loop,  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            t_resp.join(timeout=5.0)
+            assert h_res.success is True
+            assert "pause" in paused_calls
+            assert "Opened URL on Desk Tablet" in h_res.output

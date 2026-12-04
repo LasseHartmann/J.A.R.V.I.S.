@@ -17,7 +17,7 @@ struct QrScannerSheetView: View {
 
             VStack {
                 HStack {
-                    Text("Scan Windows PC QR Code")
+                    Text("Scan J.A.R.V.I.S. Mesh QR Code")
                         .font(.headline)
                         .foregroundStyle(.white)
                     Spacer()
@@ -37,7 +37,7 @@ struct QrScannerSheetView: View {
 
                 Spacer()
 
-                Text("Open J.A.R.V.I.S. for Windows → Link Phone (QR)")
+                Text("Open J.A.R.V.I.S. on any device → Settings → Add Device (QR)")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.85))
                     .padding(.horizontal, 16)
@@ -107,7 +107,7 @@ private final class QrScannerController: UIViewController, AVCaptureMetadataOutp
         guard !emitted,
               let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let val = obj.stringValue,
-              val.hasPrefix("jarvis-pair://") else { return }
+              (val.hasPrefix("jarvis-mesh://") || val.hasPrefix("jarvis-pair://")) else { return }
         emitted = true
         session.stopRunning()
         onCode?(val)

@@ -268,7 +268,8 @@ data class JarvisReminder(
     val triggerAtMs: Long,
     val repeatDaily: Boolean = false,
     val isBriefing: Boolean = false,
-    val active: Boolean = true
+    val active: Boolean = true,
+    val dismissedAtMs: Long = 0L
 )
 
 data class JarvisSettings(
@@ -309,8 +310,21 @@ data class JarvisSettings(
     val pcBridgeToken: String = "",
     val alexaVoiceMonkeyToken: String = "",
     val alexaDefaultDevice: String = "",
-    val alexaWebhookUrl: String = ""
+    val alexaWebhookUrl: String = "",
+    // Stage A — J.A.R.V.I.S. Unified N-Device Mesh (v5.0.0)
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val deviceType: String = MeshDeviceType.PHONE.wireValue,
+    val meshId: String = "",
+    val meshSecret: String = "",
+    val liveClipboardAutoSync: Boolean = false,
+    val conversationContinuityEnabled: Boolean = true,
+    val meshGlobalConfigUpdatedAtMs: Long = 0L
 ) {
+    fun effectiveMeshToken(): String = pcBridgeToken.trim().ifBlank { meshSecret.trim() }
+
+    fun effectiveDeviceName(): String = deviceName.trim().ifBlank { "Android Device" }
+
     fun enrolledVoiceprintCount(): Int = runCatching {
         if (enrolledVoiceprintsJson.isBlank()) 0
         else org.json.JSONArray(enrolledVoiceprintsJson).length()

@@ -22,7 +22,7 @@ struct JarvisApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
-                        orchestrator.refreshForegroundWakeMonitor()
+                        orchestrator.handleAppBecameActive()
                     } else if phase == .background {
                         orchestrator.voiceCapture.stopMonitor()
                     }

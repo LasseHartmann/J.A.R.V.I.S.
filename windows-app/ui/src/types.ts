@@ -38,6 +38,38 @@ export interface TelemetryData {
   active_window: string;
 }
 
+export type DeviceType = "desktop" | "laptop" | "phone" | "tablet" | "tv_hub" | "other";
+
+export interface PerDeviceSettings {
+  wake_word_enabled?: boolean;
+  wake_word_model?: string;
+  tts_enabled?: boolean;
+  show_overlay_captions?: boolean;
+  hotkey_enabled?: boolean;
+  safety_mode?: string;
+  live_clipboard_auto_sync?: boolean;
+  conversation_continuity_enabled?: boolean;
+}
+
+export interface MeshDevice {
+  device_id: string;
+  display_name: string;
+  device_type: DeviceType | string;
+  platform: string;
+  capabilities: string[];
+  lan_urls: string[];
+  vpn_urls: string[];
+  per_device_settings: PerDeviceSettings;
+  battery_pct: number | null;
+  charging: boolean | null;
+  app_version: string;
+  last_seen_ms: number;
+  updated_at_ms: number;
+  revoked: number;
+  is_self?: boolean;
+  online?: boolean;
+}
+
 export interface PhoneStatus {
   connected: boolean;
   device_name: string;
@@ -75,6 +107,13 @@ export interface JarvisSettings {
   server_port: number;
   pc_bridge_token: string;
   paired_phone_name: string;
+  device_id: string;
+  device_name: string;
+  device_type: DeviceType | string;
+  mesh_id: string;
+  live_clipboard_auto_sync: boolean;
+  conversation_continuity_enabled: boolean;
+  has_mesh_secret: boolean;
   home_assistant_url: string;
   home_assistant_token: string;
   alexa_voice_monkey_token: string;
@@ -127,11 +166,15 @@ export interface AuditLogItem {
 
 export interface PairingQrPayload {
   uri: string;
+  legacy_uri?: string;
   qr_svg_data_url: string;
   host: string;
+  vpn_ip?: string;
   port: number;
   hostname: string;
   token: string;
+  mesh_id?: string;
+  device_id?: string;
   expires_in_sec: number;
 }
 

@@ -384,7 +384,7 @@ object LocalCommandRouter {
         val keywords = listOf(
             "on my pc", "on pc", "my pc", "on the pc", "to my pc",
             "on my computer", "my computer", "auf meinem pc", "am pc", "auf dem pc", "meinen pc",
-            "computer", "rechner", "desktop",
+            "computer", "rechner", "desktop", "laptop", "tablet", "ipad", "all devices", "other devices", "mesh",
             "alexa", "echo", "smart home", "home assistant",
             "tv", "fernseher", "samsung", "sony", "philips", "hisense",
             "living room", "bedroom", "kitchen", "office", "wohnzimmer", "schlafzimmer", "küche", "lampe", "lichter", "lights"

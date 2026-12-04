@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Native pure-dark Settings console for standalone iOS/iPadOS setup and optional Windows PC Link.
+/// Native pure-dark Settings console for standalone iOS/iPadOS setup and Unified N-Device Mesh management.
 struct SettingsSheetView: View {
     @ObservedObject var orchestrator: JarvisOrchestrator
     @Environment(\.dismiss) private var dismiss
@@ -11,15 +11,203 @@ struct SettingsSheetView: View {
     @State private var haTokenDraft: String = ""
     @State private var alexaTokenDraft: String = ""
     @State private var showQrScanner = false
+    @State private var showAddDeviceQr = false
+    @State private var editingDevice: MeshDeviceRecord? = nil
     @State private var syncKeysOnScan = true
 
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
+    private var peerDevices: [MeshDeviceRecord] {
+        let selfId = orchestrator.settings.deviceId
+        return orchestrator.meshDevices.filter { $0.deviceId != selfId && !$0.revoked }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                // 1. AI Engine & Keychain API Keys
-                Section("AI Engine (Encrypted Keychain)") {
+                // 1. Unified N-Device Mesh Manager
+                Section {
+                    // Pinned "This Device" card
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: orchestrator.settings.deviceType.symbolName)
+                                .font(.title3)
+                                .foregroundStyle(accent)
+                                .frame(width: 28)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("This Device")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(accent, in: Capsule())
+                                    Text(orchestrator.pcLink.currentSelfPlatform().uppercased())
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !orchestrator.settings.deviceId.isEmpty {
+                                    Text(orchestrator.settings.deviceId)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 8, height: 8)
+                        }
+
+                        TextField("Device Name", text: binding(\.deviceName))
+                            .textInputAutocapitalization(.words)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+                        Picker("Device Type", selection: binding(\.deviceType)) {
+                            ForEach(DeviceType.allCases) { dt in
+                                Label(dt.displayName, systemImage: dt.symbolName).tag(dt)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    Toggle("Live Clipboard Auto-Sync (Off by default)", isOn: binding(\.liveClipboardAutoSync)).tint(accent)
+                    Text("Opt-in foreground clipboard sync with SHA-256 loop guard. Off by default for privacy.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Toggle("Conversation Continuity (Follow Me)", isOn: binding(\.conversationContinuityEnabled)).tint(accent)
+
+                    Button {
+                        Task { @MainActor in
+                            let (_, msg) = await orchestrator.pcLink.pushClipboardToMeshManual()
+                            orchestrator.showToast(msg)
+                        }
+                    } label: {
+                        Label("Push Clipboard to Mesh", systemImage: "doc.on.clipboard")
+                            .foregroundStyle(accent)
+                    }
+
+                    Button {
+                        Task { @MainActor in
+                            let (_, msg) = await orchestrator.pcLink.pullClipboardFromPeerManual()
+                            orchestrator.showToast(msg)
+                        }
+                    } label: {
+                        Label("Pull Clipboard from PC", systemImage: "arrow.down.doc")
+                            .foregroundStyle(accent)
+                    }
+
+                    // Registered Peer Devices (tap ANY online or offline device to edit remotely)
+                    if peerDevices.isEmpty {
+                        HStack(spacing: 10) {
+                            Image(systemName: "network")
+                                .foregroundStyle(.secondary)
+                            Text("Standalone mode — add or scan a Mesh QR to link Windows, Android, or Apple devices.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(peerDevices) { dev in
+                            Button {
+                                editingDevice = dev
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Circle()
+                                        .fill(dev.online ? Color.green : Color.gray.opacity(0.55))
+                                        .frame(width: 8, height: 8)
+
+                                    Image(systemName: dev.deviceType.symbolName)
+                                        .font(.body)
+                                        .foregroundStyle(dev.online ? accent : .secondary)
+                                        .frame(width: 24)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(dev.displayName)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        HStack(spacing: 6) {
+                                            Text(dev.deviceType.displayName)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(accent.opacity(0.9))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(accent.opacity(0.14), in: Capsule())
+                                            Text(dev.platformDisplayName)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                            if dev.batteryPct >= 0 {
+                                                Text("· \(dev.batteryPct)%\(dev.charging ? "⚡" : "")")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+
+                                    Spacer()
+
+                                    Text(dev.online ? "Online" : "Offline")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(dev.online ? .green : .secondary)
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Add Device (Show QR) + Scan Mesh QR
+                    Button {
+                        showAddDeviceQr = true
+                    } label: {
+                        Label("Add Device (Show QR)", systemImage: "qrcode")
+                            .foregroundStyle(accent)
+                            .fontWeight(.medium)
+                    }
+
+                    Button {
+                        showQrScanner = true
+                    } label: {
+                        Label("Scan Mesh QR", systemImage: "qrcode.viewfinder")
+                            .foregroundStyle(accent)
+                    }
+
+                    Toggle("Sync keys & memories on QR scan", isOn: $syncKeysOnScan).tint(accent)
+
+                    if orchestrator.registry.isPcLinked || !peerDevices.isEmpty {
+                        Button("Reconnect Mesh Hosts") {
+                            orchestrator.pcLink.reconnectNow()
+                            orchestrator.showToast("Reconnecting mesh hosts...")
+                        }
+                        Button("Leave Mesh (Return to Standalone)", role: .destructive) {
+                            orchestrator.pcLink.leaveMesh()
+                            orchestrator.refreshMeshDevices()
+                            orchestrator.showToast("Left mesh — running standalone.")
+                        }
+                    }
+
+                    TextField("Fallback Host / Tailscale URL", text: binding(\.pcBridgeUrl))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    HStack {
+                        Text("Mesh Devices")
+                        Spacer()
+                        if !orchestrator.settings.meshId.isEmpty {
+                            Text(orchestrator.settings.meshId)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                // 2. AI Engine & Keychain API Keys
+                Section("AI Engine (Encrypted Keychain · Synced)") {
                     Picker("Provider", selection: binding(\.provider)) {
                         ForEach(AiProvider.allCases) { p in
                             Text(p.displayName).tag(p)
@@ -44,6 +232,7 @@ struct SettingsSheetView: View {
                                 orchestrator.tts.resetCachedModel()
                                 orchestrator.voiceEngineStatus = ""
                                 orchestrator.voiceEngineError = ""
+                                orchestrator.notifyGlobalSecretUpdated()
                                 orchestrator.showToast("Gemini key saved to Keychain.")
                             }
                             .foregroundStyle(accent)
@@ -61,6 +250,7 @@ struct SettingsSheetView: View {
                             Button("Save") {
                                 orchestrator.keychain.setSecret(.openAiApiKey, value: openAiKeyDraft)
                                 openAiKeyDraft = ""
+                                orchestrator.notifyGlobalSecretUpdated()
                                 orchestrator.showToast("API key saved.")
                             }
                             .foregroundStyle(accent)
@@ -68,7 +258,7 @@ struct SettingsSheetView: View {
                     }
                 }
 
-                // 2. Voice, Language & HUD Finish
+                // 3. Voice, Language & HUD Finish
                 Section("Voice, Language & HUD") {
                     Picker("HUD Finish", selection: binding(\.hudTheme)) {
                         ForEach(HudTheme.allCases) { t in
@@ -112,7 +302,7 @@ struct SettingsSheetView: View {
                     Toggle("Show Live Captions", isOn: binding(\.showOverlayCaptions)).tint(accent)
                 }
 
-                // 3. Foreground Wake Phrase & Safety Rails
+                // 4. Foreground Wake Phrase & Safety Rails
                 Section("Wake Phrase & Security") {
                     Toggle("Foreground Wake Phrase", isOn: binding(\.foregroundWakeEnabled)).tint(accent)
                     if orchestrator.settings.foregroundWakeEnabled {
@@ -155,44 +345,7 @@ struct SettingsSheetView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // 4. Optional Windows PC Link (Standalone-friendly!)
-                Section("J.A.R.V.I.S. for Windows (Optional)") {
-                    HStack {
-                        Text("Status")
-                        Spacer()
-                        Text(
-                            orchestrator.pcLinkStatus.connected
-                                ? "Linked · \(orchestrator.pcLinkStatus.pcName)"
-                                : (orchestrator.registry.isPcLinked ? "Offline" : "Standalone")
-                        )
-                        .foregroundStyle(orchestrator.pcLinkStatus.connected ? .green : .secondary)
-                    }
-
-                    Toggle("Sync keys & memories on QR scan", isOn: $syncKeysOnScan).tint(accent)
-
-                    Button {
-                        showQrScanner = true
-                    } label: {
-                        Label("Scan QR to Link Windows PC", systemImage: "qrcode.viewfinder")
-                            .foregroundStyle(accent)
-                    }
-
-                    if orchestrator.registry.isPcLinked {
-                        Button("Reconnect PC") {
-                            orchestrator.pcLink.reconnectNow()
-                        }
-                        Button("Unlink PC (Return to Standalone)", role: .destructive) {
-                            orchestrator.pcLink.unlinkPc()
-                            orchestrator.showToast("PC unlinked — running standalone.")
-                        }
-                    }
-
-                    TextField("PC Fallback / Tailscale URL", text: binding(\.pcBridgeUrl))
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                }
-
-                // 5. Smart Home & Alexa (100% Standalone)
+                // 5. Smart Home & Alexa (100% Standalone + Mesh Synced)
                 Section("Home Assistant & Amazon Alexa") {
                     TextField("Home Assistant URL", text: binding(\.homeAssistantUrl))
                         .autocorrectionDisabled()
@@ -205,6 +358,7 @@ struct SettingsSheetView: View {
                         Button("Save") {
                             orchestrator.keychain.setSecret(.homeAssistantToken, value: haTokenDraft)
                             haTokenDraft = ""
+                            orchestrator.notifyGlobalSecretUpdated()
                             orchestrator.showToast("Home Assistant token saved.")
                         }
                         .foregroundStyle(accent)
@@ -219,6 +373,7 @@ struct SettingsSheetView: View {
                         Button("Save") {
                             orchestrator.keychain.setSecret(.alexaVoiceMonkeyToken, value: alexaTokenDraft)
                             alexaTokenDraft = ""
+                            orchestrator.notifyGlobalSecretUpdated()
                             orchestrator.showToast("Alexa token saved.")
                         }
                         .foregroundStyle(accent)
@@ -274,16 +429,26 @@ struct SettingsSheetView: View {
                         .fontWeight(.semibold)
                 }
             }
+            .onAppear {
+                orchestrator.refreshMeshDevices()
+            }
             .sheet(isPresented: $showQrScanner) {
                 QrScannerSheetView(accent: accent) { uri in
                     Task {
                         let res = await orchestrator.pcLink.pairFromQrUri(uri, syncKeysAndMemories: syncKeysOnScan)
+                        orchestrator.refreshMeshDevices()
                         switch res {
                         case .success(let msg): orchestrator.showToast(msg)
                         case .failure(let err): orchestrator.showToast(err.localizedDescription)
                         }
                     }
                 }
+            }
+            .sheet(isPresented: $showAddDeviceQr) {
+                MeshAddDeviceQrSheet(orchestrator: orchestrator)
+            }
+            .sheet(item: $editingDevice) { device in
+                MeshDeviceEditorSheet(orchestrator: orchestrator, device: device)
             }
         }
         .preferredColorScheme(.dark)
@@ -328,5 +493,349 @@ struct SettingsSheetView: View {
                 orchestrator.updateSettings { $0[keyPath: keyPath] = newVal }
             }
         )
+    }
+}
+
+// MARK: - Remote / Offline Mesh Device Editor Sheet
+
+private struct MeshDeviceEditorSheet: View {
+    @ObservedObject var orchestrator: JarvisOrchestrator
+    let device: MeshDeviceRecord
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var displayName: String
+    @State private var deviceType: DeviceType
+    @State private var wakeWordEnabled: Bool
+    @State private var wakeWordModel: String
+    @State private var ttsEnabled: Bool
+    @State private var showOverlayCaptions: Bool
+    @State private var hotkeyEnabled: Bool
+    @State private var liveClipboardAutoSync: Bool
+    @State private var conversationContinuityEnabled: Bool
+    @State private var safetyMode: String
+    @State private var pingFeedback: String = ""
+
+    private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
+
+    init(orchestrator: JarvisOrchestrator, device: MeshDeviceRecord) {
+        self.orchestrator = orchestrator
+        self.device = device
+        _displayName = State(initialValue: device.displayName)
+        _deviceType = State(initialValue: device.deviceType)
+        _wakeWordEnabled = State(initialValue: device.perDeviceSettings.wakeWordEnabled)
+        _wakeWordModel = State(initialValue: device.perDeviceSettings.wakeWordModel)
+        _ttsEnabled = State(initialValue: device.perDeviceSettings.ttsEnabled)
+        _showOverlayCaptions = State(initialValue: device.perDeviceSettings.showOverlayCaptions)
+        _hotkeyEnabled = State(initialValue: device.perDeviceSettings.hotkeyEnabled)
+        _liveClipboardAutoSync = State(initialValue: device.perDeviceSettings.liveClipboardAutoSync)
+        _conversationContinuityEnabled = State(initialValue: device.perDeviceSettings.conversationContinuityEnabled)
+        _safetyMode = State(initialValue: device.perDeviceSettings.safetyMode)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Device Status") {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(device.online ? Color.green : Color.gray.opacity(0.6))
+                            .frame(width: 9, height: 9)
+                        Text(device.online ? "Online" : "Offline (changes sync automatically on reconnect)")
+                            .font(.caption)
+                            .foregroundStyle(device.online ? .green : .secondary)
+                    }
+                    HStack {
+                        Text("Platform")
+                        Spacer()
+                        Text(device.platformDisplayName).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("Device ID")
+                        Spacer()
+                        Text(device.deviceId).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    }
+                    if device.batteryPct >= 0 {
+                        HStack {
+                            Text("Battery")
+                            Spacer()
+                            Text("\(device.batteryPct)%\(device.charging ? " (Charging)" : "")")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("Identity") {
+                    TextField("Display Name", text: $displayName)
+                        .textInputAutocapitalization(.words)
+                    Picker("Device Type", selection: $deviceType) {
+                        ForEach(DeviceType.allCases) { dt in
+                            Label(dt.displayName, systemImage: dt.symbolName).tag(dt)
+                        }
+                    }
+                }
+
+                Section("Per-Device Settings") {
+                    Toggle("Wake Word Enabled", isOn: $wakeWordEnabled).tint(accent)
+                    Picker("Wake Phrase", selection: $wakeWordModel) {
+                        ForEach(WakePhrase.allCases) { wp in
+                            Text(wp.displayName).tag(wp.rawValue)
+                        }
+                    }
+                    Toggle("Spoken Replies (TTS)", isOn: $ttsEnabled).tint(accent)
+                    Toggle("Show Live Captions", isOn: $showOverlayCaptions).tint(accent)
+                    if device.platform.lowercased() == "windows" {
+                        Toggle("Global Hotkey (Windows)", isOn: $hotkeyEnabled).tint(accent)
+                    }
+                    Toggle("Live Clipboard Auto-Sync", isOn: $liveClipboardAutoSync).tint(accent)
+                    Toggle("Conversation Continuity", isOn: $conversationContinuityEnabled).tint(accent)
+                    Picker("Safety Mode", selection: $safetyMode) {
+                        ForEach(SafetyMode.allCases) { sm in
+                            Text(sm.displayName).tag(sm.rawValue)
+                        }
+                    }
+                }
+
+                Section("Device Controls") {
+                    Button {
+                        Task {
+                            let (_, msg) = await orchestrator.pcLink.pingDevice(deviceId: device.deviceId)
+                            pingFeedback = msg
+                            orchestrator.showToast(msg)
+                        }
+                    } label: {
+                        Label("Ping / Ring Device", systemImage: "bell.and.waves.left.and.right")
+                            .foregroundStyle(accent)
+                    }
+                    if !pingFeedback.isEmpty {
+                        Text(pingFeedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button(role: .destructive) {
+                        orchestrator.pcLink.removeDeviceFromMesh(deviceId: device.deviceId)
+                        orchestrator.refreshMeshDevices()
+                        orchestrator.showToast("Removed '\(device.displayName)' from mesh.")
+                        dismiss()
+                    } label: {
+                        Label("Remove from Mesh", systemImage: "trash")
+                    }
+                }
+            }
+            .navigationTitle(device.displayName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                        .foregroundStyle(.secondary)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        let pds = MeshDeviceSettings(
+                            wakeWordEnabled: wakeWordEnabled,
+                            wakeWordModel: wakeWordModel,
+                            ttsEnabled: ttsEnabled,
+                            showOverlayCaptions: showOverlayCaptions,
+                            hotkeyEnabled: hotkeyEnabled,
+                            safetyMode: safetyMode,
+                            liveClipboardAutoSync: liveClipboardAutoSync,
+                            conversationContinuityEnabled: conversationContinuityEnabled
+                        )
+                        _ = orchestrator.pcLink.editDeviceProfile(
+                            deviceId: device.deviceId,
+                            displayName: displayName,
+                            deviceType: deviceType,
+                            perDeviceSettings: pds
+                        )
+                        orchestrator.refreshMeshDevices()
+                        orchestrator.showToast("Saved settings for '\(displayName)'.")
+                        dismiss()
+                    }
+                    .foregroundStyle(accent)
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Pure-Dark On-Demand Add Device QR Sheet
+
+private struct MeshAddDeviceQrSheet: View {
+    @ObservedObject var orchestrator: JarvisOrchestrator
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var host: OnDemandBootstrapHost? = nil
+    @State private var sessionInfo: MeshQrSessionInfo? = nil
+    @State private var qrImage: UIImage? = nil
+    @State private var pairedDeviceName: String = ""
+    @State private var errorMessage: String = ""
+    @State private var copiedUri: Bool = false
+
+    private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 20) {
+                        Text("Scan this QR code from J.A.R.V.I.S. on Windows, Android, iPhone, or iPad to join this encrypted mesh.")
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 20)
+
+                        if let img = qrImage {
+                            Image(uiImage: img)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 240, height: 240)
+                                .padding(16)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 20))
+                                .shadow(color: accent.opacity(0.28), radius: 18)
+                        } else if !errorMessage.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(.orange)
+                                Text(errorMessage)
+                                    .font(.callout)
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .multilineTextAlignment(.center)
+                            }
+                            .padding(24)
+                        } else {
+                            ProgressView("Starting encrypted pairing host...")
+                                .tint(accent)
+                                .foregroundStyle(.white.opacity(0.8))
+                                .frame(width: 240, height: 240)
+                        }
+
+                        if !pairedDeviceName.isEmpty {
+                            Label("Paired with \(pairedDeviceName)!", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        } else if sessionInfo != nil {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(accent)
+                                    .frame(width: 7, height: 7)
+                                Text("Listening on local network (closes automatically on dismiss)")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.72))
+                            }
+                        }
+
+                        if let info = sessionInfo {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Mesh ID")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(info.meshId)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.white.opacity(0.9))
+                                }
+                                if !info.lanIp.isEmpty {
+                                    HStack {
+                                        Text("LAN Endpoint")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text("\(info.lanIp):\(info.port)")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.white.opacity(0.9))
+                                    }
+                                }
+                                if !info.vpnIp.isEmpty {
+                                    HStack {
+                                        Text("Tailscale / VPN")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text("\(info.vpnIp):\(info.port)")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.white.opacity(0.9))
+                                    }
+                                }
+                            }
+                            .padding(14)
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                            .padding(.horizontal, 20)
+
+                            Button {
+                                UIPasteboard.general.string = info.uri
+                                copiedUri = true
+                                orchestrator.showToast("Copied jarvis-mesh://v2 pairing URI.")
+                            } label: {
+                                Label(
+                                    copiedUri ? "Pairing URI Copied" : "Copy Pairing URI",
+                                    systemImage: copiedUri ? "checkmark" : "doc.on.doc"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.black)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(accent, in: RoundedRectangle(cornerRadius: 14))
+                            }
+                            .padding(.horizontal, 20)
+                        }
+                    }
+                    .padding(.vertical, 20)
+                }
+            }
+            .navigationTitle("Add Mesh Device")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .foregroundStyle(accent)
+                        .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                let bootstrapHost = OnDemandBootstrapHost(keychain: orchestrator.keychain, store: orchestrator.store)
+                bootstrapHost.onReady = { info, image in
+                    Task { @MainActor in
+                        sessionInfo = info
+                        qrImage = image
+                        errorMessage = ""
+                        orchestrator.pcLink.setActiveLocalHostPort(info.port)
+                        orchestrator.settings = orchestrator.keychain.loadSettings()
+                        orchestrator.refreshMeshDevices()
+                    }
+                }
+                bootstrapHost.onError = { err in
+                    Task { @MainActor in
+                        errorMessage = err
+                    }
+                }
+                bootstrapHost.onPeerPaired = { peerName, peerUrls in
+                    Task { @MainActor in
+                        pairedDeviceName = peerName
+                        orchestrator.pcLink.addDiscoveredEndpoints(peerUrls)
+                        orchestrator.pcLink.recomputeAndEmitStatus()
+                        orchestrator.refreshMeshDevices()
+                        orchestrator.showToast("\(peerName) joined the J.A.R.V.I.S. mesh!")
+                    }
+                }
+                host = bootstrapHost
+                bootstrapHost.start(selfPlatform: orchestrator.pcLink.currentSelfPlatform())
+            }
+            .onDisappear {
+                host?.stop()
+                host = nil
+                orchestrator.pcLink.setActiveLocalHostPort(nil)
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }

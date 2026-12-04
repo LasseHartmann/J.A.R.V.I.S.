@@ -261,7 +261,8 @@ class SmartHomeControlTool(
 
 class PcBridgeActionTool(
     private val settingsProvider: () -> JarvisSettings,
-    private val pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl }
+    private val pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl },
+    private val meshClientProvider: () -> com.jarvis.assistant.link.JarvisPcLinkClient? = { null }
 ) : JarvisTool {
 
     override val spec = ToolSpec(
@@ -311,16 +312,6 @@ class PcBridgeActionTool(
     )
 
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
-        val settings = settingsProvider()
-        val baseUrl = pcBaseUrlProvider().trim().ifBlank { settings.pcBridgeUrl.trim() }.trimEnd('/')
-        val token = settings.pcBridgeToken.trim()
-        if (baseUrl.isBlank() || token.isBlank()) {
-            return ToolExecutionOutput(
-                false,
-                "J.A.R.V.I.S. for Windows is not linked yet. Open Jarvis Settings -> Ecosystem & integrations and scan the QR code from your laptop."
-            )
-        }
-
         val action = args.optString("action").trim().lowercase()
         if (action.isBlank()) {
             return ToolExecutionOutput(false, "Missing 'action' for pc_bridge_action.")
@@ -333,6 +324,29 @@ class PcBridgeActionTool(
         args.optString("command").trim().takeIf { it.isNotEmpty() }?.let { payload.put("command", it) }
         if (args.has("steps") && !args.isNull("steps")) {
             payload.put("steps", args.optInt("steps", 4).coerceIn(1, 15))
+        }
+
+        // Route via Unified N-Device Mesh if a Windows mesh peer is registered and online
+        val meshClient = meshClientProvider()
+        val windowsPeer = meshClient?.meshDevices?.value
+            ?.filter { !it.isSelf && !it.revoked && it.platform == "windows" }
+            ?.sortedByDescending { it.online }
+            ?.firstOrNull()
+        if (meshClient != null && windowsPeer != null && windowsPeer.online) {
+            val meshRes = meshClient.executeActionOnDevice(windowsPeer, action, payload)
+            if (meshRes.success) {
+                return ToolExecutionOutput(true, meshRes.output, meshRes.data)
+            }
+        }
+
+        val settings = settingsProvider()
+        val baseUrl = pcBaseUrlProvider().trim().ifBlank { settings.pcBridgeUrl.trim() }.trimEnd('/')
+        val token = settings.effectiveMeshToken()
+        if (baseUrl.isBlank() || token.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "J.A.R.V.I.S. for Windows is not linked yet. Open Jarvis Settings -> Mesh Devices and scan the QR code from your PC."
+            )
         }
 
         return withContext(Dispatchers.IO) {

@@ -16,6 +16,12 @@ final class ToolRuntimeContext: @unchecked Sendable {
     let pcBaseUrlProvider: () -> String
     let sharedImageProvider: () -> Data?
     let onReminderChanged: () -> Void
+    let meshRelayHandler: (String, String, [String: Any]) async -> (Bool, String)
+    let meshRenameHandler: (String, String?, DeviceType?) async -> (Bool, String)
+    let onlineDeviceIdsProvider: () -> Set<String>
+    let intercomHandler: (String, String) async -> (Bool, String)
+    let mediaHandoffHandler: (String, String?, Bool) async -> (Bool, String)
+    let beamImageHandler: (String, String) async -> (Bool, String)
 
     init(
         keychain: KeychainStore,
@@ -24,7 +30,23 @@ final class ToolRuntimeContext: @unchecked Sendable {
         geminiFactory: @escaping () -> GeminiClient,
         pcBaseUrlProvider: @escaping () -> String,
         sharedImageProvider: @escaping () -> Data?,
-        onReminderChanged: @escaping () -> Void
+        onReminderChanged: @escaping () -> Void,
+        meshRelayHandler: @escaping (String, String, [String: Any]) async -> (Bool, String) = { _, _, _ in
+            (false, "Mesh client unavailable.")
+        },
+        meshRenameHandler: @escaping (String, String?, DeviceType?) async -> (Bool, String) = { _, _, _ in
+            (false, "Mesh rename unavailable.")
+        },
+        onlineDeviceIdsProvider: @escaping () -> Set<String> = { [] },
+        intercomHandler: @escaping (String, String) async -> (Bool, String) = { _, _ in
+            (false, "Mesh intercom unavailable.")
+        },
+        mediaHandoffHandler: @escaping (String, String?, Bool) async -> (Bool, String) = { _, _, _ in
+            (false, "Mesh media handoff unavailable.")
+        },
+        beamImageHandler: @escaping (String, String) async -> (Bool, String) = { _, _ in
+            (false, "No image loaded to beam.")
+        }
     ) {
         self.keychain = keychain
         self.store = store
@@ -33,6 +55,12 @@ final class ToolRuntimeContext: @unchecked Sendable {
         self.pcBaseUrlProvider = pcBaseUrlProvider
         self.sharedImageProvider = sharedImageProvider
         self.onReminderChanged = onReminderChanged
+        self.meshRelayHandler = meshRelayHandler
+        self.meshRenameHandler = meshRenameHandler
+        self.onlineDeviceIdsProvider = onlineDeviceIdsProvider
+        self.intercomHandler = intercomHandler
+        self.mediaHandoffHandler = mediaHandoffHandler
+        self.beamImageHandler = beamImageHandler
     }
 }
 
@@ -80,8 +108,10 @@ final class ToolRegistry: @unchecked Sendable {
 
     var isPcLinked: Bool {
         let s = settingsProvider()
-        return !s.pcBridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !keychain.getSecret(.pcBridgeToken).isEmpty
+        let hasToken = !keychain.getSecret(.pcBridgeToken).isEmpty
+        let hasUrlOrMesh = !s.pcBridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !s.meshId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasToken && hasUrlOrMesh
     }
 
     func activeSpecs() -> [ToolSpec] {

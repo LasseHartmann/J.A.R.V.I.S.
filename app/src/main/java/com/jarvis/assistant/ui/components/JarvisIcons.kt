@@ -286,4 +286,38 @@ object JarvisIcons {
             }
         }
     }
+
+    val Mesh: ImageVector by lazy {
+        strokeIcon("Mesh") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 3.5f)
+                arcToRelative(2.3f, 2.3f, 0f, true, false, 0f, 4.6f)
+                arcToRelative(2.3f, 2.3f, 0f, true, false, 0f, -4.6f)
+                close()
+                moveTo(5.2f, 15.5f)
+                arcToRelative(2.3f, 2.3f, 0f, true, false, 0f, 4.6f)
+                arcToRelative(2.3f, 2.3f, 0f, true, false, 0f, -4.6f)
+                close()
+                moveTo(18.8f, 15.5f)
+                arcToRelative(2.3f, 2.3f, 0f, true, false, 0f, 4.6f)
+                arcToRelative(2.3f, 2.3f, 0f, true, false, 0f, -4.6f)
+                close()
+                moveTo(10.6f, 7.8f); lineTo(6.4f, 15.6f)
+                moveTo(13.4f, 7.8f); lineTo(17.6f, 15.6f)
+                moveTo(7.5f, 17.8f); horizontalLineTo(16.5f)
+            }
+        }
+    }
+
+    val QrCode: ImageVector by lazy {
+        strokeIcon("QrCode") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 4f); horizontalLineTo(10f); verticalLineTo(10f); horizontalLineTo(4f); close()
+                moveTo(14f, 4f); horizontalLineTo(20f); verticalLineTo(10f); horizontalLineTo(14f); close()
+                moveTo(4f, 14f); horizontalLineTo(10f); verticalLineTo(20f); horizontalLineTo(4f); close()
+                moveTo(14f, 14f); horizontalLineTo(17f); verticalLineTo(17f)
+                moveTo(20f, 14f); verticalLineTo(20f); horizontalLineTo(14f)
+            }
+        }
+    }
 }

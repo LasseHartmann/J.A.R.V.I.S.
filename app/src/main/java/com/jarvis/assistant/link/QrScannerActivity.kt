@@ -123,7 +123,7 @@ class QrScannerActivity : ComponentActivity() {
         )
 
         val label = TextView(this).apply {
-            text = "Point at the QR code in J.A.R.V.I.S. for Windows"
+            text = "Point at a J.A.R.V.I.S. Mesh QR code"
             setTextColor(Color.WHITE)
             textSize = 14.5f
             gravity = Gravity.CENTER
@@ -305,7 +305,7 @@ class QrScannerActivity : ComponentActivity() {
                 val res = runCatching { qrReader.decodeWithState(bmp) }.getOrNull()
                 qrReader.reset()
                 val txt = res?.text?.trim().orEmpty()
-                if (txt.startsWith("jarvis-pair://") && decodedOnce.compareAndSet(false, true)) {
+                if ((txt.startsWith("jarvis-mesh://") || txt.startsWith("jarvis-pair://")) && decodedOnce.compareAndSet(false, true)) {
                     runOnUiThread {
                         setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_QR_URI, txt))
                         finish()

@@ -18,6 +18,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import socket
 import time
 from contextlib import asynccontextmanager
@@ -35,7 +36,7 @@ from .audio.cancel_monitor import VoiceCancelMonitor
 from .audio.sound_cues import StarkCue, StarkSoundEffects
 from .audio.tts_dsp import GeminiTtsClient
 from .audio.wake_word import SpeakerVoiceprintEngine, WakeWordService, record_enrollment_clip
-from .config import SettingsStore
+from .config import GLOBAL_CONFIG_KEYS, PER_DEVICE_SETTING_KEYS, SettingsStore
 from .db import JarvisDatabase
 from .link.arbitration import WakeArbitrator, WakeClaim
 from .link.phone_hub import PhoneLinkHub, detect_lan_ipv4
@@ -50,6 +51,7 @@ from .tools.registry import ToolRegistry
 from .tools.telemetry import (
     PcGetTelemetryTool,
     collect_telemetry,
+    get_foreground_window_title,
     get_idle_seconds,
     is_screen_unlocked,
     telemetry_summary_line,
@@ -63,6 +65,24 @@ from .tools.windows_vision import PcAnalyzeScreenVisionTool
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("jarvis.main")
+
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def sanitize_stark_drop_filename(raw_name: str | None) -> str:
+    """Sanitizes an inbound Stark Drop filename safely for Windows filesystems."""
+    base = Path(str(raw_name or "").replace("\\", "/")).name
+    clean = _INVALID_FILENAME_CHARS_RE.sub("_", base).strip().strip(".")
+    if not clean or clean in (".", ".."):
+        return f"mesh_file_{int(time.time())}.bin"
+    return clean[:140]
+
+
+def _jarvis_downloads_dir() -> Path:
+    override = os.environ.get("JARVIS_DOWNLOADS_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / "Downloads" / "Jarvis"
 
 
 class ActionRequest(BaseModel):
@@ -110,6 +130,22 @@ class ProtocolCreateRequest(BaseModel):
     description: str = ""
 
 
+class MeshDeviceUpdateRequest(BaseModel):
+    device_id: str
+    display_name: str | None = None
+    device_type: str | None = None
+    per_device_settings: dict[str, Any] | None = None
+    revoked: bool | None = None
+
+
+class MeshDevicePingRequest(BaseModel):
+    device_id: str
+
+
+class MeshJoinRequest(BaseModel):
+    uri: str
+
+
 class JarvisRuntime:
     def __init__(self, settings_store: SettingsStore | None = None, db: JarvisDatabase | None = None) -> None:
         self.settings_store = settings_store or SettingsStore()
@@ -144,6 +180,7 @@ class JarvisRuntime:
             handle_remote_confirm_prompt=self._handle_remote_confirm_prompt,
             handle_remote_cancel=self._handle_remote_cancel,
             handle_phone_notification=self._handle_phone_notification,
+            handle_intercom=self._handle_intercom,
         )
 
         self.wake_service = WakeWordService(
@@ -170,6 +207,7 @@ class JarvisRuntime:
         )
 
         self._telemetry_task: asyncio.Task | None = None
+        self._clipboard_task: asyncio.Task | None = None
 
     async def broadcast_ui(self, payload: dict[str, Any]) -> None:
         if not self.ui_clients:
@@ -206,12 +244,14 @@ class JarvisRuntime:
         )
 
     async def _handle_wake_with_arbitration(self, score: float, peak_rms: float) -> None:
+        cur = self.settings_store.current
         claim = WakeClaim(
-            device="laptop",
+            device=cur.device_type or "laptop",
             peak_rms=peak_rms,
             screen_unlocked=is_screen_unlocked(),
             user_active_last_30s=(get_idle_seconds() <= 30.0),
             ts_ms=int(time.time() * 1000),
+            device_id=cur.device_id,
         )
         should_wake, reason = await self.arbitrator.arbitrate_local_wake(
             local_claim=claim,
@@ -243,6 +283,25 @@ class JarvisRuntime:
         await asyncio.to_thread(_show_windows_toast_sync, f"{app_name} · Phone", body)
         await self.broadcast_ui({"type": "phone_notification", "app": app_name, "title": title, "text": text})
 
+    async def _handle_intercom(self, sender_name: str, message: str, speak: bool = True) -> None:
+        clean = (message or "").strip()
+        if not clean:
+            return
+        sender = (sender_name or "Mesh Device").strip()
+        toast_text = f"Intercom from {sender}: {clean}"
+        self.sound_fx.play(StarkCue.WAKE)
+        await asyncio.to_thread(_show_windows_toast_sync, f"Intercom · {sender}", clean)
+        await self.broadcast_ui(
+            {
+                "type": "intercom",
+                "sender_name": sender,
+                "message": clean,
+                "toast": toast_text,
+            }
+        )
+        if speak:
+            await self.orchestrator.speak_announcement(clean, caption=toast_text)
+
     async def execute_quick_action(self, action: str, payload: dict[str, Any]) -> tuple[bool, str]:
         """Handles backward-compatible pc-bridge /action and direct phone relay tool shortcuts."""
         from .tools.base import ToolContext
@@ -259,11 +318,18 @@ class JarvisRuntime:
         if act == "status":
             t = await asyncio.to_thread(collect_telemetry)
             return True, telemetry_summary_line()
-        if act == "open_url":
+        if act in ("open_url", "media_handoff"):
             res = await self.registry.get("pc_open_url").execute(
                 {"url": payload.get("url") or payload.get("value") or payload.get("text")}, ctx
             )  # type: ignore
             return res.success, res.output
+        if act == "intercom":
+            msg_text = str(payload.get("message") or payload.get("value") or payload.get("text") or "").strip()
+            if not msg_text:
+                return False, "Missing intercom message."
+            sender = str(payload.get("sender_name") or payload.get("_sender_name") or "Mesh Device")
+            await self._handle_intercom(sender, msg_text, speak=bool(payload.get("speak", True)))
+            return True, f"Intercom announced on {self.settings_store.current.device_name}."
         if act in ("clipboard", "set_clipboard"):
             txt = str(payload.get("value") or payload.get("text") or "")
             if not txt:
@@ -277,9 +343,10 @@ class JarvisRuntime:
                 )
                 proc.communicate(txt.encode("utf-16-le"))
             return True, f"Copied {len(txt)} characters to Windows clipboard."
-        if act in ("media", "media_play_pause", "media_next", "media_prev"):
+        if act in ("media", "media_play_pause", "media_pause", "media_next", "media_prev"):
             cmd_map = {
                 "media_play_pause": "play_pause",
+                "media_pause": "pause",
                 "media_next": "next",
                 "media_prev": "previous",
             }
@@ -329,6 +396,11 @@ class JarvisRuntime:
             res = await self.registry.get("pc_get_telemetry").execute({}, ctx)  # type: ignore
             return res.success, res.output
         if act == "analyze_screen":
+            if payload.get("_from_mesh"):
+                sender = str(payload.get("_sender_name") or "Mesh Device")
+                banner = f"Camera/Screen inspected via Mesh by {sender}"
+                await asyncio.to_thread(_show_windows_toast_sync, "J.A.R.V.I.S. Privacy Alert", banner)
+                await self.broadcast_ui({"type": "mesh_toast", "level": "warn", "message": banner})
             res = await self.registry.get("pc_analyze_screen_vision").execute(
                 {
                     "question": payload.get("question") or payload.get("value") or payload.get("text") or "What is on the screens?",
@@ -348,37 +420,66 @@ class JarvisRuntime:
                 return False, "No active browser URL detected on PC."
             return True, url
         if act == "list_cameras":
+            if payload.get("_from_mesh"):
+                sender = str(payload.get("_sender_name") or "Mesh Device")
+                banner = f"Camera/Screen inspected via Mesh by {sender}"
+                await asyncio.to_thread(_show_windows_toast_sync, "J.A.R.V.I.S. Privacy Alert", banner)
+                await self.broadcast_ui({"type": "mesh_toast", "level": "warn", "message": banner})
             res = await self.registry.get("pc_list_cameras").execute({}, ctx)  # type: ignore
             return res.success, res.output
-        if act == "look_with_camera":
+        if act in ("look_with_camera", "camera_peek"):
+            if payload.get("_from_mesh"):
+                sender = str(payload.get("_sender_name") or "Mesh Device")
+                banner = f"Camera/Screen inspected via Mesh by {sender}"
+                await asyncio.to_thread(_show_windows_toast_sync, "J.A.R.V.I.S. Privacy Alert", banner)
+                await self.broadcast_ui({"type": "mesh_toast", "level": "warn", "message": banner})
             res = await self.registry.get("pc_look_with_camera").execute(
                 {
                     "question": payload.get("question") or payload.get("value") or payload.get("text") or "Describe what the PC camera sees.",
-                    "camera": payload.get("camera") or "all",
+                    "camera": payload.get("camera") or payload.get("lens") or "all",
                 },
                 ctx,
             )  # type: ignore
             return res.success, res.output
+        if act in ("ring_locator", "ping_device"):
+            dev_name = self.settings_store.current.device_name or socket.gethostname()
+            self.sound_fx.play(StarkCue.LOCATOR)
+            await asyncio.to_thread(
+                _show_windows_toast_sync,
+                "J.A.R.V.I.S. Device Locator",
+                f"Ping received on {dev_name}.",
+            )
+            return True, f"Locator chime played on {dev_name}."
         if act == "cancel_pc":
             await self.orchestrator.instant_voice_cancel("phone_cancel", propagate_remote=False)
             return True, "Cancelled active PC task."
         if act == "receive_file":
             raw_b64 = str(payload.get("data_b64") or "")
-            fname = Path(str(payload.get("filename") or f"phone_file_{int(time.time())}.bin")).name
+            fname = sanitize_stark_drop_filename(payload.get("filename"))
+            sender = str(payload.get("sender_name") or payload.get("_sender_name") or "Mesh Device")
             if not raw_b64:
                 return False, "Missing file data."
             try:
                 raw_bytes = base64.b64decode(raw_b64)
             except Exception:
                 return False, "Invalid base64 file data."
-            if len(raw_bytes) > 15 * 1024 * 1024:
-                return False, "File exceeds 15 MB Wi-Fi beam limit."
-            dest_dir = Path.home() / "Downloads" / "Jarvis"
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                return False, "File exceeds 25 MB Stark Drop limit."
+            dest_dir = _jarvis_downloads_dir()
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest = dest_dir / fname
+            if dest.exists():
+                stem, suffix = dest.stem, dest.suffix
+                for idx in range(1, 1000):
+                    cand = dest_dir / f"{stem}_{idx}{suffix}"
+                    if not cand.exists():
+                        dest = cand
+                        break
             await asyncio.to_thread(dest.write_bytes, raw_bytes)
-            await asyncio.to_thread(_show_windows_toast_sync, "J.A.R.V.I.S. File Beam", f"Saved {fname} to Downloads/Jarvis")
-            return True, f"Saved {fname} to {dest}."
+            toast_body = f"Received {dest.name} from {sender}"
+            await asyncio.to_thread(_show_windows_toast_sync, "J.A.R.V.I.S. Stark Drop", toast_body)
+            await self.broadcast_ui({"type": "mesh_toast", "message": toast_body})
+            return True, f"Received {dest.name} from {sender} -> saved to {dest}."
         if act == "run_directive":
             reply = await self._handle_remote_directive(
                 str(payload.get("directive") or payload.get("value") or payload.get("text") or "")
@@ -388,26 +489,36 @@ class JarvisRuntime:
 
     async def start(self, enable_hardware: bool = True) -> None:
         self.loop = asyncio.get_running_loop()
+        self.phone_hub.publish_self_device(bump_updated_at=False)
         self.orchestrator.start_background_tasks()
         if enable_hardware:
             self.cancel_monitor.start()
             self.wake_service.start()
             self.phone_hub.start_mdns(self.settings_store.current.server_port)
+            self.phone_hub.connect_known_mesh_hosts()
             self._telemetry_task = asyncio.create_task(self._telemetry_broadcast_loop())
+            self._clipboard_task = asyncio.create_task(self._clipboard_watcher_loop())
 
     async def stop(self) -> None:
         if self._telemetry_task and not self._telemetry_task.done():
             self._telemetry_task.cancel()
+        if self._clipboard_task and not self._clipboard_task.done():
+            self._clipboard_task.cancel()
         self.orchestrator.stop_background_tasks()
         self.cancel_monitor.stop()
         self.wake_service.stop()
+        await self.phone_hub.stop_outbound_peers()
         self.phone_hub.stop_mdns()
         self.db.close()
 
     async def _telemetry_broadcast_loop(self) -> None:
+        tick = 0
         while True:
             try:
                 await asyncio.sleep(5.0)
+                tick += 1
+                if tick % 12 == 0:
+                    await self.phone_hub.refresh_self_endpoints_if_changed()
                 if self.ui_clients:
                     t = await asyncio.to_thread(collect_telemetry)
                     await self.broadcast_ui(
@@ -417,6 +528,24 @@ class JarvisRuntime:
                             "wake_word_running": self.wake_service.is_running,
                         }
                     )
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
+    async def _clipboard_watcher_loop(self) -> None:
+        """Opt-in live clipboard auto-sync watcher (STRICTLY OFF by default, Privacy Shielded & loop-guarded)."""
+        while True:
+            try:
+                await asyncio.sleep(1.2)
+                if not self.settings_store.current.live_clipboard_auto_sync:
+                    continue
+                if not self.phone_hub.is_phone_connected:
+                    continue
+                title = await asyncio.to_thread(get_foreground_window_title)
+                clip = await asyncio.to_thread(get_windows_clipboard_sync)
+                if clip:
+                    await self.phone_hub.process_local_clipboard_change(clip, title)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -462,18 +591,39 @@ def create_app(
         if host not in ("127.0.0.1", "::1", "localhost", "testclient"):
             raise HTTPException(status_code=403, detail="Local UI endpoint restricted to localhost.")
 
+    def _check_ws_token(ws: WebSocket) -> bool:
+        token = ws.query_params.get("token") or ""
+        if not token:
+            auth = ws.headers.get("authorization") or ""
+            if auth.startswith("Bearer "):
+                token = auth[7:].strip()
+        if not token:
+            return False
+        cur = runtime.settings_store.current
+        if cur.pc_bridge_token and hmac.compare_digest(token, cur.pc_bridge_token):
+            return True
+        if cur.mesh_secret and hmac.compare_digest(token, cur.mesh_secret):
+            return True
+        return False
+
     # --- Public / Phone-facing Endpoints ---
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        cur = runtime.settings_store.current
         return {
             "status": "online",
             "app": "jarvis-windows",
             "version": __version__,
             "hostname": socket.gethostname(),
+            "device_id": cur.device_id,
+            "device_name": cur.device_name,
+            "device_type": cur.device_type,
+            "mesh_id": cur.mesh_id,
             "lan_ip": detect_lan_ipv4(),
-            "port": runtime.settings_store.current.server_port,
+            "port": cur.server_port,
             "phone_connected": runtime.phone_hub.is_phone_connected,
+            "mesh_devices_count": len(runtime.phone_hub.list_mesh_devices_with_status()),
             "tools": len(runtime.registry.names()),
         }
 
@@ -504,12 +654,14 @@ def create_app(
 
     @app.websocket("/ws/phone")
     async def ws_phone(ws: WebSocket) -> None:
-        token = ws.query_params.get("token") or ""
-        if not token:
-            auth = ws.headers.get("authorization") or ""
-            if auth.startswith("Bearer "):
-                token = auth[7:].strip()
-        if not token or not hmac.compare_digest(token, runtime.settings_store.current.pc_bridge_token):
+        if not _check_ws_token(ws):
+            await ws.close(code=4403)
+            return
+        await runtime.phone_hub.handle_phone_websocket(ws)
+
+    @app.websocket("/ws/mesh")
+    async def ws_mesh(ws: WebSocket) -> None:
+        if not _check_ws_token(ws):
             await ws.close(code=4403)
             return
         await runtime.phone_hub.handle_phone_websocket(ws)
@@ -533,6 +685,7 @@ def create_app(
                     "pendingConfirmation": runtime.orchestrator.pending_confirmation_payload,
                     "settings": runtime.settings_store.current.public_dict(),
                     "phone": runtime.phone_hub.phone_status,
+                    "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
                     "telemetry": await asyncio.to_thread(collect_telemetry),
                     "wake_word_running": runtime.wake_service.is_running,
                 },
@@ -574,6 +727,7 @@ def create_app(
             "settings": runtime.settings_store.current.public_dict(),
             "telemetry": await asyncio.to_thread(collect_telemetry),
             "phone": runtime.phone_hub.phone_status,
+            "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
             "wake_word_running": runtime.wake_service.is_running,
             "wake_word_error": runtime.wake_service.last_error,
             "memories": runtime.db.list_memories(),
@@ -591,6 +745,20 @@ def create_app(
             raise HTTPException(status_code=400, detail="Expected JSON object.")
         # Never overwrite secrets with empty mask unless explicitly cleared via dedicated key
         updated = runtime.settings_store.update(patch)
+        identity_or_local_keys = set(PER_DEVICE_SETTING_KEYS) | {"device_name", "device_type"}
+        global_changed = any(k in GLOBAL_CONFIG_KEYS for k in patch.keys())
+        local_dev_changed = any(k in identity_or_local_keys for k in patch.keys())
+
+        if local_dev_changed:
+            runtime.phone_hub.publish_self_device(bump_updated_at=True)
+            await runtime.broadcast_ui(
+                {"type": "mesh_devices_updated", "devices": runtime.phone_hub.list_mesh_devices_with_status()}
+            )
+            if not global_changed:
+                await runtime.phone_hub.push_sync_snapshot()
+        if global_changed:
+            await runtime.phone_hub.publish_local_global_config(broadcast=True)
+
         pub = updated.public_dict()
         await runtime.broadcast_ui({"type": "settings", "settings": pub})
         return {"ok": True, "settings": pub}
@@ -637,6 +805,56 @@ def create_app(
         _require_localhost(request)
         await runtime.phone_hub.unlink_phone()
         return {"ok": True}
+
+    # --- Unified N-Device Mesh UI Endpoints (v5.0.0) ---
+
+    @app.get("/ui/mesh/devices")
+    async def ui_mesh_devices(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        cur = runtime.settings_store.current
+        return {
+            "ok": True,
+            "mesh_id": cur.mesh_id,
+            "self_device_id": cur.device_id,
+            "devices": runtime.phone_hub.list_mesh_devices_with_status(),
+        }
+
+    @app.post("/ui/mesh/device/update")
+    async def ui_mesh_device_update(body: MeshDeviceUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        try:
+            updated = await runtime.phone_hub.update_device_profile(
+                device_id=body.device_id,
+                display_name=body.display_name,
+                device_type=body.device_type,
+                per_device_settings=body.per_device_settings,
+                revoked=body.revoked,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Mesh device '{body.device_id}' not found.")
+        return {
+            "ok": True,
+            "device": updated,
+            "devices": runtime.phone_hub.list_mesh_devices_with_status(),
+            "settings": runtime.settings_store.current.public_dict(),
+        }
+
+    @app.post("/ui/mesh/device/ping")
+    async def ui_mesh_device_ping(body: MeshDevicePingRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, msg = await runtime.phone_hub.ping_device(body.device_id)
+        return {"ok": ok, "message": msg}
+
+    @app.post("/ui/mesh/join")
+    async def ui_mesh_join(body: MeshJoinRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        try:
+            res = await runtime.phone_hub.join_mesh_from_uri(body.uri)
+            return {"ok": True, **res, "settings": runtime.settings_store.current.public_dict()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/ui/voiceprint/enroll")
     async def ui_vp_enroll(request: Request) -> dict[str, Any]:
@@ -716,6 +934,15 @@ def create_app(
         if ok:
             await runtime.phone_hub.push_sync_snapshot()
         return {"ok": ok}
+
+    @app.post("/ui/reminders/{rid}/dismiss")
+    async def ui_dismiss_reminder(rid: int, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        rec = runtime.db.dismiss_reminder(reminder_id=rid)
+        if rec is not None:
+            await runtime.phone_hub.push_sync_snapshot()
+            await runtime.broadcast_ui({"type": "reminders_updated", "dismissed_sync_uid": rec.get("sync_uid")})
+        return {"ok": rec is not None, "reminder": rec}
 
     @app.delete("/ui/reminders/{rid}")
     async def ui_del_reminder(rid: int, request: Request) -> dict[str, Any]:

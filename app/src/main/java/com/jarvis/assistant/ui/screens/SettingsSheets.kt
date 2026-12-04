@@ -1,10 +1,14 @@
 package com.jarvis.assistant.ui.screens
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,11 +31,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -51,11 +58,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarvis.assistant.agent.AiProvider
@@ -67,6 +77,9 @@ import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.JarvisVoiceProfile
+import com.jarvis.assistant.agent.MeshDeviceRecord
+import com.jarvis.assistant.agent.MeshDeviceType
+import com.jarvis.assistant.agent.MeshPerDeviceSettings
 import com.jarvis.assistant.agent.PersonaStyle
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.SafetyMode
@@ -76,6 +89,8 @@ import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.device.DeviceTelemetry
 import com.jarvis.assistant.device.DeviceSetupHelper
 import com.jarvis.assistant.device.OemBackgroundKind
+import com.jarvis.assistant.link.HostQrSession
+import com.jarvis.assistant.link.MeshQrGenerator
 import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.link.QrScannerActivity
 import com.jarvis.assistant.ui.components.JarvisIcons
@@ -92,6 +107,8 @@ enum class ActiveSettingsSheet {
     VOICE,
     WAKE_IDENTITY,
     SAFETY,
+    MESH_DEVICE_EDITOR,
+    MESH_ADD_DEVICE_QR,
     ECOSYSTEM,
     ROUTINES,
     PERMISSIONS,
@@ -111,6 +128,9 @@ fun JarvisSheetHost(
     reminders: List<JarvisReminder> = emptyList(),
     voiceprintUi: VoiceprintUiState = VoiceprintUiState(),
     pcLinkState: PcLinkState = PcLinkState(),
+    meshDevices: List<MeshDeviceRecord> = emptyList(),
+    selectedMeshDeviceId: String? = null,
+    meshStatusMessage: String = "",
     accent: Color,
     onDismiss: () -> Unit,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
@@ -121,6 +141,10 @@ fun JarvisSheetHost(
     onClearVoiceprints: () -> Unit = {},
     onPairPcQr: (String, Boolean) -> Unit = { _, _ -> },
     onReconnectPc: () -> Unit = {},
+    onGetHostQrSession: (Boolean) -> HostQrSession? = { null },
+    onUpdateMeshDevice: (String, String?, String?, MeshPerDeviceSettings?, Boolean?) -> Unit = { _, _, _, _, _ -> },
+    onPingMeshDevice: (String) -> Unit = {},
+    onLeaveMesh: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
@@ -157,6 +181,41 @@ fun JarvisSheetHost(
                     onClearVoiceprints = onClearVoiceprints
                 )
                 ActiveSettingsSheet.SAFETY -> SafetySheetContent(settings, accent, onUpdateSettings)
+                ActiveSettingsSheet.MESH_DEVICE_EDITOR -> {
+                    val target = meshDevices.firstOrNull { it.deviceId == selectedMeshDeviceId }
+                        ?: meshDevices.firstOrNull { it.isSelf || it.deviceId == settings.deviceId }
+                    if (target != null) {
+                        MeshDeviceEditorSheetContent(
+                            device = target,
+                            isSelf = target.isSelf || target.deviceId == settings.deviceId,
+                            hasPeers = meshDevices.any { !it.isSelf && !it.revoked && it.deviceId != settings.deviceId },
+                            meshStatusMessage = meshStatusMessage,
+                            accent = accent,
+                            onSave = { name, type, pds ->
+                                onUpdateMeshDevice(target.deviceId, name, type, pds, null)
+                                onDismiss()
+                            },
+                            onPing = { onPingMeshDevice(target.deviceId) },
+                            onRemove = {
+                                if (target.isSelf || target.deviceId == settings.deviceId) {
+                                    onLeaveMesh()
+                                } else {
+                                    onUpdateMeshDevice(target.deviceId, null, null, null, true)
+                                }
+                                onDismiss()
+                            }
+                        )
+                    } else {
+                        SheetHeading("Mesh device", "No device selected.")
+                    }
+                }
+                ActiveSettingsSheet.MESH_ADD_DEVICE_QR -> MeshAddDeviceQrSheetContent(
+                    pcLinkState = pcLinkState,
+                    accent = accent,
+                    onGetHostQrSession = onGetHostQrSession,
+                    onPairMeshQr = onPairPcQr,
+                    onDone = onDismiss
+                )
                 ActiveSettingsSheet.ECOSYSTEM -> EcosystemSheetContent(
                     settings = settings,
                     pcLinkState = pcLinkState,
@@ -762,6 +821,409 @@ private fun SafetySheetContent(
         placeholder = "Keep answers extra brief...",
         singleLine = false
     )
+}
+
+@Composable
+private fun MeshDeviceEditorSheetContent(
+    device: MeshDeviceRecord,
+    isSelf: Boolean,
+    hasPeers: Boolean,
+    meshStatusMessage: String,
+    accent: Color,
+    onSave: (name: String, deviceType: String, pds: MeshPerDeviceSettings) -> Unit,
+    onPing: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val initialPds = remember(device.deviceId, device.perDeviceSettingsJson) { device.perDeviceSettings() }
+    var editedName by remember(device.deviceId, device.displayName) { mutableStateOf(device.displayName) }
+    var editedType by remember(device.deviceId, device.deviceType) {
+        mutableStateOf(MeshDeviceType.fromWire(device.deviceType))
+    }
+    var typeMenuExpanded by remember { mutableStateOf(false) }
+
+    var wakeWordEnabled by remember(device.deviceId, initialPds) { mutableStateOf(initialPds.wakeWordEnabled) }
+    var ttsEnabled by remember(device.deviceId, initialPds) { mutableStateOf(initialPds.ttsEnabled) }
+    var showCaptions by remember(device.deviceId, initialPds) { mutableStateOf(initialPds.showOverlayCaptions) }
+    var liveClipboardAutoSync by remember(device.deviceId, initialPds) { mutableStateOf(initialPds.liveClipboardAutoSync) }
+    var safetyMode by remember(device.deviceId, initialPds) {
+        mutableStateOf(runCatching { SafetyMode.valueOf(initialPds.safetyMode.uppercase()) }.getOrDefault(SafetyMode.AUTONOMOUS))
+    }
+
+    val statusText = when {
+        isSelf -> "THIS DEVICE · ONLINE"
+        device.online -> "ONLINE"
+        else -> "OFFLINE (edits sync automatically on reconnect)"
+    }
+    val battText = if (device.batteryPct in 0..100) {
+        " · ${device.batteryPct}%${if (device.charging) " ⚡" else ""}"
+    } else ""
+
+    SheetHeading(
+        title = if (isSelf) "This device" else device.displayName,
+        subtitle = "${device.platform.uppercase()} · ${editedType.displayName}$battText"
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (isSelf || device.online) JarvisPalette.Success else JarvisPalette.TextTertiary)
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = statusText,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (isSelf || device.online) JarvisPalette.Success else JarvisPalette.TextSecondary
+        )
+    }
+
+    Spacer(Modifier.height(16.dp))
+    MinimalTextField(
+        value = editedName,
+        onValueChange = { editedName = it },
+        label = "Device name",
+        placeholder = "e.g. Desk PC, Work Tablet, Main Phone"
+    )
+
+    Spacer(Modifier.height(12.dp))
+    Text("Device type", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(6.dp))
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            color = JarvisPalette.Elevated,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.6.dp, JarvisPalette.HairlineStrong),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { typeMenuExpanded = true }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = editedType.displayName,
+                    fontSize = 15.sp,
+                    color = JarvisPalette.TextPrimary
+                )
+                Icon(
+                    imageVector = JarvisIcons.ChevronRight,
+                    contentDescription = "Select device type",
+                    tint = JarvisPalette.TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = typeMenuExpanded,
+            onDismissRequest = { typeMenuExpanded = false },
+            containerColor = JarvisPalette.Elevated
+        ) {
+            MeshDeviceType.entries.forEach { option ->
+                val isSelected = option == editedType
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = option.displayName,
+                            color = if (isSelected) accent else JarvisPalette.TextPrimary,
+                            fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal
+                        )
+                    },
+                    onClick = {
+                        editedType = option
+                        typeMenuExpanded = false
+                    }
+                )
+            }
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text("Per-device settings", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        SheetToggleRow(
+            title = "Wake word",
+            subtitle = "Hands-free local wake word detection on this device",
+            checked = wakeWordEnabled,
+            accent = accent,
+            onCheckedChange = { wakeWordEnabled = it }
+        )
+        SheetDivider()
+        SheetToggleRow(
+            title = "TTS (Speak responses)",
+            subtitle = "Read J.A.R.V.I.S. replies aloud on this device",
+            checked = ttsEnabled,
+            accent = accent,
+            onCheckedChange = { ttsEnabled = it }
+        )
+        SheetDivider()
+        SheetToggleRow(
+            title = "Captions",
+            subtitle = "Show live overlay captions while speaking",
+            checked = showCaptions,
+            accent = accent,
+            onCheckedChange = { showCaptions = it }
+        )
+        SheetDivider()
+        SheetToggleRow(
+            title = "Live clipboard auto-sync",
+            subtitle = "Automatically mirror clipboard across mesh (off by default)",
+            checked = liveClipboardAutoSync,
+            accent = accent,
+            onCheckedChange = { liveClipboardAutoSync = it }
+        )
+    }
+
+    Spacer(Modifier.height(14.dp))
+    Text("Safety mode", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(6.dp))
+    SegmentedRow(
+        options = SafetyMode.entries,
+        selected = safetyMode,
+        labelOf = { it.displayName },
+        accent = accent,
+        onSelect = { safetyMode = it }
+    )
+
+    if (device.capabilities.isNotEmpty()) {
+        Spacer(Modifier.height(14.dp))
+        Text(
+            text = "Capabilities: ${device.capabilities.joinToString(" · ")}",
+            fontSize = 11.5.sp,
+            color = JarvisPalette.TextTertiary
+        )
+    }
+
+    if (meshStatusMessage.isNotBlank()) {
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = meshStatusMessage,
+            fontSize = 12.5.sp,
+            color = accent
+        )
+    }
+
+    Spacer(Modifier.height(18.dp))
+    Button(
+        onClick = {
+            val nextPds = initialPds.copy(
+                wakeWordEnabled = wakeWordEnabled,
+                ttsEnabled = ttsEnabled,
+                showOverlayCaptions = showCaptions,
+                liveClipboardAutoSync = liveClipboardAutoSync,
+                safetyMode = safetyMode.name
+            )
+            onSave(editedName.trim().ifBlank { device.displayName }, editedType.wireValue, nextPds)
+        },
+        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+    ) {
+        Text("Save & sync to mesh", fontWeight = FontWeight.Medium, fontSize = 15.sp)
+    }
+
+    Spacer(Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        OutlinedButton(
+            onClick = onPing,
+            border = BorderStroke(0.8.dp, JarvisPalette.HairlineStrong),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp)
+        ) {
+            Text("Ping / Ring", color = JarvisPalette.TextPrimary, fontSize = 13.5.sp)
+        }
+        if (!isSelf || hasPeers) {
+            OutlinedButton(
+                onClick = onRemove,
+                border = BorderStroke(0.8.dp, JarvisPalette.Danger.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            ) {
+                Text(
+                    text = if (isSelf) "Leave Mesh" else "Remove",
+                    color = JarvisPalette.Danger,
+                    fontSize = 13.5.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MeshAddDeviceQrSheetContent(
+    pcLinkState: PcLinkState,
+    accent: Color,
+    onGetHostQrSession: (Boolean) -> HostQrSession?,
+    onPairMeshQr: (String, Boolean) -> Unit,
+    onDone: () -> Unit
+) {
+    val context = LocalContext.current
+    var qrSession by remember { mutableStateOf(onGetHostQrSession(false)) }
+    var copiedNotice by remember { mutableStateOf(false) }
+
+    val qrBitmap = remember(qrSession?.uri) {
+        qrSession?.uri?.let { MeshQrGenerator.renderQrBitmap(it, sizePx = 560) }
+    }
+
+    val qrLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uri = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR_URI).orEmpty()
+            if (uri.isNotBlank()) {
+                onPairMeshQr(uri, true)
+            }
+        }
+    }
+
+    SheetHeading(
+        title = "Add device to mesh",
+        subtitle = "Scan this QR code from J.A.R.V.I.S. on Windows, iPad, or another Android device — even when all PCs are off."
+    )
+    Spacer(Modifier.height(16.dp))
+
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = Color.White,
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.size(240.dp)
+        ) {
+            if (qrBitmap != null) {
+                Image(
+                    bitmap = qrBitmap.asImageBitmap(),
+                    contentDescription = "J.A.R.V.I.S. Mesh QR Code",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.padding(14.dp)
+                )
+            } else {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("Generating QR...", color = Color.Black, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+
+    qrSession?.let { session ->
+        Spacer(Modifier.height(14.dp))
+        SheetGroupBox {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(
+                    text = "Host: ${session.deviceName} · Port ${session.port}",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = JarvisPalette.TextPrimary
+                )
+                Spacer(Modifier.height(3.dp))
+                val netLine = buildList {
+                    if (session.lanIp.isNotBlank()) add("LAN ${session.lanIp}")
+                    if (session.vpnIp.isNotBlank()) add("VPN ${session.vpnIp}")
+                }.joinToString(" · ").ifBlank { "Connect to Wi-Fi or Tailscale" }
+                Text(
+                    text = "$netLine · Mesh ${session.meshId}",
+                    fontSize = 12.sp,
+                    color = JarvisPalette.TextSecondary
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = session.uri,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    color = JarvisPalette.TextTertiary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+
+    if (copiedNotice) {
+        Spacer(Modifier.height(8.dp))
+        Text("Copied jarvis-mesh://v2 URI to clipboard.", fontSize = 12.sp, color = JarvisPalette.Success)
+    }
+    if (pcLinkState.pairingStatus.isNotBlank()) {
+        Spacer(Modifier.height(8.dp))
+        Text(pcLinkState.pairingStatus, fontSize = 12.sp, color = accent)
+    }
+
+    Spacer(Modifier.height(14.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedButton(
+            onClick = {
+                val uri = qrSession?.uri.orEmpty()
+                if (uri.isNotBlank()) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("J.A.R.V.I.S. Mesh QR", uri))
+                    copiedNotice = true
+                }
+            },
+            border = BorderStroke(0.8.dp, JarvisPalette.HairlineStrong),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp)
+        ) {
+            Text("Copy URI", color = JarvisPalette.TextPrimary, fontSize = 13.5.sp)
+        }
+        OutlinedButton(
+            onClick = {
+                qrSession = onGetHostQrSession(true)
+                copiedNotice = false
+            },
+            border = BorderStroke(0.8.dp, JarvisPalette.HairlineStrong),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp)
+        ) {
+            Text("Refresh QR", color = JarvisPalette.TextPrimary, fontSize = 13.5.sp)
+        }
+    }
+
+    Spacer(Modifier.height(10.dp))
+    Button(
+        onClick = { qrLauncher.launch(Intent(context, QrScannerActivity::class.java)) },
+        enabled = !pcLinkState.isPairing,
+        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+    ) {
+        Text(
+            text = if (pcLinkState.isPairing) "Joining Mesh..." else "Scan Mesh QR instead",
+            fontWeight = FontWeight.Medium,
+            fontSize = 14.sp
+        )
+    }
+
+    Spacer(Modifier.height(8.dp))
+    TextButton(
+        onClick = onDone,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text("Done", color = JarvisPalette.TextSecondary, fontSize = 14.sp)
+    }
 }
 
 @Composable

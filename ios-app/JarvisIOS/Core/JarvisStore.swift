@@ -1,19 +1,52 @@
 import Foundation
 
+struct SyncMergeOutcome: Equatable, Sendable {
+    var changedCount: Int = 0
+    var updatedSelfDevice: MeshDeviceRecord? = nil
+    var updatedGlobalConfig: EncryptedGlobalConfig? = nil
+    var updatedConversationTail: EncryptedConversationTail? = nil
+    var dismissedReminderUids: [String] = []
+    var devicesChanged: Bool = false
+    var remindersChanged: Bool = false
+}
+
 /// Thread-safe local persistence & Last-Write-Wins CRDT sync store
-/// wire-compatible with J.A.R.V.I.S. for Windows and Android.
+/// wire-compatible with J.A.R.V.I.S. for Windows and Android (Unified Mesh v5.0.0).
 final class JarvisStore: @unchecked Sendable {
     private struct PersistedData: Codable {
         var memories: [String: JarvisMemory] = [:]
         var protocols: [String: JarvisProtocol] = [:]
         var reminders: [String: JarvisReminder] = [:]
         var audits: [AuditLogEntry] = []
+        var devices: [String: MeshDeviceRecord] = [:]
+        var globalConfig: EncryptedGlobalConfig? = nil
+        var conversationTail: EncryptedConversationTail? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case memories, protocols, reminders, audits, devices, globalConfig, conversationTail
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            memories = try c.decodeIfPresent([String: JarvisMemory].self, forKey: .memories) ?? [:]
+            protocols = try c.decodeIfPresent([String: JarvisProtocol].self, forKey: .protocols) ?? [:]
+            reminders = try c.decodeIfPresent([String: JarvisReminder].self, forKey: .reminders) ?? [:]
+            audits = try c.decodeIfPresent([AuditLogEntry].self, forKey: .audits) ?? []
+            devices = try c.decodeIfPresent([String: MeshDeviceRecord].self, forKey: .devices) ?? [:]
+            globalConfig = try c.decodeIfPresent(EncryptedGlobalConfig.self, forKey: .globalConfig)
+            conversationTail = try c.decodeIfPresent(EncryptedConversationTail.self, forKey: .conversationTail)
+        }
     }
 
     private let lock = NSLock()
     private let fileURL: URL
     private var state: PersistedData
     var onMutation: (() -> Void)?
+    var onSelfDeviceMerged: ((MeshDeviceRecord) -> Void)?
+    var onGlobalConfigMerged: ((EncryptedGlobalConfig) -> Void)?
+    var onConversationTailMerged: ((EncryptedConversationTail) -> Void)?
 
     init(fileURL: URL? = nil) {
         if let custom = fileURL {
@@ -45,8 +78,26 @@ final class JarvisStore: @unchecked Sendable {
             (
                 "Focus Protocol",
                 "focus protocol",
-                "Enter distraction-free focus mode and optionally coordinate with a linked Windows PC.",
-                "Summarize any urgent calendar events in the next 2 hours, lower PC volume to 25% if a Windows PC is linked, and announce Focus Protocol engaged."
+                "Enter distraction-free focus mode across all linked mesh devices.",
+                "Summarize urgent calendar events in the next 2 hours, pause media on other mesh devices, lower connected PC volume to 25%, enable DND on any capable phone peer, and announce Focus Protocol engaged."
+            ),
+            (
+                "Study Mode",
+                "study mode",
+                "Coordinate quiet study across all online mesh devices.",
+                "Pause media on all other mesh devices, enable DND on any capable phone peer, lower connected PC volume to 20%, and confirm Study Mode is active."
+            ),
+            (
+                "Gaming Mode",
+                "gaming mode",
+                "Prepare linked PC and mobile devices for uninterrupted gaming.",
+                "Enable DND or quiet mode on any capable mobile peer, mute non-gaming media on other mesh devices, and announce Gaming Mode engaged across the mesh."
+            ),
+            (
+                "Bedtime",
+                "bedtime",
+                "Wind down every connected device and smart home for the night.",
+                "Lock connected desktop and laptop PCs, pause media on all other mesh devices, enable DND on any capable phone peer, turn off smart-home/Alexa lights if configured, and bid goodnight."
             ),
             (
                 "Morning Briefing",
@@ -57,8 +108,8 @@ final class JarvisStore: @unchecked Sendable {
             (
                 "Leaving Home",
                 "leaving home",
-                "Check live public transit or navigation, turn off smart lights if configured, and lock linked PC.",
-                "Turn off smart-home/Alexa room lights if configured, check live public transit if a destination was mentioned, and lock the linked Windows PC if connected."
+                "Check live public transit or navigation, turn off smart lights, and lock linked PCs.",
+                "Turn off smart-home/Alexa room lights if configured, check live public transit if a destination was mentioned, pause media on home devices, and lock all connected desktop/laptop PCs."
             )
         ]
         var changed = false
@@ -239,6 +290,28 @@ final class JarvisStore: @unchecked Sendable {
         return true
     }
 
+    /// Marks a reminder as dismissed everywhere across the mesh (`dismissed_at_ms = now`, `active = false`).
+    @discardableResult
+    func dismissReminder(syncUidOrTitle: String) -> JarvisReminder? {
+        let q = syncUidOrTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        lock.lock()
+        guard let matchKey = state.reminders.first(where: {
+            !$0.value.deleted && ($0.key.lowercased() == q || $0.value.title.lowercased().contains(q))
+        })?.key, var rec = state.reminders[matchKey] else {
+            lock.unlock()
+            return nil
+        }
+        let ts = max(rec.updatedAtMs + 1, nowMs())
+        rec.dismissedAtMs = ts
+        rec.active = false
+        rec.updatedAtMs = ts
+        state.reminders[matchKey] = rec
+        persistLocked()
+        lock.unlock()
+        onMutation?()
+        return rec
+    }
+
     // MARK: - Audit Logs
 
     func logAudit(toolName: String, riskLevel: RiskLevel, approved: Bool, success: Bool, summary: String) {
@@ -268,6 +341,162 @@ final class JarvisStore: @unchecked Sendable {
     func clearAuditLogs() {
         lock.lock()
         state.audits.removeAll()
+        persistLocked()
+        lock.unlock()
+    }
+
+    // MARK: - Mesh Devices & Encrypted Global Config
+
+    func listMeshDevices(includeRevoked: Bool = false) -> [MeshDeviceRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.devices.values
+            .filter { includeRevoked || !$0.revoked }
+            .sorted { a, b in
+                if a.online != b.online { return a.online && !b.online }
+                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+            }
+    }
+
+    func getMeshDevice(_ deviceId: String) -> MeshDeviceRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.devices[deviceId]
+    }
+
+    @discardableResult
+    func upsertMeshDevice(_ record: MeshDeviceRecord, notify: Bool = true) -> MeshDeviceRecord {
+        lock.lock()
+        var rec = record
+        if rec.updatedAtMs <= 0 {
+            rec.updatedAtMs = nowMs()
+        }
+        state.devices[rec.deviceId] = rec
+        persistLocked()
+        lock.unlock()
+        if notify { onMutation?() }
+        return rec
+    }
+
+    @discardableResult
+    func updateMeshDeviceProfile(
+        deviceId: String,
+        displayName: String? = nil,
+        deviceType: DeviceType? = nil,
+        perDeviceSettings: MeshDeviceSettings? = nil,
+        revoked: Bool? = nil,
+        updatedAtMs: Int64? = nil,
+        notify: Bool = true
+    ) -> MeshDeviceRecord? {
+        lock.lock()
+        guard var rec = state.devices[deviceId] else {
+            lock.unlock()
+            return nil
+        }
+        if let dn = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !dn.isEmpty {
+            rec.displayName = dn
+        }
+        if let dt = deviceType {
+            rec.deviceType = dt
+        }
+        if let pds = perDeviceSettings {
+            rec.perDeviceSettings = pds
+        }
+        if let rev = revoked {
+            rec.revoked = rev
+        }
+        let targetTs = updatedAtMs ?? nowMs()
+        rec.updatedAtMs = max(rec.updatedAtMs + 1, targetTs)
+        state.devices[deviceId] = rec
+        persistLocked()
+        lock.unlock()
+        if notify { onMutation?() }
+        return rec
+    }
+
+    func updateMeshDeviceRuntimeStatus(
+        deviceId: String,
+        online: Bool? = nil,
+        batteryPct: Int? = nil,
+        charging: Bool? = nil,
+        lastSeenMs: Int64? = nil,
+        lanUrls: [String]? = nil,
+        vpnUrls: [String]? = nil,
+        capabilities: [String]? = nil
+    ) {
+        lock.lock()
+        guard var rec = state.devices[deviceId] else {
+            lock.unlock()
+            return
+        }
+        if let online { rec.online = online }
+        if let batteryPct, batteryPct >= 0 { rec.batteryPct = batteryPct }
+        if let charging { rec.charging = charging }
+        if let lastSeenMs, lastSeenMs > rec.lastSeenMs { rec.lastSeenMs = lastSeenMs }
+        if let lanUrls, !lanUrls.isEmpty { rec.lanUrls = lanUrls }
+        if let vpnUrls, !vpnUrls.isEmpty { rec.vpnUrls = vpnUrls }
+        if let capabilities, !capabilities.isEmpty { rec.capabilities = capabilities }
+        state.devices[deviceId] = rec
+        persistLocked()
+        lock.unlock()
+    }
+
+    func getGlobalConfig() -> EncryptedGlobalConfig? {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.globalConfig
+    }
+
+    func setGlobalConfig(_ config: EncryptedGlobalConfig?, notify: Bool = true) {
+        lock.lock()
+        if let cfg = config {
+            if let existing = state.globalConfig, existing.updatedAtMs > cfg.updatedAtMs {
+                lock.unlock()
+                return
+            }
+            state.globalConfig = cfg
+        } else {
+            state.globalConfig = nil
+        }
+        persistLocked()
+        lock.unlock()
+        if notify { onMutation?() }
+    }
+
+    func getConversationTail() -> EncryptedConversationTail? {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.conversationTail
+    }
+
+    func setConversationTail(_ tail: EncryptedConversationTail?, notify: Bool = true) {
+        lock.lock()
+        if let t = tail {
+            if let existing = state.conversationTail, existing.updatedAtMs > t.updatedAtMs {
+                lock.unlock()
+                return
+            }
+            state.conversationTail = t
+        } else {
+            state.conversationTail = nil
+        }
+        persistLocked()
+        lock.unlock()
+        if notify { onMutation?() }
+    }
+
+    func clearMeshData(preservingSelfDeviceId: String? = nil) {
+        lock.lock()
+        if let selfId = preservingSelfDeviceId, let selfRec = state.devices[selfId] {
+            var kept = selfRec
+            kept.revoked = false
+            kept.online = true
+            state.devices = [selfId: kept]
+        } else {
+            state.devices.removeAll()
+        }
+        state.globalConfig = nil
+        state.conversationTail = nil
         persistLocked()
         lock.unlock()
     }
@@ -306,22 +535,36 @@ final class JarvisStore: @unchecked Sendable {
                 "repeat_daily": r.repeatDaily ? 1 : 0,
                 "is_briefing": r.isBriefing ? 1 : 0,
                 "active": r.active ? 1 : 0,
+                "dismissed_at_ms": r.dismissedAtMs,
                 "updated_at_ms": r.updatedAtMs,
                 "deleted": r.deleted ? 1 : 0
             ]
         }
-        return [
+        let devs: [[String: Any]] = state.devices.values.map { $0.toWireDict() }
+        var out: [String: Any] = [
             "memories": mems,
             "protocols": protos,
-            "reminders": rems
+            "reminders": rems,
+            "devices": devs
         ]
+        if let gc = state.globalConfig {
+            out["global_config"] = gc.toWireDict()
+        }
+        if let tail = state.conversationTail {
+            out["conversation_tail"] = tail.toWireDict()
+        }
+        return out
     }
 
     @discardableResult
     func mergeSyncSnapshot(_ snapshot: [String: Any]) -> Int {
+        mergeSyncSnapshotDetailed(snapshot, selfDeviceId: nil).changedCount
+    }
+
+    @discardableResult
+    func mergeSyncSnapshotDetailed(_ snapshot: [String: Any], selfDeviceId: String? = nil) -> SyncMergeOutcome {
         lock.lock()
-        defer { lock.unlock() }
-        var changed = 0
+        var outcome = SyncMergeOutcome()
 
         if let mems = snapshot["memories"] as? [[String: Any]] {
             for item in mems {
@@ -338,7 +581,7 @@ final class JarvisStore: @unchecked Sendable {
                     deleted: Self.boolFlag(item["deleted"])
                 )
                 state.memories[key] = rec
-                changed += 1
+                outcome.changedCount += 1
             }
         }
 
@@ -360,7 +603,7 @@ final class JarvisStore: @unchecked Sendable {
                     deleted: Self.boolFlag(item["deleted"])
                 )
                 state.protocols[trig] = rec
-                changed += 1
+                outcome.changedCount += 1
             }
         }
 
@@ -377,16 +620,101 @@ final class JarvisStore: @unchecked Sendable {
                     repeatDaily: Self.boolFlag(item["repeat_daily"]),
                     isBriefing: Self.boolFlag(item["is_briefing"]),
                     active: Self.boolFlag(item["active"], defaultValue: true),
+                    dismissedAtMs: Self.int64Value(item["dismissed_at_ms"]),
                     updatedAtMs: remoteTs,
                     deleted: Self.boolFlag(item["deleted"])
                 )
                 state.reminders[uid] = rec
-                changed += 1
+                outcome.changedCount += 1
+                outcome.remindersChanged = true
+                if rec.dismissedAtMs > 0 || !rec.active || rec.deleted {
+                    outcome.dismissedReminderUids.append(uid)
+                }
             }
         }
 
-        if changed > 0 { persistLocked() }
-        return changed
+        if let devs = snapshot["devices"] as? [[String: Any]] {
+            for item in devs {
+                guard var remote = MeshDeviceRecord.fromWireDict(item) else { continue }
+                if let local = state.devices[remote.deviceId] {
+                    if remote.updatedAtMs > local.updatedAtMs {
+                        remote.online = local.online || remote.online
+                        if remote.lanUrls.isEmpty { remote.lanUrls = local.lanUrls }
+                        if remote.vpnUrls.isEmpty { remote.vpnUrls = local.vpnUrls }
+                        if remote.capabilities.isEmpty { remote.capabilities = local.capabilities }
+                        state.devices[remote.deviceId] = remote
+                        outcome.changedCount += 1
+                        outcome.devicesChanged = true
+                        if let selfId = selfDeviceId, remote.deviceId == selfId {
+                            outcome.updatedSelfDevice = remote
+                        }
+                    } else if remote.lastSeenMs > local.lastSeenMs {
+                        var refreshed = local
+                        refreshed.lastSeenMs = remote.lastSeenMs
+                        if remote.batteryPct >= 0 { refreshed.batteryPct = remote.batteryPct }
+                        refreshed.charging = remote.charging
+                        if !remote.lanUrls.isEmpty { refreshed.lanUrls = remote.lanUrls }
+                        if !remote.vpnUrls.isEmpty { refreshed.vpnUrls = remote.vpnUrls }
+                        if !remote.capabilities.isEmpty { refreshed.capabilities = remote.capabilities }
+                        state.devices[remote.deviceId] = refreshed
+                    }
+                } else {
+                    state.devices[remote.deviceId] = remote
+                    outcome.changedCount += 1
+                    outcome.devicesChanged = true
+                    if let selfId = selfDeviceId, remote.deviceId == selfId {
+                        outcome.updatedSelfDevice = remote
+                    }
+                }
+            }
+        }
+
+        if let gcDict = snapshot["global_config"] as? [String: Any],
+           let remoteGc = EncryptedGlobalConfig.fromWireDict(gcDict) {
+            if let localGc = state.globalConfig {
+                if remoteGc.updatedAtMs > localGc.updatedAtMs {
+                    state.globalConfig = remoteGc
+                    outcome.changedCount += 1
+                    outcome.updatedGlobalConfig = remoteGc
+                }
+            } else {
+                state.globalConfig = remoteGc
+                outcome.changedCount += 1
+                outcome.updatedGlobalConfig = remoteGc
+            }
+        }
+
+        if let tailDict = snapshot["conversation_tail"] as? [String: Any],
+           let remoteTail = EncryptedConversationTail.fromWireDict(tailDict) {
+            if let localTail = state.conversationTail {
+                if remoteTail.updatedAtMs > localTail.updatedAtMs {
+                    state.conversationTail = remoteTail
+                    outcome.changedCount += 1
+                    outcome.updatedConversationTail = remoteTail
+                }
+            } else {
+                state.conversationTail = remoteTail
+                outcome.changedCount += 1
+                outcome.updatedConversationTail = remoteTail
+            }
+        }
+
+        if outcome.changedCount > 0 { persistLocked() }
+        let selfCb = onSelfDeviceMerged
+        let gcCb = onGlobalConfigMerged
+        let tailCb = onConversationTailMerged
+        lock.unlock()
+
+        if let updatedSelf = outcome.updatedSelfDevice {
+            selfCb?(updatedSelf)
+        }
+        if let updatedGc = outcome.updatedGlobalConfig {
+            gcCb?(updatedGc)
+        }
+        if let updatedTail = outcome.updatedConversationTail {
+            tailCb?(updatedTail)
+        }
+        return outcome
     }
 
     private static func int64Value(_ raw: Any?) -> Int64 {

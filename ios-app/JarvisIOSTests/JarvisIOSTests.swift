@@ -313,4 +313,580 @@ final class JarvisIOSTests: XCTestCase {
         let part3 = streamDsp.processChunk(Array(fullWave[1600..<2400]))
         XCTAssertEqual(part1 + part2 + part3, expected)
     }
+
+    // MARK: - Unified N-Device Mesh v5.0.0 Tests
+
+    func testMeshV2AndLegacyV1QrUriParsingAndBuilderRoundtrip() throws {
+        let ek = CryptoBootstrap.generateEphemeralKeyBase64Url()
+        let v2Uri = CryptoBootstrap.buildMeshPairingUri(
+            host: "192.168.10.20",
+            vpnHost: "100.64.12.34",
+            port: 8765,
+            mdnsHost: "Workstation",
+            token: "mesh_tok_xyz",
+            ephemeralKeyB64: ek,
+            meshId: "mesh_aabbccddeeff",
+            hostDeviceId: "dev_112233445566",
+            hostDisplayName: "Studio Desktop",
+            hostDeviceType: .desktop,
+            hostPlatform: "windows"
+        )
+        XCTAssertTrue(v2Uri.hasPrefix("jarvis-mesh://v2?"))
+
+        let parsedV2 = try XCTUnwrap(CryptoBootstrap.parsePairingUri(v2Uri))
+        XCTAssertEqual(parsedV2.schemeVersion, "v2")
+        XCTAssertEqual(parsedV2.host, "192.168.10.20")
+        XCTAssertEqual(parsedV2.vpnHost, "100.64.12.34")
+        XCTAssertEqual(parsedV2.port, 8765)
+        XCTAssertEqual(parsedV2.mdnsHost, "Workstation")
+        XCTAssertEqual(parsedV2.token, "mesh_tok_xyz")
+        XCTAssertEqual(parsedV2.ephemeralKeyB64, ek)
+        XCTAssertEqual(parsedV2.meshId, "mesh_aabbccddeeff")
+        XCTAssertEqual(parsedV2.hostDeviceId, "dev_112233445566")
+        XCTAssertEqual(parsedV2.hostDisplayName, "Studio Desktop")
+        XCTAssertEqual(parsedV2.hostDeviceType, .desktop)
+        XCTAssertEqual(parsedV2.hostPlatform, "windows")
+        XCTAssertEqual(parsedV2.candidateBaseUrls, ["http://192.168.10.20:8765", "http://100.64.12.34:8765"])
+
+        // Legacy v1 compatibility
+        let legacyUri = "jarvis-pair://v1?host=10.0.0.5&port=8765&mdns=DeskPC&tok=legacy_tok&ek=\(ek)&id=pc_old1"
+        let parsedV1 = try XCTUnwrap(CryptoBootstrap.parsePairingUri(legacyUri))
+        XCTAssertEqual(parsedV1.schemeVersion, "v1")
+        XCTAssertEqual(parsedV1.host, "10.0.0.5")
+        XCTAssertEqual(parsedV1.pcId, "pc_old1")
+        XCTAssertEqual(parsedV1.hostDeviceType, .desktop)
+        XCTAssertEqual(parsedV1.hostPlatform, "windows")
+
+        // Tailscale CGNAT 100.64.0.0/10 detection + Native CoreImage QR generation
+        XCTAssertTrue(LocalNetworkAddresses.isTailscaleCgnatIPv4("100.64.0.1"))
+        XCTAssertTrue(LocalNetworkAddresses.isTailscaleCgnatIPv4("100.127.255.254"))
+        XCTAssertFalse(LocalNetworkAddresses.isTailscaleCgnatIPv4("100.63.0.1"))
+        XCTAssertFalse(LocalNetworkAddresses.isTailscaleCgnatIPv4("192.168.1.10"))
+        XCTAssertNotNil(MeshQrGenerator.generate(from: v2Uri, scale: 6.0))
+    }
+
+    func testEncryptedGlobalConfigAes256GcmRoundtripAndWrongKeyRejection() throws {
+        let suite = "com.jarvis.tests.gc.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let keychain = KeychainStore(defaults: defaults, serviceName: "com.jarvis.tests.svc.\(UUID().uuidString)")
+        let meshSecret = KeychainStore.randomBase64Url(byteCount: 32)
+        keychain.setSecret(.geminiApiKey, value: "test-gemini-secret")
+        keychain.setSecret(.homeAssistantToken, value: "test-ha-token")
+        keychain.setSecret(.alexaVoiceMonkeyToken, value: "test-alexa-token")
+
+        var settings = JarvisSettings()
+        settings.provider = .gemini
+        settings.geminiModel = GeminiModel.neon.rawValue
+        settings.voiceProfile = .orus
+        settings.personaStyle = .conciseTactical
+        settings.languageMode = .germanOnly
+        settings.userTitle = "Commander"
+        settings.hudTheme = .arcFrost
+        settings.homeAssistantUrl = "http://homeassistant.local:8123"
+        settings.alexaDefaultDevice = "living_room"
+        settings.customSystemNotes = "Prefer metric units."
+
+        let encrypted = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: meshSecret,
+            settings: settings,
+            keychain: keychain,
+            updatedAtMs: 1_764_860_000_000
+        )
+        XCTAssertEqual(encrypted.updatedAtMs, 1_764_860_000_000)
+        XCTAssertFalse(encrypted.iv.isEmpty)
+        XCTAssertFalse(encrypted.ciphertext.isEmpty)
+
+        let decrypted = try CryptoBootstrap.decryptGlobalConfig(meshSecret: meshSecret, config: encrypted)
+        XCTAssertEqual(decrypted["gemini_api_key"] as? String, "test-gemini-secret")
+        XCTAssertEqual(decrypted["gemini_model"] as? String, GeminiModel.neon.rawValue)
+        XCTAssertEqual(decrypted["voice_profile"] as? String, VoiceProfile.orus.rawValue)
+        XCTAssertEqual(decrypted["persona_style"] as? String, PersonaStyle.conciseTactical.rawValue)
+        XCTAssertEqual(decrypted["language_mode"] as? String, LanguageMode.germanOnly.rawValue)
+        XCTAssertEqual(decrypted["user_title"] as? String, "Commander")
+        XCTAssertEqual(decrypted["hud_color_theme"] as? String, HudTheme.arcFrost.rawValue)
+        XCTAssertEqual(decrypted["home_assistant_url"] as? String, "http://homeassistant.local:8123")
+        XCTAssertEqual(decrypted["home_assistant_token"] as? String, "test-ha-token")
+        XCTAssertEqual(decrypted["alexa_voice_monkey_token"] as? String, "test-alexa-token")
+        XCTAssertEqual(decrypted["alexa_default_device"] as? String, "living_room")
+        XCTAssertEqual(decrypted["custom_system_notes"] as? String, "Prefer metric units.")
+
+        let wrongSecret = KeychainStore.randomBase64Url(byteCount: 32)
+        XCTAssertThrowsError(try CryptoBootstrap.decryptGlobalConfig(meshSecret: wrongSecret, config: encrypted))
+    }
+
+    func testCrdtMeshDevicesLwwMergeRemoteSelfEditAndRevocation() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_mesh_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let store = JarvisStore(fileURL: tmp)
+        let selfId = "dev_self11223344"
+
+        let initialSelf = MeshDeviceRecord(
+            deviceId: selfId,
+            displayName: "Apple Tablet",
+            deviceType: .tablet,
+            platform: "ipados",
+            capabilities: MeshCapabilities.appleDefault,
+            perDeviceSettings: MeshDeviceSettings(
+                wakeWordEnabled: true,
+                ttsEnabled: true,
+                showOverlayCaptions: false,
+                liveClipboardAutoSync: false
+            ),
+            online: true,
+            updatedAtMs: 1_000
+        )
+        store.upsertMeshDevice(initialSelf, notify: false)
+
+        // Stale remote edit must NOT overwrite local self record
+        let staleSnapshot: [String: Any] = [
+            "devices": [[
+                "device_id": selfId,
+                "display_name": "Stale Tablet",
+                "device_type": "phone",
+                "platform": "ipados",
+                "updated_at_ms": 500,
+                "revoked": 0
+            ]]
+        ]
+        let staleOutcome = store.mergeSyncSnapshotDetailed(staleSnapshot, selfDeviceId: selfId)
+        XCTAssertEqual(staleOutcome.changedCount, 0)
+        XCTAssertNil(staleOutcome.updatedSelfDevice)
+        XCTAssertEqual(store.getMeshDevice(selfId)?.displayName, "Apple Tablet")
+
+        // Newer remote edit targeting self + new peer desktop + global_config must merge and report self update
+        let newerSnapshot: [String: Any] = [
+            "devices": [
+                [
+                    "device_id": selfId,
+                    "display_name": "Living Room Tablet",
+                    "device_type": "tablet",
+                    "platform": "ipados",
+                    "per_device_settings": [
+                        "wake_word_enabled": false,
+                        "wake_word_model": "JARVIS",
+                        "tts_enabled": true,
+                        "show_overlay_captions": true,
+                        "hotkey_enabled": false,
+                        "safety_mode": "BALANCED",
+                        "live_clipboard_auto_sync": false,
+                        "conversation_continuity_enabled": true
+                    ],
+                    "updated_at_ms": 2_500,
+                    "revoked": 0
+                ],
+                [
+                    "device_id": "dev_desk99887766",
+                    "display_name": "Main Desktop",
+                    "device_type": "desktop",
+                    "platform": "windows",
+                    "lan_urls": ["http://192.168.1.50:8765"],
+                    "vpn_urls": ["http://100.64.0.50:8765"],
+                    "battery_pct": 100,
+                    "charging": true,
+                    "updated_at_ms": 2_400,
+                    "revoked": 0
+                ]
+            ],
+            "global_config": [
+                "updated_at_ms": 2_600,
+                "iv": "aabbccddeeff0011",
+                "ciphertext": "00112233445566778899aabbccddeeff00112233"
+            ]
+        ]
+
+        let outcome = store.mergeSyncSnapshotDetailed(newerSnapshot, selfDeviceId: selfId)
+        XCTAssertEqual(outcome.changedCount, 3)
+        XCTAssertEqual(outcome.updatedSelfDevice?.displayName, "Living Room Tablet")
+        XCTAssertEqual(outcome.updatedSelfDevice?.perDeviceSettings.wakeWordEnabled, false)
+        XCTAssertEqual(outcome.updatedSelfDevice?.perDeviceSettings.wakeWordModel, "JARVIS")
+        XCTAssertEqual(outcome.updatedSelfDevice?.perDeviceSettings.showOverlayCaptions, true)
+        XCTAssertEqual(outcome.updatedGlobalConfig?.updatedAtMs, 2_600)
+        XCTAssertEqual(store.listMeshDevices().count, 2)
+        XCTAssertEqual(store.getMeshDevice("dev_desk99887766")?.vpnUrls, ["http://100.64.0.50:8765"])
+
+        // Export includes devices and global_config
+        let exported = store.exportSyncSnapshot()
+        let exportedDevs = try XCTUnwrap(exported["devices"] as? [[String: Any]])
+        XCTAssertEqual(exportedDevs.count, 2)
+        XCTAssertNotNil(exported["global_config"] as? [String: Any])
+
+        // Remote revocation targeting self
+        let revokeSnap: [String: Any] = [
+            "devices": [[
+                "device_id": selfId,
+                "display_name": "Living Room Tablet",
+                "device_type": "tablet",
+                "platform": "ipados",
+                "updated_at_ms": 3_000,
+                "revoked": 1
+            ]]
+        ]
+        let revOutcome = store.mergeSyncSnapshotDetailed(revokeSnap, selfDeviceId: selfId)
+        XCTAssertEqual(revOutcome.updatedSelfDevice?.revoked, true)
+        XCTAssertEqual(store.listMeshDevices(includeRevoked: false).count, 1)
+    }
+
+    func testDeviceTypeEncodingDefaultsAndLegacyDecoding() throws {
+        // DeviceType raw wire values
+        XCTAssertEqual(DeviceType.desktop.rawValue, "desktop")
+        XCTAssertEqual(DeviceType.laptop.rawValue, "laptop")
+        XCTAssertEqual(DeviceType.phone.rawValue, "phone")
+        XCTAssertEqual(DeviceType.tablet.rawValue, "tablet")
+        XCTAssertEqual(DeviceType.tvHub.rawValue, "tv_hub")
+        XCTAssertEqual(DeviceType.other.rawValue, "other")
+
+        let encoded = try JSONEncoder().encode(DeviceType.tvHub)
+        XCTAssertEqual(String(data: encoded, encoding: .utf8), "\"tv_hub\"")
+        XCTAssertEqual(try JSONDecoder().decode(DeviceType.self, from: encoded), .tvHub)
+
+        // Default safety policy
+        let defaults = JarvisSettings()
+        XCTAssertFalse(defaults.liveClipboardAutoSync)
+        XCTAssertFalse(defaults.showOverlayCaptions)
+        XCTAssertTrue(defaults.conversationContinuityEnabled)
+
+        let devSettings = MeshDeviceSettings()
+        XCTAssertFalse(devSettings.liveClipboardAutoSync)
+        XCTAssertFalse(devSettings.showOverlayCaptions)
+        XCTAssertFalse(devSettings.hotkeyEnabled)
+        XCTAssertTrue(devSettings.conversationContinuityEnabled)
+
+        // Backward-compatible decoding of legacy JarvisSettings JSON missing new v5.0.0 keys
+        let legacyJson = Data("{\"provider\":\"GEMINI\",\"userTitle\":\"Captain\"}".utf8)
+        let decodedSettings = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertEqual(decodedSettings.userTitle, "Captain")
+        XCTAssertFalse(decodedSettings.liveClipboardAutoSync)
+        XCTAssertFalse(decodedSettings.showOverlayCaptions)
+
+        // Backward-compatible decoding of legacy JarvisReminder JSON missing dismissedAtMs
+        let legacyRemJson = Data("{\"syncUid\":\"rem_1\",\"title\":\"Check\",\"message\":\"Test\",\"triggerAtMs\":100,\"updatedAtMs\":200}".utf8)
+        let decodedRem = try JSONDecoder().decode(JarvisReminder.self, from: legacyRemJson)
+        XCTAssertEqual(decodedRem.syncUid, "rem_1")
+        XCTAssertEqual(decodedRem.dismissedAtMs, 0)
+    }
+
+    func testSelfAwarenessAndMeshTopologyInPersonaPrompt() {
+        var settings = JarvisSettings()
+        settings.deviceId = "dev_ipad00112233"
+        settings.deviceName = "Studio Tablet"
+        settings.deviceType = .tablet
+
+        let selfRec = MeshDeviceRecord(
+            deviceId: settings.deviceId,
+            displayName: settings.deviceName,
+            deviceType: .tablet,
+            platform: "ipados",
+            capabilities: MeshCapabilities.appleDefault,
+            batteryPct: 88,
+            charging: false,
+            online: true
+        )
+        let deskRec = MeshDeviceRecord(
+            deviceId: "dev_win44556677",
+            displayName: "Main Workstation",
+            deviceType: .desktop,
+            platform: "windows",
+            capabilities: ["screen_vision", "mouse_keyboard_pilot", "clipboard"],
+            batteryPct: 100,
+            charging: true,
+            online: true
+        )
+        let phoneRec = MeshDeviceRecord(
+            deviceId: "dev_and88990011",
+            displayName: "Pocket Phone",
+            deviceType: .phone,
+            platform: "android",
+            capabilities: ["whatsapp", "sms", "camera_peek"],
+            batteryPct: 62,
+            charging: false,
+            online: false
+        )
+
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: true,
+            selfDevice: selfRec,
+            meshDevices: [selfRec, deskRec, phoneRec]
+        )
+
+        XCTAssertTrue(prompt.contains("## Current Device (Self)"))
+        XCTAssertTrue(prompt.contains("Display Name: Studio Tablet"))
+        XCTAssertTrue(prompt.contains("Device Type: tablet"))
+        XCTAssertTrue(prompt.contains("Platform: ipados"))
+        XCTAssertTrue(prompt.contains("Device ID: dev_ipad00112233"))
+        XCTAssertTrue(prompt.contains("## Connected Mesh Devices"))
+        XCTAssertTrue(prompt.contains("[THIS DEVICE] Studio Tablet"))
+        XCTAssertTrue(prompt.contains("Main Workstation (desktop · windows · dev_win44556677) — ONLINE"))
+        XCTAssertTrue(prompt.contains("Pocket Phone (phone · android · dev_and88990011) — OFFLINE"))
+        XCTAssertTrue(prompt.contains("mesh_list_devices"))
+        XCTAssertTrue(prompt.contains("mesh_device_action"))
+        XCTAssertTrue(prompt.contains("mesh_rename_device"))
+    }
+
+    // MARK: - Stage C Interconnectivity Features Tests
+
+    func testNWayFourDeviceWakeArbitrationDeterministicOrderIndependent() async {
+        // 1. Unlocked device beats 3 louder locked devices
+        let claims1 = [
+            WakeClaim(device: "desktop", peakRms: 0.65, screenUnlocked: false, userActiveLast30s: true, tsMs: 100, deviceId: "dev_a"),
+            WakeClaim(device: "phone", peakRms: 0.55, screenUnlocked: false, userActiveLast30s: true, tsMs: 101, deviceId: "dev_b"),
+            WakeClaim(device: "tablet", peakRms: 0.14, screenUnlocked: true, userActiveLast30s: false, tsMs: 102, deviceId: "dev_c"),
+            WakeClaim(device: "laptop", peakRms: 0.40, screenUnlocked: false, userActiveLast30s: false, tsMs: 103, deviceId: "dev_d")
+        ]
+        XCTAssertEqual(WakeArbitrator.resolveWinner(claims: claims1), "dev_c")
+        XCTAssertEqual(WakeArbitrator.resolveWinner(claims: claims1.reversed()), "dev_c")
+
+        // 2. Among 4 unlocked devices, peak RMS exceeding others by >0.015 wins
+        let claims2 = [
+            WakeClaim(device: "desktop", peakRms: 0.21, screenUnlocked: true, userActiveLast30s: true, tsMs: 200, deviceId: "dev_1"),
+            WakeClaim(device: "laptop", peakRms: 0.44, screenUnlocked: true, userActiveLast30s: false, tsMs: 201, deviceId: "dev_2"),
+            WakeClaim(device: "phone", peakRms: 0.30, screenUnlocked: true, userActiveLast30s: true, tsMs: 202, deviceId: "dev_3"),
+            WakeClaim(device: "tablet", peakRms: 0.41, screenUnlocked: true, userActiveLast30s: true, tsMs: 203, deviceId: "dev_4")
+        ]
+        XCTAssertEqual(WakeArbitrator.resolveWinner(claims: claims2), "dev_2")
+
+        // 3. Within 0.015 RMS margin, userActiveLast30s breaks tie; if still tied, deterministic deviceId wins
+        let claims3 = [
+            WakeClaim(device: "tablet", peakRms: 0.35, screenUnlocked: true, userActiveLast30s: true, tsMs: 300, deviceId: "dev_z"),
+            WakeClaim(device: "phone", peakRms: 0.36, screenUnlocked: true, userActiveLast30s: true, tsMs: 301, deviceId: "dev_a"),
+            WakeClaim(device: "laptop", peakRms: 0.355, screenUnlocked: true, userActiveLast30s: false, tsMs: 302, deviceId: "dev_0"),
+            WakeClaim(device: "desktop", peakRms: 0.12, screenUnlocked: true, userActiveLast30s: true, tsMs: 303, deviceId: "dev_00")
+        ]
+        XCTAssertEqual(WakeArbitrator.resolveWinner(claims: claims3), "dev_a")
+        XCTAssertEqual(WakeArbitrator.resolveWinner(claims: claims3.reversed()), "dev_a")
+
+        // 4. Async collectAndResolve across remote claims
+        let local = WakeClaim(device: "tablet", peakRms: 0.50, screenUnlocked: true, userActiveLast30s: true, tsMs: 400, deviceId: "dev_local")
+        let winner = await WakeArbitrator.collectAndResolve(
+            localClaim: local,
+            windowMs: 5,
+            broadcast: { _ in },
+            collectRemoteClaims: {
+                [
+                    WakeClaim(device: "phone", peakRms: 0.25, screenUnlocked: true, userActiveLast30s: true, tsMs: 401, deviceId: "dev_peer1"),
+                    WakeClaim(device: "desktop", peakRms: 0.30, screenUnlocked: true, userActiveLast30s: false, tsMs: 402, deviceId: "dev_peer2")
+                ]
+            }
+        )
+        XCTAssertEqual(winner, "dev_local")
+    }
+
+    func testDismissEverywhereReminderCrdtSyncAndBuiltInMeshProtocols() throws {
+        let tmpA = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_rem_a_\(UUID().uuidString).json")
+        let tmpB = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_rem_b_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tmpA)
+            try? FileManager.default.removeItem(at: tmpB)
+        }
+
+        let storeA = JarvisStore(fileURL: tmpA)
+        let storeB = JarvisStore(fileURL: tmpB)
+
+        // Built-in multi-device coordinated protocols must be seeded
+        let protoTriggers = Set(storeA.listProtocols().map(\.triggerPhrase))
+        XCTAssertTrue(protoTriggers.contains("focus protocol"))
+        XCTAssertTrue(protoTriggers.contains("study mode"))
+        XCTAssertTrue(protoTriggers.contains("gaming mode"))
+        XCTAssertTrue(protoTriggers.contains("bedtime"))
+        XCTAssertTrue(protoTriggers.contains("morning briefing"))
+        XCTAssertTrue(protoTriggers.contains("leaving home"))
+
+        // Add reminder on A and sync to B
+        let rem = storeA.addReminder(
+            title: "Take Medication",
+            message: "Evening dose",
+            triggerAtMs: Int64(Date().timeIntervalSince1970 * 1000.0) + 60_000,
+            syncUid: "rem_sync_42"
+        )
+        _ = storeB.mergeSyncSnapshot(storeA.exportSyncSnapshot())
+        XCTAssertEqual(storeB.listReminders(activeOnly: true).count, 1)
+
+        // Dismiss on A -> propagates dismissed_at_ms to B and reports dismissedReminderUids
+        let dismissed = try XCTUnwrap(storeA.dismissReminder(syncUidOrTitle: rem.syncUid))
+        XCTAssertFalse(dismissed.active)
+        XCTAssertGreaterThan(dismissed.dismissedAtMs, 0)
+
+        let outcome = storeB.mergeSyncSnapshotDetailed(storeA.exportSyncSnapshot())
+        XCTAssertTrue(outcome.dismissedReminderUids.contains("rem_sync_42"))
+        XCTAssertEqual(storeB.listReminders(activeOnly: true).count, 0)
+    }
+
+    func testEncryptedConversationTailRoundtripCrdtAndPersonaInjection() throws {
+        let meshSecret = KeychainStore.randomBase64Url(byteCount: 32)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+
+        // 10 turns -> trimmed to rolling 8 turns
+        let turns = (1...10).map { idx in
+            MeshConversationTurn(
+                role: idx % 2 == 1 ? "user" : "assistant",
+                text: "Turn \(idx) message",
+                tsMs: nowMs - Int64((10 - idx) * 1000),
+                deviceName: idx % 2 == 1 ? "Main Desktop" : "Main Desktop"
+            )
+        }
+
+        let encrypted = try CryptoBootstrap.encryptConversationTail(
+            meshSecret: meshSecret,
+            turns: turns,
+            updatedAtMs: nowMs
+        )
+        let decrypted = try CryptoBootstrap.decryptConversationTail(meshSecret: meshSecret, tail: encrypted)
+        XCTAssertEqual(decrypted.count, 8)
+        XCTAssertEqual(decrypted.first?.text, "Turn 3 message")
+        XCTAssertEqual(decrypted.last?.text, "Turn 10 message")
+
+        // Wrong key rejected
+        let wrongKey = KeychainStore.randomBase64Url(byteCount: 32)
+        XCTAssertThrowsError(try CryptoBootstrap.decryptConversationTail(meshSecret: wrongKey, tail: encrypted))
+
+        // CRDT LWW merge across stores
+        let tmpA = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_tail_a_\(UUID().uuidString).json")
+        let tmpB = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_tail_b_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tmpA)
+            try? FileManager.default.removeItem(at: tmpB)
+        }
+        let storeA = JarvisStore(fileURL: tmpA)
+        let storeB = JarvisStore(fileURL: tmpB)
+        storeA.setConversationTail(encrypted, notify: false)
+        let mergeOutcome = storeB.mergeSyncSnapshotDetailed(storeA.exportSyncSnapshot())
+        XCTAssertEqual(mergeOutcome.updatedConversationTail?.updatedAtMs, nowMs)
+        XCTAssertEqual(storeB.getConversationTail()?.iv, encrypted.iv)
+
+        // Persona injection of Recent Cross-Device Conversation Context
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            pcLinked: true,
+            recentCrossDeviceTurns: Array(decrypted.suffix(2))
+        )
+        XCTAssertTrue(prompt.contains("## Recent Cross-Device Conversation Context"))
+        XCTAssertTrue(prompt.contains("[Main Desktop]"))
+        XCTAssertTrue(prompt.contains("Turn 10 message"))
+    }
+
+    func testSha256ClipboardLoopGuardAndOptInDefaultOff() throws {
+        // Known NIST SHA-256 vector for "abc"
+        XCTAssertEqual(
+            CryptoBootstrap.sha256Hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+
+        let suite = "com.jarvis.tests.clip.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_clip_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: defaults, serviceName: "com.jarvis.tests.clipsvc.\(UUID().uuidString)")
+        let store = JarvisStore(fileURL: tmp)
+        let fx = StarkSoundEffects { false }
+        let client = PcLinkClient(keychain: keychain, store: store, soundFX: fx)
+
+        // STRICTLY OFF by default -> inbound clipboard push must be rejected
+        XCTAssertFalse(keychain.loadSettings().liveClipboardAutoSync)
+        XCTAssertFalse(client.shouldAcceptInboundClipboardPush(text: "hello mesh", sha256: nil))
+
+        // When user explicitly opts in -> accepted once, then loop-guarded on repeat
+        _ = keychain.updateSettings { $0.liveClipboardAutoSync = true }
+        let hash = CryptoBootstrap.sha256Hex("hello mesh")
+        XCTAssertTrue(client.shouldAcceptInboundClipboardPush(text: "hello mesh", sha256: hash))
+        XCTAssertFalse(client.shouldAcceptInboundClipboardPush(text: "hello mesh", sha256: hash))
+        // Different content accepted cleanly
+        XCTAssertTrue(client.shouldAcceptInboundClipboardPush(text: "second snippet", sha256: nil))
+    }
+
+    func testCapabilityAutoRoutingAndLanBeforeVpnRoamingOrder() throws {
+        let suite = "com.jarvis.tests.cap.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_cap_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: defaults, serviceName: "com.jarvis.tests.capsvc.\(UUID().uuidString)")
+        _ = keychain.updateSettings {
+            $0.deviceId = "dev_ipad_self"
+            $0.deviceName = "Studio Tablet"
+            $0.deviceType = .tablet
+        }
+        let store = JarvisStore(fileURL: tmp)
+        let fx = StarkSoundEffects { false }
+        let client = PcLinkClient(keychain: keychain, store: store, soundFX: fx)
+
+        let offlinePhone = MeshDeviceRecord(
+            deviceId: "dev_and_old",
+            displayName: "Backup Phone",
+            deviceType: .phone,
+            platform: "android",
+            capabilities: ["whatsapp", "sms"],
+            online: false,
+            lastSeenMs: 100
+        )
+        let onlinePhone = MeshDeviceRecord(
+            deviceId: "dev_and_live",
+            displayName: "Pocket Phone",
+            deviceType: .phone,
+            platform: "android",
+            capabilities: ["whatsapp", "ir_blaster", "dnd"],
+            online: true,
+            lastSeenMs: 500
+        )
+        let onlineDesktop = MeshDeviceRecord(
+            deviceId: "dev_win_live",
+            displayName: "Workstation",
+            deviceType: .desktop,
+            platform: "windows",
+            capabilities: ["screen_vision", "powershell", "mouse_keyboard_pilot"],
+            online: true,
+            lastSeenMs: 600
+        )
+        store.upsertMeshDevice(offlinePhone, notify: false)
+        store.upsertMeshDevice(onlinePhone, notify: false)
+        store.upsertMeshDevice(onlineDesktop, notify: false)
+
+        XCTAssertEqual(client.findDevice(withCapability: "whatsapp")?.deviceId, "dev_and_live")
+        XCTAssertEqual(client.findDevice(withCapability: "ir_blaster")?.deviceId, "dev_and_live")
+        XCTAssertEqual(client.findDevice(withCapability: "powershell")?.deviceId, "dev_win_live")
+        XCTAssertNil(client.findDevice(withCapability: "nonexistent_cap"))
+
+        // Persona injects Smart Capability Auto-Routing hints for online Android & Windows peers
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: keychain.loadSettings(),
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            pcLinked: true,
+            meshDevices: [offlinePhone, onlinePhone, onlineDesktop]
+        )
+        XCTAssertTrue(prompt.contains("Smart Capability Auto-Routing"))
+        XCTAssertTrue(prompt.contains("Pocket Phone"))
+        XCTAssertTrue(prompt.contains("Workstation"))
+        XCTAssertTrue(prompt.contains("mesh_intercom_announce"))
+        XCTAssertTrue(prompt.contains("mesh_handoff_media"))
+        XCTAssertTrue(prompt.contains("dismiss_reminder"))
+
+        // LAN-before-VPN deterministic endpoint ordering (mDNS LAN -> stored LAN -> Tailscale 100.64/10 VPN)
+        let ordered = PcLinkClient.prioritizeEndpoints(
+            mdnsUrls: ["http://100.64.5.10:8765", "http://192.168.1.20:8765", "http://192.168.1.99:8765"],
+            savedBridgeUrl: "http://100.64.5.11:8765",
+            peerLanUrls: ["http://192.168.1.30:8765", "http://192.168.1.20:8765"],
+            peerVpnUrls: ["http://100.64.5.12:8765", "http://100.64.5.10:8765"],
+            selfIps: ["192.168.1.99"]
+        )
+        XCTAssertEqual(ordered, [
+            "http://192.168.1.20:8765",
+            "http://192.168.1.30:8765",
+            "http://100.64.5.10:8765",
+            "http://100.64.5.11:8765",
+            "http://100.64.5.12:8765"
+        ])
+    }
 }

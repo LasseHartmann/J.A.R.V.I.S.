@@ -7,6 +7,10 @@ import com.jarvis.assistant.agent.ChatMessage
 import com.jarvis.assistant.agent.JarvisMemory
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
+import com.jarvis.assistant.agent.MeshCrdtMerge
+import com.jarvis.assistant.agent.MeshDeviceRecord
+import com.jarvis.assistant.agent.MeshDeviceType
+import com.jarvis.assistant.agent.MeshGlobalConfigRecord
 import com.jarvis.assistant.agent.MessageRole
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.ToolExecutionTrace
@@ -33,6 +37,7 @@ interface JarvisStore {
     ): Long = -1L
     fun updateReminderTrigger(id: Long, nextTriggerMs: Long) = Unit
     fun deactivateReminder(id: Long) = Unit
+    fun dismissReminder(syncUidOrTitle: String): List<JarvisReminder> = emptyList()
     fun deleteReminder(id: Long): Boolean = false
     fun logAudit(
         toolName: String,
@@ -42,6 +47,20 @@ interface JarvisStore {
         success: Boolean,
         summary: String
     )
+    fun upsertMeshDevice(device: MeshDeviceRecord, triggerSync: Boolean = true): Boolean = false
+    fun listMeshDevices(includeRevoked: Boolean = false): List<MeshDeviceRecord> = emptyList()
+    fun updateMeshDeviceProfile(
+        deviceId: String,
+        displayName: String? = null,
+        deviceType: String? = null,
+        perDeviceSettingsJson: String? = null,
+        revoked: Boolean? = null,
+        triggerSync: Boolean = true
+    ): MeshDeviceRecord? = null
+    fun getMeshGlobalConfig(): MeshGlobalConfigRecord? = null
+    fun upsertMeshGlobalConfig(config: MeshGlobalConfigRecord, triggerSync: Boolean = true): Boolean = false
+    fun getConversationTailConfig(): MeshGlobalConfigRecord? = null
+    fun upsertConversationTailConfig(config: MeshGlobalConfigRecord, triggerSync: Boolean = true): Boolean = false
 }
 
 class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore {
@@ -49,6 +68,18 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
     private val lock = Any()
     @Volatile
     var onSyncMutation: (() -> Unit)? = null
+
+    @Volatile
+    var onSelfDeviceRemotelyUpdated: ((MeshDeviceRecord) -> Unit)? = null
+
+    @Volatile
+    var onGlobalConfigRemotelyUpdated: ((MeshGlobalConfigRecord) -> Unit)? = null
+
+    @Volatile
+    var onConversationTailRemotelyUpdated: ((MeshGlobalConfigRecord) -> Unit)? = null
+
+    @Volatile
+    var onRemindersDismissedRemotely: ((List<Long>) -> Unit)? = null
 
     private val _messages = MutableStateFlow(loadRecentMessages())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
@@ -64,6 +95,9 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
 
     private val _reminders = MutableStateFlow(loadActiveReminders())
     val reminders: StateFlow<List<JarvisReminder>> = _reminders.asStateFlow()
+
+    private val _meshDevices = MutableStateFlow(loadAllMeshDevices())
+    val meshDevices: StateFlow<List<MeshDeviceRecord>> = _meshDevices.asStateFlow()
 
     fun addMessage(message: ChatMessage): Long = synchronized(lock) {
         val db = dbHelper.writableDatabase
@@ -208,7 +242,10 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
     }
 
     override fun deactivateReminder(id: Long) = synchronized(lock) {
-        val values = ContentValues().apply { put("active", 0) }
+        val values = ContentValues().apply {
+            put("active", 0)
+            put("dismissed_at_ms", System.currentTimeMillis())
+        }
         dbHelper.writableDatabase.update(
             JarvisDatabaseHelper.TABLE_REMINDERS,
             values,
@@ -216,6 +253,50 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             arrayOf(id.toString())
         )
         _reminders.value = loadActiveReminders()
+        onSyncMutation?.invoke()
+        Unit
+    }
+
+    /**
+     * Dismisses matching active reminder(s) by sync_uid (`phone_<id>`), numeric ID, or title/message keyword,
+     * stamping `dismissed_at_ms = now` and `active = 0`, then triggers CRDT `sync_delta` across all mesh devices.
+     */
+    override fun dismissReminder(syncUidOrTitle: String): List<JarvisReminder> {
+        val q = syncUidOrTitle.trim()
+        if (q.isBlank()) return emptyList()
+        val now = System.currentTimeMillis()
+        val dismissed = synchronized(lock) {
+            val active = loadActiveReminders()
+            val numericId = q.removePrefix("phone_").toLongOrNull()
+            val matched = when {
+                numericId != null -> active.filter { it.id == numericId }
+                else -> active.filter {
+                    it.title.equals(q, ignoreCase = true) ||
+                        it.title.contains(q, ignoreCase = true) ||
+                        it.message.contains(q, ignoreCase = true)
+                }
+            }
+            if (matched.isEmpty()) return emptyList()
+            val db = dbHelper.writableDatabase
+            matched.forEach { rem ->
+                val values = ContentValues().apply {
+                    put("active", 0)
+                    put("dismissed_at_ms", now)
+                }
+                db.update(
+                    JarvisDatabaseHelper.TABLE_REMINDERS,
+                    values,
+                    "id = ?",
+                    arrayOf(rem.id.toString())
+                )
+            }
+            _reminders.value = loadActiveReminders()
+            matched.map { it.copy(active = false, dismissedAtMs = now) }
+        }
+        if (dismissed.isNotEmpty()) {
+            onSyncMutation?.invoke()
+        }
+        return dismissed
     }
 
     override fun deleteReminder(id: Long): Boolean = synchronized(lock) {
@@ -254,7 +335,141 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         _auditLogs.value = emptyList()
     }
 
-    /** Exports memories, custom protocols, and active reminders for bidirectional Windows CRDT sync. */
+    override fun upsertMeshDevice(device: MeshDeviceRecord, triggerSync: Boolean): Boolean {
+        val id = device.deviceId.trim()
+        if (id.isBlank()) return false
+        var changed = false
+        synchronized(lock) {
+            val existing = loadMeshDeviceByIdLocked(id)
+            if (existing != null && existing.updatedAtMs > device.updatedAtMs) {
+                return false
+            }
+            writeMeshDeviceLocked(device.copy(deviceId = id))
+            _meshDevices.value = loadAllMeshDevices()
+            changed = true
+        }
+        if (changed && triggerSync) {
+            onSyncMutation?.invoke()
+        }
+        return changed
+    }
+
+    fun updateMeshDeviceTelemetry(
+        deviceId: String,
+        batteryPct: Int,
+        charging: Boolean,
+        lastSeenMs: Long,
+        lanUrls: List<String>? = null,
+        vpnUrls: List<String>? = null,
+        capabilities: List<String>? = null,
+        appVersion: String? = null
+    ) = synchronized(lock) {
+        val existing = loadMeshDeviceByIdLocked(deviceId) ?: return
+        val updated = existing.copy(
+            batteryPct = if (batteryPct >= 0) batteryPct else existing.batteryPct,
+            charging = charging,
+            lastSeenMs = maxOf(lastSeenMs, existing.lastSeenMs),
+            lanUrls = lanUrls?.takeIf { it.isNotEmpty() } ?: existing.lanUrls,
+            vpnUrls = vpnUrls?.takeIf { it.isNotEmpty() } ?: existing.vpnUrls,
+            capabilities = capabilities?.takeIf { it.isNotEmpty() } ?: existing.capabilities,
+            appVersion = appVersion?.takeIf { it.isNotBlank() } ?: existing.appVersion
+        )
+        writeMeshDeviceLocked(updated)
+        _meshDevices.value = loadAllMeshDevices()
+    }
+
+    override fun listMeshDevices(includeRevoked: Boolean): List<MeshDeviceRecord> = synchronized(lock) {
+        val all = _meshDevices.value
+        if (includeRevoked) all else all.filter { !it.revoked }
+    }
+
+    fun getMeshDevice(deviceId: String): MeshDeviceRecord? = synchronized(lock) {
+        loadMeshDeviceByIdLocked(deviceId)
+    }
+
+    override fun updateMeshDeviceProfile(
+        deviceId: String,
+        displayName: String?,
+        deviceType: String?,
+        perDeviceSettingsJson: String?,
+        revoked: Boolean?,
+        triggerSync: Boolean
+    ): MeshDeviceRecord? {
+        val updated = synchronized(lock) {
+            val existing = loadMeshDeviceByIdLocked(deviceId) ?: return null
+            val nextTs = maxOf(System.currentTimeMillis(), existing.updatedAtMs + 1L)
+            val nextRecord = existing.copy(
+                displayName = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: existing.displayName,
+                deviceType = deviceType?.let { MeshDeviceType.normalizeWire(it) } ?: existing.deviceType,
+                perDeviceSettingsJson = perDeviceSettingsJson?.takeIf { it.isNotBlank() } ?: existing.perDeviceSettingsJson,
+                revoked = revoked ?: existing.revoked,
+                updatedAtMs = nextTs
+            )
+            writeMeshDeviceLocked(nextRecord)
+            _meshDevices.value = loadAllMeshDevices()
+            nextRecord
+        }
+        if (triggerSync) {
+            onSyncMutation?.invoke()
+        }
+        return updated
+    }
+
+    fun deleteRemoteMeshDevices(keepSelfDeviceId: String) = synchronized(lock) {
+        dbHelper.writableDatabase.delete(
+            JarvisDatabaseHelper.TABLE_MESH_DEVICES,
+            "device_id != ?",
+            arrayOf(keepSelfDeviceId)
+        )
+        dbHelper.writableDatabase.delete(JarvisDatabaseHelper.TABLE_MESH_GLOBAL_CONFIG, null, null)
+        _meshDevices.value = loadAllMeshDevices()
+    }
+
+    override fun getMeshGlobalConfig(): MeshGlobalConfigRecord? = synchronized(lock) {
+        loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.DEFAULT_CONFIG_ID)
+    }
+
+    override fun upsertMeshGlobalConfig(config: MeshGlobalConfigRecord, triggerSync: Boolean): Boolean {
+        if (!config.isValid()) return false
+        var changed = false
+        synchronized(lock) {
+            val cid = MeshGlobalConfigRecord.DEFAULT_CONFIG_ID
+            val existing = loadMeshGlobalConfigLocked(cid)
+            if (existing != null && existing.updatedAtMs > config.updatedAtMs) {
+                return false
+            }
+            writeMeshGlobalConfigLocked(config.copy(configId = cid))
+            changed = true
+        }
+        if (changed && triggerSync) {
+            onSyncMutation?.invoke()
+        }
+        return changed
+    }
+
+    override fun getConversationTailConfig(): MeshGlobalConfigRecord? = synchronized(lock) {
+        loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.CONVERSATION_TAIL_CONFIG_ID)
+    }
+
+    override fun upsertConversationTailConfig(config: MeshGlobalConfigRecord, triggerSync: Boolean): Boolean {
+        if (!config.isValid()) return false
+        var changed = false
+        synchronized(lock) {
+            val cid = MeshGlobalConfigRecord.CONVERSATION_TAIL_CONFIG_ID
+            val existing = loadMeshGlobalConfigLocked(cid)
+            if (existing != null && existing.updatedAtMs > config.updatedAtMs) {
+                return false
+            }
+            writeMeshGlobalConfigLocked(config.copy(configId = cid))
+            changed = true
+        }
+        if (changed && triggerSync) {
+            onSyncMutation?.invoke()
+        }
+        return changed
+    }
+
+    /** Exports memories, custom protocols, reminders (active + recent dismissals), mesh devices, global_config, and conversation_tail for N-device CRDT sync. */
     fun exportSyncSnapshot(): JSONObject = synchronized(lock) {
         val now = System.currentTimeMillis()
         val memArr = JSONArray()
@@ -281,7 +496,8 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             )
         }
         val remArr = JSONArray()
-        loadActiveReminders().forEach { r ->
+        val dismissRetentionCutoff = now - 7L * 24L * 60L * 60L * 1000L
+        loadAllReminders().filter { it.active || it.dismissedAtMs >= dismissRetentionCutoff }.forEach { r ->
             remArr.put(
                 JSONObject()
                     .put("sync_uid", "phone_${r.id}")
@@ -291,111 +507,209 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
                     .put("repeat_daily", if (r.repeatDaily) 1 else 0)
                     .put("is_briefing", if (r.isBriefing) 1 else 0)
                     .put("active", if (r.active) 1 else 0)
-                    .put("updated_at_ms", now)
+                    .put("dismissed_at_ms", r.dismissedAtMs)
+                    .put("updated_at_ms", if (r.dismissedAtMs > 0L) r.dismissedAtMs else now)
                     .put("deleted", 0)
             )
         }
-        JSONObject()
+        val devicesArr = JSONArray()
+        loadAllMeshDevices().forEach { d ->
+            devicesArr.put(d.toWireJson())
+        }
+        val obj = JSONObject()
             .put("memories", memArr)
             .put("protocols", protoArr)
             .put("reminders", remArr)
+            .put("devices", devicesArr)
+        loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.DEFAULT_CONFIG_ID)?.takeIf { it.isValid() }?.let { gc ->
+            obj.put("global_config", gc.toWireJson())
+        }
+        loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.CONVERSATION_TAIL_CONFIG_ID)?.takeIf { it.isValid() }?.let { tail ->
+            obj.put("conversation_tail", tail.toWireJson())
+        }
+        obj
     }
 
-    /** Merges incoming memories, custom protocols, and reminders from Windows without firing sync echo. */
-    fun mergeSyncSnapshot(payload: JSONObject): Int = synchronized(lock) {
+    /** Merges incoming CRDT snapshot (memories, protocols, reminders, devices, global_config, conversation_tail) without firing sync echo. */
+    fun mergeSyncSnapshot(payload: JSONObject, selfDeviceId: String = ""): Int {
         var changes = 0
-        val db = dbHelper.writableDatabase
+        var updatedSelf: MeshDeviceRecord? = null
+        var updatedGlobal: MeshGlobalConfigRecord? = null
+        var updatedConversationTail: MeshGlobalConfigRecord? = null
+        val remotelyDismissedReminderIds = mutableListOf<Long>()
 
-        val mems = payload.optJSONArray("memories")
-        if (mems != null) {
-            val existingByKey = loadAllMemories().associateBy { it.key }
-            for (i in 0 until mems.length()) {
-                val m = mems.optJSONObject(i) ?: continue
-                val key = m.optString("mem_key").ifBlank { m.optString("key") }.trim().lowercase()
-                if (key.isBlank()) continue
-                val remoteTs = m.optLong("updated_at_ms", System.currentTimeMillis())
-                val deleted = m.optInt("deleted", 0) != 0 || m.optBoolean("deleted", false)
-                val existing = existingByKey[key]
-                if (deleted) {
-                    if (existing != null && remoteTs > existing.updatedAtMs) {
-                        db.delete(JarvisDatabaseHelper.TABLE_MEMORIES, "mem_key = ?", arrayOf(key))
+        synchronized(lock) {
+            val db = dbHelper.writableDatabase
+
+            val mems = payload.optJSONArray("memories")
+            if (mems != null) {
+                val existingByKey = loadAllMemories().associateBy { it.key }
+                for (i in 0 until mems.length()) {
+                    val m = mems.optJSONObject(i) ?: continue
+                    val key = m.optString("mem_key").ifBlank { m.optString("key") }.trim().lowercase()
+                    if (key.isBlank()) continue
+                    val remoteTs = m.optLong("updated_at_ms", System.currentTimeMillis())
+                    val deleted = m.optInt("deleted", 0) != 0 || m.optBoolean("deleted", false)
+                    val existing = existingByKey[key]
+                    if (deleted) {
+                        if (existing != null && remoteTs > existing.updatedAtMs) {
+                            db.delete(JarvisDatabaseHelper.TABLE_MEMORIES, "mem_key = ?", arrayOf(key))
+                            changes++
+                        }
+                    } else if (existing == null || remoteTs > existing.updatedAtMs) {
+                        val values = ContentValues().apply {
+                            put("mem_key", key)
+                            put("content", m.optString("content").trim())
+                            put("category", m.optString("category", "general").ifBlank { "general" })
+                            put("updated_at_ms", remoteTs)
+                        }
+                        db.insertWithOnConflict(JarvisDatabaseHelper.TABLE_MEMORIES, null, values, SQLiteDatabase.CONFLICT_REPLACE)
                         changes++
                     }
-                } else if (existing == null || remoteTs > existing.updatedAtMs) {
-                    val values = ContentValues().apply {
-                        put("mem_key", key)
-                        put("content", m.optString("content").trim())
-                        put("category", m.optString("category", "general").ifBlank { "general" })
-                        put("updated_at_ms", remoteTs)
-                    }
-                    db.insertWithOnConflict(JarvisDatabaseHelper.TABLE_MEMORIES, null, values, SQLiteDatabase.CONFLICT_REPLACE)
-                    changes++
                 }
             }
-        }
 
-        val protos = payload.optJSONArray("protocols")
-        if (protos != null) {
-            val existingByTrigger = loadAllProtocols().associateBy { it.triggerPhrase.lowercase() }
-            for (i in 0 until protos.length()) {
-                val p = protos.optJSONObject(i) ?: continue
-                val trig = p.optString("trigger_phrase").trim().lowercase()
-                if (trig.isBlank()) continue
-                val deleted = p.optInt("deleted", 0) != 0 || p.optBoolean("deleted", false)
-                val existing = existingByTrigger[trig]
-                if (existing?.isBuiltIn == true) continue
-                if (deleted) {
-                    if (existing != null) {
-                        db.delete(JarvisDatabaseHelper.TABLE_PROTOCOLS, "LOWER(trigger_phrase) = ? AND is_built_in = 0", arrayOf(trig))
+            val protos = payload.optJSONArray("protocols")
+            if (protos != null) {
+                val existingByTrigger = loadAllProtocols().associateBy { it.triggerPhrase.lowercase() }
+                for (i in 0 until protos.length()) {
+                    val p = protos.optJSONObject(i) ?: continue
+                    val trig = p.optString("trigger_phrase").trim().lowercase()
+                    if (trig.isBlank()) continue
+                    val deleted = p.optInt("deleted", 0) != 0 || p.optBoolean("deleted", false)
+                    val existing = existingByTrigger[trig]
+                    if (existing?.isBuiltIn == true) continue
+                    if (deleted) {
+                        if (existing != null) {
+                            db.delete(JarvisDatabaseHelper.TABLE_PROTOCOLS, "LOWER(trigger_phrase) = ? AND is_built_in = 0", arrayOf(trig))
+                            changes++
+                        }
+                    } else if (existing == null) {
+                        val values = ContentValues().apply {
+                            put("name", p.optString("name", trig).trim())
+                            put("trigger_phrase", trig)
+                            put("description", p.optString("description", "").trim())
+                            put("command_prompt", p.optString("command_prompt", "").trim())
+                            put("is_built_in", 0)
+                        }
+                        db.insertWithOnConflict(JarvisDatabaseHelper.TABLE_PROTOCOLS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
                         changes++
                     }
-                } else if (existing == null) {
-                    val values = ContentValues().apply {
-                        put("name", p.optString("name", trig).trim())
-                        put("trigger_phrase", trig)
-                        put("description", p.optString("description", "").trim())
-                        put("command_prompt", p.optString("command_prompt", "").trim())
-                        put("is_built_in", 0)
-                    }
-                    db.insertWithOnConflict(JarvisDatabaseHelper.TABLE_PROTOCOLS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
-                    changes++
                 }
+            }
+
+            val rems = payload.optJSONArray("reminders")
+            if (rems != null) {
+                val activeLocal = loadActiveReminders()
+                val existingBySig = activeLocal.associateBy { "${it.title.lowercase()}|${it.triggerAtMs}" }
+                val existingByUid = activeLocal.associateBy { "phone_${it.id}" }
+                val now = System.currentTimeMillis()
+                for (i in 0 until rems.length()) {
+                    val r = rems.optJSONObject(i) ?: continue
+                    val syncUid = r.optString("sync_uid").trim()
+                    val deleted = r.optInt("deleted", 0) != 0 || r.optBoolean("deleted", false)
+                    val active = r.optInt("active", 1) != 0
+                    val dismissedAt = r.optLong("dismissed_at_ms", 0L)
+                    val triggerAt = r.optLong("trigger_at_ms", 0L)
+                    val title = r.optString("title").trim()
+                    if (title.isBlank() && syncUid.isBlank()) continue
+                    val sig = "${title.lowercase()}|$triggerAt"
+                    val existing = existingByUid[syncUid]
+                        ?: existingBySig[sig]
+                        ?: if ((deleted || !active || dismissedAt > 0L) && title.isNotBlank()) {
+                            activeLocal.firstOrNull { it.title.equals(title, ignoreCase = true) }
+                        } else null
+                    if (deleted || !active || dismissedAt > 0L) {
+                        if (existing != null) {
+                            val values = ContentValues().apply {
+                                put("active", 0)
+                                put("dismissed_at_ms", if (dismissedAt > 0L) dismissedAt else now)
+                            }
+                            db.update(JarvisDatabaseHelper.TABLE_REMINDERS, values, "id = ?", arrayOf(existing.id.toString()))
+                            remotelyDismissedReminderIds.add(existing.id)
+                            changes++
+                        }
+                        continue
+                    }
+                    if (title.isBlank() || triggerAt <= now) continue
+                    if (existing == null) {
+                        val values = ContentValues().apply {
+                            put("title", title)
+                            put("message", r.optString("message", title).trim())
+                            put("trigger_at_ms", triggerAt)
+                            put("repeat_daily", if (r.optInt("repeat_daily", 0) != 0) 1 else 0)
+                            put("is_briefing", if (r.optInt("is_briefing", 0) != 0) 1 else 0)
+                            put("active", 1)
+                            put("dismissed_at_ms", 0L)
+                        }
+                        db.insert(JarvisDatabaseHelper.TABLE_REMINDERS, null, values)
+                        changes++
+                    }
+                }
+            }
+
+            val devicesArr = payload.optJSONArray("devices")
+            if (devicesArr != null) {
+                val remoteList = buildList {
+                    for (i in 0 until devicesArr.length()) {
+                        val obj = devicesArr.optJSONObject(i) ?: continue
+                        MeshDeviceRecord.fromWireJson(obj)?.let { add(it) }
+                    }
+                }
+                if (remoteList.isNotEmpty()) {
+                    val localById = loadAllMeshDevices().associateBy { it.deviceId }
+                    val merged = MeshCrdtMerge.mergeDevices(localById, remoteList, selfDeviceId)
+                    for (changedId in merged.changedIds) {
+                        merged.merged[changedId]?.let { rec ->
+                            writeMeshDeviceLocked(rec)
+                            changes++
+                        }
+                    }
+                    updatedSelf = merged.updatedSelfRecord
+                }
+            }
+
+            val globalObj = payload.optJSONObject("global_config")
+            if (globalObj != null) {
+                val remoteGlobal = MeshGlobalConfigRecord.fromWireJson(globalObj, MeshGlobalConfigRecord.DEFAULT_CONFIG_ID)
+                if (remoteGlobal != null) {
+                    val localGlobal = loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.DEFAULT_CONFIG_ID)
+                    if (MeshCrdtMerge.shouldAdoptGlobalConfig(localGlobal, remoteGlobal)) {
+                        writeMeshGlobalConfigLocked(remoteGlobal)
+                        updatedGlobal = remoteGlobal
+                        changes++
+                    }
+                }
+            }
+
+            val tailObj = payload.optJSONObject("conversation_tail")
+            if (tailObj != null) {
+                val remoteTail = MeshGlobalConfigRecord.fromWireJson(tailObj, MeshGlobalConfigRecord.CONVERSATION_TAIL_CONFIG_ID)
+                if (remoteTail != null) {
+                    val localTail = loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.CONVERSATION_TAIL_CONFIG_ID)
+                    if (MeshCrdtMerge.shouldAdoptGlobalConfig(localTail, remoteTail)) {
+                        writeMeshGlobalConfigLocked(remoteTail)
+                        updatedConversationTail = remoteTail
+                        changes++
+                    }
+                }
+            }
+
+            if (changes > 0) {
+                _memories.value = loadAllMemories()
+                _protocols.value = loadAllProtocols()
+                _reminders.value = loadActiveReminders()
+                _meshDevices.value = loadAllMeshDevices()
             }
         }
 
-        val rems = payload.optJSONArray("reminders")
-        if (rems != null) {
-            val existingKeys = loadActiveReminders().map { "${it.title.lowercase()}|${it.triggerAtMs}" }.toSet()
-            val now = System.currentTimeMillis()
-            for (i in 0 until rems.length()) {
-                val r = rems.optJSONObject(i) ?: continue
-                val deleted = r.optInt("deleted", 0) != 0 || r.optBoolean("deleted", false)
-                val active = r.optInt("active", 1) != 0
-                val triggerAt = r.optLong("trigger_at_ms", 0L)
-                val title = r.optString("title").trim()
-                if (deleted || !active || title.isBlank() || triggerAt <= now) continue
-                val sig = "${title.lowercase()}|$triggerAt"
-                if (sig !in existingKeys) {
-                    val values = ContentValues().apply {
-                        put("title", title)
-                        put("message", r.optString("message", title).trim())
-                        put("trigger_at_ms", triggerAt)
-                        put("repeat_daily", if (r.optInt("repeat_daily", 0) != 0) 1 else 0)
-                        put("is_briefing", if (r.optInt("is_briefing", 0) != 0) 1 else 0)
-                        put("active", 1)
-                    }
-                    db.insert(JarvisDatabaseHelper.TABLE_REMINDERS, null, values)
-                    changes++
-                }
-            }
+        if (remotelyDismissedReminderIds.isNotEmpty()) {
+            onRemindersDismissedRemotely?.invoke(remotelyDismissedReminderIds.distinct())
         }
-
-        if (changes > 0) {
-            _memories.value = loadAllMemories()
-            _protocols.value = loadAllProtocols()
-            _reminders.value = loadActiveReminders()
-        }
-        changes
+        updatedGlobal?.let { gc -> onGlobalConfigRemotelyUpdated?.invoke(gc) }
+        updatedConversationTail?.let { tail -> onConversationTailRemotelyUpdated?.invoke(tail) }
+        updatedSelf?.let { selfRec -> onSelfDeviceRemotelyUpdated?.invoke(selfRec) }
+        return changes
     }
 
     private fun loadRecentMessages(limit: Int = 80): List<ChatMessage> {
@@ -492,12 +806,17 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         return list
     }
 
-    private fun loadActiveReminders(): List<JarvisReminder> {
+    private fun loadActiveReminders(): List<JarvisReminder> = loadRemindersQuery(activeOnly = true)
+
+    private fun loadAllReminders(): List<JarvisReminder> = loadRemindersQuery(activeOnly = false)
+
+    private fun loadRemindersQuery(activeOnly: Boolean): List<JarvisReminder> {
         val list = mutableListOf<JarvisReminder>()
         val db = dbHelper.readableDatabase
+        val where = if (activeOnly) "WHERE active = 1" else ""
         runCatching {
             db.rawQuery(
-                "SELECT id, title, message, trigger_at_ms, repeat_daily, is_briefing, active FROM ${JarvisDatabaseHelper.TABLE_REMINDERS} WHERE active = 1 ORDER BY trigger_at_ms ASC",
+                "SELECT id, title, message, trigger_at_ms, repeat_daily, is_briefing, active, dismissed_at_ms FROM ${JarvisDatabaseHelper.TABLE_REMINDERS} $where ORDER BY trigger_at_ms ASC",
                 null
             ).use { cursor ->
                 while (cursor.moveToNext()) {
@@ -509,13 +828,135 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
                             triggerAtMs = cursor.getLong(3),
                             repeatDaily = cursor.getInt(4) == 1,
                             isBriefing = cursor.getInt(5) == 1,
-                            active = cursor.getInt(6) == 1
+                            active = cursor.getInt(6) == 1,
+                            dismissedAtMs = cursor.getLong(7)
                         )
                     )
                 }
             }
         }
         return list
+    }
+
+    private fun writeMeshDeviceLocked(device: MeshDeviceRecord) {
+        val values = ContentValues().apply {
+            put("device_id", device.deviceId)
+            put("display_name", device.displayName)
+            put("device_type", MeshDeviceType.normalizeWire(device.deviceType))
+            put("platform", device.platform.trim().lowercase().ifBlank { "android" })
+            put("capabilities_json", JSONArray(device.capabilities).toString())
+            put("lan_urls_json", JSONArray(device.lanUrls).toString())
+            put("vpn_urls_json", JSONArray(device.vpnUrls).toString())
+            put("per_device_settings_json", device.perDeviceSettingsJson.ifBlank { "{}" })
+            put("battery_pct", device.batteryPct)
+            put("charging", if (device.charging) 1 else 0)
+            put("app_version", device.appVersion)
+            put("last_seen_ms", device.lastSeenMs)
+            put("updated_at_ms", device.updatedAtMs)
+            put("revoked", if (device.revoked) 1 else 0)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict(
+            JarvisDatabaseHelper.TABLE_MESH_DEVICES,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    private fun loadMeshDeviceByIdLocked(deviceId: String): MeshDeviceRecord? {
+        val db = dbHelper.readableDatabase
+        return runCatching {
+            db.rawQuery(
+                """
+                SELECT device_id, display_name, device_type, platform, capabilities_json, lan_urls_json, vpn_urls_json,
+                       per_device_settings_json, battery_pct, charging, app_version, last_seen_ms, updated_at_ms, revoked
+                FROM ${JarvisDatabaseHelper.TABLE_MESH_DEVICES}
+                WHERE device_id = ?
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(deviceId)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) readMeshDeviceRow(cursor) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun loadAllMeshDevices(): List<MeshDeviceRecord> {
+        val list = mutableListOf<MeshDeviceRecord>()
+        val db = dbHelper.readableDatabase
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT device_id, display_name, device_type, platform, capabilities_json, lan_urls_json, vpn_urls_json,
+                       per_device_settings_json, battery_pct, charging, app_version, last_seen_ms, updated_at_ms, revoked
+                FROM ${JarvisDatabaseHelper.TABLE_MESH_DEVICES}
+                ORDER BY display_name COLLATE NOCASE ASC
+                """.trimIndent(),
+                null
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(readMeshDeviceRow(cursor))
+                }
+            }
+        }
+        return list
+    }
+
+    private fun readMeshDeviceRow(cursor: android.database.Cursor): MeshDeviceRecord {
+        fun parseList(raw: String?): List<String> = runCatching {
+            MeshDeviceRecord.jsonArrayToStrings(JSONArray(raw.orEmpty().ifBlank { "[]" }))
+        }.getOrDefault(emptyList())
+
+        return MeshDeviceRecord(
+            deviceId = cursor.getString(0),
+            displayName = cursor.getString(1),
+            deviceType = cursor.getString(2),
+            platform = cursor.getString(3),
+            capabilities = parseList(cursor.getString(4)),
+            lanUrls = parseList(cursor.getString(5)),
+            vpnUrls = parseList(cursor.getString(6)),
+            perDeviceSettingsJson = cursor.getString(7).orEmpty().ifBlank { "{}" },
+            batteryPct = cursor.getInt(8),
+            charging = cursor.getInt(9) == 1,
+            appVersion = cursor.getString(10).orEmpty(),
+            lastSeenMs = cursor.getLong(11),
+            updatedAtMs = cursor.getLong(12),
+            revoked = cursor.getInt(13) == 1
+        )
+    }
+
+    private fun loadMeshGlobalConfigLocked(configId: String = MeshGlobalConfigRecord.DEFAULT_CONFIG_ID): MeshGlobalConfigRecord? {
+        val db = dbHelper.readableDatabase
+        return runCatching {
+            db.rawQuery(
+                "SELECT config_id, updated_at_ms, iv, ciphertext FROM ${JarvisDatabaseHelper.TABLE_MESH_GLOBAL_CONFIG} WHERE config_id = ? LIMIT 1",
+                arrayOf(configId)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    MeshGlobalConfigRecord(
+                        configId = cursor.getString(0),
+                        updatedAtMs = cursor.getLong(1),
+                        iv = cursor.getString(2),
+                        ciphertext = cursor.getString(3)
+                    )
+                } else null
+            }
+        }.getOrNull()
+    }
+
+    private fun writeMeshGlobalConfigLocked(config: MeshGlobalConfigRecord) {
+        val values = ContentValues().apply {
+            put("config_id", config.configId.ifBlank { MeshGlobalConfigRecord.DEFAULT_CONFIG_ID })
+            put("updated_at_ms", config.updatedAtMs)
+            put("iv", config.iv)
+            put("ciphertext", config.ciphertext)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict(
+            JarvisDatabaseHelper.TABLE_MESH_GLOBAL_CONFIG,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
     }
 
     private fun serializeTraces(traces: List<ToolExecutionTrace>): String {

@@ -344,12 +344,23 @@ class JarvisOrchestrator:
         gemini = self.build_gemini_client()
         memories = self._db.list_memories()
         protocols = self._db.list_protocols()
+        mesh_devices = self._phone_hub.list_mesh_devices_with_status() if self._phone_hub else []
         phone_linked = bool(
-            (self._phone_hub and self._phone_hub.is_phone_connected) or s.paired_phone_name.strip()
+            (self._phone_hub and self._phone_hub.has_mesh_peers) or s.paired_phone_name.strip()
         )
         phone_ctx = self._phone_hub.phone_status_summary() if self._phone_hub else "Phone not linked."
+        cross_device_ctx: list[dict[str, Any]] | None = None
+        if len(self._history) <= 1 and s.conversation_continuity_enabled and self._phone_hub:
+            cross_device_ctx = self._phone_hub.get_recent_cross_device_context(max_age_sec=1800.0)
         system_prompt = build_system_prompt(
-            s, self._telemetry_provider(), phone_ctx, memories, protocols, phone_linked=phone_linked
+            s,
+            self._telemetry_provider(),
+            phone_ctx,
+            memories,
+            protocols,
+            phone_linked=phone_linked,
+            mesh_devices=mesh_devices,
+            cross_device_history=cross_device_ctx,
         )
         all_specs = self._registry.specs()
         tool_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
@@ -504,6 +515,18 @@ class JarvisOrchestrator:
                 self._active_speech = None
                 if play_done_cue:
                     self._sound_fx.play(StarkCue.DONE)
+
+            if final_reply and s.conversation_continuity_enabled and self._phone_hub:
+                try:
+                    await self._phone_hub.publish_conversation_turns(
+                        [
+                            {"role": "user", "text": user_text or "[Voice request]"},
+                            {"role": "assistant", "text": final_reply},
+                        ],
+                        broadcast=True,
+                    )
+                except Exception as exc:
+                    log.debug("Could not publish conversation continuity tail: %s", exc)
 
             await self._emit_ui({"type": "transcript", "user": user_text, "assistant": final_reply})
             return final_reply
@@ -683,6 +706,8 @@ class JarvisOrchestrator:
                 await asyncio.sleep(15.0)
                 now_ms = int(time.time() * 1000)
                 for rem in self._db.list_reminders(active_only=True):
+                    if int(rem.get("dismissed_at_ms") or 0) > 0:
+                        continue
                     trig = int(rem.get("trigger_at_ms") or 0)
                     if trig <= 0 or trig > now_ms:
                         continue
@@ -708,6 +733,33 @@ class JarvisOrchestrator:
                 break
             except Exception as exc:
                 log.warning("Reminder scheduler error: %s", exc)
+
+    async def speak_announcement(self, message: str, caption: str | None = None) -> None:
+        """Speaks an Intercom or Mesh announcement aloud using Gemini 3.8 Neural TTS if enabled."""
+        clean = (message or "").strip()
+        if not clean:
+            return
+        s = self._settings_store.current
+        loop = asyncio.get_running_loop()
+        self._sound_fx.play(StarkCue.WAKE)
+        await self._set_state("SPEAKING", caption or clean, overlay_visible=True)
+        try:
+            if s.tts_enabled and s.gemini_api_key.strip():
+                sp = SpeechStreamSession(
+                    tts_client=self._tts_client,
+                    api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+                    voice_name=s.voice_profile,
+                    language=detect_spoken_language(clean, s.language_mode),
+                    dsp_enabled=s.intercom_dsp_enabled,
+                    on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+                )
+                self._active_speech = sp
+                sp.start()
+                await sp.enqueue(clean)
+                await sp.finish()
+                self._active_speech = None
+        finally:
+            await self._set_state("IDLE", "", overlay_visible=False)
 
     async def _speak_proactive(self, text: str) -> None:
         s = self._settings_store.current

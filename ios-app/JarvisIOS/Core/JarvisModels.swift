@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -347,6 +348,482 @@ enum RiskLevel: String, Codable, Sendable {
     case critical = "CRITICAL"
 }
 
+enum DeviceType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case desktop = "desktop"
+    case laptop = "laptop"
+    case phone = "phone"
+    case tablet = "tablet"
+    case tvHub = "tv_hub"
+    case other = "other"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .desktop: return "Desktop PC"
+        case .laptop: return "Laptop"
+        case .phone: return "Phone"
+        case .tablet: return "Tablet"
+        case .tvHub: return "TV Hub"
+        case .other: return "Other"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .desktop: return "desktopcomputer"
+        case .laptop: return "laptopcomputer"
+        case .phone: return "iphone"
+        case .tablet: return "ipad"
+        case .tvHub: return "appletv"
+        case .other: return "cpu"
+        }
+    }
+
+    static func fromWire(_ raw: String) -> DeviceType {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "desktop", "pc", "workstation": return .desktop
+        case "laptop", "notebook": return .laptop
+        case "phone", "iphone", "smartphone", "mobile": return .phone
+        case "tablet", "ipad": return .tablet
+        case "tv_hub", "tvhub", "tv": return .tvHub
+        default: return DeviceType(rawValue: raw.lowercased()) ?? .other
+        }
+    }
+
+    /// Non-isolated Apple hardware form-factor heuristic safe to call from any thread or initializer.
+    static func detectAppleDeviceTypeNonIsolated() -> DeviceType {
+        #if targetEnvironment(simulator)
+        if let simModel = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"],
+           simModel.lowercased().contains("ipad") {
+            return .tablet
+        }
+        #endif
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let machine = withUnsafePointer(to: &systemInfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(_SYS_NAMELEN)) {
+                String(cString: $0)
+            }
+        }
+        return machine.lowercased().contains("ipad") ? .tablet : .phone
+    }
+
+    static func detectApplePlatformNonIsolated() -> String {
+        detectAppleDeviceTypeNonIsolated() == .tablet ? "ipados" : "ios"
+    }
+}
+
+enum MeshCapabilities {
+    static let appleDefault: [String] = [
+        "apple_calendar",
+        "apple_reminders",
+        "apple_contacts",
+        "apple_shortcuts",
+        "camera_peek",
+        "clipboard",
+        "tts_neural",
+        "local_host"
+    ]
+}
+
+struct MeshDeviceSettings: Codable, Equatable, Sendable {
+    var wakeWordEnabled: Bool = true
+    var wakeWordModel: String = WakePhrase.heyJarvis.rawValue
+    var ttsEnabled: Bool = true
+    var showOverlayCaptions: Bool = false
+    var hotkeyEnabled: Bool = false
+    var safetyMode: String = SafetyMode.autonomous.rawValue
+    var liveClipboardAutoSync: Bool = false
+    var conversationContinuityEnabled: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case wakeWordEnabled = "wake_word_enabled"
+        case wakeWordModel = "wake_word_model"
+        case ttsEnabled = "tts_enabled"
+        case showOverlayCaptions = "show_overlay_captions"
+        case hotkeyEnabled = "hotkey_enabled"
+        case safetyMode = "safety_mode"
+        case liveClipboardAutoSync = "live_clipboard_auto_sync"
+        case conversationContinuityEnabled = "conversation_continuity_enabled"
+    }
+
+    init(
+        wakeWordEnabled: Bool = true,
+        wakeWordModel: String = WakePhrase.heyJarvis.rawValue,
+        ttsEnabled: Bool = true,
+        showOverlayCaptions: Bool = false,
+        hotkeyEnabled: Bool = false,
+        safetyMode: String = SafetyMode.autonomous.rawValue,
+        liveClipboardAutoSync: Bool = false,
+        conversationContinuityEnabled: Bool = true
+    ) {
+        self.wakeWordEnabled = wakeWordEnabled
+        self.wakeWordModel = wakeWordModel
+        self.ttsEnabled = ttsEnabled
+        self.showOverlayCaptions = showOverlayCaptions
+        self.hotkeyEnabled = hotkeyEnabled
+        self.safetyMode = safetyMode
+        self.liveClipboardAutoSync = liveClipboardAutoSync
+        self.conversationContinuityEnabled = conversationContinuityEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        wakeWordEnabled = try c.decodeIfPresent(Bool.self, forKey: .wakeWordEnabled) ?? true
+        wakeWordModel = try c.decodeIfPresent(String.self, forKey: .wakeWordModel) ?? WakePhrase.heyJarvis.rawValue
+        ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? true
+        showOverlayCaptions = try c.decodeIfPresent(Bool.self, forKey: .showOverlayCaptions) ?? false
+        hotkeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .hotkeyEnabled) ?? false
+        safetyMode = try c.decodeIfPresent(String.self, forKey: .safetyMode) ?? SafetyMode.autonomous.rawValue
+        liveClipboardAutoSync = try c.decodeIfPresent(Bool.self, forKey: .liveClipboardAutoSync) ?? false
+        conversationContinuityEnabled = try c.decodeIfPresent(Bool.self, forKey: .conversationContinuityEnabled) ?? true
+    }
+
+    func toWireDict() -> [String: Any] {
+        [
+            "wake_word_enabled": wakeWordEnabled,
+            "wake_word_model": wakeWordModel,
+            "tts_enabled": ttsEnabled,
+            "show_overlay_captions": showOverlayCaptions,
+            "hotkey_enabled": hotkeyEnabled,
+            "safety_mode": safetyMode,
+            "live_clipboard_auto_sync": liveClipboardAutoSync,
+            "conversation_continuity_enabled": conversationContinuityEnabled
+        ]
+    }
+
+    static func fromWireDict(_ dict: [String: Any]) -> MeshDeviceSettings {
+        func boolVal(_ key: String, fallback: Bool) -> Bool {
+            if let b = dict[key] as? Bool { return b }
+            if let n = dict[key] as? NSNumber { return n.intValue != 0 }
+            if let s = dict[key] as? String { return s == "1" || s.lowercased() == "true" }
+            return fallback
+        }
+        return MeshDeviceSettings(
+            wakeWordEnabled: boolVal("wake_word_enabled", fallback: true),
+            wakeWordModel: (dict["wake_word_model"] as? String) ?? WakePhrase.heyJarvis.rawValue,
+            ttsEnabled: boolVal("tts_enabled", fallback: true),
+            showOverlayCaptions: boolVal("show_overlay_captions", fallback: false),
+            hotkeyEnabled: boolVal("hotkey_enabled", fallback: false),
+            safetyMode: (dict["safety_mode"] as? String) ?? SafetyMode.autonomous.rawValue,
+            liveClipboardAutoSync: boolVal("live_clipboard_auto_sync", fallback: false),
+            conversationContinuityEnabled: boolVal("conversation_continuity_enabled", fallback: true)
+        )
+    }
+
+    static func fromLocalSettings(_ s: JarvisSettings) -> MeshDeviceSettings {
+        MeshDeviceSettings(
+            wakeWordEnabled: s.foregroundWakeEnabled,
+            wakeWordModel: s.wakePhrase.rawValue,
+            ttsEnabled: s.ttsEnabled,
+            showOverlayCaptions: s.showOverlayCaptions,
+            hotkeyEnabled: false,
+            safetyMode: s.safetyMode.rawValue,
+            liveClipboardAutoSync: s.liveClipboardAutoSync,
+            conversationContinuityEnabled: s.conversationContinuityEnabled
+        )
+    }
+}
+
+struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
+    var id: String { deviceId }
+    var deviceId: String
+    var displayName: String
+    var deviceType: DeviceType
+    var platform: String
+    var capabilities: [String] = []
+    var lanUrls: [String] = []
+    var vpnUrls: [String] = []
+    var perDeviceSettings: MeshDeviceSettings = MeshDeviceSettings()
+    var batteryPct: Int = -1
+    var charging: Bool = false
+    var online: Bool = false
+    var appVersion: String = "5.0.0"
+    var lastSeenMs: Int64 = 0
+    var updatedAtMs: Int64 = 0
+    var revoked: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case displayName = "display_name"
+        case deviceType = "device_type"
+        case platform
+        case capabilities
+        case lanUrls = "lan_urls"
+        case vpnUrls = "vpn_urls"
+        case perDeviceSettings = "per_device_settings"
+        case batteryPct = "battery_pct"
+        case charging
+        case online
+        case appVersion = "app_version"
+        case lastSeenMs = "last_seen_ms"
+        case updatedAtMs = "updated_at_ms"
+        case revoked
+    }
+
+    init(
+        deviceId: String,
+        displayName: String,
+        deviceType: DeviceType,
+        platform: String,
+        capabilities: [String] = [],
+        lanUrls: [String] = [],
+        vpnUrls: [String] = [],
+        perDeviceSettings: MeshDeviceSettings = MeshDeviceSettings(),
+        batteryPct: Int = -1,
+        charging: Bool = false,
+        online: Bool = false,
+        appVersion: String = "5.0.0",
+        lastSeenMs: Int64 = 0,
+        updatedAtMs: Int64 = 0,
+        revoked: Bool = false
+    ) {
+        self.deviceId = deviceId
+        self.displayName = displayName
+        self.deviceType = deviceType
+        self.platform = platform
+        self.capabilities = capabilities
+        self.lanUrls = lanUrls
+        self.vpnUrls = vpnUrls
+        self.perDeviceSettings = perDeviceSettings
+        self.batteryPct = batteryPct
+        self.charging = charging
+        self.online = online
+        self.appVersion = appVersion
+        self.lastSeenMs = lastSeenMs
+        self.updatedAtMs = updatedAtMs
+        self.revoked = revoked
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? deviceId
+        if let dt = try? c.decode(DeviceType.self, forKey: .deviceType) {
+            deviceType = dt
+        } else if let raw = try c.decodeIfPresent(String.self, forKey: .deviceType) {
+            deviceType = DeviceType.fromWire(raw)
+        } else {
+            deviceType = .other
+        }
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? "unknown"
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        lanUrls = try c.decodeIfPresent([String].self, forKey: .lanUrls) ?? []
+        vpnUrls = try c.decodeIfPresent([String].self, forKey: .vpnUrls) ?? []
+        perDeviceSettings = try c.decodeIfPresent(MeshDeviceSettings.self, forKey: .perDeviceSettings) ?? MeshDeviceSettings()
+        batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
+        charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
+        online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.0.0"
+        lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        if let b = try? c.decode(Bool.self, forKey: .revoked) {
+            revoked = b
+        } else if let n = try? c.decode(Int.self, forKey: .revoked) {
+            revoked = n != 0
+        } else {
+            revoked = false
+        }
+    }
+
+    var platformDisplayName: String {
+        switch platform.lowercased() {
+        case "windows": return "Windows"
+        case "android": return "Android"
+        case "ipados": return "iPadOS"
+        case "ios": return "iOS"
+        default: return platform.isEmpty ? "Unknown" : platform.capitalized
+        }
+    }
+
+    func toWireDict() -> [String: Any] {
+        [
+            "device_id": deviceId,
+            "display_name": displayName,
+            "device_type": deviceType.rawValue,
+            "platform": platform,
+            "capabilities": capabilities,
+            "lan_urls": lanUrls,
+            "vpn_urls": vpnUrls,
+            "per_device_settings": perDeviceSettings.toWireDict(),
+            "battery_pct": batteryPct,
+            "charging": charging,
+            "app_version": appVersion,
+            "last_seen_ms": lastSeenMs,
+            "updated_at_ms": updatedAtMs,
+            "revoked": revoked ? 1 : 0
+        ]
+    }
+
+    static func fromWireDict(_ dict: [String: Any]) -> MeshDeviceRecord? {
+        guard let devId = (dict["device_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !devId.isEmpty else {
+            return nil
+        }
+        func int64Val(_ key: String) -> Int64 {
+            if let v = dict[key] as? Int64 { return v }
+            if let v = dict[key] as? Int { return Int64(v) }
+            if let n = dict[key] as? NSNumber { return n.int64Value }
+            if let s = dict[key] as? String, let v = Int64(s) { return v }
+            return 0
+        }
+        func boolVal(_ key: String) -> Bool {
+            if let b = dict[key] as? Bool { return b }
+            if let n = dict[key] as? NSNumber { return n.intValue != 0 }
+            if let s = dict[key] as? String { return s == "1" || s.lowercased() == "true" }
+            return false
+        }
+        let batt: Int
+        if let n = dict["battery_pct"] as? Int { batt = n }
+        else if let n = dict["battery_pct"] as? NSNumber { batt = n.intValue }
+        else { batt = -1 }
+
+        let pdsDict = (dict["per_device_settings"] as? [String: Any]) ?? [:]
+        let rawName = ((dict["display_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawType = (dict["device_type"] as? String) ?? "other"
+        let rawPlat = ((dict["platform"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        return MeshDeviceRecord(
+            deviceId: devId,
+            displayName: rawName.isEmpty ? devId : rawName,
+            deviceType: DeviceType.fromWire(rawType),
+            platform: rawPlat.isEmpty ? "unknown" : rawPlat,
+            capabilities: (dict["capabilities"] as? [String]) ?? [],
+            lanUrls: (dict["lan_urls"] as? [String]) ?? [],
+            vpnUrls: (dict["vpn_urls"] as? [String]) ?? [],
+            perDeviceSettings: MeshDeviceSettings.fromWireDict(pdsDict),
+            batteryPct: batt,
+            charging: boolVal("charging"),
+            online: boolVal("online"),
+            appVersion: (dict["app_version"] as? String) ?? "5.0.0",
+            lastSeenMs: int64Val("last_seen_ms"),
+            updatedAtMs: int64Val("updated_at_ms"),
+            revoked: boolVal("revoked")
+        )
+    }
+}
+
+struct EncryptedGlobalConfig: Codable, Equatable, Sendable {
+    var updatedAtMs: Int64
+    var iv: String
+    var ciphertext: String
+
+    enum CodingKeys: String, CodingKey {
+        case updatedAtMs = "updated_at_ms"
+        case iv
+        case ciphertext
+    }
+
+    func toWireDict() -> [String: Any] {
+        [
+            "updated_at_ms": updatedAtMs,
+            "iv": iv,
+            "ciphertext": ciphertext
+        ]
+    }
+
+    static func fromWireDict(_ dict: [String: Any]) -> EncryptedGlobalConfig? {
+        guard let iv = dict["iv"] as? String, !iv.isEmpty,
+              let ct = dict["ciphertext"] as? String, !ct.isEmpty else {
+            return nil
+        }
+        let ts: Int64
+        if let v = dict["updated_at_ms"] as? Int64 { ts = v }
+        else if let v = dict["updated_at_ms"] as? Int { ts = Int64(v) }
+        else if let n = dict["updated_at_ms"] as? NSNumber { ts = n.int64Value }
+        else if let s = dict["updated_at_ms"] as? String, let v = Int64(s) { ts = v }
+        else { ts = 0 }
+        return EncryptedGlobalConfig(updatedAtMs: ts, iv: iv, ciphertext: ct)
+    }
+}
+
+struct MeshConversationTurn: Codable, Equatable, Sendable {
+    var role: String // "user" | "assistant"
+    var text: String
+    var tsMs: Int64
+    var deviceName: String
+
+    enum CodingKeys: String, CodingKey {
+        case role
+        case text
+        case tsMs = "ts_ms"
+        case deviceName = "device_name"
+    }
+
+    init(role: String, text: String, tsMs: Int64, deviceName: String) {
+        self.role = role
+        self.text = text
+        self.tsMs = tsMs
+        self.deviceName = deviceName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "user"
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        tsMs = try c.decodeIfPresent(Int64.self, forKey: .tsMs) ?? 0
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+    }
+
+    func toWireDict() -> [String: Any] {
+        [
+            "role": role,
+            "text": text,
+            "ts_ms": tsMs,
+            "device_name": deviceName
+        ]
+    }
+
+    static func fromWireDict(_ dict: [String: Any]) -> MeshConversationTurn? {
+        let text = ((dict["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let role = ((dict["role"] as? String) ?? "user").lowercased()
+        let ts: Int64
+        if let v = dict["ts_ms"] as? Int64 { ts = v }
+        else if let v = dict["ts_ms"] as? Int { ts = Int64(v) }
+        else if let n = dict["ts_ms"] as? NSNumber { ts = n.int64Value }
+        else if let s = dict["ts_ms"] as? String, let v = Int64(s) { ts = v }
+        else { ts = 0 }
+        let devName = (dict["device_name"] as? String) ?? ""
+        return MeshConversationTurn(role: role, text: text, tsMs: ts, deviceName: devName)
+    }
+}
+
+struct EncryptedConversationTail: Codable, Equatable, Sendable {
+    var updatedAtMs: Int64
+    var iv: String
+    var ciphertext: String
+
+    enum CodingKeys: String, CodingKey {
+        case updatedAtMs = "updated_at_ms"
+        case iv
+        case ciphertext
+    }
+
+    func toWireDict() -> [String: Any] {
+        [
+            "updated_at_ms": updatedAtMs,
+            "iv": iv,
+            "ciphertext": ciphertext
+        ]
+    }
+
+    static func fromWireDict(_ dict: [String: Any]) -> EncryptedConversationTail? {
+        guard let iv = dict["iv"] as? String, !iv.isEmpty,
+              let ct = dict["ciphertext"] as? String, !ct.isEmpty else {
+            return nil
+        }
+        let ts: Int64
+        if let v = dict["updated_at_ms"] as? Int64 { ts = v }
+        else if let v = dict["updated_at_ms"] as? Int { ts = Int64(v) }
+        else if let n = dict["updated_at_ms"] as? NSNumber { ts = n.int64Value }
+        else if let s = dict["updated_at_ms"] as? String, let v = Int64(s) { ts = v }
+        else { ts = 0 }
+        return EncryptedConversationTail(updatedAtMs: ts, iv: iv, ciphertext: ct)
+    }
+}
+
 struct JarvisSettings: Codable, Equatable, Sendable {
     var provider: AiProvider = .gemini
     var geminiModel: String = GeminiModel.hydrogen.rawValue
@@ -371,6 +848,60 @@ struct JarvisSettings: Codable, Equatable, Sendable {
     var homeAssistantUrl: String = ""
     var alexaDefaultDevice: String = ""
     var alexaWebhookUrl: String = ""
+
+    // Unified N-Device Mesh v5.0.0 fields
+    var deviceId: String = ""
+    var deviceName: String = ""
+    var deviceType: DeviceType = DeviceType.detectAppleDeviceTypeNonIsolated()
+    var meshId: String = ""
+    var liveClipboardAutoSync: Bool = false
+    var conversationContinuityEnabled: Bool = true
+    var meshGlobalConfigUpdatedAtMs: Int64 = 0
+
+    enum CodingKeys: String, CodingKey {
+        case provider, geminiModel, openAiBaseUrl, openAiModel, safetyMode, personaStyle, hudTheme
+        case userTitle, customSystemNotes, ttsEnabled, neuralJarvisVoice, voiceProfile, intercomDspEnabled
+        case soundEffectsEnabled, showOverlayCaptions, continuousConversation, languageMode
+        case foregroundWakeEnabled, wakePhrase, pcBridgeUrl, homeAssistantUrl, alexaDefaultDevice
+        case alexaWebhookUrl, deviceId, deviceName, deviceType, meshId
+        case liveClipboardAutoSync, conversationContinuityEnabled, meshGlobalConfigUpdatedAtMs
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(AiProvider.self, forKey: .provider) ?? .gemini
+        geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? GeminiModel.hydrogen.rawValue
+        openAiBaseUrl = try c.decodeIfPresent(String.self, forKey: .openAiBaseUrl) ?? "https://api.openai.com/v1"
+        openAiModel = try c.decodeIfPresent(String.self, forKey: .openAiModel) ?? "gpt-4o-mini"
+        safetyMode = try c.decodeIfPresent(SafetyMode.self, forKey: .safetyMode) ?? .autonomous
+        personaStyle = try c.decodeIfPresent(PersonaStyle.self, forKey: .personaStyle) ?? .classicStark
+        hudTheme = try c.decodeIfPresent(HudTheme.self, forKey: .hudTheme) ?? .jarvisAmber
+        userTitle = try c.decodeIfPresent(String.self, forKey: .userTitle) ?? "Sir"
+        customSystemNotes = try c.decodeIfPresent(String.self, forKey: .customSystemNotes) ?? ""
+        ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? true
+        neuralJarvisVoice = try c.decodeIfPresent(Bool.self, forKey: .neuralJarvisVoice) ?? true
+        voiceProfile = try c.decodeIfPresent(VoiceProfile.self, forKey: .voiceProfile) ?? .charon
+        intercomDspEnabled = try c.decodeIfPresent(Bool.self, forKey: .intercomDspEnabled) ?? true
+        soundEffectsEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEffectsEnabled) ?? true
+        showOverlayCaptions = try c.decodeIfPresent(Bool.self, forKey: .showOverlayCaptions) ?? false
+        continuousConversation = try c.decodeIfPresent(Bool.self, forKey: .continuousConversation) ?? true
+        languageMode = try c.decodeIfPresent(LanguageMode.self, forKey: .languageMode) ?? .bilingualEnDe
+        foregroundWakeEnabled = try c.decodeIfPresent(Bool.self, forKey: .foregroundWakeEnabled) ?? true
+        wakePhrase = try c.decodeIfPresent(WakePhrase.self, forKey: .wakePhrase) ?? .heyJarvis
+        pcBridgeUrl = try c.decodeIfPresent(String.self, forKey: .pcBridgeUrl) ?? ""
+        homeAssistantUrl = try c.decodeIfPresent(String.self, forKey: .homeAssistantUrl) ?? ""
+        alexaDefaultDevice = try c.decodeIfPresent(String.self, forKey: .alexaDefaultDevice) ?? ""
+        alexaWebhookUrl = try c.decodeIfPresent(String.self, forKey: .alexaWebhookUrl) ?? ""
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        deviceType = try c.decodeIfPresent(DeviceType.self, forKey: .deviceType) ?? DeviceType.detectAppleDeviceTypeNonIsolated()
+        meshId = try c.decodeIfPresent(String.self, forKey: .meshId) ?? ""
+        liveClipboardAutoSync = try c.decodeIfPresent(Bool.self, forKey: .liveClipboardAutoSync) ?? false
+        conversationContinuityEnabled = try c.decodeIfPresent(Bool.self, forKey: .conversationContinuityEnabled) ?? true
+        meshGlobalConfigUpdatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .meshGlobalConfigUpdatedAtMs) ?? 0
+    }
 }
 
 struct JarvisMemory: Codable, Identifiable, Equatable, Sendable {
@@ -402,8 +933,51 @@ struct JarvisReminder: Codable, Identifiable, Equatable, Sendable {
     var repeatDaily: Bool = false
     var isBriefing: Bool = false
     var active: Bool = true
+    var dismissedAtMs: Int64 = 0
     var updatedAtMs: Int64
     var deleted: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case syncUid, title, message, triggerAtMs, repeatDaily, isBriefing, active, dismissedAtMs, updatedAtMs, deleted
+    }
+
+    init(
+        syncUid: String,
+        title: String,
+        message: String,
+        triggerAtMs: Int64,
+        repeatDaily: Bool = false,
+        isBriefing: Bool = false,
+        active: Bool = true,
+        dismissedAtMs: Int64 = 0,
+        updatedAtMs: Int64,
+        deleted: Bool = false
+    ) {
+        self.syncUid = syncUid
+        self.title = title
+        self.message = message
+        self.triggerAtMs = triggerAtMs
+        self.repeatDaily = repeatDaily
+        self.isBriefing = isBriefing
+        self.active = active
+        self.dismissedAtMs = dismissedAtMs
+        self.updatedAtMs = updatedAtMs
+        self.deleted = deleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        syncUid = try c.decode(String.self, forKey: .syncUid)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Reminder"
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        triggerAtMs = try c.decodeIfPresent(Int64.self, forKey: .triggerAtMs) ?? 0
+        repeatDaily = try c.decodeIfPresent(Bool.self, forKey: .repeatDaily) ?? false
+        isBriefing = try c.decodeIfPresent(Bool.self, forKey: .isBriefing) ?? false
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? true
+        dismissedAtMs = try c.decodeIfPresent(Int64.self, forKey: .dismissedAtMs) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+    }
 }
 
 struct AuditLogEntry: Codable, Identifiable, Equatable, Sendable {
@@ -436,4 +1010,8 @@ struct PcLinkStatus: Equatable, Sendable {
     var pcEndpoint: String = ""
     var pairingStatus: String = ""
     var isPairing: Bool = false
+    var meshId: String = ""
+    var onlinePeerCount: Int = 0
+    var totalMeshDevices: Int = 0
+    var onlineDeviceIds: Set<String> = []
 }

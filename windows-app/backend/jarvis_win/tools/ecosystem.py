@@ -639,21 +639,55 @@ class ListRemindersTool(JarvisTool):
 class CancelReminderTool(JarvisTool):
     spec = ToolSpec(
         name="cancel_reminder",
-        description="Cancels an active reminder by ID or title.",
+        description="Cancels an active reminder by ID, sync_uid, or title and syncs cancellation across all mesh devices.",
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam("id", "integer", "Numeric reminder ID."),
+            ToolParam("sync_uid", "string", "Reminder sync_uid."),
             ToolParam("title", "string", "Reminder title substring."),
         ],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         rid = int(args["id"]) if args.get("id") is not None else None
+        sync_uid = str(args.get("sync_uid") or "").strip() or None
         title = str(args.get("title") or "").strip() or None
-        ok = ctx.db.delete_reminder(reminder_id=rid, title=title)
-        if ok and ctx.phone_hub:
+        ok = ctx.db.delete_reminder(reminder_id=rid, sync_uid=sync_uid, title=title)
+        if ok:
+            if ctx.phone_hub:
+                await ctx.phone_hub.push_sync_snapshot()
+            if ctx.notify_ui:
+                await ctx.notify_ui({"type": "reminders_updated"})
+        return ToolResult.ok("Reminder cancelled across mesh." if ok else "No matching reminder found.")
+
+
+class DismissReminderTool(JarvisTool):
+    spec = ToolSpec(
+        name="dismiss_reminder",
+        description=(
+            "Dismisses a reminder everywhere across the J.A.R.V.I.S. mesh by sync_uid, title, or ID "
+            "(sets dismissed_at_ms & active=false so it never fires on any other device)."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam("sync_uid", "string", "Reminder sync_uid."),
+            ToolParam("title", "string", "Reminder title substring."),
+            ToolParam("id", "integer", "Numeric reminder ID."),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        sync_uid = str(args.get("sync_uid") or "").strip() or None
+        title = str(args.get("title") or "").strip() or None
+        rid = int(args["id"]) if args.get("id") is not None else None
+        rec = ctx.db.dismiss_reminder(sync_uid=sync_uid, title=title, reminder_id=rid)
+        if rec is None:
+            return ToolResult.fail("No matching reminder found to dismiss.")
+        if ctx.phone_hub:
             await ctx.phone_hub.push_sync_snapshot()
-        return ToolResult.ok("Reminder cancelled." if ok else "No matching reminder found.")
+        if ctx.notify_ui:
+            await ctx.notify_ui({"type": "reminders_updated", "dismissed_sync_uid": rec.get("sync_uid")})
+        return ToolResult.ok(f"Dismissed reminder '{rec.get('title')}' across all mesh devices.", data=rec)
 
 
 def ecosystem_tools() -> list[JarvisTool]:
@@ -674,4 +708,5 @@ def ecosystem_tools() -> list[JarvisTool]:
         ScheduleReminderTool(),
         ListRemindersTool(),
         CancelReminderTool(),
+        DismissReminderTool(),
     ]

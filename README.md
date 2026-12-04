@@ -1,14 +1,35 @@
-# J.A.R.V.I.S. — Universal Android, iOS/iPadOS & Windows AI Assistant
+# J.A.R.V.I.S. — Universal N-Device Mesh AI Assistant (`v5.0.0`)
 
 [![Download Latest Release](https://img.shields.io/github/v/release/LasseHartmann/Jarvis-on-Android?label=Download%20Latest%20Release&style=for-the-badge&color=F0B44C)](https://github.com/LasseHartmann/Jarvis-on-Android/releases/latest)
 [![Build & Release](https://github.com/LasseHartmann/Jarvis-on-Android/actions/workflows/release.yml/badge.svg)](https://github.com/LasseHartmann/Jarvis-on-Android/actions/workflows/release.yml)
 
 A minimalist, voice-controlled **Android 12+**, **iOS/iPadOS 17+**, and **Windows 10/11** AI assistant inspired by J.A.R.V.I.S.  
-**All three apps run 100% standalone on any compatible device** — and optionally link together simultaneously over local Wi-Fi or Tailscale for instant handoff, real-time CRDT sync, and cross-device control.
+**Every app runs 100% standalone on any compatible device** — and seamlessly joins a **Unified N-Device Mesh** across as many Windows desktops/laptops, Android phones/tablets, and iPhones/iPads as you own.
 
 ---
 
-## J.A.R.V.I.S. for Windows (`v4.1.0` · Windows 10 & 11)
+## Unified N-Device Mesh (`v5.0.0` · Unlimited Devices)
+
+- **Unlimited Connected Devices & PC-Less Mobile Mesh**: Connect any number of Windows PCs, Android devices, and iPads/iPhones over loop-free `/ws/mesh` + mDNS (`_jarvis-mesh._tcp.`) with automatic **LAN → Tailscale/VPN roaming**. Android includes an embedded LAN Mesh Host so phones and tablets stay directly connected even when all Windows PCs are off.
+- **Setup From Any Device & Edit Any Device**: Generate a `jarvis-mesh://v2` QR code from **Windows, Android, OR iOS/iPadOS** to onboard new devices in 2 seconds with E2E AES-256-GCM encrypted Global Settings sync (API keys, voice, persona, theme, smart home). Edit any device's **custom name**, **device type** (`Desktop`, `Laptop`, `Phone`, `Tablet`, `TV / Hub`, `Other`), and **per-device toggles** from *any* device (syncs automatically even if offline).
+- **Self-Awareness & Full Topology Awareness**: Every device knows its own identity, type, and capabilities plus every other device in the mesh — enabling natural commands like *"Rename this tablet to Study iPad"*, *"Open this YouTube video on my Desk PC"*, or *"Pause media on all other devices"*.
+- **12 Built-In Interconnectivity Features**:
+  1. **Smart Capability Auto-Routing** (e.g. route WhatsApp/IR/SMS from iPad to Android, or PowerShell/Screen Vision to Windows)
+  2. **N-Way `<65 ms` Smart Wake Arbitration** across arbitrary devices
+  3. **Global Instant Cancel ("Cancel Everywhere")**
+  4. **Universal Stark Drop** (files up to 25 MB, screenshots, clipboard & browser tabs between any pair of devices)
+  5. **Mesh-Wide Coordinated Protocols** (*Focus Protocol*, *Study Mode*, *Gaming Mode*, *Bedtime*, *Leaving Home*, *Morning Briefing*)
+  6. **Unified Reminders With Dismiss-Everywhere**
+  7. **Conversation Continuity ("Follow Me")** (encrypted rolling 8-turn context sync)
+  8. **Cross-Device Media & Tab Handoff** (`mesh_handoff_media` & `media_pause` on `"others"`)
+  9. **Universal Multi-Device Vision & Camera Peek** (with Privacy Shield & live target privacy indicator)
+  10. **Intercom / Broadcast Across Devices** (`mesh_intercom_announce` via Gemini Neural TTS)
+  11. **Opt-In Live Clipboard Auto-Sync** (**OFF by default**, loop-guarded by SHA-256 & Privacy Shielded)
+  12. **Seamless LAN + Tailscale Roaming**
+
+---
+
+## J.A.R.V.I.S. for Windows (`v5.0.0` · Windows 10 & 11)
 
 Lives in [`windows-app/`](windows-app/). Works completely **standalone** on any Windows desktop or laptop (NVIDIA, AMD Radeon, Intel Arc/Integrated GPUs; 1, 2, or 3+ monitors with Per-Monitor DPI Awareness v2; 0, 1, or N cameras):
 
@@ -34,7 +55,7 @@ Lives in [`windows-app/`](windows-app/). Works completely **standalone** on any 
 
 ---
 
-## J.A.R.V.I.S. for iOS & iPadOS (`v4.1.0` · iOS/iPadOS 17+ · Native SwiftUI)
+## J.A.R.V.I.S. for iOS & iPadOS (`v5.0.0` · iOS/iPadOS 17+ · Native SwiftUI)
 
 Lives in [`ios-app/`](ios-app/). Compiled natively on GitHub Actions (`macos-latest`) into a zero-dependency **universal iPad & iPhone `.ipa`** with a single App ID for effortless free sideloading — works **100% standalone** OR linked to **J.A.R.V.I.S. for Windows** (even simultaneously alongside Android!):
 
@@ -56,7 +77,7 @@ Lives in [`ios-app/`](ios-app/). Compiled natively on GitHub Actions (`macos-lat
 
 ---
 
-## J.A.R.V.I.S. for Android (`v4.1.0` · Android 12+ · Universal Multi-ABI)
+## J.A.R.V.I.S. for Android (`v5.0.0` · Android 12+ · Universal Multi-ABI)
 
 Works completely **standalone** on any Android 12+ phone or tablet (`arm64-v8a`, `armeabi-v7a`, `x86_64`) — including Google Pixel, Samsung Galaxy, OnePlus, Motorola, Nothing, Sony, Xiaomi, and tablets:
 

@@ -52,9 +52,17 @@ object ReminderScheduler {
             reminderId.toInt(),
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE
-        ) ?: return
-        runCatching { am.cancel(pi) }
-        runCatching { pi.cancel() }
+        )
+        if (pi != null) {
+            runCatching { am.cancel(pi) }
+            runCatching { pi.cancel() }
+        }
+        cancelNotification(context, reminderId)
+    }
+
+    fun cancelNotification(context: Context, reminderId: Long) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { nm.cancel(5000 + (reminderId.toInt() and 0x0FFF)) }
     }
 
     fun rescheduleAllActive(context: Context, store: JarvisStore) {

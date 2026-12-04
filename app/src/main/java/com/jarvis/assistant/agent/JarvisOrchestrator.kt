@@ -27,7 +27,10 @@ class JarvisOrchestrator(
     private val llmClientFactory: (JarvisSettings) -> LlmClient?,
     private val foregroundPackageProvider: () -> String = { JarvisAccessibilityService.currentForegroundPackage },
     private val lastScreenNodesProvider: () -> List<UiNodeSnapshot> = { JarvisAccessibilityService.lastSnapshot?.nodes.orEmpty() },
-    private val onStateFeedback: (JarvisState) -> Unit = {}
+    private val onStateFeedback: (JarvisState) -> Unit = {},
+    private val meshDevicesProvider: () -> List<MeshDeviceRecord> = { emptyList() },
+    private val selfCapabilitiesProvider: () -> List<String> = { emptyList() },
+    private val recentCrossDeviceTurnsProvider: () -> List<ConversationTurn> = { emptyList() }
 ) {
 
     private val _state = MutableStateFlow(JarvisState.IDLE)
@@ -137,7 +140,10 @@ class JarvisOrchestrator(
                 memories = store.getMemoriesSnapshot(),
                 replyLanguage = userLang,
                 hasIrBlaster = toolSpecs.any { it.name == "control_ir_device" },
-                pcLinked = toolSpecs.any { it.name == "pc_bridge_action" }
+                pcLinked = toolSpecs.any { it.name == "pc_bridge_action" },
+                selfCapabilities = selfCapabilitiesProvider(),
+                meshDevices = meshDevicesProvider(),
+                recentCrossDeviceTurns = recentCrossDeviceTurnsProvider()
             )
             val messages = mutableListOf<LlmMessage>()
             recentHistory.takeLast(12).forEach { m ->

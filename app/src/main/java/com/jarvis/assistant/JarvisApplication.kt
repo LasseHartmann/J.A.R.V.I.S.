@@ -56,6 +56,9 @@ class JarvisAppContainer(context: Context) {
         pcBaseUrlProvider = {
             if (::pcLinkClient.isInitialized) pcLinkClient.resolveActiveBaseUrl()
             else settingsStore.current().pcBridgeUrl
+        },
+        meshClientProvider = {
+            if (::pcLinkClient.isInitialized) pcLinkClient else null
         }
     )
 
@@ -71,6 +74,15 @@ class JarvisAppContainer(context: Context) {
                 JarvisState.AWAITING_AUTH -> soundEffects.play(StarkCue.AUTH_ALERT)
                 else -> Unit
             }
+        },
+        meshDevicesProvider = {
+            if (::pcLinkClient.isInitialized) pcLinkClient.meshDevices.value else emptyList()
+        },
+        selfCapabilitiesProvider = {
+            if (::pcLinkClient.isInitialized) pcLinkClient.detectSelfCapabilities() else emptyList()
+        },
+        recentCrossDeviceTurnsProvider = {
+            if (::pcLinkClient.isInitialized) pcLinkClient.getRecentCrossDeviceContext() else emptyList()
         }
     )
 
@@ -99,11 +111,38 @@ class JarvisAppContainer(context: Context) {
         taskCoordinator.onInterceptRemoteConfirmation = { pending ->
             pcLinkClient.tryForwardConfirmationToLaptop(pending)
         }
+        taskCoordinator.onTurnCompleted = { userText, assistantReply ->
+            pcLinkClient.recordCompletedTurn(userText, assistantReply)
+        }
         pcLinkClient.onRemoteCancel = {
             taskCoordinator.triggerInstantVoiceCancel(fromRemote = true)
         }
         pcLinkClient.onRemoteConfirmPrompt = { tool, summary ->
             taskCoordinator.promptRemoteConfirmation(tool, summary)
+        }
+        pcLinkClient.onInboundIntercom = { senderName, message, language ->
+            val s = settingsStore.current()
+            soundEffects.play(StarkCue.WAKE)
+            if (s.ttsEnabled) {
+                val lang = if (language.equals("de", ignoreCase = true) || s.languageMode == com.jarvis.assistant.agent.JarvisLanguageMode.GERMAN_ONLY) {
+                    com.jarvis.assistant.agent.SpokenLanguage.GERMAN
+                } else {
+                    com.jarvis.assistant.agent.JarvisLanguageDetector.detect(message, mode = s.languageMode)
+                }
+                val spoken = if (lang == com.jarvis.assistant.agent.SpokenLanguage.GERMAN) {
+                    "Durchsage von $senderName: $message"
+                } else {
+                    "Intercom from $senderName: $message"
+                }
+                voiceEngine.speak(
+                    text = spoken,
+                    options = taskCoordinator.buildSpeechOptions(s, language = lang)
+                )
+            }
+        }
+        pcLinkClient.onSettingsRemotelyApplied = {
+            com.jarvis.assistant.services.JarvisWakeWordService.syncWithSettings(appContext, settingsStore.current())
+            com.jarvis.assistant.widget.JarvisHudWidgetProvider.requestUpdate(appContext)
         }
         repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
     }

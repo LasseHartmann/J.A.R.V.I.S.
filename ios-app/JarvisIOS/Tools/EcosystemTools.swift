@@ -65,7 +65,7 @@ enum LocalReminderScheduler {
         let center = UNUserNotificationCenter.current()
         center.removeAllPendingNotificationRequests()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        for rem in reminders where rem.active && !rem.deleted {
+        for rem in reminders where rem.active && !rem.deleted && rem.dismissedAtMs == 0 {
             let content = UNMutableNotificationContent()
             content.title = rem.isBriefing ? "J.A.R.V.I.S. Briefing · \(rem.title)" : "J.A.R.V.I.S. · \(rem.title)"
             content.body = rem.message.isEmpty ? rem.title : rem.message
@@ -84,6 +84,14 @@ enum LocalReminderScheduler {
             let req = UNNotificationRequest(identifier: "jarvis_\(rem.syncUid)", content: content, trigger: trigger)
             center.add(req)
         }
+    }
+
+    static func removeDelivered(syncUids: [String]) {
+        guard !syncUids.isEmpty else { return }
+        let ids = syncUids.map { "jarvis_\($0)" }
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 }
 
@@ -594,5 +602,25 @@ struct CancelReminderTool: JarvisTool {
         let ok = ctx.store.cancelReminder(syncUidOrTitle: q)
         if ok { ctx.onReminderChanged() }
         return ok ? .ok("Cancelled reminder '\(q)'.") : .fail("No active reminder matched '\(q)'.")
+    }
+}
+
+struct DismissReminderTool: JarvisTool {
+    let spec = ToolSpec(
+        name: "dismiss_reminder",
+        description: "Dismisses an active or ringing reminder everywhere across all connected J.A.R.V.I.S. mesh devices.",
+        riskLevel: .safe,
+        params: [ToolParamSpec("query", "string", "Reminder title or sync_uid to dismiss everywhere.", required: true)]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        let q = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return .fail("Missing reminder title or ID.") }
+        guard let dismissed = ctx.store.dismissReminder(syncUidOrTitle: q) else {
+            return .fail("No active reminder matched '\(q)'.")
+        }
+        LocalReminderScheduler.removeDelivered(syncUids: [dismissed.syncUid])
+        ctx.onReminderChanged()
+        return .ok("Dismissed reminder '\(dismissed.title)' across all mesh devices.")
     }
 }

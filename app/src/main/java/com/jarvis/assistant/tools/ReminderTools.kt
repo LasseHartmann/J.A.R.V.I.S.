@@ -141,7 +141,50 @@ class CancelReminderTool(
         } ?: return ToolExecutionOutput(false, "No matching active reminder found.")
 
         ReminderScheduler.cancelAlarm(context, target.id)
-        store.deleteReminder(target.id)
-        return ToolExecutionOutput(true, "Cancelled reminder #${target.id} ('${target.title}').")
+        ReminderScheduler.cancelNotification(context, target.id)
+        val dismissed = store.dismissReminder("phone_${target.id}")
+        if (dismissed.isEmpty()) {
+            store.deleteReminder(target.id)
+        }
+        return ToolExecutionOutput(true, "Cancelled & dismissed reminder #${target.id} ('${target.title}') across all mesh devices.")
+    }
+}
+
+class DismissReminderTool(
+    private val context: Context,
+    private val store: JarvisStore
+) : JarvisTool {
+    override val spec = ToolSpec(
+        name = "dismiss_reminder",
+        description = "Dismisses a scheduled or fired reminder everywhere across all connected J.A.R.V.I.S. Mesh devices (cancels alarms & clears notifications on every device).",
+        params = listOf(
+            ToolParam("sync_uid_or_title", "string", "Reminder sync_uid (e.g. 'phone_3'), numeric id, or title keyword.", required = false),
+            ToolParam("title", "string", "Alias for reminder title keyword.", required = false),
+            ToolParam("id", "integer", "Optional numeric reminder ID.", required = false)
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val rawQuery = args.optString("sync_uid_or_title").trim()
+            .ifBlank { args.optString("title").trim() }
+            .ifBlank {
+                if (args.has("id") && !args.isNull("id")) args.optLong("id", -1L).takeIf { it > 0L }?.toString().orEmpty()
+                else ""
+            }
+        if (rawQuery.isBlank()) {
+            return ToolExecutionOutput(false, "Provide sync_uid_or_title, title, or id to dismiss a reminder.")
+        }
+
+        val dismissed = store.dismissReminder(rawQuery)
+        if (dismissed.isEmpty()) {
+            return ToolExecutionOutput(false, "No matching active reminder found for '$rawQuery'.")
+        }
+        dismissed.forEach { r ->
+            ReminderScheduler.cancelAlarm(context, r.id)
+            ReminderScheduler.cancelNotification(context, r.id)
+        }
+        val names = dismissed.joinToString(", ") { "'${it.title}'" }
+        return ToolExecutionOutput(true, "Dismissed $names everywhere across the J.A.R.V.I.S. Mesh.")
     }
 }

@@ -62,12 +62,25 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
             """.trimIndent()
         )
         createRemindersTable(db)
+        createMeshTables(db)
         seedDefaultProtocols(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createRemindersTable(db)
+        }
+        if (oldVersion < 3) {
+            ensureReminderDismissedColumn(db)
+            createMeshTables(db)
+        }
+        seedDefaultProtocols(db)
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            runCatching { seedDefaultProtocols(db) }
         }
     }
 
@@ -81,7 +94,57 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 trigger_at_ms INTEGER NOT NULL,
                 repeat_daily INTEGER NOT NULL DEFAULT 0,
                 is_briefing INTEGER NOT NULL DEFAULT 0,
-                active INTEGER NOT NULL DEFAULT 1
+                active INTEGER NOT NULL DEFAULT 1,
+                dismissed_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun ensureReminderDismissedColumn(db: SQLiteDatabase) {
+        var hasCol = false
+        db.rawQuery("PRAGMA table_info($TABLE_REMINDERS)", null).use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIdx >= 0 && cursor.getString(nameIdx).equals("dismissed_at_ms", ignoreCase = true)) {
+                    hasCol = true
+                    break
+                }
+            }
+        }
+        if (!hasCol) {
+            db.execSQL("ALTER TABLE $TABLE_REMINDERS ADD COLUMN dismissed_at_ms INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
+    private fun createMeshTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_MESH_DEVICES (
+                device_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                device_type TEXT NOT NULL DEFAULT 'other',
+                platform TEXT NOT NULL DEFAULT 'android',
+                capabilities_json TEXT NOT NULL DEFAULT '[]',
+                lan_urls_json TEXT NOT NULL DEFAULT '[]',
+                vpn_urls_json TEXT NOT NULL DEFAULT '[]',
+                per_device_settings_json TEXT NOT NULL DEFAULT '{}',
+                battery_pct INTEGER NOT NULL DEFAULT -1,
+                charging INTEGER NOT NULL DEFAULT 0,
+                app_version TEXT NOT NULL DEFAULT '',
+                last_seen_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_MESH_GLOBAL_CONFIG (
+                config_id TEXT PRIMARY KEY,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                iv TEXT NOT NULL DEFAULT '',
+                ciphertext TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -98,8 +161,8 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
             arrayOf(
                 "Morning Briefing",
                 "morning briefing",
-                "Check notifications, upcoming calendar events, and battery readiness.",
-                "Run device diagnostics, read active notifications, check today's calendar events, and give me a crisp morning briefing."
+                "Check notifications, upcoming calendar events, weather, and mesh device battery readiness.",
+                "Run device diagnostics, check live weather, read active notifications, check today's calendar events, check mesh_list_devices battery status, and deliver a crisp morning briefing."
             ),
             arrayOf(
                 "Night Protocol",
@@ -110,8 +173,32 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
             arrayOf(
                 "Focus Protocol",
                 "focus protocol",
-                "Enable Do Not Disturb, set media volume to 25%, pause distracting audio.",
-                "Initiate Focus Protocol: enable Do Not Disturb and set media volume to 25% so I can concentrate."
+                "Mesh-wide focus: enable DND, lower volume, and pause distracting media across other mesh devices.",
+                "Initiate Focus Protocol across the mesh: enable Do Not Disturb on this device, set media volume to 25%, and if other mesh devices are online use mesh_device_action(target_device='others', action='media_pause') to pause distracting media."
+            ),
+            arrayOf(
+                "Study Mode",
+                "study mode",
+                "Multi-device study focus: enable DND, silence distractions, and pause media on other devices.",
+                "Initiate Study Mode across all online mesh devices: enable Do Not Disturb on this device, silence ringer, pause media on all other online mesh devices via mesh_device_action(target_device='others', action='media_pause'), and confirm study readiness."
+            ),
+            arrayOf(
+                "Gaming Mode",
+                "gaming mode",
+                "Coordinate gaming session: enable phone DND, quiet distractions, and prep PC audio/relay.",
+                "Initiate Gaming Mode across the mesh: enable Do Not Disturb on this device, lower distracting notifications, and if a desktop/laptop PC is online coordinate gaming relay and report readiness."
+            ),
+            arrayOf(
+                "Bedtime",
+                "bedtime",
+                "Multi-device Bedtime: lock online PCs, enable DND, pause media everywhere, dim display, and turn off lights.",
+                "Initiate Bedtime across all online mesh devices: lock any online desktop or laptop via mesh_device_action(action='lock_pc'), pause media on all other devices via mesh_device_action(target_device='others', action='media_pause'), enable Do Not Disturb and dim screen to 10% on this device, and if Home Assistant lights are configured turn them off."
+            ),
+            arrayOf(
+                "Leaving Home",
+                "leaving home",
+                "Multi-device departure: lock PCs, pause media everywhere, and check weather & transit readiness.",
+                "Initiate Leaving Home across the mesh: lock any online desktop or laptop PCs via mesh_device_action(action='lock_pc'), pause media on all other devices via mesh_device_action(target_device='others', action='media_pause'), turn off Home Assistant lights if configured, and give a quick weather/battery readiness check."
             ),
             arrayOf(
                 "Stealth Mode",
@@ -134,12 +221,14 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "jarvis_core.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
 
         const val TABLE_MESSAGES = "chat_messages"
         const val TABLE_MEMORIES = "memories"
         const val TABLE_AUDIT = "audit_logs"
         const val TABLE_PROTOCOLS = "protocols"
         const val TABLE_REMINDERS = "reminders"
+        const val TABLE_MESH_DEVICES = "mesh_devices"
+        const val TABLE_MESH_GLOBAL_CONFIG = "mesh_global_config"
     }
 }

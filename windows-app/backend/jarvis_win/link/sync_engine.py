@@ -11,6 +11,10 @@ class SyncEngine:
     def __init__(self, db: JarvisDatabase) -> None:
         self._db = db
 
+    @property
+    def db(self) -> JarvisDatabase:
+        return self._db
+
     def export_snapshot(self) -> dict[str, Any]:
         return self._db.export_sync_snapshot()
 

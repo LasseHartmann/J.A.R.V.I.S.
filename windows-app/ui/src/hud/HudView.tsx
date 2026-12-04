@@ -2,11 +2,16 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bell,
+  Copy,
   Cpu,
   Home,
   Laptop,
+  Link2,
   Mic,
   Minus,
+  Monitor,
+  Network,
+  Pencil,
   QrCode,
   Send,
   Settings,
@@ -14,7 +19,9 @@ import {
   Smartphone,
   Sparkles,
   Square,
+  Tablet,
   Trash2,
+  Tv,
   Volume2,
   X,
 } from "lucide-react";
@@ -22,16 +29,50 @@ import { FibonacciOrb } from "../components/FibonacciOrb";
 import { HudThemeKey, resolveFinish, STARK_FINISHES } from "../theme/starkTheme";
 import {
   AuditLogItem,
+  DeviceType,
   JarvisSettings,
   JarvisState,
   MemoryItem,
+  MeshDevice,
   PairingQrPayload,
   PendingConfirmation,
+  PerDeviceSettings,
   PhoneStatus,
   ProtocolItem,
   ReminderItem,
   TelemetryData,
 } from "../types";
+
+const DEVICE_TYPE_OPTIONS: { value: DeviceType; label: string }[] = [
+  { value: "desktop", label: "Desktop" },
+  { value: "laptop", label: "Laptop" },
+  { value: "phone", label: "Phone" },
+  { value: "tablet", label: "Tablet" },
+  { value: "tv_hub", label: "TV / Hub" },
+  { value: "other", label: "Other" },
+];
+
+function formatDeviceTypeLabel(dt: string): string {
+  const found = DEVICE_TYPE_OPTIONS.find((o) => o.value === dt);
+  return found ? found.label : dt || "Other";
+}
+
+function renderDeviceIcon(dt: string) {
+  switch (dt) {
+    case "desktop":
+      return <Monitor size={15} color="var(--accent)" />;
+    case "laptop":
+      return <Laptop size={15} color="var(--accent)" />;
+    case "tablet":
+      return <Tablet size={15} color="var(--accent)" />;
+    case "tv_hub":
+      return <Tv size={15} color="var(--accent)" />;
+    case "phone":
+      return <Smartphone size={15} color="var(--accent)" />;
+    default:
+      return <Cpu size={15} color="var(--accent)" />;
+  }
+}
 
 type NavTab = "overview" | "core" | "security" | "ecosystem" | "routines";
 
@@ -54,6 +95,7 @@ export const HudView: React.FC = () => {
   const [settings, setSettings] = useState<JarvisSettings | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [phone, setPhone] = useState<PhoneStatus | null>(null);
+  const [meshDevices, setMeshDevices] = useState<MeshDevice[]>([]);
   const [wakeRunning, setWakeRunning] = useState(false);
   const [wakeError, setWakeError] = useState("");
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -64,9 +106,18 @@ export const HudView: React.FC = () => {
   const [lastReply, setLastReply] = useState("");
   const [sendingDirective, setSendingDirective] = useState(false);
 
-  // QR Modal
+  // QR Modal & Mesh Devices Manager
   const [qrModal, setQrModal] = useState<PairingQrPayload | null>(null);
   const [toastMsg, setToastMsg] = useState("");
+  const [selfNameDraft, setSelfNameDraft] = useState("");
+  const [selfTypeDraft, setSelfTypeDraft] = useState<string>("desktop");
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
+  const [editNameDraft, setEditNameDraft] = useState("");
+  const [editTypeDraft, setEditTypeDraft] = useState<string>("phone");
+  const [editPerDeviceDraft, setEditPerDeviceDraft] = useState<PerDeviceSettings>({});
+  const [showJoinMesh, setShowJoinMesh] = useState(false);
+  const [joinUriDraft, setJoinUriDraft] = useState("");
+  const [joiningMesh, setJoiningMesh] = useState(false);
 
   // Voiceprint wizard state
   const [vpBusy, setVpBusy] = useState(false);
@@ -100,6 +151,11 @@ export const HudView: React.FC = () => {
       setSettings(data.settings);
       setTelemetry(data.telemetry);
       setPhone(data.phone);
+      if (Array.isArray(data.mesh_devices)) {
+        setMeshDevices(data.mesh_devices);
+      }
+      setSelfNameDraft(data.settings?.device_name || "");
+      setSelfTypeDraft(data.settings?.device_type || "desktop");
       setWakeRunning(Boolean(data.wake_word_running));
       setWakeError(data.wake_word_error || "");
       setMemories(data.memories || []);
@@ -162,8 +218,13 @@ export const HudView: React.FC = () => {
           if (msg.type === "init") {
             setState(msg.state || "IDLE");
             setPendingConfirm(msg.pendingConfirmation || null);
-            if (msg.settings) setSettings(msg.settings);
+            if (msg.settings) {
+              setSettings(msg.settings);
+              setSelfNameDraft(msg.settings.device_name || "");
+              setSelfTypeDraft(msg.settings.device_type || "desktop");
+            }
             if (msg.phone) setPhone(msg.phone);
+            if (Array.isArray(msg.mesh_devices)) setMeshDevices(msg.mesh_devices);
             if (msg.telemetry) setTelemetry(msg.telemetry);
             setWakeRunning(Boolean(msg.wake_word_running));
           } else if (msg.type === "state") {
@@ -176,15 +237,28 @@ export const HudView: React.FC = () => {
             setWakeRunning(Boolean(msg.wake_word_running));
           } else if (msg.type === "phone_status") {
             setPhone(msg.status);
+          } else if (msg.type === "mesh_devices_updated") {
+            if (Array.isArray(msg.devices)) setMeshDevices(msg.devices);
+          } else if (msg.type === "device_pinged") {
+            showToast("Locator ping received from mesh device!");
+          } else if (msg.type === "intercom") {
+            showToast(msg.toast || `Intercom from ${msg.sender_name || "Mesh"}: ${msg.message || ""}`);
+          } else if (msg.type === "mesh_toast") {
+            if (msg.message) showToast(String(msg.message));
+          } else if (msg.type === "reminders_updated") {
+            void refreshBootstrap();
           } else if (msg.type === "settings") {
             setSettings(msg.settings);
+            if (msg.settings?.device_name) setSelfNameDraft(msg.settings.device_name);
+            if (msg.settings?.device_type) setSelfTypeDraft(msg.settings.device_type);
           } else if (msg.type === "transcript") {
             if (msg.assistant) setLastReply(msg.assistant);
             void refreshBootstrap();
           } else if (msg.type === "bootstrap_imported") {
             setQrModal(null);
             if (msg.settings) setSettings(msg.settings);
-            showToast("Phone paired & configuration imported!");
+            if (Array.isArray(msg.mesh_devices)) setMeshDevices(msg.mesh_devices);
+            showToast("Mesh device paired & configuration synced!");
             void refreshBootstrap();
           } else if (msg.type === "sync_updated") {
             void refreshBootstrap();
@@ -248,6 +322,88 @@ export const HudView: React.FC = () => {
   const handleRingPhone = async () => {
     const res = await api<{ ok: boolean; message: string }>("/ui/phone/ring", { method: "POST" });
     showToast(res.message || (res.ok ? "Ringing phone..." : "Phone not connected."));
+  };
+
+  const openDeviceEditDrawer = (dev: MeshDevice) => {
+    if (editingDeviceId === dev.device_id) {
+      setEditingDeviceId(null);
+      return;
+    }
+    setEditingDeviceId(dev.device_id);
+    setEditNameDraft(dev.display_name || "");
+    setEditTypeDraft(dev.device_type || "other");
+    setEditPerDeviceDraft({
+      wake_word_enabled: dev.per_device_settings?.wake_word_enabled ?? true,
+      tts_enabled: dev.per_device_settings?.tts_enabled ?? true,
+      show_overlay_captions: dev.per_device_settings?.show_overlay_captions ?? false,
+      hotkey_enabled: dev.per_device_settings?.hotkey_enabled ?? false,
+      live_clipboard_auto_sync: dev.per_device_settings?.live_clipboard_auto_sync ?? false,
+      conversation_continuity_enabled: dev.per_device_settings?.conversation_continuity_enabled ?? true,
+    });
+  };
+
+  const handleSaveDeviceUpdate = async (
+    deviceId: string,
+    payload: {
+      display_name?: string;
+      device_type?: string;
+      per_device_settings?: PerDeviceSettings;
+      revoked?: boolean;
+    }
+  ) => {
+    const res = await api<{ ok?: boolean; detail?: string; devices?: MeshDevice[]; settings?: JarvisSettings }>(
+      "/ui/mesh/device/update",
+      {
+        method: "POST",
+        body: JSON.stringify({ device_id: deviceId, ...payload }),
+      }
+    );
+    if (res.ok) {
+      if (Array.isArray(res.devices)) setMeshDevices(res.devices);
+      if (res.settings) setSettings(res.settings);
+      showToast(payload.revoked ? "Device removed from mesh." : "Device updated & synced across mesh.");
+      if (payload.revoked && editingDeviceId === deviceId) setEditingDeviceId(null);
+    } else {
+      showToast(res.detail || "Could not update mesh device.");
+    }
+  };
+
+  const handlePingMeshDevice = async (deviceId: string, name: string) => {
+    const res = await api<{ ok: boolean; message: string }>("/ui/mesh/device/ping", {
+      method: "POST",
+      body: JSON.stringify({ device_id: deviceId }),
+    });
+    showToast(res.message || (res.ok ? `Pinged ${name}.` : `Could not ping ${name}.`));
+  };
+
+  const handleJoinMeshSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const uri = joinUriDraft.trim();
+    if (!uri || joiningMesh) return;
+    setJoiningMesh(true);
+    try {
+      const res = await api<{ ok?: boolean; detail?: string; devices?: MeshDevice[]; settings?: JarvisSettings }>(
+        "/ui/mesh/join",
+        {
+          method: "POST",
+          body: JSON.stringify({ uri }),
+        }
+      );
+      if (res.ok) {
+        if (Array.isArray(res.devices)) setMeshDevices(res.devices);
+        if (res.settings) setSettings(res.settings);
+        setJoinUriDraft("");
+        setShowJoinMesh(false);
+        showToast("Joined existing J.A.R.V.I.S. mesh!");
+        void refreshBootstrap();
+      } else {
+        showToast(res.detail || "Could not join mesh from URI.");
+      }
+    } catch {
+      showToast("Failed to reach mesh host.");
+    } finally {
+      setJoiningMesh(false);
+    }
   };
 
   const handleEnrollVoiceprint = async () => {
@@ -322,7 +478,7 @@ export const HudView: React.FC = () => {
           <span className="titlebar-dot" />
           <span>J.A.R.V.I.S.</span>
           <span style={{ fontSize: 11, letterSpacing: "0.04em", color: "var(--text-secondary)", fontWeight: 400 }}>
-            Windows Edition v4.0
+            Windows Edition v5.0
           </span>
         </div>
         <div className="titlebar-controls">
@@ -412,7 +568,7 @@ export const HudView: React.FC = () => {
               })}
             </div>
             <button className="btn" style={{ width: "100%" }} onClick={() => void openQrModal()}>
-              <QrCode size={14} /> Link Phone (QR)
+              <QrCode size={14} /> Add Device (QR)
             </button>
           </div>
         </aside>
@@ -475,8 +631,413 @@ export const HudView: React.FC = () => {
                 {lastReply && <div className="reply-bubble">{lastReply}</div>}
               </section>
 
+              {/* Unified N-Device Mesh Manager */}
+              {(() => {
+                const selfDevice =
+                  meshDevices.find((d) => d.is_self || d.device_id === settings?.device_id) ||
+                  (settings
+                    ? {
+                        device_id: settings.device_id,
+                        display_name: settings.device_name || "Windows PC",
+                        device_type: settings.device_type || "desktop",
+                        platform: "windows",
+                        capabilities: [],
+                        lan_urls: [],
+                        vpn_urls: [],
+                        per_device_settings: {
+                          wake_word_enabled: settings.wake_word_enabled,
+                          tts_enabled: settings.tts_enabled,
+                          show_overlay_captions: settings.show_overlay_captions,
+                          hotkey_enabled: settings.hotkey_enabled,
+                          live_clipboard_auto_sync: settings.live_clipboard_auto_sync,
+                          conversation_continuity_enabled: settings.conversation_continuity_enabled,
+                        },
+                        battery_pct: telemetry?.battery_pct ?? null,
+                        charging: telemetry?.battery_charging ?? null,
+                        app_version: "5.0.0",
+                        last_seen_ms: Date.now(),
+                        updated_at_ms: Date.now(),
+                        revoked: 0,
+                        is_self: true,
+                        online: true,
+                      }
+                    : null);
+                const peerDevices = meshDevices.filter(
+                  (d) => !d.is_self && d.device_id !== settings?.device_id
+                );
+                const onlineCount = (selfDevice ? 1 : 0) + peerDevices.filter((d) => d.online).length;
+
+                return (
+                  <section className="card">
+                    <div className="card-header" style={{ flexWrap: "wrap" }}>
+                      <div className="card-title">
+                        <Network size={17} color="var(--accent)" />
+                        Mesh Devices
+                        <span className="badge badge-ok">{onlineCount} ONLINE</span>
+                      </div>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <button
+                          className="btn"
+                          onClick={() => setShowJoinMesh((v) => !v)}
+                        >
+                          <Link2 size={14} /> Join Existing Mesh
+                        </button>
+                        <button className="btn btn-primary" onClick={() => void openQrModal()}>
+                          <QrCode size={14} /> Add Device (QR)
+                        </button>
+                      </div>
+                    </div>
+
+                    {showJoinMesh && (
+                      <form className="mesh-join-bar" onSubmit={(e) => void handleJoinMeshSubmit(e)}>
+                        <input
+                          className="input"
+                          placeholder="Paste jarvis-mesh://v2?... or jarvis-pair://v1?... URI from Android, iPad, or PC"
+                          value={joinUriDraft}
+                          onChange={(e) => setJoinUriDraft(e.target.value)}
+                        />
+                        <button type="submit" className="btn btn-primary" disabled={joiningMesh || !joinUriDraft.trim()}>
+                          {joiningMesh ? "Joining..." : "Join Mesh"}
+                        </button>
+                      </form>
+                    )}
+
+                    {/* Pinned This Device Card */}
+                    {selfDevice && (
+                      <div className="mesh-device-card is-self">
+                        <div className="mesh-device-row">
+                          <div className="mesh-device-meta">
+                            <span className="mesh-dot online" />
+                            {renderDeviceIcon(selfTypeDraft || selfDevice.device_type)}
+                            <span className="mesh-chip accent">THIS DEVICE</span>
+                            <span className="mesh-chip">Windows</span>
+                            {selfDevice.battery_pct != null && (
+                              <span className="mesh-chip">
+                                {selfDevice.battery_pct}%{selfDevice.charging ? " ⚡" : ""}
+                              </span>
+                            )}
+                            <span style={{ fontSize: 11, color: "var(--text-tertiary)", fontFamily: "monospace" }}>
+                              {selfDevice.device_id}
+                            </span>
+                          </div>
+                          <button
+                            className="btn"
+                            onClick={() => openDeviceEditDrawer(selfDevice)}
+                            style={{ padding: "6px 11px", fontSize: 12 }}
+                          >
+                            <Pencil size={13} /> {editingDeviceId === selfDevice.device_id ? "Close" : "Settings"}
+                          </button>
+                        </div>
+
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                          <input
+                            className="input"
+                            style={{ flex: "2 1 180px" }}
+                            value={selfNameDraft}
+                            placeholder="Device Name"
+                            onChange={(e) => setSelfNameDraft(e.target.value)}
+                          />
+                          <select
+                            className="select"
+                            style={{ flex: "1 1 130px" }}
+                            value={selfTypeDraft}
+                            onChange={(e) => setSelfTypeDraft(e.target.value)}
+                          >
+                            {DEVICE_TYPE_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            className="btn btn-primary"
+                            onClick={() =>
+                              void handleSaveDeviceUpdate(selfDevice.device_id, {
+                                display_name: selfNameDraft.trim() || selfDevice.display_name,
+                                device_type: selfTypeDraft,
+                              })
+                            }
+                          >
+                            Save
+                          </button>
+                        </div>
+
+                        {editingDeviceId === selfDevice.device_id && (
+                          <div className="mesh-drawer">
+                            <div className="setting-row">
+                              <div>
+                                <div className="setting-label">Wake Word</div>
+                                <div className="setting-desc">Hands-free local ONNX wake word on this PC.</div>
+                              </div>
+                              <button
+                                className={`toggle ${editPerDeviceDraft.wake_word_enabled ? "on" : ""}`}
+                                onClick={() =>
+                                  setEditPerDeviceDraft((d) => ({ ...d, wake_word_enabled: !d.wake_word_enabled }))
+                                }
+                              />
+                            </div>
+                            <div className="setting-row">
+                              <div>
+                                <div className="setting-label">TTS Speech</div>
+                                <div className="setting-desc">Spoken J.A.R.V.I.S. replies on this device.</div>
+                              </div>
+                              <button
+                                className={`toggle ${editPerDeviceDraft.tts_enabled ? "on" : ""}`}
+                                onClick={() =>
+                                  setEditPerDeviceDraft((d) => ({ ...d, tts_enabled: !d.tts_enabled }))
+                                }
+                              />
+                            </div>
+                            <div className="setting-row">
+                              <div>
+                                <div className="setting-label">Overlay Captions</div>
+                                <div className="setting-desc">Show live spoken text above the 3D orb (off by default).</div>
+                              </div>
+                              <button
+                                className={`toggle ${editPerDeviceDraft.show_overlay_captions ? "on" : ""}`}
+                                onClick={() =>
+                                  setEditPerDeviceDraft((d) => ({
+                                    ...d,
+                                    show_overlay_captions: !d.show_overlay_captions,
+                                  }))
+                                }
+                              />
+                            </div>
+                            <div className="setting-row">
+                              <div>
+                                <div className="setting-label">Global Hotkey</div>
+                                <div className="setting-desc">Off by default — summon shortcut on Windows.</div>
+                              </div>
+                              <button
+                                className={`toggle ${editPerDeviceDraft.hotkey_enabled ? "on" : ""}`}
+                                onClick={() =>
+                                  setEditPerDeviceDraft((d) => ({ ...d, hotkey_enabled: !d.hotkey_enabled }))
+                                }
+                              />
+                            </div>
+                            <div className="setting-row">
+                              <div>
+                                <div className="setting-label">Live Clipboard Auto-Sync (Off by default · Privacy Shielded)</div>
+                                <div className="setting-desc">Off by default — opt-in automatic clipboard sync across mesh. Skips password managers &amp; banking apps.</div>
+                              </div>
+                              <button
+                                className={`toggle ${editPerDeviceDraft.live_clipboard_auto_sync ? "on" : ""}`}
+                                onClick={() =>
+                                  setEditPerDeviceDraft((d) => ({
+                                    ...d,
+                                    live_clipboard_auto_sync: !d.live_clipboard_auto_sync,
+                                  }))
+                                }
+                              />
+                            </div>
+                            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                              <button
+                                className="btn btn-primary"
+                                onClick={async () => {
+                                  await handleSaveDeviceUpdate(selfDevice.device_id, {
+                                    display_name: selfNameDraft.trim() || selfDevice.display_name,
+                                    device_type: selfTypeDraft,
+                                    per_device_settings: editPerDeviceDraft,
+                                  });
+                                  setEditingDeviceId(null);
+                                }}
+                              >
+                                Save &amp; Sync
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* All Other Mesh Devices */}
+                    {peerDevices.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                        No other devices in this mesh yet. Click <strong>Add Device (QR)</strong> to pair an Android
+                        phone, iPhone, iPad, or another PC — or click <strong>Join Existing Mesh</strong> to paste a
+                        Mesh URI from another device.
+                      </div>
+                    ) : (
+                      peerDevices.map((dev) => {
+                        const isEditing = editingDeviceId === dev.device_id;
+                        return (
+                          <div key={dev.device_id} className="mesh-device-card">
+                            <div className="mesh-device-row">
+                              <div className="mesh-device-meta">
+                                <span className={`mesh-dot ${dev.online ? "online" : "offline"}`} />
+                                {renderDeviceIcon(dev.device_type)}
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 13.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                    <span>{dev.display_name}</span>
+                                    <span className="mesh-chip">{formatDeviceTypeLabel(dev.device_type)}</span>
+                                    <span className="mesh-chip">{dev.platform}</span>
+                                    {dev.battery_pct != null && (
+                                      <span className="mesh-chip">
+                                        {dev.battery_pct}%{dev.charging ? " ⚡" : ""}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                                    {dev.online ? "Online" : "Offline"} • {dev.device_id}
+                                  </div>
+                                </div>
+                              </div>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                <button
+                                  className="btn"
+                                  style={{ padding: "6px 10px", fontSize: 12 }}
+                                  disabled={!dev.online}
+                                  onClick={() => void handlePingMeshDevice(dev.device_id, dev.display_name)}
+                                >
+                                  <Bell size={13} /> Ping
+                                </button>
+                                <button
+                                  className="btn"
+                                  style={{ padding: "6px 10px", fontSize: 12 }}
+                                  onClick={() => openDeviceEditDrawer(dev)}
+                                >
+                                  <Pencil size={13} /> {isEditing ? "Close" : "Edit"}
+                                </button>
+                                <button
+                                  className="btn btn-danger"
+                                  style={{ padding: "6px 10px", fontSize: 12 }}
+                                  onClick={() => void handleSaveDeviceUpdate(dev.device_id, { revoked: true })}
+                                >
+                                  <Trash2 size={13} /> Remove
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEditing && (
+                              <div className="mesh-drawer">
+                                <div className="grid-2">
+                                  <div className="field-col">
+                                    <label className="field-label">Device Name</label>
+                                    <input
+                                      className="input"
+                                      value={editNameDraft}
+                                      onChange={(e) => setEditNameDraft(e.target.value)}
+                                    />
+                                  </div>
+                                  <div className="field-col">
+                                    <label className="field-label">Device Type</label>
+                                    <select
+                                      className="select"
+                                      value={editTypeDraft}
+                                      onChange={(e) => setEditTypeDraft(e.target.value)}
+                                    >
+                                      {DEVICE_TYPE_OPTIONS.map((opt) => (
+                                        <option key={opt.value} value={opt.value}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+
+                                <div className="setting-row">
+                                  <div>
+                                    <div className="setting-label">Wake Word</div>
+                                    <div className="setting-desc">Enable hands-free wake word on {dev.display_name}.</div>
+                                  </div>
+                                  <button
+                                    className={`toggle ${editPerDeviceDraft.wake_word_enabled ? "on" : ""}`}
+                                    onClick={() =>
+                                      setEditPerDeviceDraft((d) => ({ ...d, wake_word_enabled: !d.wake_word_enabled }))
+                                    }
+                                  />
+                                </div>
+
+                                <div className="setting-row">
+                                  <div>
+                                    <div className="setting-label">TTS Speech</div>
+                                    <div className="setting-desc">Spoken replies on {dev.display_name}.</div>
+                                  </div>
+                                  <button
+                                    className={`toggle ${editPerDeviceDraft.tts_enabled ? "on" : ""}`}
+                                    onClick={() =>
+                                      setEditPerDeviceDraft((d) => ({ ...d, tts_enabled: !d.tts_enabled }))
+                                    }
+                                  />
+                                </div>
+
+                                <div className="setting-row">
+                                  <div>
+                                    <div className="setting-label">Captions</div>
+                                    <div className="setting-desc">Display overlay captions on {dev.display_name}.</div>
+                                  </div>
+                                  <button
+                                    className={`toggle ${editPerDeviceDraft.show_overlay_captions ? "on" : ""}`}
+                                    onClick={() =>
+                                      setEditPerDeviceDraft((d) => ({
+                                        ...d,
+                                        show_overlay_captions: !d.show_overlay_captions,
+                                      }))
+                                    }
+                                  />
+                                </div>
+
+                                {dev.platform === "windows" && (
+                                  <div className="setting-row">
+                                    <div>
+                                      <div className="setting-label">Global Hotkey</div>
+                                      <div className="setting-desc">Windows global summon shortcut on {dev.display_name}.</div>
+                                    </div>
+                                    <button
+                                      className={`toggle ${editPerDeviceDraft.hotkey_enabled ? "on" : ""}`}
+                                      onClick={() =>
+                                        setEditPerDeviceDraft((d) => ({ ...d, hotkey_enabled: !d.hotkey_enabled }))
+                                      }
+                                    />
+                                  </div>
+                                )}
+
+                                <div className="setting-row">
+                                  <div>
+                                    <div className="setting-label">Live Clipboard Auto-Sync (Off by default · Privacy Shielded)</div>
+                                    <div className="setting-desc">Off by default — opt-in automatic clipboard sync. Skips password managers &amp; banking apps.</div>
+                                  </div>
+                                  <button
+                                    className={`toggle ${editPerDeviceDraft.live_clipboard_auto_sync ? "on" : ""}`}
+                                    onClick={() =>
+                                      setEditPerDeviceDraft((d) => ({
+                                        ...d,
+                                        live_clipboard_auto_sync: !d.live_clipboard_auto_sync,
+                                      }))
+                                    }
+                                  />
+                                </div>
+
+                                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                                  <button className="btn" onClick={() => setEditingDeviceId(null)}>
+                                    Cancel
+                                  </button>
+                                  <button
+                                    className="btn btn-primary"
+                                    onClick={async () => {
+                                      await handleSaveDeviceUpdate(dev.device_id, {
+                                        display_name: editNameDraft.trim() || dev.display_name,
+                                        device_type: editTypeDraft,
+                                        per_device_settings: editPerDeviceDraft,
+                                      });
+                                      setEditingDeviceId(null);
+                                    }}
+                                  >
+                                    Save &amp; Sync
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </section>
+                );
+              })()}
+
               <div className="grid-2">
-                {/* Companion Smartphone Link Card (Optional — Windows works 100% standalone) */}
+                {/* Companion Quick Status Card */}
                 <section className="card">
                   <div className="card-header">
                     <div className="card-title">
@@ -804,6 +1365,19 @@ export const HudView: React.FC = () => {
                   <button
                     className={`toggle ${settings.continuous_conversation ? "on" : ""}`}
                     onClick={() => void patchSettings({ continuous_conversation: !settings.continuous_conversation })}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-label">Live Clipboard Auto-Sync (Off by default · Privacy Shielded)</div>
+                    <div className="setting-desc">Off by default — opt-in automatic clipboard syncing across linked mesh devices. Automatically skips password managers &amp; banking windows.</div>
+                  </div>
+                  <button
+                    className={`toggle ${settings.live_clipboard_auto_sync ? "on" : ""}`}
+                    onClick={() =>
+                      void patchSettings({ live_clipboard_auto_sync: !settings.live_clipboard_auto_sync })
+                    }
                   />
                 </div>
 
@@ -1187,27 +1761,41 @@ export const HudView: React.FC = () => {
         </main>
       </div>
 
-      {/* 1-Scan QR Pairing Modal */}
+      {/* Universal N-Device Mesh QR Pairing Modal */}
       {qrModal && (
         <div className="modal-backdrop" onClick={() => setQrModal(null)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ fontSize: 18, fontWeight: 600 }}>Scan with Jarvis on Android</div>
+            <div style={{ fontSize: 18, fontWeight: 600 }}>Add Device to J.A.R.V.I.S. Mesh</div>
             <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-              Open <strong>Settings → Ecosystem &amp; integrations → Scan QR to link PC</strong> on your phone to
-              pair and optionally sync your Gemini key, Alexa/HA config &amp; Voiceprint over AES-256-GCM.
+              Scan with J.A.R.V.I.S. on Android, iPhone, or iPad — or copy the Mesh URI below to join from another
+              Windows PC. Credentials, memories, and settings sync over AES-256-GCM.
             </div>
             <div className="qr-frame">
-              <img src={qrModal.qr_svg_data_url} alt="Jarvis Pairing QR" />
+              <img src={qrModal.qr_svg_data_url} alt="Jarvis Mesh Pairing QR" />
             </div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", userSelect: "text" }}>
               LAN Endpoint: <strong>http://{qrModal.host}:{qrModal.port}</strong>
+              {qrModal.vpn_ip ? (
+                <>
+                  {" "}• VPN/Tailscale: <strong>{qrModal.vpn_ip}</strong>
+                </>
+              ) : null}
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <button
+                className="btn"
+                onClick={() => {
+                  void navigator.clipboard.writeText(qrModal.uri);
+                  showToast("Mesh URI copied.");
+                }}
+              >
+                <Copy size={13} /> Copy Mesh URI
+              </button>
               <button
                 className="btn"
                 onClick={() => {
                   void navigator.clipboard.writeText(qrModal.token);
-                  showToast("Bearer token copied.");
+                  showToast("Mesh token copied.");
                 }}
               >
                 Copy Token

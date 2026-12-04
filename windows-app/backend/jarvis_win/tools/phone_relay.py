@@ -1,10 +1,9 @@
 """
-Laptop <-> Linked Android Smartphone power tools:
-  - Status, loud Find-My-Phone locator alarm, and full cross-device directives
-  - Instant Handoff (active PC browser URL -> Phone, turn-by-turn navigation -> Phone)
-  - On-demand one-shot Clipboard Beam (to/from phone), Screenshot Beam, and File Beam
-  - Remote Phone Camera Peek from PC
-  - Gaming Mode quiet urgent-notification relay & phone Do Not Disturb coordination
+Unified N-Device Mesh Tools + Backward-Compatible Smartphone Relay Tools:
+  - mesh_list_devices: inspect Self ([THIS DEVICE]) + all registered mesh peers
+  - mesh_device_action: route any action/directive to any device by id, name, type, 'self', 'others', or 'all'
+  - mesh_rename_device: edit display_name and/or device_type of ANY device across the mesh via CRDT
+  - Backward-compatible phone_* aliases (each also accepting optional target_device)
 """
 
 from __future__ import annotations
@@ -19,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..agent.persona import detect_spoken_language
+from ..config import DEVICE_TYPES
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
 from .telemetry import get_foreground_window_title
 from .windows_vision import capture_monitors_jpeg_sync, is_window_privacy_protected
@@ -96,34 +97,371 @@ def get_active_browser_url_sync() -> str | None:
     return None
 
 
-class PhoneGetStatusTool(JarvisTool):
+# --- Unified N-Device Mesh Tools (v5.0.0) ---
+
+
+class MeshListDevicesTool(JarvisTool):
     spec = ToolSpec(
-        name="phone_get_status",
-        description="Returns live telemetry from the linked Android smartphone (connection state, battery %, charging, network, upcoming reminders).",
+        name="mesh_list_devices",
+        description=(
+            "Lists this device ([THIS DEVICE]) and all devices registered in the J.A.R.V.I.S. mesh, "
+            "including display name, device_type, platform, live online/offline status, battery, and capabilities."
+        ),
         risk_level=RiskLevel.SAFE,
         params=[],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        devices = hub.list_mesh_devices_with_status()
+        lines: list[str] = []
+        for dev in devices:
+            tag = " [THIS DEVICE]" if dev.get("is_self") else ""
+            status = "ONLINE" if dev.get("online") else "OFFLINE"
+            batt = ""
+            if dev.get("battery_pct") is not None:
+                chg = " charging" if dev.get("charging") else ""
+                batt = f" | Battery {dev['battery_pct']}%{chg}"
+            caps = ", ".join(dev.get("capabilities") or []) or "general"
+            lines.append(
+                f"{dev['display_name']}{tag} ({dev['device_type']}, {dev['platform']}, {status}{batt}, id={dev['device_id']}) — capabilities: {caps}"
+            )
+        return ToolResult.ok("\n".join(lines) if lines else "No devices registered.", data={"devices": devices})
+
+
+class MeshDeviceActionTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_device_action",
+        description=(
+            "Executes an action or directive on any device in the J.A.R.V.I.S. mesh. "
+            "Resolves target_device by device_id, display_name (case-insensitive substring), device_type "
+            "('desktop', 'laptop', 'phone', 'tablet', 'tv_hub', 'other'), 'self', 'others', or 'all'. "
+            "If target resolves to Self, runs locally without any network round-trip."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "target_device",
+                "string",
+                "Target device: device_id, display_name, device_type ('desktop'/'laptop'/'phone'/'tablet'/'tv_hub'), 'self', 'others', or 'all'.",
+                required=True,
+            ),
+            ToolParam(
+                "action",
+                "string",
+                "Action to execute (e.g. 'run_directive', 'intercom', 'ring_locator', 'open_url', 'media_handoff', 'media_pause', 'navigate_to', 'set_clipboard', 'get_clipboard', 'get_active_url', 'camera_peek', 'analyze_screen', 'list_cameras', 'telemetry', 'status', 'volume', 'brightness', 'media_play_pause', 'media_next', 'media_prev', 'lock', 'notify', 'launch_app', 'beam_screenshot', 'beam_file', 'set_gaming_relay', 'cancel_pc').",
+                required=True,
+            ),
+            ToolParam("value", "string", "Primary value, URL, directive text, question, or clipboard text."),
+            ToolParam("camera", "string", "Camera name/index for PC camera tools."),
+            ToolParam("title", "string", "Notification or window title."),
+            ToolParam("command", "string", "Sub-command (e.g. media command or window action)."),
+            ToolParam("lens", "string", "Mobile camera lens ('back' or 'front').", enum=["back", "front"]),
+            ToolParam("destination", "string", "Navigation destination address or place name."),
+            ToolParam("travel_mode", "string", "Navigation travel mode.", enum=["driving", "walking", "transit", "bicycling"]),
+            ToolParam("monitor", "string", "Monitor target ('primary', 'left', 'right', 'all')."),
+            ToolParam("path", "string", "Local file path for beam_file or file actions."),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        target_str = str(args.get("target_device") or "").strip()
+        action = str(args.get("action") or "").strip().lower()
+        if not target_str or not action:
+            return ToolResult.fail("Both target_device and action are required.")
+
+        if action == "intercom":
+            msg_text = str(args.get("value") or args.get("title") or "").strip()
+            if not msg_text:
+                return ToolResult.fail("Intercom action requires 'value' with the announcement message.")
+            lang = detect_spoken_language(msg_text, ctx.settings_store.current.language_mode)
+            ok, out = await hub.send_intercom(target_str, msg_text, speak=True, language=lang)
+            return ToolResult(success=ok, output=out)
+
+        if action == "media_handoff":
+            handoff_tool = MeshHandoffMediaTool()
+            return await handoff_tool.execute(
+                {"target_device": target_str, "url": args.get("value") or "", "pause_local": True}, ctx
+            )
+
+        targets = hub.resolve_target_devices(target_str)
+        if not targets:
+            return ToolResult.fail(f"No mesh device matched '{target_str}'. Use mesh_list_devices to view available devices.")
+
+        payload: dict[str, Any] = {}
+        for k in ("value", "camera", "title", "command", "lens", "destination", "travel_mode", "monitor", "path"):
+            if args.get(k) is not None and str(args.get(k)).strip() != "":
+                payload[k] = args[k]
+
+        if action == "run_directive" and payload.get("value") and not payload.get("directive"):
+            payload["directive"] = payload["value"]
+        if action == "open_url":
+            url = str(payload.get("value") or "").strip()
+            if not url:
+                detected = await asyncio.to_thread(get_active_browser_url_sync)
+                if not detected:
+                    clip = await asyncio.to_thread(get_windows_clipboard_sync)
+                    if clip and _URL_RE.match(clip):
+                        detected = clip if clip.startswith(("http://", "https://")) else "https://" + clip
+                if detected:
+                    url = detected
+            elif not url.startswith(("http://", "https://")):
+                url = "https://" + url
+            if url:
+                payload["url"] = url
+        if action == "navigate_to":
+            if not payload.get("destination") and payload.get("value"):
+                payload["destination"] = payload["value"]
+            payload.setdefault("travel_mode", "driving")
+        if action in ("set_clipboard", "clipboard") and payload.get("value"):
+            payload["text"] = str(payload["value"])[:8000]
+        if action in ("camera_peek", "analyze_screen"):
+            payload.setdefault("question", str(payload.get("value") or "Describe what you see."))
+            if action == "camera_peek":
+                payload.setdefault("lens", "back")
+
+        timeout_sec = 55.0 if action == "run_directive" else (30.0 if action in ("camera_peek", "beam_file", "beam_screenshot") else 20.0)
+        results: list[str] = []
+        any_ok = False
+        last_data: dict[str, Any] | None = None
+
+        for dev in targets:
+            label = str(dev.get("display_name") or dev.get("device_id"))
+            if dev.get("is_self"):
+                ok, out, data = await hub.execute_local_action(action, payload)
+            else:
+                if action == "beam_screenshot":
+                    tool = PhoneBeamScreenshotTool()
+                    res = await tool.execute(
+                        {"monitor": payload.get("monitor") or "primary", "target_device": dev["device_id"]}, ctx
+                    )
+                    ok, out, data = res.success, res.output, res.data
+                elif action == "beam_file":
+                    tool = PhoneBeamFileTool()
+                    res = await tool.execute(
+                        {"path": payload.get("path") or payload.get("value") or "", "target_device": dev["device_id"]}, ctx
+                    )
+                    ok, out, data = res.success, res.output, res.data
+                else:
+                    ok, out, data = await hub.relay_to_device(dev["device_id"], action, payload, timeout_sec=timeout_sec)
+                    if ok and action == "camera_peek" and isinstance(data, dict) and data.get("jpeg_b64"):
+                        if ctx.settings_store.current.gemini_api_key.strip():
+                            jpg = base64.b64decode(data["jpeg_b64"])
+                            lens = str(payload.get("lens") or "back")
+                            q = str(payload.get("question") or "Describe what the camera sees.")
+                            out = await ctx.gemini_factory().analyze_image(
+                                jpg, f"Captured from {label} ({lens} camera). Question: {q}"
+                            )
+            if ok:
+                any_ok = True
+            if data is not None:
+                last_data = data
+            results.append(f"[{label}] {out}" if len(targets) > 1 else out)
+
+        return ToolResult(success=any_ok, output="\n".join(results), data=last_data)
+
+
+class MeshRenameDeviceTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_rename_device",
+        description=(
+            "Renames and/or updates the device_type of ANY device in the J.A.R.V.I.S. mesh (including 'self') "
+            "and synchronizes the change across all mesh devices via CRDT."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "target_device",
+                "string",
+                "Target device: 'self', device_id, current display_name, or device_type.",
+                required=True,
+            ),
+            ToolParam("new_name", "string", "Optional new custom display name for the device."),
+            ToolParam(
+                "new_type",
+                "string",
+                "Optional new device_type.",
+                enum=list(DEVICE_TYPES),
+            ),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        target_str = str(args.get("target_device") or "").strip()
+        new_name = str(args.get("new_name") or "").strip() or None
+        new_type = str(args.get("new_type") or "").strip() or None
+        if not target_str:
+            return ToolResult.fail("target_device is required.")
+        if not new_name and not new_type:
+            return ToolResult.fail("Provide at least new_name or new_type.")
+
+        targets = hub.resolve_target_devices(target_str)
+        if not targets:
+            return ToolResult.fail(f"No mesh device matched '{target_str}'.")
+        dev = targets[0]
+        try:
+            updated = await hub.update_device_profile(
+                device_id=dev["device_id"],
+                display_name=new_name,
+                device_type=new_type,
+            )
+        except ValueError as exc:
+            return ToolResult.fail(str(exc))
+        if updated is None:
+            return ToolResult.fail(f"Device '{dev['device_id']}' could not be updated in mesh registry.")
+        return ToolResult.ok(
+            f"Updated device '{updated['display_name']}' (type={updated['device_type']}, id={updated['device_id']}) and synced across mesh.",
+            data={"device": updated},
+        )
+
+
+class MeshIntercomAnnounceTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_intercom_announce",
+        description=(
+            "Broadcasts a spoken Intercom announcement (with chime + toast + Gemini Neural TTS) "
+            "to a specific mesh device by name/type/id, to 'others', or to 'all' devices."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "target_device",
+                "string",
+                "Target device name, device_type ('desktop'/'laptop'/'phone'/'tablet'/'tv_hub'), device_id, 'others', or 'all'.",
+                required=True,
+            ),
+            ToolParam("message", "string", "The announcement message to speak and display on target device(s).", required=True),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        target = str(args.get("target_device") or "").strip()
+        msg = str(args.get("message") or "").strip()
+        if not target or not msg:
+            return ToolResult.fail("Both target_device and message are required.")
+        lang = detect_spoken_language(msg, ctx.settings_store.current.language_mode)
+        ok, out = await hub.send_intercom(target, msg, speak=True, language=lang)
+        return ToolResult(success=ok, output=out)
+
+
+class MeshHandoffMediaTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_handoff_media",
+        description=(
+            "Cross-Device Media & Tab Handoff ('Move this video/page to my Tablet'): grabs the active PC browser URL "
+            "(or clipboard URL if omitted), pauses local playback (unless pause_local=false), and opens the URL on target_device."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "target_device",
+                "string",
+                "Target device name, device_type ('desktop'/'laptop'/'phone'/'tablet'/'tv_hub'), device_id, 'others', or 'all'.",
+                required=True,
+            ),
+            ToolParam("url", "string", "Optional URL to hand off (auto-reads active browser tab or clipboard URL if omitted)."),
+            ToolParam("pause_local", "boolean", "Pause local media playback before handing off (defaults to true)."),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        target_str = str(args.get("target_device") or "").strip()
+        if not target_str:
+            return ToolResult.fail("target_device is required.")
+
+        url = str(args.get("url") or "").strip()
+        if not url:
+            detected = await asyncio.to_thread(get_active_browser_url_sync)
+            if not detected:
+                clip = await asyncio.to_thread(get_windows_clipboard_sync)
+                if clip and _URL_RE.match(clip):
+                    detected = clip if clip.startswith(("http://", "https://")) else "https://" + clip
+            if not detected:
+                return ToolResult.fail("Could not detect an active browser or clipboard URL to hand off. Please specify 'url'.")
+            url = detected
+        elif not url.startswith(("http://", "https://")):
+            url = "https://" + url
+
+        targets = hub.resolve_target_devices(target_str)
+        if not targets:
+            return ToolResult.fail(f"No mesh device matched '{target_str}'.")
+
+        pause_local = True if args.get("pause_local") is None else bool(args.get("pause_local"))
+        if pause_local:
+            await hub.execute_local_action("media_pause", {})
+
+        results: list[str] = []
+        any_ok = False
+        for dev in targets:
+            label = str(dev.get("display_name") or dev.get("device_id"))
+            if dev.get("is_self"):
+                ok, out, _ = await hub.execute_local_action("open_url", {"url": url})
+            else:
+                ok, out, _ = await hub.relay_to_device(dev["device_id"], "open_url", {"url": url}, timeout_sec=15.0)
+            if ok:
+                any_ok = True
+            results.append(f"[{label}] {out}" if len(targets) > 1 else out)
+
+        prefix = "Paused local playback and handed off " if pause_local else "Handed off "
+        if any_ok:
+            return ToolResult.ok(f"{prefix}{url}: " + " | ".join(results))
+        return ToolResult.fail(" | ".join(results))
+
+
+# --- Backward-Compatible Smartphone Relay Aliases (upgraded with optional target_device) ---
+
+
+class PhoneGetStatusTool(JarvisTool):
+    spec = ToolSpec(
+        name="phone_get_status",
+        description="Returns live telemetry from a linked smartphone or companion mesh device (connection state, battery %, charging, network, upcoming reminders).",
+        risk_level=RiskLevel.SAFE,
+        params=[ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id.")],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
         if hub is None or not hub.is_phone_connected:
-            return ToolResult.fail("No smartphone is currently connected. Scan the QR code in Jarvis Android Settings to link.")
+            return ToolResult.fail("No smartphone is currently connected. Scan the QR code in Jarvis Settings to link.")
+        target = str(args.get("target_device") or "").strip()
+        if target:
+            matches = hub.resolve_target_devices(target)
+            if matches:
+                d = matches[0]
+                status = "ONLINE" if d.get("online") else "OFFLINE"
+                batt = f" | Battery {d['battery_pct']}%" if d.get("battery_pct") is not None else ""
+                return ToolResult.ok(f"{d['display_name']} ({d['device_type']}, {d['platform']}) {status}{batt}", data=d)
         return ToolResult.ok(hub.phone_status_summary(), data=hub.phone_status)
 
 
 class PhoneRingTool(JarvisTool):
     spec = ToolSpec(
         name="phone_ring",
-        description="Triggers a loud Stark locator chime on the linked smartphone so the user can find it even in silent mode.",
+        description="Triggers a loud Stark locator chime on a linked smartphone or companion device so the user can find it even in silent mode.",
         risk_level=RiskLevel.SAFE,
-        params=[],
+        params=[ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id.")],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         hub = ctx.phone_hub
         if hub is None or not hub.is_phone_connected:
             return ToolResult.fail("Your phone is not currently linked over Wi-Fi/Tailscale.")
-        ok, msg = await hub.relay_to_phone("ring_locator", {})
+        target = str(args.get("target_device") or "").strip() or None
+        ok, msg, _ = await hub.relay_to_device(target, "ring_locator", {})
         return ToolResult(success=ok, output=msg)
 
 
@@ -131,18 +469,19 @@ class PhoneRunDirectiveTool(JarvisTool):
     spec = ToolSpec(
         name="phone_run_directive",
         description=(
-            "Forwards a natural-language task or command to Jarvis on the linked smartphone "
+            "Forwards a natural-language task or command to Jarvis on a linked smartphone or companion mesh device "
             "(e.g. 'send a WhatsApp to Mom saying I am on my way', 'switch Spotify to Echo Show', "
-            "'turn on flashlight', 'turn off the Samsung TV', 'call Dad'). Sensitive confirmations pass through to this laptop automatically!"
+            "'turn on flashlight', 'turn off the TV', 'call Dad'). Sensitive confirmations pass through to this PC automatically!"
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
                 "directive",
                 "string",
-                "The exact command or request for Jarvis on the smartphone to execute.",
+                "The exact command or request for Jarvis on the remote device to execute.",
                 required=True,
-            )
+            ),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
         ],
     )
 
@@ -153,7 +492,8 @@ class PhoneRunDirectiveTool(JarvisTool):
         hub = ctx.phone_hub
         if hub is None or not hub.is_phone_connected:
             return ToolResult.fail("Smartphone is not currently connected. Open Jarvis on your phone or scan the QR code.")
-        ok, msg = await hub.relay_to_phone("run_directive", {"directive": directive}, timeout_sec=55.0)
+        target = str(args.get("target_device") or "").strip() or None
+        ok, msg, _ = await hub.relay_to_device(target, "run_directive", {"directive": directive}, timeout_sec=55.0)
         return ToolResult(success=ok, output=msg)
 
 
@@ -161,11 +501,14 @@ class PhoneHandoffUrlTool(JarvisTool):
     spec = ToolSpec(
         name="phone_handoff_url",
         description=(
-            "Instant Handoff ('Send this page to my phone' / 'Continue on phone'): opens a URL on the linked smartphone. "
+            "Instant Handoff ('Send this page to my phone' / 'Continue on tablet'): opens a URL on a linked mesh device. "
             "If 'url' is omitted, automatically grabs the active tab URL from the foreground browser on this PC."
         ),
         risk_level=RiskLevel.SAFE,
-        params=[ToolParam("url", "string", "Optional URL to open on the phone (auto-reads active PC browser tab if omitted).")],
+        params=[
+            ToolParam("url", "string", "Optional URL to open on the device (auto-reads active PC browser tab if omitted)."),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
+        ],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -185,7 +528,8 @@ class PhoneHandoffUrlTool(JarvisTool):
         elif not url.startswith(("http://", "https://")):
             url = "https://" + url
 
-        ok, msg = await hub.relay_to_phone("open_url", {"url": url}, timeout_sec=15.0)
+        target = str(args.get("target_device") or "").strip() or None
+        ok, msg, _ = await hub.relay_to_device(target, "open_url", {"url": url}, timeout_sec=15.0)
         return ToolResult(success=ok, output=msg)
 
 
@@ -193,13 +537,14 @@ class PhoneStartNavigationTool(JarvisTool):
     spec = ToolSpec(
         name="phone_start_navigation",
         description=(
-            "Instant Route Handoff ('Send this route to my phone'): launches Google Maps turn-by-turn navigation "
-            "directly on your linked Android smartphone."
+            "Instant Route Handoff ('Send this route to my phone'): launches turn-by-turn navigation "
+            "directly on your linked smartphone or tablet."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam("destination", "string", "Destination address or place name (e.g. 'Central Station').", required=True),
             ToolParam("travel_mode", "string", "Travel mode.", enum=["driving", "walking", "transit", "bicycling"]),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
         ],
     )
 
@@ -211,7 +556,10 @@ class PhoneStartNavigationTool(JarvisTool):
         if not dest:
             return ToolResult.fail("Missing destination.")
         mode = str(args.get("travel_mode") or "driving").strip().lower()
-        ok, msg = await hub.relay_to_phone("navigate_to", {"destination": dest, "travel_mode": mode}, timeout_sec=18.0)
+        target = str(args.get("target_device") or "").strip() or None
+        ok, msg, _ = await hub.relay_to_device(
+            target, "navigate_to", {"destination": dest, "travel_mode": mode}, timeout_sec=18.0
+        )
         return ToolResult(success=ok, output=msg)
 
 
@@ -219,13 +567,14 @@ class PhoneBeamClipboardTool(JarvisTool):
     spec = ToolSpec(
         name="phone_beam_clipboard",
         description=(
-            "One-shot on-demand clipboard beam between PC and phone: send PC clipboard (or given text) to phone, "
-            "or pull your phone's clipboard text straight into Windows clipboard."
+            "One-shot on-demand clipboard beam between PC and a linked mesh device: send PC clipboard (or given text) to device, "
+            "or pull the device's clipboard text straight into Windows clipboard."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam("direction", "string", "'to_phone' (PC -> Phone) or 'from_phone' (Phone -> PC).", required=True, enum=["to_phone", "from_phone"]),
-            ToolParam("text", "string", "Optional explicit text to send to phone (uses Windows clipboard if omitted)."),
+            ToolParam("direction", "string", "'to_phone' (PC -> Device) or 'from_phone' (Device -> PC).", required=True, enum=["to_phone", "from_phone"]),
+            ToolParam("text", "string", "Optional explicit text to send (uses Windows clipboard if omitted)."),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
         ],
     )
 
@@ -234,8 +583,9 @@ class PhoneBeamClipboardTool(JarvisTool):
         if hub is None or not hub.is_phone_connected:
             return ToolResult.fail("Smartphone is not connected.")
         direction = str(args.get("direction") or "to_phone").strip().lower()
+        target = str(args.get("target_device") or "").strip() or None
         if direction == "from_phone":
-            ok, msg, data = await hub.relay_to_phone_data("get_clipboard", {}, timeout_sec=12.0)
+            ok, msg, data = await hub.relay_to_device(target, "get_clipboard", {}, timeout_sec=12.0)
             if not ok:
                 return ToolResult.fail(msg)
             clip_text = str((data or {}).get("text") or msg)
@@ -250,7 +600,7 @@ class PhoneBeamClipboardTool(JarvisTool):
                 txt = await asyncio.to_thread(get_windows_clipboard_sync)
             if not txt:
                 return ToolResult.fail("Windows clipboard is empty.")
-            ok, msg = await hub.relay_to_phone("set_clipboard", {"text": txt[:8000]}, timeout_sec=12.0)
+            ok, msg, _ = await hub.relay_to_device(target, "set_clipboard", {"text": txt[:8000]}, timeout_sec=12.0)
             return ToolResult(success=ok, output=msg)
 
 
@@ -259,11 +609,12 @@ class PhoneBeamScreenshotTool(JarvisTool):
         name="phone_beam_screenshot",
         description=(
             "Captures a screenshot of your Windows screen (primary, left, right, or all) and beams it directly "
-            "into your linked phone's Pictures/Jarvis gallery with a tap-to-open notification."
+            "into a linked mesh device's gallery with a tap-to-open notification."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam("monitor", "string", "Which monitor to capture: 'primary' (default), 'left', 'right', or 'all'.")
+            ToolParam("monitor", "string", "Which monitor to capture: 'primary' (default), 'left', 'right', or 'all'."),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
         ],
     )
 
@@ -276,6 +627,7 @@ class PhoneBeamScreenshotTool(JarvisTool):
             return ToolResult.fail(f"Screenshot beam blocked by Privacy Shield on sensitive window '{active_title}'.")
 
         mon = str(args.get("monitor") or "primary").strip().lower()
+        target = str(args.get("target_device") or "").strip() or None
         caps = await asyncio.to_thread(capture_monitors_jpeg_sync, mon, 1600)
         if not caps:
             return ToolResult.fail("Could not capture desktop screen.")
@@ -284,7 +636,8 @@ class PhoneBeamScreenshotTool(JarvisTool):
         sent_names: list[str] = []
         for idx, (_lbl, jpg) in enumerate(caps, start=1):
             fname = f"jarvis_pc_{ts}" + (f"_m{idx}.jpg" if len(caps) > 1 else ".jpg")
-            ok, msg = await hub.relay_to_phone(
+            ok, msg, _ = await hub.relay_to_device(
+                target,
                 "receive_file",
                 {
                     "filename": fname,
@@ -297,15 +650,18 @@ class PhoneBeamScreenshotTool(JarvisTool):
             if not ok:
                 return ToolResult.fail(msg)
             sent_names.append(fname)
-        return ToolResult.ok(f"Beamed desktop screenshot ({', '.join(sent_names)}) to your phone's gallery.")
+        return ToolResult.ok(f"Beamed desktop screenshot ({', '.join(sent_names)}) to your linked device.")
 
 
 class PhoneBeamFileTool(JarvisTool):
     spec = ToolSpec(
         name="phone_beam_file",
-        description="Beams a local file (PDF, image, document, up to 15 MB) from this PC directly to your linked phone's Downloads/Jarvis folder.",
+        description="Beams a local file (PDF, image, document, up to 25 MB) from this PC directly to a linked mesh device's Downloads/Jarvis folder.",
         risk_level=RiskLevel.SAFE,
-        params=[ToolParam("path", "string", "Full file path on this Windows laptop to send to the phone.", required=True)],
+        params=[
+            ToolParam("path", "string", "Full file path on this Windows PC to send.", required=True),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
+        ],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -317,16 +673,19 @@ class PhoneBeamFileTool(JarvisTool):
         if not p.exists() or not p.is_file():
             return ToolResult.fail(f"File not found: {raw_path}")
         size = p.stat().st_size
-        if size > 15 * 1024 * 1024:
-            return ToolResult.fail(f"File '{p.name}' is {size // (1024 * 1024)} MB (max 15 MB for Wi-Fi beam).")
+        if size > 25 * 1024 * 1024:
+            return ToolResult.fail(f"File '{p.name}' is {size // (1024 * 1024)} MB (max 25 MB for Stark Drop).")
         data = await asyncio.to_thread(p.read_bytes)
         mime, _ = mimetypes.guess_type(p.name)
-        ok, msg = await hub.relay_to_phone(
+        target = str(args.get("target_device") or "").strip() or None
+        ok, msg, _ = await hub.relay_to_device(
+            target,
             "receive_file",
             {
                 "filename": p.name,
                 "mime_type": mime or "application/octet-stream",
                 "data_b64": base64.b64encode(data).decode("ascii"),
+                "sender_name": ctx.settings_store.current.device_name or "Windows PC",
                 "open_after": False,
             },
             timeout_sec=35.0,
@@ -338,13 +697,14 @@ class PhoneCameraPeekTool(JarvisTool):
     spec = ToolSpec(
         name="phone_camera_peek",
         description=(
-            "Remotely captures a photo through your linked Android smartphone's rear or front camera and analyzes "
+            "Remotely captures a photo through a linked smartphone or tablet camera and analyzes "
             "what it sees using Gemini 4 Vision ('Look through my phone camera')."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam("question", "string", "What to look at or describe through the phone camera.", required=True),
-            ToolParam("lens", "string", "Camera lens on the phone ('back' or 'front'). Defaults to 'back'.", enum=["back", "front"]),
+            ToolParam("question", "string", "What to look at or describe through the camera.", required=True),
+            ToolParam("lens", "string", "Camera lens ('back' or 'front'). Defaults to 'back'.", enum=["back", "front"]),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
         ],
     )
 
@@ -354,14 +714,14 @@ class PhoneCameraPeekTool(JarvisTool):
             return ToolResult.fail("Smartphone is not connected.")
         q = str(args.get("question") or "Describe what the phone camera sees.").strip()
         lens = str(args.get("lens") or "back").strip().lower()
-        ok, msg, data = await hub.relay_to_phone_data("camera_peek", {"question": q, "lens": lens}, timeout_sec=30.0)
+        target = str(args.get("target_device") or "").strip() or None
+        ok, msg, data = await hub.relay_to_device(target, "camera_peek", {"question": q, "lens": lens}, timeout_sec=30.0)
         if not ok:
             return ToolResult.fail(msg)
-        # If phone returned raw JPEG bytes, analyze with PC Gemini Vision; otherwise return phone's visual answer directly
         jpg_b64 = (data or {}).get("jpeg_b64")
         if jpg_b64 and ctx.settings_store.current.gemini_api_key.strip():
             jpg = base64.b64decode(jpg_b64)
-            ans = await ctx.gemini_factory().analyze_image(jpg, f"Captured from linked phone ({lens} camera). Question: {q}")
+            ans = await ctx.gemini_factory().analyze_image(jpg, f"Captured from linked device ({lens} camera). Question: {q}")
             return ToolResult.ok(ans)
         return ToolResult.ok(msg)
 
@@ -377,6 +737,7 @@ class PhoneSetGamingRelayTool(JarvisTool):
         params=[
             ToolParam("enabled", "boolean", "True to forward urgent phone messages/calls as quiet Windows toasts; false to turn off.", required=True),
             ToolParam("enable_dnd", "boolean", "Optional: also toggle Do Not Disturb on the linked smartphone."),
+            ToolParam("target_device", "string", "Optional target mesh device name, type, or device_id."),
         ],
     )
 
@@ -388,12 +749,18 @@ class PhoneSetGamingRelayTool(JarvisTool):
         payload: dict[str, Any] = {"gaming_toast_relay": enabled}
         if args.get("enable_dnd") is not None:
             payload["enable_dnd"] = bool(args["enable_dnd"])
-        ok, msg = await hub.relay_to_phone("set_gaming_relay", payload, timeout_sec=12.0)
+        target = str(args.get("target_device") or "").strip() or None
+        ok, msg, _ = await hub.relay_to_device(target, "set_gaming_relay", payload, timeout_sec=12.0)
         return ToolResult(success=ok, output=msg)
 
 
 def phone_relay_tools() -> list[JarvisTool]:
     return [
+        MeshListDevicesTool(),
+        MeshDeviceActionTool(),
+        MeshRenameDeviceTool(),
+        MeshIntercomAnnounceTool(),
+        MeshHandoffMediaTool(),
         PhoneGetStatusTool(),
         PhoneRingTool(),
         PhoneRunDirectiveTool(),

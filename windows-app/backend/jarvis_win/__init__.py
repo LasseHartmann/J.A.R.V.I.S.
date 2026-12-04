@@ -1,3 +1,3 @@
-"""J.A.R.V.I.S. for Windows — Local AI Core & Phone Link Sidecar."""
+"""J.A.R.V.I.S. for Windows — Local AI Core & Unified N-Device Mesh Sidecar."""
 
-__version__ = "4.1.0"
+__version__ = "5.0.0"

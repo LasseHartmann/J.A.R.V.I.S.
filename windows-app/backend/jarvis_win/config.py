@@ -7,11 +7,15 @@ import ctypes
 import ctypes.wintypes
 import json
 import os
+import re
 import secrets
+import socket
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 WAKE_WORD_MODELS: dict[str, dict[str, Any]] = {
     "HEY_JARVIS": {
@@ -46,14 +50,89 @@ VOICEPRINT_THRESHOLDS: dict[str, float] = {
     "STRICT": 0.58,
 }
 
+DEVICE_TYPES: tuple[str, ...] = ("desktop", "laptop", "phone", "tablet", "tv_hub", "other")
+
+GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
+    "provider",
+    "gemini_api_key",
+    "gemini_model",
+    "open_ai_api_key",
+    "open_ai_base_url",
+    "open_ai_model",
+    "voice_profile",
+    "persona_style",
+    "language_mode",
+    "user_title",
+    "hud_color_theme",
+    "home_assistant_url",
+    "home_assistant_token",
+    "alexa_voice_monkey_token",
+    "alexa_default_device",
+    "alexa_webhook_url",
+    "custom_system_notes",
+)
+
+PER_DEVICE_SETTING_KEYS: tuple[str, ...] = (
+    "wake_word_enabled",
+    "wake_word_model",
+    "tts_enabled",
+    "show_overlay_captions",
+    "hotkey_enabled",
+    "safety_mode",
+    "live_clipboard_auto_sync",
+    "conversation_continuity_enabled",
+)
+
 SECRET_FIELDS = (
     "gemini_api_key",
     "open_ai_api_key",
     "home_assistant_token",
     "alexa_voice_monkey_token",
     "pc_bridge_token",
+    "mesh_secret",
     "enrolled_voiceprints_json",
 )
+
+
+def sanitize_device_name(raw: str | None) -> str:
+    """Sanitizes a hostname or user-provided device name to clean printable text."""
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
+    text = re.sub(r"\s+", " ", text)
+    if not text:
+        return "Windows PC"
+    return text[:48]
+
+
+def detect_default_device_type() -> str:
+    """Auto-detects Windows form factor: 'laptop' if a battery is present, else 'desktop'."""
+    try:
+        return "laptop" if psutil.sensors_battery() is not None else "desktop"
+    except Exception:
+        return "desktop"
+
+
+def generate_device_id() -> str:
+    return "dev_" + secrets.token_hex(6)
+
+
+def generate_mesh_id() -> str:
+    return "mesh_" + secrets.token_hex(6)
+
+
+def generate_mesh_secret() -> str:
+    """Generates a 32-byte AES-256 mesh secret encoded as URL-safe base64 without padding."""
+    return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+
+
+def decode_mesh_secret(secret_b64: str) -> bytes:
+    """Decodes URL-safe base64 mesh_secret into 32 raw key bytes."""
+    clean = (secret_b64 or "").strip()
+    if not clean:
+        raise ValueError("Missing mesh_secret.")
+    raw = base64.urlsafe_b64decode(clean + "=" * (-len(clean) % 4))
+    if len(raw) != 32:
+        raise ValueError(f"Expected 32-byte mesh_secret, got {len(raw)} bytes.")
+    return raw
 
 
 def app_data_dir() -> Path:
@@ -181,6 +260,14 @@ class JarvisWinSettings:
     server_port: int = 8765
     pc_bridge_token: str = ""
     paired_phone_name: str = ""
+    device_id: str = ""
+    device_name: str = ""
+    device_type: str = ""
+    mesh_id: str = ""
+    mesh_secret: str = ""
+    live_clipboard_auto_sync: bool = False  # Strictly OFF by default across all platforms
+    conversation_continuity_enabled: bool = True
+    mesh_global_config_updated_at_ms: int = 0
     home_assistant_url: str = ""
     home_assistant_token: str = ""
     alexa_voice_monkey_token: str = ""
@@ -197,12 +284,29 @@ class JarvisWinSettings:
         except Exception:
             return 0
 
+    def per_device_settings_dict(self) -> dict[str, Any]:
+        return {
+            "wake_word_enabled": bool(self.wake_word_enabled),
+            "wake_word_model": str(self.wake_word_model),
+            "tts_enabled": bool(self.tts_enabled),
+            "show_overlay_captions": bool(self.show_overlay_captions),
+            "hotkey_enabled": bool(self.hotkey_enabled),
+            "safety_mode": str(self.safety_mode),
+            "live_clipboard_auto_sync": bool(self.live_clipboard_auto_sync),
+            "conversation_continuity_enabled": bool(self.conversation_continuity_enabled),
+        }
+
+    def global_config_dict(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in GLOBAL_CONFIG_KEYS}
+
     def public_dict(self) -> dict[str, Any]:
         """Safe settings view for UI rendering (masks secret contents while exposing set flags)."""
         d = asdict(self)
         d["has_gemini_key"] = bool(self.gemini_api_key.strip())
         d["has_home_assistant"] = bool(self.home_assistant_url.strip() and self.home_assistant_token.strip())
         d["has_alexa"] = bool(self.alexa_voice_monkey_token.strip() or self.alexa_webhook_url.strip())
+        d["has_mesh_secret"] = bool(self.mesh_secret.strip())
+        d["mesh_secret"] = ""  # Never expose raw mesh secret in general UI state
         d["enrolled_voiceprint_count"] = self.enrolled_voiceprint_count()
         d["enrolled_voiceprints_json"] = ""  # Never send raw float vectors over general UI state
         return d
@@ -214,6 +318,7 @@ class SettingsStore:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or (app_data_dir() / "settings.json")
         self._settings = self._load()
+        dirty = False
         if not self._settings.pc_bridge_token:
             # Import existing legacy pc-bridge token if present so existing phone pairing keeps working!
             legacy_tok = Path.home() / ".jarvis_pc_bridge_token"
@@ -223,6 +328,27 @@ class SettingsStore:
                     self._settings.pc_bridge_token = tok
             if not self._settings.pc_bridge_token:
                 self._settings.pc_bridge_token = secrets.token_urlsafe(32)
+            dirty = True
+        if not self._settings.device_id.strip():
+            self._settings.device_id = generate_device_id()
+            dirty = True
+        if not self._settings.device_name.strip():
+            try:
+                host = socket.gethostname()
+            except Exception:
+                host = "Windows PC"
+            self._settings.device_name = sanitize_device_name(host)
+            dirty = True
+        if self._settings.device_type not in DEVICE_TYPES:
+            self._settings.device_type = detect_default_device_type()
+            dirty = True
+        if not self._settings.mesh_id.strip():
+            self._settings.mesh_id = generate_mesh_id()
+            dirty = True
+        if not self._settings.mesh_secret.strip():
+            self._settings.mesh_secret = generate_mesh_secret()
+            dirty = True
+        if dirty:
             self._save()
 
     @property

@@ -2,6 +2,7 @@ package com.jarvis.assistant.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -11,6 +12,8 @@ import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.JarvisVoiceProfile
+import com.jarvis.assistant.agent.MeshCrypto
+import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.PersonaStyle
 import com.jarvis.assistant.agent.SafetyMode
 import com.jarvis.assistant.agent.VoiceprintSensitivity
@@ -27,8 +30,9 @@ import javax.crypto.spec.GCMParameterSpec
 
 class SecureSettingsStore(context: Context) {
 
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<JarvisSettings> = _settings.asStateFlow()
@@ -81,6 +85,58 @@ class SecureSettingsStore(context: Context) {
             )
         }.getOrDefault(VoiceprintSensitivity.BALANCED)
 
+        val autoDeviceType = runCatching {
+            val sw = appContext.resources.configuration.smallestScreenWidthDp
+            if (sw >= 600) MeshDeviceType.TABLET.wireValue else MeshDeviceType.PHONE.wireValue
+        }.getOrDefault(MeshDeviceType.PHONE.wireValue)
+
+        val autoDeviceName = runCatching {
+            Build.MODEL.orEmpty().replace(Regex("[\\r\\n\\t]+"), " ").trim().ifBlank { "Android Device" }
+        }.getOrDefault("Android Device")
+
+        var persistedBootstrap = false
+        val storedDeviceId = prefs.getString(KEY_DEVICE_ID, "").orEmpty().trim()
+        val deviceId = if (storedDeviceId.isNotBlank()) storedDeviceId else {
+            persistedBootstrap = true
+            MeshCrypto.generateDeviceId()
+        }
+
+        val storedDeviceName = prefs.getString(KEY_DEVICE_NAME, "").orEmpty().trim()
+        val deviceName = if (storedDeviceName.isNotBlank()) storedDeviceName else {
+            persistedBootstrap = true
+            autoDeviceName
+        }
+
+        val storedDeviceType = prefs.getString(KEY_DEVICE_TYPE, "").orEmpty().trim()
+        val deviceType = if (storedDeviceType.isNotBlank()) {
+            MeshDeviceType.normalizeWire(storedDeviceType)
+        } else {
+            persistedBootstrap = true
+            autoDeviceType
+        }
+
+        val storedMeshId = prefs.getString(KEY_MESH_ID, "").orEmpty().trim()
+        val meshId = if (storedMeshId.isNotBlank()) storedMeshId else {
+            persistedBootstrap = true
+            MeshCrypto.generateMeshId()
+        }
+
+        val storedMeshSecret = decryptSecret(prefs.getString(KEY_MESH_SECRET, "") ?: "").trim()
+        val meshSecret = if (storedMeshSecret.isNotBlank()) storedMeshSecret else {
+            persistedBootstrap = true
+            MeshCrypto.generateMeshSecret()
+        }
+
+        if (persistedBootstrap) {
+            prefs.edit()
+                .putString(KEY_DEVICE_ID, deviceId)
+                .putString(KEY_DEVICE_NAME, deviceName)
+                .putString(KEY_DEVICE_TYPE, deviceType)
+                .putString(KEY_MESH_ID, meshId)
+                .putString(KEY_MESH_SECRET, encryptSecret(meshSecret))
+                .apply()
+        }
+
         return JarvisSettings(
             provider = provider,
             geminiApiKey = decryptSecret(prefs.getString(KEY_GEMINI_API_KEY, "") ?: ""),
@@ -119,11 +175,25 @@ class SecureSettingsStore(context: Context) {
             pcBridgeToken = decryptSecret(prefs.getString(KEY_PC_BRIDGE_TOKEN, "") ?: ""),
             alexaVoiceMonkeyToken = decryptSecret(prefs.getString(KEY_ALEXA_VM_TOKEN, "") ?: ""),
             alexaDefaultDevice = prefs.getString(KEY_ALEXA_DEFAULT_DEVICE, "") ?: "",
-            alexaWebhookUrl = prefs.getString(KEY_ALEXA_WEBHOOK_URL, "") ?: ""
+            alexaWebhookUrl = prefs.getString(KEY_ALEXA_WEBHOOK_URL, "") ?: "",
+            deviceId = deviceId,
+            deviceName = deviceName,
+            deviceType = deviceType,
+            meshId = meshId,
+            meshSecret = meshSecret,
+            liveClipboardAutoSync = prefs.getBoolean(KEY_LIVE_CLIPBOARD_AUTO_SYNC, false),
+            conversationContinuityEnabled = prefs.getBoolean(KEY_CONVERSATION_CONTINUITY, true),
+            meshGlobalConfigUpdatedAtMs = prefs.getLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, 0L)
         )
     }
 
     private fun saveSettings(s: JarvisSettings) {
+        val safeDeviceId = s.deviceId.trim().ifBlank { MeshCrypto.generateDeviceId() }
+        val safeDeviceName = s.deviceName.trim().ifBlank { "Android Device" }
+        val safeDeviceType = MeshDeviceType.normalizeWire(s.deviceType)
+        val safeMeshId = s.meshId.trim().ifBlank { MeshCrypto.generateMeshId() }
+        val safeMeshSecret = s.meshSecret.trim().ifBlank { MeshCrypto.generateMeshSecret() }
+
         prefs.edit()
             .putString(KEY_PROVIDER, s.provider.name)
             .putString(KEY_GEMINI_API_KEY, encryptSecret(s.geminiApiKey.trim()))
@@ -163,6 +233,14 @@ class SecureSettingsStore(context: Context) {
             .putString(KEY_ALEXA_VM_TOKEN, encryptSecret(s.alexaVoiceMonkeyToken.trim()))
             .putString(KEY_ALEXA_DEFAULT_DEVICE, s.alexaDefaultDevice.trim())
             .putString(KEY_ALEXA_WEBHOOK_URL, s.alexaWebhookUrl.trim())
+            .putString(KEY_DEVICE_ID, safeDeviceId)
+            .putString(KEY_DEVICE_NAME, safeDeviceName)
+            .putString(KEY_DEVICE_TYPE, safeDeviceType)
+            .putString(KEY_MESH_ID, safeMeshId)
+            .putString(KEY_MESH_SECRET, encryptSecret(safeMeshSecret))
+            .putBoolean(KEY_LIVE_CLIPBOARD_AUTO_SYNC, s.liveClipboardAutoSync)
+            .putBoolean(KEY_CONVERSATION_CONTINUITY, s.conversationContinuityEnabled)
+            .putLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, s.meshGlobalConfigUpdatedAtMs)
             .apply()
     }
 
@@ -268,5 +346,13 @@ class SecureSettingsStore(context: Context) {
         private const val KEY_ALEXA_VM_TOKEN = "alexa_vm_token"
         private const val KEY_ALEXA_DEFAULT_DEVICE = "alexa_default_device"
         private const val KEY_ALEXA_WEBHOOK_URL = "alexa_webhook_url"
+        private const val KEY_DEVICE_ID = "mesh_device_id"
+        private const val KEY_DEVICE_NAME = "mesh_device_name"
+        private const val KEY_DEVICE_TYPE = "mesh_device_type"
+        private const val KEY_MESH_ID = "mesh_id"
+        private const val KEY_MESH_SECRET = "mesh_secret"
+        private const val KEY_LIVE_CLIPBOARD_AUTO_SYNC = "live_clipboard_auto_sync"
+        private const val KEY_CONVERSATION_CONTINUITY = "conversation_continuity_enabled"
+        private const val KEY_MESH_GLOBAL_CONFIG_UPDATED_AT = "mesh_global_config_updated_at_ms"
     }
 }

@@ -12,7 +12,10 @@ object JarvisPersona {
         memories: List<JarvisMemory>,
         replyLanguage: SpokenLanguage = SpokenLanguage.ENGLISH,
         hasIrBlaster: Boolean = false,
-        pcLinked: Boolean = false
+        pcLinked: Boolean = false,
+        selfCapabilities: List<String> = emptyList(),
+        meshDevices: List<MeshDeviceRecord> = emptyList(),
+        recentCrossDeviceTurns: List<ConversationTurn> = emptyList()
     ): String {
         val nowStr = SimpleDateFormat("EEEE, yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
         val title = settings.userTitle.ifBlank { "Sir" }
@@ -70,14 +73,61 @@ object JarvisPersona {
             """.trimIndent()
         }
 
+        val resolvedSelfCaps = if (selfCapabilities.isNotEmpty()) {
+            selfCapabilities
+        } else {
+            buildList {
+                add("whatsapp")
+                add("phone_calls")
+                add("sms")
+                add("screen_vision")
+                add("camera_peek")
+                if (hasIrBlaster) add("ir_blaster")
+                add("dnd")
+                add("clipboard")
+                add("tts_neural")
+                add("local_host")
+            }
+        }
+        val selfDeviceId = settings.deviceId.ifBlank { "dev_local" }
+        val selfDeviceName = settings.effectiveDeviceName()
+        val selfDeviceType = MeshDeviceType.normalizeWire(settings.deviceType)
+        val remotePeers = meshDevices.filter { !it.revoked && !it.isSelf && it.deviceId != selfDeviceId }
+        val hasMeshPeers = remotePeers.isNotEmpty() || pcLinked
+
         return buildString {
             appendLine(styleBlock)
             appendLine()
             appendLine(languageRule)
             appendLine()
-            appendLine("## Current Device Context")
-            appendLine("Local Time: $nowStr")
-            appendLine(telemetryContext)
+            appendLine("## Current Device (Self)")
+            appendLine("- Name: $selfDeviceName")
+            appendLine("- Type: $selfDeviceType")
+            appendLine("- Platform: android")
+            appendLine("- Device ID: $selfDeviceId")
+            appendLine("- Capabilities: ${resolvedSelfCaps.joinToString(", ")}")
+            appendLine("- Local Time: $nowStr")
+            appendLine("- Telemetry: $telemetryContext")
+            appendLine()
+            appendLine("## Connected Mesh Devices")
+            if (remotePeers.isEmpty()) {
+                appendLine(
+                    if (pcLinked) "Linked PC peer active via legacy bridge."
+                    else "None paired yet (running standalone on this device)."
+                )
+            } else {
+                remotePeers.forEach { peer ->
+                    val status = if (peer.online) "ONLINE" else "OFFLINE"
+                    val batt = if (peer.batteryPct in 0..100) {
+                        val chg = if (peer.charging) ", charging" else ""
+                        " | battery: ${peer.batteryPct}%$chg"
+                    } else ""
+                    val caps = if (peer.capabilities.isNotEmpty()) {
+                        " | capabilities: ${peer.capabilities.joinToString(", ")}"
+                    } else ""
+                    appendLine("- ${peer.displayName} [${peer.deviceType} / ${peer.platform}] — $status (id: ${peer.deviceId}$batt$caps)")
+                }
+            }
             appendLine()
             appendLine("## Operating Doctrine for Device Control")
             appendLine("1. Always prefer fast native tools over UI scraping: e.g. navigate_to, send_whatsapp, play_music, get_weather, get_current_location, live_web_answer, open_app, set_volume, set_flashlight, set_brightness, set_timer, set_alarm, media_control, get_notifications, find_contact, make_call, send_sms, get_device_diagnostics.")
@@ -85,20 +135,29 @@ object JarvisPersona {
             appendLine("3. Multimodal Vision: Use analyze_screen_vision whenever the user asks about photos, charts, maps, videos, translations, QR codes, visual layouts, or unlabeled icons on screen. Use look_with_camera when the user asks you to look at something in the real world ('what is this?', 'read this sign/label', 'was sehe ich hier?').")
             appendLine("4. Live Information, Weather & Public Transit: Use live_web_answer (Google Search Grounding) for up-to-date news, sports scores, stocks, opening hours, or facts without opening Chrome. Use get_weather for weather & 3-day forecasts (omit 'location' for current GPS), get_current_location for where the user is, fetch_webpage to read a specific URL directly, and get_public_transit for real-time public transit departures, 'when do I need to leave for X by HH:mm?', and auto-scheduling departure reminders (remind_minutes_before).")
             appendLine("5. Direct Messaging & Media: Use send_whatsapp to jump directly into a contact's WhatsApp chat with pre-filled text (and tap Send from the returned CURRENT SCREEN if asked to send). Use play_music to play songs, artists, playlists, or videos in Spotify, YouTube Music, or YouTube (pass optional 'device' to switch Spotify output right away; if play_music returns CURRENT SCREEN because playback wasn't confirmed yet, immediately tap the best matching item or Play button). Use switch_spotify_device whenever the user asks to change Spotify's playback device (e.g. 'switch Spotify to my Echo Show', 'play on my PC', 'switch back to this phone', 'list Spotify devices').")
-            appendLine("6. Proactive Butler: Use create_protocol / delete_protocol to save or remove custom voice-triggered routines. Use schedule_reminder (set is_briefing=true for Morning Briefings and repeat_daily=true for recurring daily schedules), list_reminders, and cancel_reminder for proactive spoken reminders.")
+            appendLine("6. Proactive Butler: Use create_protocol / delete_protocol to save or remove custom voice-triggered routines. Use schedule_reminder (set is_briefing=true for Morning Briefings and repeat_daily=true for recurring daily schedules), list_reminders, cancel_reminder, and dismiss_reminder (dismisses everywhere across all mesh devices).")
             val irPart = if (hasIrBlaster) {
                 "Use control_ir_device to operate TVs via this device's built-in IR blaster (Samsung, LG, Sony, Philips, Hisense, Xiaomi, or raw). "
             } else ""
-            val pcPart = if (pcLinked) {
-                " Use pc_bridge_action to operate the user's linked Windows PC: open URLs, hand off the active PC browser URL (get_active_url), send/pull clipboard (set_clipboard / get_clipboard), inspect all PC monitors (analyze_screen), view all PC cameras (list_cameras / look_with_camera), lock/media/volume/notifications, cancel_pc, or run any natural-language PC directive via run_directive (sensitive PC confirmations automatically prompt on this device)."
+            val meshPart = if (hasMeshPeers) {
+                val pcAliasHint = if (pcLinked) " (legacy alias pc_bridge_action is also available for Windows PC actions)" else ""
+                " Use mesh_list_devices to inspect all devices in the user's J.A.R.V.I.S. Mesh, mesh_device_action(target_device, action, ...) to control any device by name, type (desktop/laptop/phone/tablet), 'self', 'others', or 'all' (open URLs, pull get_active_url, Stark Drop receive_file up to 25 MB, media_pause, clipboard, screen vision, cameras, ring/ping, volume/media, lock, or run_directive), mesh_intercom_announce(target_device, message) for spoken intercom broadcasts, mesh_handoff_media(target_device, url?) to move videos/pages across devices while pausing local playback, and mesh_rename_device to rename or reclassify any device$pcAliasHint. Smart Capability Auto-Routing: if the user requests a capability this Android device lacks (such as PowerShell, multi-monitor desktop Vision, Mouse/Keyboard Pilot, or Apple Calendar/Reminders/Shortcuts), check Connected Mesh Devices for an online peer advertising that capability and automatically route via mesh_device_action(target_device=<peer>, action='run_directive', value=...)."
             } else ""
-            appendLine("7. Hardware & Ecosystem: ${irPart}Use list_smart_home_entities and smart_home_control for Home Assistant lights/scenes/climate. For Amazon Alexa: use alexa_trigger_routine for silent background routines (Voice Monkey / webhook), alexa_announce to speak on Echo speakers, or alexa_app_command for free-form commands via the Amazon Alexa Android app.$pcPart")
+            appendLine("7. Hardware & Ecosystem: ${irPart}Use list_smart_home_entities and smart_home_control for Home Assistant lights/scenes/climate. For Amazon Alexa: use alexa_trigger_routine for silent background routines (Voice Monkey / webhook), alexa_announce to speak on Echo speakers, or alexa_app_command for free-form commands via the Amazon Alexa Android app.$meshPart")
             appendLine("8. For multi-step in-app tasks: open_app, send_whatsapp, tap_element, type_text, and scroll_screen AUTOMATICALLY wait briefly and include the updated CURRENT SCREEN element tree in their response — do not waste extra wait_briefly or read_screen turns when CURRENT SCREEN is already provided.")
             appendLine("9. If a target contact/item isn't visible yet, tap the Search icon/bar, type_text(submit=true), and tap the matching result from the returned CURRENT SCREEN.")
             appendLine("10. NEVER call global_action('home') unless the user explicitly asks to go to the home screen.")
             appendLine("11. Never fabricate device actions. If a tool fails because a permission, service, or integration (Home Assistant / PC Bridge) isn't configured, clearly tell $title what to enable in Jarvis Settings.")
             appendLine("12. If the user shares a lasting personal preference or fact, proactively store it via remember_fact.")
             appendLine("13. Keep spoken output crisp and natural (1-2 short sentences) with no markdown formatting.")
+            if (recentCrossDeviceTurns.isNotEmpty()) {
+                appendLine()
+                appendLine("## Recent Cross-Device Conversation Context")
+                recentCrossDeviceTurns.takeLast(8).forEach { turn ->
+                    val speaker = if (turn.role.equals("user", ignoreCase = true)) "User" else "J.A.R.V.I.S."
+                    appendLine("- [${turn.deviceName}] $speaker: ${turn.text}")
+                }
+            }
             if (settings.customSystemNotes.isNotBlank()) {
                 appendLine()
                 appendLine("## User Custom Directives")

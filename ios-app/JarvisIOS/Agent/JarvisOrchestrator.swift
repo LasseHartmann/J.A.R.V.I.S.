@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Speech
 import UIKit
@@ -242,6 +243,7 @@ final class JarvisOrchestrator: ObservableObject {
     @Published var pendingSharedImage: Data? = nil
     @Published var settings: JarvisSettings
     @Published var pcLinkStatus: PcLinkStatus = PcLinkStatus()
+    @Published var meshDevices: [MeshDeviceRecord] = []
     @Published var toastMessage: String = ""
     @Published var isWakeMonitorActive: Bool = false
     @Published var wakeStatusText: String = ""
@@ -269,7 +271,13 @@ final class JarvisOrchestrator: ObservableObject {
     init(keychain: KeychainStore = KeychainStore(), store: JarvisStore = JarvisStore()) {
         self.keychain = keychain
         self.store = store
-        let loaded = keychain.loadSettings()
+        let detectedType: DeviceType = UIDevice.current.userInterfaceIdiom == .pad ? .tablet : .phone
+        let detectedPlatform = detectedType == .tablet ? "ipados" : "ios"
+        let detectedName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loaded = keychain.ensureSelfIdentity(
+            detectedType: detectedType,
+            detectedName: detectedName.isEmpty ? nil : detectedName
+        )
         self.settings = loaded
         self.soundFX = StarkSoundEffects { [keychain] in keychain.loadSettings().soundEffectsEnabled }
         self.tts = GeminiTTSClient()
@@ -324,6 +332,12 @@ final class JarvisOrchestrator: ObservableObject {
             ScheduleReminderTool(),
             ListRemindersTool(),
             CancelReminderTool(),
+            DismissReminderTool(),
+            MeshListDevicesTool(),
+            MeshDeviceActionTool(),
+            MeshRenameDeviceTool(),
+            MeshIntercomAnnounceTool(),
+            MeshHandoffMediaTool(),
             PcBridgeActionTool()
         ]
         self.registry = ToolRegistry(list: allTools, keychain: keychain) { [keychain] in
@@ -335,12 +349,14 @@ final class JarvisOrchestrator: ObservableObject {
             store: store,
             soundFX: soundFX
         )
+        link.setSelfPlatform(detectedPlatform)
         self.pcLink = link
 
         link.onSettingsUpdated = { [weak self] updated in
             Task { @MainActor [weak self] in
                 self?.settings = updated
                 self?.refreshForegroundWakeMonitor()
+                self?.refreshMeshDevices()
             }
         }
         self.store.onMutation = {
@@ -349,6 +365,28 @@ final class JarvisOrchestrator: ObservableObject {
         link.onStatusChange = { [weak self] st in
             Task { @MainActor [weak self] in
                 self?.pcLinkStatus = st
+                self?.refreshMeshDevices()
+            }
+        }
+        link.onSyncMerged = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshMeshDevices()
+            }
+        }
+        link.onMeshEvent = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.showToast(msg)
+                self?.refreshMeshDevices()
+            }
+        }
+        link.onIntercomReceived = { [weak self] sender, message, language, speak in
+            Task { @MainActor [weak self] in
+                await self?.handleInboundIntercom(sender: sender, message: message, language: language, speak: speak)
+            }
+        }
+        link.onMediaPauseRequested = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleInboundMediaPause()
             }
         }
         link.onRemoteDirective = { [weak self] directive in
@@ -370,20 +408,88 @@ final class JarvisOrchestrator: ObservableObject {
             }
         }
 
+        self.refreshMeshDevices()
         LocalReminderScheduler.syncAll(store.listReminders(activeOnly: true))
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             link.start()
         }
     }
 
-    // MARK: - Settings & Lifecycle
+    // MARK: - Settings, Mesh State & Lifecycle
+
+    func refreshMeshDevices() {
+        let selfId = settings.deviceId
+        let onlineIds = pcLink.onlineDeviceIds()
+        var list = store.listMeshDevices(includeRevoked: false).map { rec -> MeshDeviceRecord in
+            var copy = rec
+            copy.online = (rec.deviceId == selfId) || onlineIds.contains(rec.deviceId)
+            return copy
+        }
+        if !selfId.isEmpty && !list.contains(where: { $0.deviceId == selfId }) {
+            list.insert(
+                MeshDeviceRecord(
+                    deviceId: selfId,
+                    displayName: settings.deviceName.isEmpty ? "Apple Device" : settings.deviceName,
+                    deviceType: settings.deviceType,
+                    platform: pcLink.currentSelfPlatform(),
+                    capabilities: MeshCapabilities.appleDefault,
+                    perDeviceSettings: MeshDeviceSettings.fromLocalSettings(settings),
+                    online: true
+                ),
+                at: 0
+            )
+        }
+        meshDevices = list
+    }
+
+    func notifyGlobalSecretUpdated() {
+        pcLink.publishLocalGlobalConfig(settings: settings)
+    }
 
     func updateSettings(_ mutate: (inout JarvisSettings) -> Void) {
-        let wasWakeEnabled = settings.foregroundWakeEnabled
-        var next = settings
+        let prev = settings
+        let wasWakeEnabled = prev.foregroundWakeEnabled
+        var next = prev
         mutate(&next)
         settings = next
         keychain.saveSettings(next)
+
+        let globalChanged = prev.provider != next.provider
+            || prev.geminiModel != next.geminiModel
+            || prev.openAiBaseUrl != next.openAiBaseUrl
+            || prev.openAiModel != next.openAiModel
+            || prev.voiceProfile != next.voiceProfile
+            || prev.personaStyle != next.personaStyle
+            || prev.languageMode != next.languageMode
+            || prev.userTitle != next.userTitle
+            || prev.hudTheme != next.hudTheme
+            || prev.homeAssistantUrl != next.homeAssistantUrl
+            || prev.alexaDefaultDevice != next.alexaDefaultDevice
+            || prev.alexaWebhookUrl != next.alexaWebhookUrl
+            || prev.customSystemNotes != next.customSystemNotes
+
+        let selfProfileChanged = prev.deviceName != next.deviceName
+            || prev.deviceType != next.deviceType
+            || prev.foregroundWakeEnabled != next.foregroundWakeEnabled
+            || prev.wakePhrase != next.wakePhrase
+            || prev.ttsEnabled != next.ttsEnabled
+            || prev.showOverlayCaptions != next.showOverlayCaptions
+            || prev.safetyMode != next.safetyMode
+            || prev.liveClipboardAutoSync != next.liveClipboardAutoSync
+            || prev.conversationContinuityEnabled != next.conversationContinuityEnabled
+
+        if globalChanged {
+            pcLink.publishLocalGlobalConfig(settings: next)
+        }
+        if selfProfileChanged {
+            let linkRef = pcLink!
+            Task { [weak self] in
+                _ = await linkRef.syncSelfDeviceRecord(bumpUpdatedAt: true)
+                await MainActor.run { [weak self] in
+                    self?.refreshMeshDevices()
+                }
+            }
+        }
 
         if next.foregroundWakeEnabled && !wasWakeEnabled
             && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
@@ -419,6 +525,64 @@ final class JarvisOrchestrator: ObservableObject {
         }
     }
 
+    func handleAppBecameActive() {
+        refreshForegroundWakeMonitor()
+        let linkRef = pcLink!
+        Task {
+            await linkRef.handleForegroundClipboardAutoSync()
+        }
+    }
+
+    private func handleInboundIntercom(sender: String, message: String, language: String, speak: Bool) async {
+        let banner = "Intercom from \(sender): \(message)"
+        showToast(banner)
+        messages.append(ChatMessage(isUser: false, text: banner))
+        if messages.count > 40 { messages.removeFirst(messages.count - 40) }
+        guard speak && settings.ttsEnabled && state == .idle else { return }
+
+        voiceCapture.stopMonitor()
+        state = .speaking
+        caption = banner
+        let lang: SpokenLanguage
+        if language.lowercased().hasPrefix("de") {
+            lang = .german
+        } else if language.lowercased().hasPrefix("en") {
+            lang = .english
+        } else {
+            lang = LanguageDetector.detect(text: message, mode: settings.languageMode)
+        }
+        await tts.speak(
+            text: message,
+            apiKey: keychain.getSecret(.geminiApiKey),
+            neuralEnabled: settings.neuralJarvisVoice,
+            voiceProfile: settings.voiceProfile,
+            language: lang,
+            dspEnabled: settings.intercomDspEnabled,
+            onRms: { [weak self] lvl in
+                Task { @MainActor [weak self] in self?.rmsLevel = lvl }
+            }
+        )
+        state = .idle
+        caption = ""
+        rmsLevel = 0
+        refreshForegroundWakeMonitor()
+    }
+
+    private func handleInboundMediaPause() {
+        activeSpeechBridge?.cancel()
+        activeSpeechBridge = nil
+        activeSpeechSession?.stop()
+        activeSpeechSession = nil
+        tts.stopAll()
+        if state == .speaking {
+            state = .idle
+            caption = ""
+            rmsLevel = 0
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        refreshForegroundWakeMonitor()
+    }
+
     func refreshForegroundWakeMonitor() {
         guard state == .idle else { return }
         guard settings.foregroundWakeEnabled else {
@@ -429,7 +593,17 @@ final class JarvisOrchestrator: ObservableObject {
         }
         voiceCapture.startMonitor(mode: .wakePhrase(settings.wakePhrase), languageMode: settings.languageMode) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.triggerVoiceSession()
+                guard let self, self.state == .idle else { return }
+                if self.pcLink.isConnected {
+                    let activeRecently = Date().timeIntervalSince(self.lastTurnDate) <= 30.0
+                    let won = await self.pcLink.arbitrateWake(
+                        peakRms: max(0.15, self.rmsLevel),
+                        screenUnlocked: true,
+                        userActiveLast30s: activeRecently
+                    )
+                    guard won, self.state == .idle else { return }
+                }
+                self.triggerVoiceSession()
             }
         }
     }
@@ -669,19 +843,28 @@ final class JarvisOrchestrator: ObservableObject {
         if history.count > 12 { history.removeFirst(history.count - 12) }
 
         let devSnap = AppleDeviceTelemetry.snapshot()
+        refreshMeshDevices()
+        let selfDev = meshDevices.first(where: { $0.deviceId == settings.deviceId })
+        let crossDeviceContext: [MeshConversationTurn] = (history.count <= 1 && settings.conversationContinuityEnabled)
+            ? pcLink.loadRecentCrossDeviceTurns(withinMinutes: 30.0)
+            : []
         let systemPrompt = JarvisPersona.buildSystemPrompt(
             settings: settings,
             deviceContext: devSnap.summary,
             memories: store.listMemories(),
             protocols: store.listProtocols(),
             pcLinked: registry.isPcLinked,
-            hasPendingSharedImage: pendingSharedImage != nil
+            hasPendingSharedImage: pendingSharedImage != nil,
+            selfDevice: selfDev,
+            meshDevices: meshDevices,
+            recentCrossDeviceTurns: crossDeviceContext
         )
         let specs = registry.activeSpecs()
         let turnSettings = settings
         let turnClient = buildGeminiClient()
         let turnImage = pendingSharedImage
-        let turnPcUrl = pcLink.activeBaseUrl()
+        let linkRef = pcLink!
+        let turnPcUrl = linkRef.activeBaseUrl()
         let ctx = ToolRuntimeContext(
             keychain: keychain,
             store: store,
@@ -694,6 +877,36 @@ final class JarvisOrchestrator: ObservableObject {
                     guard let self else { return }
                     LocalReminderScheduler.syncAll(self.store.listReminders(activeOnly: true))
                 }
+            },
+            meshRelayHandler: { target, action, payload in
+                await linkRef.relayToDevice(target: target, action: action, payload: payload)
+            },
+            meshRenameHandler: { [weak self] target, newName, newType in
+                let result = await linkRef.renameDevice(target: target, newName: newName, newType: newType)
+                await MainActor.run { [weak self] in
+                    self?.refreshMeshDevices()
+                }
+                return result
+            },
+            onlineDeviceIdsProvider: {
+                linkRef.onlineDeviceIds()
+            },
+            intercomHandler: { target, message in
+                await linkRef.sendIntercom(target: target, message: message)
+            },
+            mediaHandoffHandler: { target, url, pauseLocal in
+                await linkRef.handoffMedia(target: target, url: url, pauseLocal: pauseLocal)
+            },
+            beamImageHandler: { target, filename in
+                guard let imgBytes = turnImage else {
+                    return (false, "No photo or screenshot is loaded yet. Attach an image or run the Screenshot Shortcut first.")
+                }
+                return await linkRef.beamFileToDevice(
+                    target: target,
+                    filename: filename,
+                    mimeType: "image/jpeg",
+                    bytes: imgBytes
+                )
             }
         )
 
@@ -841,6 +1054,12 @@ final class JarvisOrchestrator: ObservableObject {
         if !finalReply.isEmpty && !cancelRequested {
             messages.append(ChatMessage(isUser: false, text: finalReply))
             if messages.count > 40 { messages.removeFirst(messages.count - 40) }
+            if !encounteredError && turnSettings.conversationContinuityEnabled {
+                if !userText.isEmpty {
+                    linkRef.publishConversationTurn(role: "user", text: userText)
+                }
+                linkRef.publishConversationTurn(role: "assistant", text: finalReply)
+            }
             if !encounteredError && shouldSpeak {
                 speechBridge.flushFinal(fallbackText: finalReply)
                 await speechBridge.finish()

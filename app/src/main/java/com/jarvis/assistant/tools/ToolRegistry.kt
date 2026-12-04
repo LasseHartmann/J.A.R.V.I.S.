@@ -7,6 +7,7 @@ import com.jarvis.assistant.agent.ToolResult
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.device.InstalledAppsRepository
+import com.jarvis.assistant.link.JarvisPcLinkClient
 
 interface ToolExecutor {
     fun allSpecs(): List<ToolSpec>
@@ -21,7 +22,8 @@ class ToolRegistry(
     store: JarvisStore,
     private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
     prepareScreenForPilot: suspend () -> Unit = {},
-    pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl }
+    pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl },
+    private val meshClientProvider: () -> JarvisPcLinkClient? = { null }
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
@@ -75,6 +77,7 @@ class ToolRegistry(
             ScheduleReminderTool(context, store),
             ListRemindersTool(store),
             CancelReminderTool(context, store),
+            DismissReminderTool(context, store),
             GetCalendarEventsTool(context),
             CreateCalendarEventTool(context),
             ClipboardTool(context),
@@ -87,7 +90,13 @@ class ToolRegistry(
             AlexaTriggerRoutineTool(settingsProvider),
             AlexaAnnounceTool(settingsProvider),
             AlexaAppCommandTool(context, prepareScreenForPilot),
-            PcBridgeActionTool(settingsProvider, pcBaseUrlProvider),
+            PcBridgeActionTool(settingsProvider, pcBaseUrlProvider, meshClientProvider),
+            // Unified N-Device Mesh Tools (v5.0.0)
+            MeshListDevicesTool(settingsProvider, meshClientProvider),
+            MeshDeviceActionTool(settingsProvider, meshClientProvider),
+            MeshRenameDeviceTool(settingsProvider, meshClientProvider),
+            MeshIntercomAnnounceTool(settingsProvider, meshClientProvider),
+            MeshHandoffMediaTool(settingsProvider, meshClientProvider),
             // Memory & Stark Protocols
             RememberFactTool(store),
             RecallMemoriesTool(store),
@@ -103,12 +112,17 @@ class ToolRegistry(
 
     override fun allSpecs(): List<ToolSpec> {
         val settings = settingsProvider()
-        val pcLinked = settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()
+        val meshClient = meshClientProvider()
+        val hasMeshRemote = meshClient?.meshDevices?.value?.any { !it.isSelf && !it.revoked } == true
+        val pcLinked = (settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()) ||
+            meshClient?.meshDevices?.value?.any { !it.isSelf && !it.revoked && it.platform == "windows" } == true
         return tools.values
             .filter { tool ->
                 when (tool.spec.name) {
                     "control_ir_device" -> hasIrBlaster
                     "pc_bridge_action" -> pcLinked
+                    "mesh_list_devices", "mesh_rename_device" -> meshClient != null
+                    "mesh_device_action", "mesh_intercom_announce", "mesh_handoff_media" -> meshClient != null && (hasMeshRemote || pcLinked)
                     else -> true
                 }
             }

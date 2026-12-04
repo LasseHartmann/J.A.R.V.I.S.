@@ -64,8 +64,9 @@ struct JarvisMainView: View {
         }
         .sheet(isPresented: $showQrScanner) {
             QrScannerSheetView(accent: accent) { uri in
-                Task {
+                Task { @MainActor in
                     let res = await orchestrator.pcLink.pairFromQrUri(uri, syncKeysAndMemories: true)
+                    orchestrator.refreshMeshDevices()
                     switch res {
                     case .success(let msg): orchestrator.showToast(msg)
                     case .failure(let err): orchestrator.showToast(err.localizedDescription)
@@ -102,23 +103,24 @@ struct JarvisMainView: View {
                     .foregroundStyle(.white)
             }
 
-            // Standalone vs Linked Windows PC pill
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(orchestrator.pcLinkStatus.connected ? Color.green : Color.gray.opacity(0.6))
-                    .frame(width: 6, height: 6)
-                Text(
-                    orchestrator.pcLinkStatus.connected
-                        ? "PC · \(orchestrator.pcLinkStatus.pcName.isEmpty ? "Linked" : orchestrator.pcLinkStatus.pcName)"
-                        : (orchestrator.registry.isPcLinked ? "PC Offline" : "Standalone")
-                )
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.white.opacity(0.72))
-                .lineLimit(1)
+            // Unified Mesh / PC / Standalone status pill
+            Button {
+                showSettings = true
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(meshPillDotColor)
+                        .frame(width: 6, height: 6)
+                    Text(meshPillLabel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.06), in: Capsule())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.white.opacity(0.06), in: Capsule())
+            .buttonStyle(.plain)
 
             // Live Wake Mic status pill
             if orchestrator.settings.foregroundWakeEnabled || !orchestrator.wakeStatusText.isEmpty {
@@ -269,6 +271,36 @@ struct JarvisMainView: View {
 
             Spacer()
         }
+    }
+
+    private var meshPillDotColor: Color {
+        if orchestrator.pcLinkStatus.connected || orchestrator.pcLinkStatus.onlinePeerCount > 0 {
+            return .green
+        }
+        return Color.gray.opacity(0.6)
+    }
+
+    private var meshPillLabel: String {
+        let st = orchestrator.pcLinkStatus
+        let peerCountRegistered = orchestrator.meshDevices.filter {
+            $0.deviceId != orchestrator.settings.deviceId && !$0.revoked
+        }.count
+        let onlinePeers = st.onlinePeerCount
+
+        if onlinePeers >= 2 || peerCountRegistered >= 2 {
+            if onlinePeers > 0 {
+                return "Mesh · \(onlinePeers + 1) online"
+            }
+            return "Mesh · Offline"
+        }
+        if st.connected || onlinePeers == 1 {
+            let name = st.pcName.isEmpty ? "Linked" : st.pcName
+            return "PC · \(name)"
+        }
+        if orchestrator.registry.isPcLinked || peerCountRegistered == 1 {
+            return "PC Offline"
+        }
+        return "Standalone"
     }
 
     private var isWakePermissionBlocked: Bool {

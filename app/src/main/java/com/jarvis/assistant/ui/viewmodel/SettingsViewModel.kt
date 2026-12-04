@@ -11,8 +11,11 @@ import com.jarvis.assistant.agent.JarvisMemory
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.MeshDeviceRecord
+import com.jarvis.assistant.agent.MeshPerDeviceSettings
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.device.DeviceTelemetry
+import com.jarvis.assistant.link.HostQrSession
 import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.services.JarvisWakeWordService
 import com.jarvis.assistant.services.ReminderScheduler
@@ -48,6 +51,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val protocols: StateFlow<List<JarvisProtocol>> = container.repository.protocols
     val reminders: StateFlow<List<JarvisReminder>> = container.repository.reminders
     val pcLinkState: StateFlow<PcLinkState> = container.pcLinkClient.state
+    val meshDevices: StateFlow<List<MeshDeviceRecord>> = container.pcLinkClient.meshDevices
+
+    private val _meshStatusMessage = MutableStateFlow("")
+    val meshStatusMessage: StateFlow<String> = _meshStatusMessage.asStateFlow()
 
     private val _voiceprintUi = MutableStateFlow(VoiceprintUiState())
     val voiceprintUi: StateFlow<VoiceprintUiState> = _voiceprintUi.asStateFlow()
@@ -78,8 +85,56 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         if (prev.pcBridgeUrl != next.pcBridgeUrl || prev.pcBridgeToken != next.pcBridgeToken) {
             container.pcLinkClient.reconnectNow()
         }
+        container.pcLinkClient.onLocalSettingsChanged(prev, next)
         syncWakeWordService()
         JarvisHudWidgetProvider.requestUpdate(getApplication())
+    }
+
+    fun getHostQrSession(forceRefresh: Boolean = false): HostQrSession =
+        container.pcLinkClient.getOrCreateHostQrSession(forceRefresh)
+
+    fun updateMeshDevice(
+        deviceId: String,
+        displayName: String? = null,
+        deviceType: String? = null,
+        perDeviceSettings: MeshPerDeviceSettings? = null,
+        revoked: Boolean? = null
+    ) {
+        val updated = container.pcLinkClient.updateDeviceProfile(
+            deviceId = deviceId,
+            displayName = displayName,
+            deviceType = deviceType,
+            perDeviceSettings = perDeviceSettings,
+            revoked = revoked
+        )
+        if (revoked == true) {
+            _meshStatusMessage.value = "Removed device from mesh."
+        } else if (updated != null) {
+            _meshStatusMessage.value = "Saved ${updated.displayName} & synced to mesh."
+        }
+        syncWakeWordService()
+        JarvisHudWidgetProvider.requestUpdate(getApplication())
+    }
+
+    fun pingMeshDevice(deviceId: String) {
+        viewModelScope.launch {
+            _meshStatusMessage.value = "Pinging device..."
+            val res = container.pcLinkClient.pingDevice(deviceId)
+            _meshStatusMessage.value = res.fold(
+                onSuccess = { it },
+                onFailure = { it.message ?: "Ping failed." }
+            )
+        }
+    }
+
+    fun leaveMesh() {
+        container.pcLinkClient.leaveMeshCleanly()
+        _meshStatusMessage.value = "Left mesh cleanly."
+        JarvisHudWidgetProvider.requestUpdate(getApplication())
+    }
+
+    fun clearMeshStatusMessage() {
+        _meshStatusMessage.value = ""
     }
 
     fun pairWithPcQr(qrUri: String, syncSecretsAndData: Boolean) {
