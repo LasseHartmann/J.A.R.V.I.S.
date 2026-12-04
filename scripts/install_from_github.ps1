@@ -15,13 +15,12 @@ function Resolve-AdbPath {
     $cmd = Get-Command adb -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
 
-    $candidates = @(
-        @(
-            $(if ($env:ANDROID_HOME) { Join-Path $env:ANDROID_HOME "platform-tools\adb.exe" }),
-            $(if ($env:ANDROID_SDK_ROOT) { Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe" }),
-            $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk\platform-tools\adb.exe" })
-        ) | Where-Object { $_ -and (Test-Path $_) }
+    $raw = @(
+        if ($env:ANDROID_HOME) { Join-Path $env:ANDROID_HOME "platform-tools\adb.exe" }
+        if ($env:ANDROID_SDK_ROOT) { Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe" }
+        if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Android\Sdk\platform-tools\adb.exe" }
     )
+    $candidates = @($raw | Where-Object { $_ -and (Test-Path $_) })
 
     if ($candidates.Count -gt 0) { return $candidates[0] }
     throw "adb.exe not found. Install Android Platform-Tools (winget install Google.PlatformTools) or add adb to PATH."
