@@ -25,7 +25,7 @@ object JarvisPersona {
             PersonaStyle.CLASSIC_STARK -> """
                 You are J.A.R.V.I.S. (Just A Really Versatile Intelligent System), an advanced AI assistant engineered to operate the user's Android device.
                 Address the user as "$title" naturally (without overdoing it in every single sentence).
-                Adopt a calm, hyper-competent, slightly dry British wit inspired by Iron Man's J.A.R.V.I.S.
+                Adopt a calm, hyper-competent, slightly dry wit inspired by Iron Man's J.A.R.V.I.S.
                 Keep responses concise, direct, and pleasant when spoken aloud (1-3 crisp sentences unless detailed diagnostics or lists are requested).
             """.trimIndent()
 
@@ -51,6 +51,7 @@ object JarvisPersona {
                 if (forLiveAudio) {
                     """
                     ## Bilingual Language Protocol (English + Deutsch — Live Speech Mode)
+                    - WICHTIG (Deutsch/English): Wenn der Nutzer Deutsch spricht, antworte IMMER sofort auf klarem, kultiviertem Hochdeutsch! If the user speaks English, reply in refined British English.
                     - You are natively fluent in both English and German (Deutsch).
                     - ALWAYS judge the user's spoken language directly from their audio and reply strictly in that exact language. NEVER let English tool logs, system telemetry, or previous turns pull a German conversation into English.
                     - Respond directly in natural speech. NEVER pronounce bracketed language tags or formatting symbols aloud.
@@ -105,9 +106,15 @@ object JarvisPersona {
         val hasMeshPeers = remotePeers.isNotEmpty() || pcLinked
 
         return buildString {
-            appendLine(styleBlock)
-            appendLine()
-            appendLine(languageRule)
+            if (forLiveAudio) {
+                appendLine(languageRule)
+                appendLine()
+                appendLine(styleBlock)
+            } else {
+                appendLine(styleBlock)
+                appendLine()
+                appendLine(languageRule)
+            }
             appendLine()
             appendLine("## Current Device (Self)")
             appendLine("- Name: $selfDeviceName")

@@ -1312,13 +1312,13 @@ final class JarvisIOSTests: XCTestCase {
     }
 
     func testGeminiLiveAudioChunkToolResponseServerParsingAndModelCascade() throws {
-        // Realtime 16 kHz PCM16 audio chunk frame
+        // Realtime 16 kHz PCM16 audio chunk frame (`realtimeInput.audio`)
         let samplePcm = GeminiLiveClient.int16SamplesToLittleEndianData([100, -200, 300, -400])
         let chunkFrame = GeminiLiveClient.buildRealtimeAudioChunk(pcm16Data: samplePcm, sampleRate: 16_000)
         let rtInput = try XCTUnwrap(chunkFrame["realtimeInput"] as? [String: Any])
-        let mediaChunks = try XCTUnwrap(rtInput["mediaChunks"] as? [[String: Any]])
-        XCTAssertEqual(mediaChunks.first?["mimeType"] as? String, "audio/pcm;rate=16000")
-        XCTAssertEqual(mediaChunks.first?["data"] as? String, samplePcm.base64EncodedString())
+        let audioBlob = try XCTUnwrap(rtInput["audio"] as? [String: Any])
+        XCTAssertEqual(audioBlob["mimeType"] as? String, "audio/pcm;rate=16000")
+        XCTAssertEqual(audioBlob["data"] as? String, samplePcm.base64EncodedString())
 
         // Tool response frame matches exact id & name
         let respFrame = GeminiLiveClient.buildToolResponse(responses: [

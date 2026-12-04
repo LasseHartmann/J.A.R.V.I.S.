@@ -49,6 +49,7 @@ import kotlin.math.sqrt
 
 sealed class LiveServerEvent {
     data object SetupComplete : LiveServerEvent()
+    data object VoiceActivityStart : LiveServerEvent()
     data class AudioChunk(val pcm16Bytes: ByteArray, val sampleRateHz: Int = 24_000) : LiveServerEvent()
     data class OutputTranscript(val text: String) : LiveServerEvent()
     data class InputTranscript(val text: String) : LiveServerEvent()
@@ -292,6 +293,8 @@ class GeminiLiveClient(
             val hasDetectedSpeech = AtomicBoolean(false)
             val hasExecutedTool = AtomicBoolean(false)
             val lastActivityMs = AtomicLong(System.currentTimeMillis())
+            val lastSpeechMs = AtomicLong(0L)
+            val lastServerEventMs = AtomicLong(System.currentTimeMillis())
 
             val userTranscriptBuf = StringBuilder()
             val assistantTranscriptBuf = StringBuilder()
@@ -366,7 +369,7 @@ class GeminiLiveClient(
                     }
                 }
 
-                // Mic capture producer: 16 kHz PCM16 mono -> realtimeInput.mediaChunks + RAM fallback buffer
+                // Mic capture producer: 16 kHz PCM16 mono -> realtimeInput.audio + RAM fallback buffer
                 val micJob = launch(Dispatchers.IO) {
                     val recorder = openLiveAudioRecord()
                     if (recorder == null) {
@@ -381,6 +384,7 @@ class GeminiLiveClient(
                     val shortBuf = ShortArray(chunkSamples)
                     val byteBuf = ByteArray(chunkSamples * 2)
                     var speechFrames = 0
+                    var sentStreamEndForUtterance = false
 
                     try {
                         recorder.startRecording()
@@ -393,6 +397,7 @@ class GeminiLiveClient(
                                 continue
                             }
 
+                            val nowMs = System.currentTimeMillis()
                             val rms = computeNormalizedRms(shortBuf, read)
                             if (!hasEmittedAudio.get()) {
                                 _rmsLevel.value = rms
@@ -403,7 +408,9 @@ class GeminiLiveClient(
                                 if (speechFrames >= 3) {
                                     hasDetectedSpeech.set(true)
                                 }
-                                lastActivityMs.set(System.currentTimeMillis())
+                                lastSpeechMs.set(nowMs)
+                                lastActivityMs.set(nowMs)
+                                sentStreamEndForUtterance = false
                             }
 
                             // Pack little-endian PCM16 bytes
@@ -427,6 +434,18 @@ class GeminiLiveClient(
                             if (!ws.send(msg)) {
                                 break
                             }
+
+                            // Accelerate Gemini 4 Live turn-around once trailing silence follows speech
+                            val lastSp = lastSpeechMs.get()
+                            if (!hasEmittedAudio.get() &&
+                                hasDetectedSpeech.get() &&
+                                !sentStreamEndForUtterance &&
+                                lastSp > 0L &&
+                                (nowMs - lastSp) >= TRAILING_SILENCE_END_MS
+                            ) {
+                                sentStreamEndForUtterance = true
+                                ws.send(buildAudioStreamEnd().toString())
+                            }
                         }
                     } catch (ce: CancellationException) {
                         throw ce
@@ -437,29 +456,52 @@ class GeminiLiveClient(
                     }
                 }
 
-                // Idle timeout guard (never keep an open WebSocket burning quota if user stays silent)
+                // Idle + post-speech stall watchdog (never hang silently if user is quiet or server stalls)
                 val idleWatchdogJob: Job = launch(Dispatchers.IO) {
                     while (isActive && !stopRequested.get()) {
-                        delay(500L)
-                        val idleFor = System.currentTimeMillis() - lastActivityMs.get()
+                        delay(400L)
+                        val nowMs = System.currentTimeMillis()
+                        val idleFor = nowMs - lastActivityMs.get()
                         if (!hasEmittedAudio.get() && !hasDetectedSpeech.get() && idleFor >= config.idleNoSpeechTimeoutMs) {
                             Log.i(TAG, "Gemini Live idle timeout (${idleFor}ms) — closing WebSocket cleanly")
                             events.trySend(LiveServerEvent.Closed(1000, "idle_timeout"))
+                            break
+                        }
+                        val lastSp = lastSpeechMs.get()
+                        val sinceServer = nowMs - lastServerEventMs.get()
+                        if (!hasEmittedAudio.get() &&
+                            !hasExecutedTool.get() &&
+                            hasDetectedSpeech.get() &&
+                            lastSp > 0L &&
+                            (nowMs - lastSp) >= POST_SPEECH_RESPONSE_TIMEOUT_MS &&
+                            sinceServer >= POST_SPEECH_RESPONSE_TIMEOUT_MS
+                        ) {
+                            Log.w(TAG, "Gemini Live response stall after speech (${nowMs - lastSp}ms) — falling back to Tier 1B")
+                            events.trySend(LiveServerEvent.Failure("Gemini Live response timed out after speech."))
                             break
                         }
                     }
                 }
 
                 // Main event loop
+                var pendingPostToolAudio = false
                 try {
                     for (ev in events) {
                         if (stopRequested.get()) break
-                        lastActivityMs.set(System.currentTimeMillis())
+                        val evNow = System.currentTimeMillis()
+                        lastActivityMs.set(evNow)
+                        lastServerEventMs.set(evNow)
 
                         when (ev) {
                             LiveServerEvent.SetupComplete -> Unit
 
+                            LiveServerEvent.VoiceActivityStart -> {
+                                hasDetectedSpeech.set(true)
+                                if (lastSpeechMs.get() == 0L) lastSpeechMs.set(evNow)
+                            }
+
                             is LiveServerEvent.AudioChunk -> {
+                                pendingPostToolAudio = false
                                 playbackPaused.set(false)
                                 if (hasEmittedAudio.compareAndSet(false, true)) {
                                     onStateChanged(JarvisState.SPEAKING, "Jarvis")
@@ -477,6 +519,7 @@ class GeminiLiveClient(
                             }
 
                             is LiveServerEvent.InputTranscript -> {
+                                hasDetectedSpeech.set(true)
                                 if (ev.text.isNotBlank()) {
                                     userTranscriptBuf.append(ev.text)
                                     val acc = userTranscriptBuf.toString().trim()
@@ -500,6 +543,7 @@ class GeminiLiveClient(
 
                             is LiveServerEvent.ToolCalls -> {
                                 hasExecutedTool.set(true)
+                                pendingPostToolAudio = true
                                 val results = mutableListOf<ToolResult>()
                                 for (call in ev.calls) {
                                     if (stopRequested.get()) break
@@ -515,6 +559,12 @@ class GeminiLiveClient(
                             }
 
                             LiveServerEvent.TurnComplete -> {
+                                // Gemini 4 Live emits an in-flight turnComplete right after toolCall before
+                                // generating the spoken post-tool reply; skip that stale frame once.
+                                if (pendingPostToolAudio) {
+                                    pendingPostToolAudio = false
+                                    continue
+                                }
                                 turnCompleted = true
                                 break
                             }
@@ -636,9 +686,9 @@ class GeminiLiveClient(
         ).coerceAtLeast(MIC_CHUNK_SAMPLES * 4)
 
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
         for (src in sources) {
             val rec = runCatching {
@@ -743,7 +793,9 @@ class GeminiLiveClient(
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
         const val MAX_LIVE_TOOLS = 22
         private const val HANDSHAKE_TIMEOUT_MS = 3_500L
-        private const val SPEECH_RMS_THRESHOLD = 0.045f
+        private const val SPEECH_RMS_THRESHOLD = 0.025f
+        private const val TRAILING_SILENCE_END_MS = 750L
+        private const val POST_SPEECH_RESPONSE_TIMEOUT_MS = 7_500L
         private const val MIN_FALLBACK_PCM_BYTES = 6_400 // ~200 ms @ 16 kHz mono 16-bit
         private const val MAX_FALLBACK_PCM_BYTES = 640_000 // ~20 s cap
 
@@ -874,7 +926,7 @@ class GeminiLiveClient(
         }
 
         /**
-         * Builds a `realtimeInput.mediaChunks` PCM16 audio frame for streaming microphone input.
+         * Builds a `realtimeInput.audio` PCM16 frame for streaming microphone input to Gemini 4 Live.
          */
         fun buildRealtimeAudioChunk(
             pcm16Bytes: ByteArray,
@@ -886,9 +938,15 @@ class GeminiLiveClient(
                 .put("data", b64)
             return JSONObject().put(
                 "realtimeInput",
-                JSONObject().put("mediaChunks", JSONArray().put(chunk))
+                JSONObject().put("audio", chunk)
             )
         }
+
+        /**
+         * Signals end-of-speech audio stream so Gemini 4 Live turns around immediately (~450ms).
+         */
+        fun buildAudioStreamEnd(): JSONObject =
+            JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true))
 
         /**
          * Builds a `toolResponse.functionResponses` frame matching each call's exact `id` and `name`.
@@ -924,6 +982,10 @@ class GeminiLiveClient(
             if (root.has("setupComplete")) {
                 out.add(LiveServerEvent.SetupComplete)
             }
+
+            root.optJSONObject("voiceActivity")?.optString("type", "")
+                ?.takeIf { it.equals("ACTIVITY_START", ignoreCase = true) }
+                ?.let { out.add(LiveServerEvent.VoiceActivityStart) }
 
             root.optJSONObject("goAway")?.let { ga ->
                 out.add(LiveServerEvent.GoAway(ga.optString("timeLeft", "")))

@@ -358,6 +358,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         // 4. Receive loop handling 24 kHz audio -> StarkVoiceDSP, barge-in, tool calls & turnComplete
         var emittedAudio = false
         var turnCompleted = false
+        var pendingPostToolAudio = false
         var inputTranscript = ""
         var outputTranscript = ""
         var failureReason = ""
@@ -426,6 +427,7 @@ final class GeminiLiveClient: @unchecked Sendable {
 
                 case .audioChunk(let chunk):
                     guard !chunk.samples.isEmpty else { continue }
+                    pendingPostToolAudio = false
                     if !emittedAudio {
                         emittedAudio = true
                         micState.withLock { $0.modelSpeaking = true }
@@ -438,6 +440,7 @@ final class GeminiLiveClient: @unchecked Sendable {
 
                 case .toolCalls(let calls):
                     guard !calls.isEmpty else { continue }
+                    pendingPostToolAudio = true
                     let firstName = calls.first?.name ?? "tool"
                     onStateChange(.executing, firstName)
                     let responses = await onToolCalls(calls)
@@ -454,7 +457,13 @@ final class GeminiLiveClient: @unchecked Sendable {
                     }
 
                 case .turnComplete:
-                    turnCompleted = true
+                    // Gemini 4 Live emits an in-flight turnComplete right after toolCall before
+                    // generating the post-tool spoken reply; skip that stale frame once.
+                    if pendingPostToolAudio {
+                        pendingPostToolAudio = false
+                    } else {
+                        turnCompleted = true
+                    }
                 }
             }
         }
@@ -1003,14 +1012,14 @@ final class GeminiLiveClient: @unchecked Sendable {
         return ["setup": setup]
     }
 
-    /// Builds a `realtimeInput.mediaChunks` frame carrying 16 kHz mono PCM16 audio bytes.
+    /// Builds a `realtimeInput.audio` frame carrying 16 kHz mono PCM16 audio bytes for Gemini 4 Live.
     static func buildRealtimeAudioChunk(pcm16Data: Data, sampleRate: Int = 16_000) -> [String: Any] {
         [
             "realtimeInput": [
-                "mediaChunks": [[
+                "audio": [
                     "mimeType": "audio/pcm;rate=\(sampleRate)",
                     "data": pcm16Data.base64EncodedString()
-                ]]
+                ]
             ]
         ]
     }

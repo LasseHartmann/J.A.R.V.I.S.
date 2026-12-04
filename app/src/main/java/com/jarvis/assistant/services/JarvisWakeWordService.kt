@@ -59,6 +59,8 @@ class JarvisWakeWordService : Service() {
     private var speakerEngine: SpeakerVoiceprintEngine? = null
     private var stateObserveJob: Job? = null
     private var audioLoopJob: Job? = null
+    @Volatile
+    private var activeRecorder: AudioRecord? = null
     private var screenReceiverRegistered = false
 
     private val screenInteractive = MutableStateFlow(true)
@@ -272,6 +274,7 @@ class JarvisWakeWordService : Service() {
                 }
 
                 try {
+                    activeRecorder = recorder
                     recorder.startRecording()
                     engine.reset()
                     ringPos = 0
@@ -424,6 +427,11 @@ class JarvisWakeWordService : Service() {
     private fun stopAudioLoop() {
         audioLoopJob?.cancel()
         audioLoopJob = null
+        val rec = activeRecorder
+        activeRecorder = null
+        if (rec != null) {
+            releaseRecorderQuietly(rec)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -470,6 +478,9 @@ class JarvisWakeWordService : Service() {
     }
 
     private fun releaseRecorderQuietly(recorder: AudioRecord) {
+        if (activeRecorder === recorder) {
+            activeRecorder = null
+        }
         runCatching {
             if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 recorder.stop()

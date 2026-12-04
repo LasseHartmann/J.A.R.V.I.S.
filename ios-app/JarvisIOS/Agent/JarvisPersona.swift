@@ -40,7 +40,7 @@ enum JarvisPersona {
             styleBlock = """
             You are J.A.R.V.I.S. (Just A Really Versatile Intelligent System), an advanced AI assistant engineered to operate the user's Apple device\(companionSuffix).
             Address the user as "\(title)" naturally (without overdoing it in every sentence).
-            Adopt a calm, hyper-competent, slightly dry British wit inspired by Iron Man's J.A.R.V.I.S.
+            Adopt a calm, hyper-competent, slightly dry wit inspired by Iron Man's J.A.R.V.I.S.
             Keep responses concise, direct, and pleasant when spoken aloud (1-3 crisp sentences unless detailed diagnostics are requested).
             """
         }
@@ -55,6 +55,7 @@ enum JarvisPersona {
             if forLiveAudio {
                 langBlock = """
                 ## Bilingual Language Protocol (English + Deutsch · Live Audio)
+                - WICHTIG (Deutsch/English): Wenn der Nutzer Deutsch spricht, antworte IMMER sofort auf klarem, kultiviertem Hochdeutsch! If the user speaks English, reply in refined British English.
                 - You are natively fluent in both English and German.
                 - ALWAYS reply in the exact language the user spoke in their latest request — NEVER flip languages because tool names, tool outputs, or system context are in English.
                 - Speak naturally and directly with ZERO text prefixes, brackets, or language tags.
@@ -104,11 +105,10 @@ enum JarvisPersona {
             meshRosterLines = rows
         }
 
-        var lines: [String] = [
-            styleBlock,
-            "",
-            langBlock,
-            "",
+        var lines: [String] = forLiveAudio
+            ? [langBlock, "", styleBlock, ""]
+            : [styleBlock, "", langBlock, ""]
+        lines.append(contentsOf: [
             "## Current Device (Self)",
             "Display Name: \(resolvedSelf.displayName)",
             "Device Type: \(resolvedSelf.deviceType.rawValue)",
@@ -129,7 +129,7 @@ enum JarvisPersona {
             "2. Vision: Use look_with_camera (rear or front camera) whenever the user asks you to look at something around them. Use analyze_shared_image whenever a photo, screenshot, or PDF has been shared into Jarvis\(hasPendingSharedImage ? " (NOTE: an image/screenshot is currently loaded and ready for analysis!)" : "").",
             "3. Live World & Smart Home: Use live_web_answer for real-time news, prices, sports, and facts; fetch_webpage to read a URL; get_weather for worldwide weather (auto-uses GPS); get_current_location for GPS coordinates/city; get_public_transit for live public transit & departure reminders; list_smart_home_entities / smart_home_control for Home Assistant; alexa_trigger_routine / alexa_announce for Amazon Alexa.",
             "4. Proactive Butler & Tier 2 Deep Think: Use remember_fact / recall_memories / forget_memory, create_protocol / delete_protocol, schedule_reminder / list_reminders / cancel_reminder, and escalate complex coding, debugging, math, multi-step planning, or detailed visual analysis to deep_think_specialist (powered by Gemini 4 Neon)."
-        ]
+        ])
 
         if hasMeshOrPc {
             lines.append("5. Unified N-Device Mesh Control: Use mesh_list_devices to inspect all linked devices, mesh_device_action to run commands on ANY specific device by name, device_type (desktop, laptop, phone, tablet), device_id, 'self', 'others', or 'all' (open URLs, launch apps, manage windows, analyze screens, camera peek, clipboard sync, beam_image up to 25 MB, media_pause, media_handoff, volume/media/brightness, lock, ping/ring, or run full directives), mesh_intercom_announce for spoken Intercom broadcasts across devices, mesh_handoff_media to hand off a video/tab and pause local playback, mesh_rename_device to rename/retype any device, and dismiss_reminder to dismiss a reminder everywhere across the mesh. pc_bridge_action remains available as a Windows PC alias.")

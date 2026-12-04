@@ -276,7 +276,7 @@ def build_system_prompt(
             f"You are J.A.R.V.I.S. (Just A Really Versatile Intelligent System), an advanced AI assistant engineered to "
             f"operate the user's Windows PC{companion_phrase}.\n"
             f'Address the user as "{title}" naturally (without overdoing it in every sentence).\n'
-            f"Adopt a calm, hyper-competent, slightly dry British wit inspired by Iron Man's J.A.R.V.I.S.\n"
+            f"Adopt a calm, hyper-competent, slightly dry wit inspired by Iron Man's J.A.R.V.I.S.\n"
             f"Keep responses concise, direct, and pleasant when spoken aloud (1-3 crisp sentences unless detailed diagnostics are requested)."
         )
 
@@ -291,7 +291,7 @@ def build_system_prompt(
         lang_block = "## Language Protocol\n- Always respond in refined British English."
     else:
         tag_rule = (
-            "- Speak naturally and directly in the exact language the user spoke — NEVER output or say any bracketed language tags.\n"
+            "- WICHTIG (Deutsch/English): Wenn der Nutzer Deutsch spricht, antworte IMMER sofort auf kultiviertem, klarem Hochdeutsch! If the user speaks English, reply in refined British English. NEVER output or say any bracketed language tags.\n"
             if for_live_audio
             else "- CRITICAL LANGUAGE TAG: Begin EVERY final spoken response (whenever you are not calling a tool) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g. `[DE] Erledigt, Sir.` or `[EN] Done, Sir.`). Never output both tags and never mention the tag.\n"
         )
@@ -372,9 +372,11 @@ def build_system_prompt(
         cap_routing_hint = ""
 
     lines = [
-        style_block,
-        "",
-        lang_block,
+        *(
+            [lang_block, "", style_block]
+            if for_live_audio
+            else [style_block, "", lang_block]
+        ),
         "",
         "## Current Device (Self)",
         f"- Display Name: {self_name} [THIS DEVICE]",

@@ -119,6 +119,7 @@ class LiveToolCallItem:
 @dataclass
 class LiveServerEvent:
     setup_complete: bool = False
+    voice_activity_start: bool = False
     audio_chunks: list[DecodedPcm] = field(default_factory=list)
     output_text: str = ""
     input_transcription: str = ""
@@ -333,13 +334,14 @@ class GeminiLiveSession:
         ws_failed = False
         ws_error = ""
         turn_done_evt = asyncio.Event()
+        stream_ended_evt = asyncio.Event()
         stop_mic_evt = threading.Event()
         user_parts: list[str] = []
         assistant_parts: list[str] = []
 
         buffered_chunks: list[np.ndarray] = []
         speech_started = False
-        mic_frame_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
+        mic_frame_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=160)
 
         def _capture_worker() -> None:
             nonlocal speech_started
@@ -372,7 +374,7 @@ class GeminiLiveSession:
             speech_start_t = 0.0
             last_voice_t = 0.0
             start_t = time.monotonic()
-            noise_floor = 260.0
+            noise_floor = 220.0
             calib_samples: list[float] = []
 
             try:
@@ -390,12 +392,20 @@ class GeminiLiveSession:
                         if on_rms is not None and not emitted_audio:
                             on_rms(min(1.0, rms / 5500.0))
 
-                        if not speech_started and len(calib_samples) < 6:
-                            calib_samples.append(rms)
-                            noise_floor = min(850.0, max(180.0, float(np.median(calib_samples)) * 1.15))
+                        # Stream every 16 kHz PCM16 frame immediately so Gemini Live's neural VAD hears
+                        # even soft voices at 0ms while local VAD buffers fallback WAV & accelerates turn-end.
+                        if not ws_failed:
+                            try:
+                                loop.call_soon_threadsafe(mic_frame_q.put_nowait, pcm.tobytes())
+                            except Exception:
+                                pass
 
-                        speech_thresh = max(340.0, min(1900.0, noise_floor * 2.25))
-                        cont_thresh = max(250.0, min(1400.0, noise_floor * 1.70))
+                        if not speech_started and len(calib_samples) < 5:
+                            calib_samples.append(rms)
+                            noise_floor = min(750.0, max(140.0, float(np.median(calib_samples)) * 1.15))
+
+                        speech_thresh = max(260.0, min(1700.0, noise_floor * 2.10))
+                        cont_thresh = max(190.0, min(1300.0, noise_floor * 1.60))
 
                         if not speech_started:
                             pre_roll.append(pcm)
@@ -405,13 +415,7 @@ class GeminiLiveSession:
                                 speech_started = True
                                 speech_start_t = now
                                 last_voice_t = now
-                                for pr in pre_roll:
-                                    buffered_chunks.append(pr)
-                                    if not ws_failed:
-                                        try:
-                                            loop.call_soon_threadsafe(mic_frame_q.put_nowait, pr.tobytes())
-                                        except Exception:
-                                            pass
+                                buffered_chunks.extend(pre_roll)
                                 pre_roll.clear()
                             else:
                                 noise_floor = noise_floor * 0.94 + rms * 0.06
@@ -419,11 +423,6 @@ class GeminiLiveSession:
                                     break
                         else:
                             buffered_chunks.append(pcm)
-                            if not ws_failed:
-                                try:
-                                    loop.call_soon_threadsafe(mic_frame_q.put_nowait, pcm.tobytes())
-                                except Exception:
-                                    pass
                             if rms >= cont_thresh:
                                 last_voice_t = now
                             elif (now - speech_start_t) >= min_speech_sec and (
@@ -452,11 +451,12 @@ class GeminiLiveSession:
                         continue
                     await self._send_json(GeminiLiveClient.build_realtime_audio_chunk(chunk, SAMPLE_RATE_HZ))
                     sent_any = True
-                if sent_any and not ws_failed and not self._cancel_evt.is_set():
+                if sent_any and speech_started and not ws_failed and not self._cancel_evt.is_set():
                     await self._send_json(GeminiLiveClient.build_audio_stream_end())
+                    stream_ended_evt.set()
                     if not emitted_audio and on_state is not None:
                         await on_state("THINKING", "Processing...")
-                elif not sent_any:
+                elif not sent_any or (not speech_started and not emitted_audio):
                     turn_done_evt.set()
             except asyncio.CancelledError:
                 raise
@@ -465,11 +465,13 @@ class GeminiLiveSession:
                 ws_error = str(exc)
 
         async def _receiver_loop() -> None:
-            nonlocal emitted_audio, ws_failed, ws_error
+            nonlocal emitted_audio, speech_started, ws_failed, ws_error
+            pending_post_tool_audio = False
             try:
                 while not self._cancel_evt.is_set() and not turn_done_evt.is_set():
+                    wait_sec = 8.0 if (stream_ended_evt.is_set() and not emitted_audio and not pending_post_tool_audio) else 18.0
                     try:
-                        raw = await asyncio.wait_for(self._ws.recv(), timeout=25.0)
+                        raw = await asyncio.wait_for(self._ws.recv(), timeout=wait_sec)
                     except asyncio.TimeoutError:
                         if not speech_started:
                             turn_done_evt.set()
@@ -487,7 +489,11 @@ class GeminiLiveSession:
                         turn_done_evt.set()
                         break
 
+                    if ev.voice_activity_start:
+                        speech_started = True
+
                     if ev.input_transcription:
+                        speech_started = True
                         user_parts.append(ev.input_transcription)
 
                     if ev.interrupted:
@@ -495,6 +501,7 @@ class GeminiLiveSession:
 
                     if ev.tool_calls:
                         stop_mic_evt.set()
+                        pending_post_tool_audio = True
                         responses: list[dict[str, Any]] = []
                         for fc in ev.tool_calls:
                             if self._cancel_evt.is_set():
@@ -514,6 +521,7 @@ class GeminiLiveSession:
 
                     if ev.audio_chunks:
                         stop_mic_evt.set()
+                        pending_post_tool_audio = False
                         if not emitted_audio:
                             emitted_audio = True
                             self._player.start()
@@ -524,6 +532,11 @@ class GeminiLiveSession:
                             self._player.enqueue(pcm)
 
                     if ev.turn_complete:
+                        # Gemini 4 Live emits an in-flight turnComplete right after toolCall before
+                        # generating the post-tool spoken response; skip that stale frame once.
+                        if pending_post_tool_audio:
+                            pending_post_tool_audio = False
+                            continue
                         turn_done_evt.set()
                         break
             except asyncio.CancelledError:
@@ -683,12 +696,10 @@ class GeminiLiveClient:
     def build_realtime_audio_chunk(pcm16_bytes: bytes, sample_rate_hz: int = SAMPLE_RATE_HZ) -> dict[str, Any]:
         return {
             "realtimeInput": {
-                "mediaChunks": [
-                    {
-                        "mimeType": f"audio/pcm;rate={int(sample_rate_hz)}",
-                        "data": base64.b64encode(pcm16_bytes).decode("ascii"),
-                    }
-                ]
+                "audio": {
+                    "mimeType": f"audio/pcm;rate={int(sample_rate_hz)}",
+                    "data": base64.b64encode(pcm16_bytes).decode("ascii"),
+                }
             }
         }
 
@@ -734,6 +745,10 @@ class GeminiLiveClient:
 
         if "setupComplete" in data:
             ev.setup_complete = True
+
+        va = data.get("voiceActivity")
+        if isinstance(va, dict) and str(va.get("type") or "").upper() == "ACTIVITY_START":
+            ev.voice_activity_start = True
 
         sc = data.get("serverContent")
         if isinstance(sc, dict):

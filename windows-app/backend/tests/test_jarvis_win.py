@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.2.1"
-    assert is_newer_version("5.3.0", "5.2.1") is True
-    assert is_newer_version("5.10.0", "5.2.1") is True
-    assert is_newer_version("5.2.1", "5.2.1") is False
-    assert is_newer_version("5.2.0", "5.2.1") is False
+    assert __version__ == "5.2.2"
+    assert is_newer_version("5.3.0", "5.2.2") is True
+    assert is_newer_version("5.10.0", "5.2.2") is True
+    assert is_newer_version("5.2.2", "5.2.2") is False
+    assert is_newer_version("5.2.1", "5.2.2") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.2.1"
-        assert body["build"] == 25
+        assert body["version"] == "5.2.2"
+        assert body["build"] == 26
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -1984,12 +1984,12 @@ def test_gemini_live_protocol_builders_parser_and_dsp(tmp_path: Path) -> None:
     assert "deep_think_specialist" in decl_names
     assert len(select_live_tools(all_specs, max_tools=22)) <= 22
 
-    # 2) Realtime audio chunk builder
+    # 2) Realtime audio chunk builder (uses Gemini 4 Live `realtimeInput.audio` schema)
     pcm_in = (np.sin(np.linspace(0, 6.28, 640)) * 12000).astype(np.int16).tobytes()
     chunk_msg = GeminiLiveClient.build_realtime_audio_chunk(pcm_in, 16_000)
-    mc = chunk_msg["realtimeInput"]["mediaChunks"][0]
-    assert mc["mimeType"] == "audio/pcm;rate=16000"
-    assert base64.b64decode(mc["data"]) == pcm_in
+    audio_blob = chunk_msg["realtimeInput"]["audio"]
+    assert audio_blob["mimeType"] == "audio/pcm;rate=16000"
+    assert base64.b64decode(audio_blob["data"]) == pcm_in
 
     # 3) Tool response builder preserves exact id and name
     tr_msg = GeminiLiveClient.build_tool_response(
@@ -2092,6 +2092,8 @@ async def test_gemini_live_cascade_tool_loop_fallback_and_mesh_sync(tmp_path: Pa
                             }
                         )
                     )
+                    # Mirror real Gemini 4 Live in-flight turnComplete sent right after toolCall
+                    await self.recv_q.put(json.dumps({"serverContent": {"turnComplete": True}}))
             elif "toolResponse" in msg:
                 pcm_bytes = np.zeros(1200, dtype=np.int16).tobytes()
                 await self.recv_q.put(

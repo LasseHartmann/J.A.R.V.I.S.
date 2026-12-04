@@ -122,9 +122,12 @@ class GeminiLiveClientTest {
     fun buildRealtimeAudioChunkAndToolResponseMatchWireSpec() {
         val samplePcm = byteArrayOf(0x01, 0x02, 0x7F, -128, 0x10, 0x20)
         val audioFrame = GeminiLiveClient.buildRealtimeAudioChunk(samplePcm, sampleRateHz = 16_000)
-        val chunk = audioFrame.getJSONObject("realtimeInput").getJSONArray("mediaChunks").getJSONObject(0)
+        val chunk = audioFrame.getJSONObject("realtimeInput").getJSONObject("audio")
         assertEquals("audio/pcm;rate=16000", chunk.getString("mimeType"))
         assertArrayEquals(samplePcm, Base64.getDecoder().decode(chunk.getString("data")))
+
+        val endFrame = GeminiLiveClient.buildAudioStreamEnd()
+        assertTrue(endFrame.getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
 
         val toolResp = GeminiLiveClient.buildToolResponse(
             listOf(
