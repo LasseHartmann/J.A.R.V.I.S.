@@ -808,7 +808,7 @@ class GeminiLiveClient(
         const val MIC_SAMPLE_RATE_HZ = 16_000
         const val OUTPUT_DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
-        const val MAX_LIVE_TOOLS = 34
+        const val MAX_LIVE_TOOLS = 38
         private const val HANDSHAKE_TIMEOUT_MS = 3_500L
         private const val SPEECH_RMS_THRESHOLD = 0.025f
         private const val TRAILING_SILENCE_END_MS = 750L
@@ -854,9 +854,14 @@ class GeminiLiveClient(
             "get_device_diagnostics",
             "mesh_list_devices",
             "mesh_device_action",
+            "mesh_remote_tool",
+            "mesh_list_remote_tools",
+            "mesh_remote_session",
             "mesh_intercom_announce",
             "mesh_handoff_media"
         )
+
+        val CURATED_LIVE_TOOL_NAMES: List<String> get() = CURATED_LIVE_TOOL_PRIORITY
 
         fun defaultLiveHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(6, TimeUnit.SECONDS)
@@ -871,6 +876,11 @@ class GeminiLiveClient(
          * Curates <= 22 highest-priority core, mesh, and Tier 2 (`deep_think_specialist`) tools
          * so Gemini Live keeps sub-second function-calling latency.
          */
+        fun selectLiveTools(
+            allSpecs: List<ToolSpec>,
+            maxTools: Int = MAX_LIVE_TOOLS
+        ): List<ToolSpec> = curateToolsForLive(allSpecs, maxTools)
+
         fun curateToolsForLive(
             allSpecs: List<ToolSpec>,
             maxTools: Int = MAX_LIVE_TOOLS

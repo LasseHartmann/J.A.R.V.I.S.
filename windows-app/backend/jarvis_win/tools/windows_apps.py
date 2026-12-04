@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
+from .windows_vision import mark_app_navigation
 
 _BUILTIN_ALIASES: dict[str, str] = {
     "notepad": "notepad.exe",
@@ -255,6 +256,7 @@ class PcLaunchAppTool(JarvisTool):
         q = str(args.get("app_name") or "").strip()
         ok, msg = await asyncio.to_thread(launch_app_sync, q)
         if ok:
+            mark_app_navigation()
             await asyncio.sleep(0.55)
         return ToolResult(success=ok, output=msg)
 

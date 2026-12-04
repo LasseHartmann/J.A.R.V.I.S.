@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import io
 import ipaddress
 import json
@@ -288,6 +289,10 @@ class PhoneLinkHub:
         handle_phone_notification: Callable[[str, str, str], Awaitable[None]] | None = None,
         handle_intercom: Callable[[str, str, bool], Awaitable[None]] | None = None,
         set_clipboard_fn: Callable[[str], bool] | None = None,
+        local_tool_names_provider: Callable[[], list[str]] | None = None,
+        list_local_tools: Callable[[str], tuple[str, list[dict[str, Any]]]] | None = None,
+        handle_invoke_tool: Callable[..., Awaitable[tuple[bool, str, dict[str, Any] | None]]] | None = None,
+        handle_confirm_action: Callable[[str, bool], Awaitable[tuple[bool, str, dict[str, Any] | None]]] | None = None,
     ) -> None:
         self._settings_store = settings_store
         self._sync = sync_engine
@@ -301,10 +306,17 @@ class PhoneLinkHub:
         self._handle_phone_notification = handle_phone_notification
         self._handle_intercom = handle_intercom
         self._set_clipboard_fn = set_clipboard_fn
+        self._local_tool_names_provider = local_tool_names_provider
+        self._list_local_tools = list_local_tools
+        self._handle_invoke_tool = handle_invoke_tool
+        self._handle_confirm_action = handle_confirm_action
+        self._orchestrator: Any = None
 
         self._companions: dict[Any, dict[str, Any]] = {}
         self._active_ws: Any = None
         self._pending_relays: dict[str, tuple[Any, asyncio.Future[tuple[bool, str, dict[str, Any] | None]]]] = {}
+        self._pending_relay_activity: dict[str, float] = {}
+        self._active_inbound_relay_ws: dict[str, Any] = {}
         self._forwarded_relays: dict[str, tuple[Any, float]] = {}
         self._seen_msg_ids: dict[str, float] = {}
         self._outbound_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -708,6 +720,7 @@ class PhoneLinkHub:
             if not fut.done():
                 fut.set_result((False, "Disconnected from mesh.", None))
             self._pending_relays.pop(rid, None)
+            self._pending_relay_activity.pop(rid, None)
         self._forwarded_relays.clear()
 
         # Revoke/clear old peer entries locally and rotate credentials so old mesh peers cannot reconnect
@@ -1283,6 +1296,7 @@ class PhoneLinkHub:
                     await self._emit_ui({"type": "mesh_devices_updated", "devices": self.list_mesh_devices_with_status()})
 
                     s = self._settings_store.current
+                    local_tools = list(self._local_tool_names_provider()) if self._local_tool_names_provider else []
                     await self._send_ws(
                         ws,
                         self._wrap_envelope(
@@ -1294,6 +1308,7 @@ class PhoneLinkHub:
                                 "device_type": s.device_type,
                                 "platform": "windows",
                                 "capabilities": list(WINDOWS_CAPABILITIES),
+                                "tool_names": local_tools,
                                 "hostname": socket.gethostname(),
                                 "version": __version__,
                                 "app_version": __version__,
@@ -1745,6 +1760,7 @@ class PhoneLinkHub:
                 if not fut.done():
                     fut.set_result((False, "Peer device disconnected before replying.", None))
                 self._pending_relays.pop(rid, None)
+                self._pending_relay_activity.pop(rid, None)
 
     async def handle_phone_websocket(self, ws: WebSocket) -> None:
         await ws.accept()
@@ -1769,6 +1785,7 @@ class PhoneLinkHub:
 
         # Send v5-compatible greeting + full CRDT snapshot (preserving exact 2-frame order for legacy clients)
         s = self._settings_store.current
+        local_tools = list(self._local_tool_names_provider()) if self._local_tool_names_provider else []
         await self._send_ws(
             ws,
             self._wrap_envelope(
@@ -1780,6 +1797,7 @@ class PhoneLinkHub:
                     "device_type": s.device_type,
                     "platform": "windows",
                     "capabilities": list(WINDOWS_CAPABILITIES),
+                    "tool_names": local_tools,
                     "hostname": socket.gethostname(),
                     "version": __version__,
                     "app_version": __version__,
@@ -1872,14 +1890,63 @@ class PhoneLinkHub:
             msg = self._wrap_envelope(self._sync.build_sync_message(), to_device_id="*", ttl=3)
             await self._broadcast_companions(msg, exclude=exclude)
 
-    async def send_confirm_prompt(self, confirm_id: str, tool_name: str, summary: str) -> bool:
-        return await self._broadcast_companions(
-            self._wrap_envelope(
-                {"type": "confirm_prompt", "confirm_id": confirm_id, "tool": tool_name, "summary": summary},
-                to_device_id="*",
-                ttl=3,
-            )
+    async def send_confirm_prompt(
+        self,
+        confirm_id: str,
+        tool_name: str,
+        summary: str,
+        to_device_id: str = "*",
+    ) -> bool:
+        target = (to_device_id or "*").strip() or "*"
+        env = self._wrap_envelope(
+            {
+                "type": "confirm_prompt",
+                "confirm_id": confirm_id,
+                "tool": tool_name,
+                "summary": summary,
+                "from_device_name": self._settings_store.current.device_name or socket.gethostname(),
+            },
+            to_device_id=target,
+            ttl=3,
         )
+        if target != "*":
+            sock = self._find_socket_by_device_id(target)
+            if sock is not None:
+                return await self._send_ws(sock, env)
+        return await self._broadcast_companions(env)
+
+    async def send_relay_progress(
+        self,
+        to_device_id: str,
+        request_id: str,
+        step: int,
+        max_steps: int,
+        tool: str,
+        detail: str,
+    ) -> bool:
+        """Streams live step-by-step progress back to the calling device during multi-step remote execution."""
+        target = (to_device_id or "*").strip() or "*"
+        env = self._wrap_envelope(
+            {
+                "type": "relay_progress",
+                "request_id": request_id,
+                "step": int(step),
+                "max_steps": int(max_steps),
+                "tool": str(tool),
+                "detail": str(detail),
+                "from_device_name": self._settings_store.current.device_name or socket.gethostname(),
+            },
+            to_device_id=target,
+            ttl=3,
+        )
+        if target != "*":
+            sock = self._find_socket_by_device_id(target)
+            if sock is not None:
+                return await self._send_ws(sock, env)
+        inbound_ws = self._active_inbound_relay_ws.get(request_id)
+        if inbound_ws is not None:
+            return await self._send_ws(inbound_ws, env)
+        return await self._broadcast_companions(env)
 
     async def send_cancel_relay(self, exclude: Any = None) -> bool:
         """Broadcasts cross-device kill-switch so any relayed task on linked mesh peers stops immediately."""
@@ -1888,15 +1955,141 @@ class PhoneLinkHub:
             exclude=exclude,
         )
 
-    async def execute_local_action(self, action: str, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any] | None]:
-        """Executes an action locally on this Windows device with zero network round-trip."""
+    @staticmethod
+    def _parse_confirm_action_payload(payload: dict[str, Any]) -> tuple[str, bool | None]:
+        cid = str(payload.get("confirm_id") or "").strip()
+        approved_raw = payload.get("approved")
+        val_s = str(payload.get("value") or "").strip()
+        if (not cid or approved_raw is None) and val_s:
+            if ":" in val_s:
+                c_part, d_part = val_s.split(":", 1)
+                if not cid:
+                    cid = c_part.strip()
+                if approved_raw is None:
+                    low_d = d_part.strip().lower()
+                    if low_d in ("approve", "approved", "yes", "true", "1", "ok"):
+                        approved_raw = True
+                    elif low_d in ("deny", "denied", "reject", "rejected", "no", "false", "0", "cancel"):
+                        approved_raw = False
+            elif cid and approved_raw is None:
+                low_v = val_s.lower()
+                if low_v in ("approve", "approved", "yes", "true", "1", "ok"):
+                    approved_raw = True
+                elif low_v in ("deny", "denied", "reject", "rejected", "no", "false", "0", "cancel"):
+                    approved_raw = False
+        return cid, (bool(approved_raw) if approved_raw is not None else None)
+
+    async def _call_remote_directive(
+        self,
+        directive: str,
+        origin_device_id: str = "",
+        request_id: str = "",
+        speak_on_target: bool = False,
+        reset_session: bool = False,
+        live_caller: bool = False,
+        return_preview: bool = False,
+    ) -> str:
+        try:
+            sig = inspect.signature(self._handle_remote_directive)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_var_kw or len(params) > 1:
+                kwargs: dict[str, Any] = {}
+                candidates = {
+                    "origin_device_id": origin_device_id,
+                    "request_id": request_id,
+                    "speak_on_target": speak_on_target,
+                    "reset_session": reset_session,
+                    "live_caller": live_caller,
+                    "return_preview": return_preview,
+                }
+                for k, v in candidates.items():
+                    if accepts_var_kw or k in params:
+                        kwargs[k] = v
+                return await self._handle_remote_directive(directive, **kwargs)
+        except Exception:
+            pass
+        return await self._handle_remote_directive(directive)
+
+    async def _dispatch_universal_action(
+        self,
+        action: str,
+        payload: dict[str, Any],
+        reply_to: str = "",
+        request_id: str = "",
+    ) -> tuple[bool, str, dict[str, Any] | None]:
         act = action.strip().lower()
+        if act == "list_tools":
+            if self._list_local_tools is None:
+                return False, "Tool listing is unavailable on this node.", None
+            flt = str(payload.get("filter") or payload.get("value") or "").strip()
+            formatted, tools_list = self._list_local_tools(flt)
+            return True, formatted, {"tools": tools_list}
+
+        if act == "invoke_tool":
+            if self._handle_invoke_tool is None:
+                return False, "Remote tool invocation is unavailable on this node.", None
+            tool_name = str(payload.get("tool_name") or payload.get("value") or "").strip()
+            if not tool_name:
+                return False, "Missing 'tool_name' for invoke_tool.", None
+            arguments: dict[str, Any] = {}
+            if isinstance(payload.get("arguments"), dict):
+                arguments = dict(payload["arguments"])
+            elif payload.get("arguments_json") is not None and str(payload.get("arguments_json")).strip() != "":
+                raw_json = str(payload.get("arguments_json")).strip()
+                try:
+                    parsed = json.loads(raw_json)
+                except Exception as exc:
+                    return False, f"Invalid arguments_json: {exc}", None
+                if not isinstance(parsed, dict):
+                    return False, "arguments_json must decode to a JSON object.", None
+                arguments = parsed
+            return await self._handle_invoke_tool(
+                tool_name=tool_name,
+                arguments=arguments,
+                origin_device_id=reply_to,
+                live_caller=bool(payload.get("live_caller", False)),
+                return_preview=bool(payload.get("return_preview", False)),
+                from_mesh=bool(payload.get("_from_mesh", False)),
+                sender_name=str(payload.get("_sender_name") or ""),
+            )
+
+        if act == "confirm_action":
+            cid, approved = self._parse_confirm_action_payload(payload)
+            if not cid or approved is None:
+                return (
+                    False,
+                    "confirm_action requires value='<confirm_id>:approve|deny' or confirm_id + approved.",
+                    None,
+                )
+            if self._handle_confirm_action is not None:
+                ok, out, data = await self._handle_confirm_action(cid, approved)
+                if ok or (data is not None) or ("not found" not in out.lower()):
+                    return ok, out, data
+            if self._resolve_confirm(cid, approved):
+                verb = "Approved" if approved else "Denied"
+                return True, f"{verb} confirmation {cid}.", {"confirm_id": cid, "approved": approved}
+            return False, f"Confirmation '{cid}' not found or expired.", None
+
         if act == "run_directive":
             directive = str(payload.get("directive") or payload.get("value") or payload.get("text") or "").strip()
-            reply = await self._handle_remote_directive(directive)
-            return True, reply or "Completed locally.", None
+            reply = await self._call_remote_directive(
+                directive,
+                origin_device_id=reply_to,
+                request_id=request_id,
+                speak_on_target=bool(payload.get("speak_on_target", False)),
+                reset_session=bool(payload.get("reset_session", False)),
+                live_caller=bool(payload.get("live_caller", False)),
+                return_preview=bool(payload.get("return_preview", False)),
+            )
+            return True, reply or "Completed on PC.", None
+
         ok, out = await self._handle_remote_action(act, payload)
         return ok, out, None
+
+    async def execute_local_action(self, action: str, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any] | None]:
+        """Executes an action locally on this Windows device with zero network round-trip."""
+        return await self._dispatch_universal_action(action, payload, reply_to=self.self_device_id, request_id="")
 
     async def ping_device(self, device_id: str) -> tuple[bool, str]:
         """Pings / rings a specific mesh device (self or any remote peer)."""
@@ -1949,10 +2142,13 @@ class PhoneLinkHub:
         action: str,
         payload: dict[str, Any],
         timeout_sec: float = 20.0,
+        idle_timeout_sec: float | None = None,
+        hard_cap_sec: float | None = None,
     ) -> tuple[bool, str, dict[str, Any] | None]:
         """
         Routes a tool action to a specific device by device_id, display_name, device_type, or 'self'.
         Executes locally if targeting Self; sends directly if connected; multi-hop forwards otherwise.
+        For `run_directive`, uses a 95s idle timeout (reset on every inbound `relay_progress`) with a 180s hard cap.
         """
         if target_device:
             resolved = self.resolve_target_devices(target_device)
@@ -1968,7 +2164,9 @@ class PhoneLinkHub:
         rid = f"rel_{uuid.uuid4().hex[:10]}"
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[bool, str, dict[str, Any] | None]] = loop.create_future()
+        started = time.monotonic()
         self._pending_relays[rid] = (target_ws, fut)
+        self._pending_relay_activity[rid] = started
 
         env = self._wrap_envelope(
             {"type": "relay_tool", "request_id": rid, "action": action, "payload": payload},
@@ -1981,16 +2179,41 @@ class PhoneLinkHub:
             # Multi-hop forward through connected mesh host sockets
             sent = await self._broadcast_companions(env)
 
-        if action == "run_directive":
-            timeout_sec = max(float(timeout_sec), 110.0)
         if not sent:
             self._pending_relays.pop(rid, None)
+            self._pending_relay_activity.pop(rid, None)
             return False, "Failed to send command to target mesh device.", None
+
+        if action == "run_directive":
+            idle_timeout = float(idle_timeout_sec) if idle_timeout_sec is not None else 95.0
+            hard_cap = float(hard_cap_sec) if hard_cap_sec is not None else max(180.0, float(timeout_sec))
+        else:
+            idle_timeout = float(idle_timeout_sec) if idle_timeout_sec is not None else float(timeout_sec)
+            hard_cap = float(hard_cap_sec) if hard_cap_sec is not None else max(idle_timeout, float(timeout_sec))
+
         try:
-            return await asyncio.wait_for(fut, timeout=timeout_sec)
-        except asyncio.TimeoutError:
-            self._pending_relays.pop(rid, None)
-            return False, f"Timed out waiting ({int(timeout_sec)}s) for mesh device response.", None
+            while True:
+                if fut.done():
+                    return fut.result()
+                now = time.monotonic()
+                last_act = self._pending_relay_activity.get(rid, started)
+                rem_idle = idle_timeout - (now - last_act)
+                rem_hard = hard_cap - (now - started)
+                wait_for = min(rem_idle, rem_hard)
+                if wait_for <= 0.0:
+                    self._pending_relays.pop(rid, None)
+                    self._pending_relay_activity.pop(rid, None)
+                    return (
+                        False,
+                        f"Timed out waiting ({int(hard_cap if rem_hard <= 0 else idle_timeout)}s) for mesh device response.",
+                        None,
+                    )
+                slice_sec = min(wait_for, 0.25)
+                done, _ = await asyncio.wait({fut}, timeout=slice_sec)
+                if done:
+                    return fut.result()
+        finally:
+            self._pending_relay_activity.pop(rid, None)
 
     async def relay_to_phone_data(
         self, action: str, payload: dict[str, Any], timeout_sec: float = 20.0
@@ -2101,10 +2324,11 @@ class PhoneLinkHub:
         except Exception:
             ttl = 3
 
-        # 2) Handle relay_result first (may match a local pending relay OR a forwarded multi-hop relay)
+        # 2) Handle relay_result & relay_progress first (may match a local pending relay OR a forwarded multi-hop relay)
         if mtype == "relay_result":
             rid = str(msg.get("request_id") or "")
             entry = self._pending_relays.pop(rid, None)
+            self._pending_relay_activity.pop(rid, None)
             if entry is not None:
                 _target_ws, fut = entry
                 if not fut.done():
@@ -2118,6 +2342,40 @@ class PhoneLinkHub:
                 if ttl > 1:
                     fwd_msg["ttl"] = ttl - 1
                 await self._send_ws(origin_ws, fwd_msg)
+                return
+
+        if mtype == "relay_progress":
+            rid = str(msg.get("request_id") or "")
+            if rid and rid in self._pending_relays:
+                self._pending_relay_activity[rid] = time.monotonic()
+            elif rid and rid in self._forwarded_relays:
+                origin_ws, _ts = self._forwarded_relays[rid]
+                self._forwarded_relays[rid] = (origin_ws, time.monotonic())
+                fwd_msg = dict(msg)
+                if ttl > 1:
+                    fwd_msg["ttl"] = ttl - 1
+                await self._send_ws(origin_ws, fwd_msg)
+                return
+            if not to_device_id or to_device_id in ("*", self.self_device_id) or (rid and rid in self._pending_relays):
+                from_id = str(msg.get("from_device_id") or (info.get("device_id") if info else "") or "")
+                from_name = str(msg.get("from_device_name") or "").strip()
+                if not from_name and from_id:
+                    rec = self._sync.db.get_mesh_device(from_id)
+                    from_name = str(rec["display_name"]) if rec else ""
+                if not from_name and info is not None:
+                    from_name = str(info.get("device_name") or "")
+                await self._emit_ui(
+                    {
+                        "type": "relay_progress",
+                        "request_id": rid,
+                        "from_device_id": from_id,
+                        "from_device_name": from_name or "Mesh Device",
+                        "step": int(msg.get("step") or 0),
+                        "max_steps": int(msg.get("max_steps") or 0),
+                        "tool": str(msg.get("tool") or ""),
+                        "detail": str(msg.get("detail") or ""),
+                    }
+                )
                 return
 
         # 3) Targeted multi-hop forwarding when to_device_id is another specific node
@@ -2152,6 +2410,8 @@ class PhoneLinkHub:
                     info["platform"] = str(msg["platform"])
                 if isinstance(msg.get("capabilities"), list):
                     info["capabilities"] = [str(c) for c in msg["capabilities"]]
+                if isinstance(msg.get("tool_names"), list):
+                    info["tool_names"] = [str(t) for t in msg["tool_names"]]
                 if msg.get("device_name"):
                     incoming_name = str(msg["device_name"])
                     # Prefer CRDT-stored name if already renamed in mesh_devices
@@ -2277,14 +2537,24 @@ class PhoneLinkHub:
                 await self._broadcast_companions(fwd, exclude=ws)
 
         elif mtype == "confirm_reply":
-            self._resolve_confirm(msg.get("confirm_id"), bool(msg.get("approved", False)))
+            cid = str(msg.get("confirm_id") or "").strip()
+            approved = bool(msg.get("approved", False))
+            resolved = self._resolve_confirm(cid or None, approved)
+            if not resolved and cid and self._handle_confirm_action is not None:
+                asyncio.create_task(self._handle_confirm_action(cid, approved))
 
         elif mtype == "confirm_prompt":
             cid = str(msg.get("confirm_id") or "")
             tool_name = str(msg.get("tool") or "phone_action")
             summary = str(msg.get("summary") or "confirm companion action")
+            from_id = str(msg.get("from_device_id") or "")
+            from_name = str(msg.get("from_device_name") or (info.get("device_name") if info else "") or "Phone")
             if self._handle_remote_confirm_prompt is not None:
-                asyncio.create_task(self._forward_confirm_prompt_to_laptop(ws, cid, tool_name, summary))
+                asyncio.create_task(
+                    self._forward_confirm_prompt_to_laptop(
+                        ws, cid, tool_name, summary, reply_to=from_id, from_device_name=from_name
+                    )
+                )
 
         elif mtype == "cancel_relay":
             log.info("Received cross-device cancel_relay from peer!")
@@ -2320,14 +2590,29 @@ class PhoneLinkHub:
             payload["_sender_name"] = sender_name or "Mesh Device"
             asyncio.create_task(self._execute_inbound_phone_relay(ws, rid, action, payload, reply_to=reply_to))
 
-    async def _forward_confirm_prompt_to_laptop(self, ws: Any, confirm_id: str, tool_name: str, summary: str) -> None:
+    async def _forward_confirm_prompt_to_laptop(
+        self,
+        ws: Any,
+        confirm_id: str,
+        tool_name: str,
+        summary: str,
+        reply_to: str = "",
+        from_device_name: str = "",
+    ) -> None:
         approved = False
         try:
             if self._handle_remote_confirm_prompt is not None:
                 approved = await self._handle_remote_confirm_prompt(confirm_id, tool_name, summary)
         except Exception as exc:
             log.warning("Remote confirmation passthrough error: %s", exc)
-        await self._send_ws(ws, {"type": "confirm_reply", "confirm_id": confirm_id, "approved": bool(approved)})
+        reply_payload: dict[str, Any] = {
+            "type": "confirm_reply",
+            "confirm_id": confirm_id,
+            "approved": bool(approved),
+        }
+        if reply_to:
+            reply_payload = self._wrap_envelope(reply_payload, to_device_id=reply_to, ttl=3)
+        await self._send_ws(ws, reply_payload)
 
     async def _execute_inbound_phone_relay(
         self,
@@ -2337,23 +2622,29 @@ class PhoneLinkHub:
         payload: dict[str, Any],
         reply_to: str = "",
     ) -> None:
+        data: dict[str, Any] | None = None
+        if request_id:
+            self._active_inbound_relay_ws[request_id] = ws
         try:
-            if action == "run_directive":
-                directive = str(
-                    payload.get("directive") or payload.get("value") or payload.get("text") or ""
-                ).strip()
-                reply = await self._handle_remote_directive(directive)
-                ok, out = True, reply or "Completed on PC."
-            else:
-                ok, out = await self._handle_remote_action(action, payload)
+            ok, out, data = await self._dispatch_universal_action(
+                action,
+                payload,
+                reply_to=reply_to,
+                request_id=request_id,
+            )
         except Exception as exc:
-            ok, out = False, f"PC relay error: {exc}"
+            ok, out, data = False, f"PC relay error: {exc}", None
+        finally:
+            if request_id:
+                self._active_inbound_relay_ws.pop(request_id, None)
         res_msg: dict[str, Any] = {
             "type": "relay_result",
             "request_id": request_id,
             "success": ok,
             "output": out,
         }
+        if data is not None:
+            res_msg["data"] = data
         if reply_to:
             res_msg = self._wrap_envelope(res_msg, to_device_id=reply_to, ttl=3)
         await self._send_ws(ws, res_msg)

@@ -67,6 +67,8 @@ class ToolContext:
     gemini_factory: Callable[[], Any]
     phone_hub: Any
     notify_ui: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    orchestrator: Any = None
+    is_live_voice: bool = False
 
 
 class JarvisTool:

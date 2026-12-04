@@ -1250,7 +1250,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertFalse(livePrompt.contains("[DE]"))
         XCTAssertFalse(livePrompt.contains("[EN]"))
 
-        // Build 32 tool specs including all curated tools + extras to verify <= 22 curation
+        // Build tool specs including all curated tools + extras to verify <= 28 curation
         var manyTools: [ToolSpec] = GeminiLiveClient.curatedLiveToolNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Curated \(name)", riskLevel: .safe, params: [
                 ToolParamSpec("task", "string", "Input", required: true)
@@ -1285,10 +1285,13 @@ final class JarvisIOSTests: XCTestCase {
 
         let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
-        XCTAssertLessThanOrEqual(decls.count, 22)
+        XCTAssertLessThanOrEqual(decls.count, 28)
         let declNames: [String] = decls.compactMap { (d: [String: Any]) -> String? in d["name"] as? String }
         XCTAssertTrue(declNames.contains("deep_think_specialist"))
         XCTAssertTrue(declNames.contains("mesh_device_action"))
+        XCTAssertTrue(declNames.contains("mesh_remote_tool"))
+        XCTAssertTrue(declNames.contains("mesh_list_remote_tools"))
+        XCTAssertTrue(declNames.contains("mesh_remote_session"))
         XCTAssertFalse(declNames.contains("extra_tool_1"))
 
         // Defense-in-depth sanitizer strips [DE]/[EN] lines even if a non-live prompt is passed
@@ -1477,5 +1480,227 @@ final class JarvisIOSTests: XCTestCase {
         )
         XCTAssertTrue(prompt.contains("Cross-Device Multi-Step Rule"))
         XCTAssertTrue(prompt.contains("action='run_directive'"))
+    }
+
+    // MARK: - Release 3 (v5.3.0) Universal 1:1 Cross-Device Parity Tests
+
+    func testV530SemverCuratedLiveToolsAndPersonaThreeTierRouting() throws {
+        // Semver checks for v5.3.0
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.3.0"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.1", currentVersion: "5.3.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.3.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.4", currentVersion: "5.3.0"))
+
+        // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 28 cap
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertLessThanOrEqual(curatedNames.count, 28)
+        XCTAssertTrue(curatedNames.contains("mesh_handoff_media"))
+        XCTAssertTrue(curatedNames.contains("mesh_remote_tool"))
+        XCTAssertTrue(curatedNames.contains("mesh_list_remote_tools"))
+        XCTAssertTrue(curatedNames.contains("mesh_remote_session"))
+
+        var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
+            ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
+        }
+        for i in 1...8 {
+            allSpecs.append(ToolSpec(name: "overflow_tool_\(i)", description: "Overflow \(i)", riskLevel: .safe, params: []))
+        }
+        let selected = GeminiLiveClient.selectLiveTools(allSpecs)
+        XCTAssertLessThanOrEqual(selected.count, 28)
+        let selectedNames: [String] = selected.map { (s: ToolSpec) -> String in s.name }
+        XCTAssertTrue(selectedNames.contains("mesh_remote_tool"))
+        XCTAssertTrue(selectedNames.contains("mesh_list_remote_tools"))
+        XCTAssertTrue(selectedNames.contains("mesh_remote_session"))
+        XCTAssertTrue(selectedNames.contains("mesh_handoff_media"))
+        XCTAssertFalse(selectedNames.contains("overflow_tool_1"))
+
+        // Persona includes 3-tier cross-device routing + 2-phase confirmation handling
+        let settings = JarvisSettings()
+        XCTAssertFalse(settings.liveClipboardAutoSync)
+        XCTAssertFalse(settings.showOverlayCaptions)
+
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            pcLinked: true
+        )
+        XCTAssertTrue(prompt.contains("3-Tier Cross-Device Routing Rule"))
+        XCTAssertTrue(prompt.contains("mesh_remote_tool"))
+        XCTAssertTrue(prompt.contains("mesh_list_remote_tools"))
+        XCTAssertTrue(prompt.contains("mesh_remote_session"))
+        XCTAssertTrue(prompt.contains("action='run_directive'"))
+        XCTAssertTrue(prompt.contains("CONFIRMATION_REQUIRED"))
+        XCTAssertTrue(prompt.contains("confirm_action"))
+    }
+
+    func testV530UniversalCallerToolsSpecsAndStubExecution() async throws {
+        let suite = "com.jarvis.tests.v530tools.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v530_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v530svc.\(UUID().uuidString)")
+        let store = JarvisStore(fileURL: tmp)
+
+        final class CaptureBox: @unchecked Sendable {
+            var lastTarget: String = ""
+            var lastAction: String = ""
+            var lastPayload: [String: Any] = [:]
+            var lastSessionAction: String = ""
+            var lastSessionTarget: String? = nil
+        }
+        let box = CaptureBox()
+
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: store,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {},
+            meshRelayHandler: { target, action, payload in
+                box.lastTarget = target
+                box.lastAction = action
+                box.lastPayload = payload
+                return (true, "Relayed \(action) to \(target)")
+            },
+            isLiveVoice: true,
+            remoteSessionHandler: { action, target in
+                box.lastSessionAction = action
+                box.lastSessionTarget = target
+                return (true, "Session \(action) -> \(target ?? "local")")
+            }
+        )
+
+        // 1. MeshRemoteTool spec & execution
+        let remoteTool = MeshRemoteTool()
+        XCTAssertEqual(remoteTool.spec.name, "mesh_remote_tool")
+        let remoteParams: [String] = remoteTool.spec.params.map { (p: ToolParamSpec) -> String in p.name }
+        XCTAssertEqual(remoteParams, ["target_device", "tool_name", "arguments_json", "return_preview"])
+        XCTAssertEqual(remoteTool.spec.params.first(where: { $0.name == "target_device" })?.required, true)
+        XCTAssertEqual(remoteTool.spec.params.first(where: { $0.name == "tool_name" })?.required, true)
+
+        let remoteRes = await remoteTool.execute(
+            args: [
+                "target_device": "Workstation",
+                "tool_name": "run_powershell",
+                "arguments_json": "{\"command\":\"Get-Date\"}",
+                "return_preview": true
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(remoteRes.success)
+        XCTAssertEqual(box.lastTarget, "Workstation")
+        XCTAssertEqual(box.lastAction, "invoke_tool")
+        XCTAssertEqual(box.lastPayload["tool_name"] as? String, "run_powershell")
+        XCTAssertEqual((box.lastPayload["arguments"] as? [String: Any])?["command"] as? String, "Get-Date")
+        XCTAssertEqual(box.lastPayload["live_caller"] as? Bool, true)
+        XCTAssertEqual(box.lastPayload["return_preview"] as? Bool, true)
+
+        let badJsonRes = await remoteTool.execute(
+            args: [
+                "target_device": "Workstation",
+                "tool_name": "run_powershell",
+                "arguments_json": "not-json"
+            ],
+            ctx: ctx
+        )
+        XCTAssertFalse(badJsonRes.success)
+
+        // 2. MeshListRemoteToolsTool spec & execution
+        let listTool = MeshListRemoteToolsTool()
+        XCTAssertEqual(listTool.spec.name, "mesh_list_remote_tools")
+        let listParams: [String] = listTool.spec.params.map { (p: ToolParamSpec) -> String in p.name }
+        XCTAssertEqual(listParams, ["target_device", "filter"])
+
+        let listRes = await listTool.execute(
+            args: ["target_device": "Pocket Phone", "filter": "whatsapp"],
+            ctx: ctx
+        )
+        XCTAssertTrue(listRes.success)
+        XCTAssertEqual(box.lastTarget, "Pocket Phone")
+        XCTAssertEqual(box.lastAction, "list_tools")
+        XCTAssertEqual(box.lastPayload["filter"] as? String, "whatsapp")
+
+        // 3. MeshRemoteSessionTool spec & execution
+        let sessionTool = MeshRemoteSessionTool()
+        XCTAssertEqual(sessionTool.spec.name, "mesh_remote_session")
+        let actionEnum = sessionTool.spec.params.first(where: { $0.name == "action" })?.enumValues
+        XCTAssertEqual(actionEnum, ["start", "stop", "status"])
+
+        let startMissingTarget = await sessionTool.execute(args: ["action": "start"], ctx: ctx)
+        XCTAssertFalse(startMissingTarget.success)
+
+        let startRes = await sessionTool.execute(
+            args: ["action": "start", "target_device": "Workstation"],
+            ctx: ctx
+        )
+        XCTAssertTrue(startRes.success)
+        XCTAssertEqual(box.lastSessionAction, "start")
+        XCTAssertEqual(box.lastSessionTarget, "Workstation")
+
+        let stopRes = await sessionTool.execute(args: ["action": "stop"], ctx: ctx)
+        XCTAssertTrue(stopRes.success)
+        XCTAssertEqual(box.lastSessionAction, "stop")
+        XCTAssertNil(box.lastSessionTarget)
+    }
+
+    func testV530RemoteSessionExitPhrasesToolFormattingAndModelOverride() throws {
+        // Bilingual quick-exit phrases for Remote Control Mode
+        XCTAssertTrue(JarvisOrchestrator.isRemoteSessionExitPhrase("stop controlling"))
+        XCTAssertTrue(JarvisOrchestrator.isRemoteSessionExitPhrase("Hey Jarvis, switch back to this iPad!"))
+        XCTAssertTrue(JarvisOrchestrator.isRemoteSessionExitPhrase("exit remote"))
+        XCTAssertTrue(JarvisOrchestrator.isRemoteSessionExitPhrase("zurück zu diesem Gerät"))
+        XCTAssertTrue(JarvisOrchestrator.isRemoteSessionExitPhrase("Bitte Fernsteuerung beenden."))
+        XCTAssertFalse(JarvisOrchestrator.isRemoteSessionExitPhrase("Open Chrome on my PC"))
+        XCTAssertFalse(JarvisOrchestrator.isRemoteSessionExitPhrase("Wie ist das Wetter heute?"))
+
+        // Local tool list formatting & keyword filtering
+        let sampleSpecs: [ToolSpec] = [
+            ToolSpec(name: "get_calendar_events", description: "Reads Apple Calendar events.", riskLevel: .safe, params: [
+                ToolParamSpec("days", "integer", "Number of days", required: false)
+            ]),
+            ToolSpec(name: "mesh_remote_tool", description: "Invokes a remote mesh tool.", riskLevel: .safe, params: [
+                ToolParamSpec("target_device", "string", "Target peer", required: true),
+                ToolParamSpec("tool_name", "string", "Tool name", required: true)
+            ])
+        ]
+        let (allFormatted, allArr) = JarvisOrchestrator.formatLocalTools(
+            specs: sampleSpecs,
+            deviceName: "Studio Tablet",
+            platform: "ipados",
+            filter: nil
+        )
+        XCTAssertEqual(allArr.count, 2)
+        XCTAssertTrue(allFormatted.contains("get_calendar_events"))
+        XCTAssertTrue(allFormatted.contains("mesh_remote_tool(target_device*, tool_name*)"))
+
+        let (calFormatted, calArr) = JarvisOrchestrator.formatLocalTools(
+            specs: sampleSpecs,
+            deviceName: "Studio Tablet",
+            platform: "ipados",
+            filter: "calendar"
+        )
+        XCTAssertEqual(calArr.count, 1)
+        XCTAssertTrue(calFormatted.contains("get_calendar_events"))
+        XCTAssertFalse(calFormatted.contains("mesh_remote_tool"))
+
+        // Remote directive model override preserves Flash-Lite -> Hydrogen LOW upgrade
+        var settings = JarvisSettings()
+        settings.provider = .gemini
+        settings.geminiModel = GeminiModel.flashLite35.rawValue
+        let overrideInfo = try XCTUnwrap(
+            JarvisOrchestrator.resolvedTurnModelOverride(
+                text: "Check my reminders for tomorrow",
+                settings: settings,
+                isRemoteDirective: true
+            )
+        )
+        XCTAssertEqual(overrideInfo.model, GeminiModel.hydrogen.rawValue)
+        XCTAssertEqual(overrideInfo.thinking, .low)
     }
 }

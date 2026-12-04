@@ -220,6 +220,27 @@ object JarvisIcons {
         }
     }
 
+    val ChevronDown: ImageVector by lazy {
+        strokeIcon("ChevronDown") {
+            path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(6.5f, 9.5f)
+                lineTo(12f, 15f)
+                lineTo(17.5f, 9.5f)
+            }
+        }
+    }
+
+    val Close: ImageVector by lazy {
+        strokeIcon("Close") {
+            path(stroke = stroke, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(6.5f, 6.5f)
+                lineTo(17.5f, 17.5f)
+                moveTo(17.5f, 6.5f)
+                lineTo(6.5f, 17.5f)
+            }
+        }
+    }
+
     val Check: ImageVector by lazy {
         strokeIcon("Check") {
             path(stroke = stroke, strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {

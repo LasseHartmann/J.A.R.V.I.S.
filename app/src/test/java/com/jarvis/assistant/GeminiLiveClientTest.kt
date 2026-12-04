@@ -350,4 +350,25 @@ class GeminiLiveClientTest {
         assertFalse(applied.liveVoiceModeEnabled)
         assertEquals("gemini-3.8-live", applied.liveVoiceModel)
     }
+
+    @Test
+    fun selectLiveToolsIncludesV53MeshToolsWithin38Cap() {
+        assertEquals(38, GeminiLiveClient.MAX_LIVE_TOOLS)
+        val specs = listOf(
+            ToolSpec("mesh_remote_tool", "Remote RPC"),
+            ToolSpec("mesh_list_remote_tools", "List remote tools"),
+            ToolSpec("mesh_remote_session", "Remote control session"),
+            ToolSpec("deep_think_specialist", "Deep think"),
+            ToolSpec("mesh_device_action", "Mesh action")
+        ) + (1..40).map { ToolSpec("filler_tool_$it", "Filler $it") }
+
+        val selected = GeminiLiveClient.selectLiveTools(specs)
+        assertEquals(38, selected.size)
+        val names = selected.map { it.name }
+        assertTrue("mesh_remote_tool" in names)
+        assertTrue("mesh_list_remote_tools" in names)
+        assertTrue("mesh_remote_session" in names)
+        assertTrue("deep_think_specialist" in names)
+        assertTrue("mesh_device_action" in names)
+    }
 }

@@ -72,6 +72,7 @@ from .tools.windows_core import _show_windows_toast_sync, core_windows_tools
 from .tools.windows_files_ps import file_and_powershell_tools
 from .tools.windows_uia import uia_pilot_tools
 from .tools.windows_vision import PcAnalyzeScreenVisionTool
+from .tools import windows_vision as _windows_vision
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("jarvis.main")
@@ -174,6 +175,10 @@ class MeshJoinRequest(BaseModel):
     uri: str
 
 
+class RemoteSessionRequest(BaseModel):
+    target_device: str = ""
+
+
 class JarvisRuntime:
     def __init__(self, settings_store: SettingsStore | None = None, db: JarvisDatabase | None = None) -> None:
         self.settings_store = settings_store or SettingsStore()
@@ -210,6 +215,10 @@ class JarvisRuntime:
             handle_remote_cancel=self._handle_remote_cancel,
             handle_phone_notification=self._handle_phone_notification,
             handle_intercom=self._handle_intercom,
+            local_tool_names_provider=self.registry.names,
+            list_local_tools=self.list_local_tools_payload,
+            handle_invoke_tool=self._handle_invoke_remote_tool,
+            handle_confirm_action=self._handle_confirm_action,
         )
 
         self.wake_service = WakeWordService(
@@ -235,6 +244,7 @@ class JarvisRuntime:
             disarm_cancel_monitor=self.cancel_monitor.disarm,
             live_client=self.live_client,
         )
+        self.phone_hub._orchestrator = self.orchestrator
 
         self._telemetry_task: asyncio.Task | None = None
         self._clipboard_task: asyncio.Task | None = None
@@ -295,13 +305,88 @@ class JarvisRuntime:
             # Yielded cleanly to linked phone
             self.wake_service.resume()
 
-    async def _handle_remote_directive(self, directive: str) -> str:
+    def list_local_tools_payload(self, filter_text: str = "") -> tuple[str, list[dict[str, Any]]]:
+        """Returns all registered Windows tool specs (optionally filtered by substring) as text + structured payload."""
+        flt = (filter_text or "").strip().lower()
+        tools_list: list[dict[str, Any]] = []
+        lines: list[str] = []
+        for sp in self.registry.specs():
+            if flt and flt not in sp.name.lower() and flt not in sp.description.lower():
+                continue
+            params_payload = [
+                {"name": p.name, "type": p.type, "required": bool(p.required)}
+                for p in sp.params
+            ]
+            tools_list.append(
+                {
+                    "name": sp.name,
+                    "description": sp.description,
+                    "risk": sp.risk_level.value,
+                    "params": params_payload,
+                }
+            )
+            p_str = ", ".join(f"{p['name']}{'*' if p['required'] else ''}" for p in params_payload)
+            lines.append(f"- {sp.name} ({sp.risk_level.value}): {sp.description[:110]}" + (f" [params: {p_str}]" if p_str else ""))
+        dev_name = self.settings_store.current.device_name or "Windows PC"
+        if not tools_list:
+            msg = f"No tools on {dev_name} matched filter '{filter_text}'." if flt else f"No tools registered on {dev_name}."
+            return msg, []
+        header = f"{dev_name} registered tools ({len(tools_list)}):"
+        return header + "\n" + "\n".join(lines), tools_list
+
+    async def _handle_invoke_remote_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        origin_device_id: str = "",
+        live_caller: bool = False,
+        return_preview: bool = False,
+        from_mesh: bool = False,
+        sender_name: str = "",
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        if from_mesh and tool_name in ("pc_analyze_screen_vision", "pc_list_cameras", "pc_look_with_camera"):
+            sender = sender_name or "Mesh Device"
+            banner = f"Camera/Screen inspected via Mesh by {sender}"
+            await asyncio.to_thread(_show_windows_toast_sync, "J.A.R.V.I.S. Privacy Alert", banner)
+            await self.broadcast_ui({"type": "mesh_toast", "level": "warn", "message": banner})
+        res = await self.orchestrator.execute_remote_tool(
+            tool_name=tool_name,
+            arguments=arguments,
+            origin_device_id=origin_device_id or None,
+            live_caller=live_caller,
+            return_preview=return_preview,
+        )
+        return res.success, res.output, res.data
+
+    async def _handle_confirm_action(
+        self, confirm_id: str, approved: bool
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        return await self.orchestrator.resolve_parked_confirm(confirm_id, approved)
+
+    async def _handle_remote_directive(
+        self,
+        directive: str,
+        origin_device_id: str = "",
+        request_id: str = "",
+        speak_on_target: bool = False,
+        reset_session: bool = False,
+        live_caller: bool = False,
+        return_preview: bool = False,
+    ) -> str:
         if not directive:
             return "Empty directive."
         # Keep the J.A.R.V.I.S. HUD overlay hidden during remote mesh directives so it never
         # covers browsers or desktop windows while the PC visual pilot clicks and types on screen.
         return await self.orchestrator.run_text_directive(
-            directive, speak=False, show_overlay=False, from_phone_relay=True
+            directive,
+            speak=bool(speak_on_target),
+            show_overlay=False,
+            from_phone_relay=True,
+            origin_device_id=origin_device_id or None,
+            request_id=request_id or None,
+            reset_session=bool(reset_session),
+            live_caller=bool(live_caller),
+            return_preview=bool(return_preview),
         )
 
     async def _handle_remote_confirm_prompt(self, confirm_id: str, tool_name: str, summary: str) -> bool:
@@ -344,6 +429,7 @@ class JarvisRuntime:
             gemini_factory=self.orchestrator.build_gemini_client,
             phone_hub=self.phone_hub,
             notify_ui=self.broadcast_ui,
+            orchestrator=self.orchestrator,
         )
         act = action.strip().lower()
 
@@ -657,6 +743,7 @@ def create_app(
             "phone_connected": runtime.phone_hub.is_phone_connected,
             "mesh_devices_count": len(runtime.phone_hub.list_mesh_devices_with_status()),
             "tools": len(runtime.registry.names()),
+            "desktop_interactive": await asyncio.to_thread(_windows_vision.is_desktop_interactive),
         }
 
     @app.get("/status")
@@ -717,6 +804,7 @@ def create_app(
                     "settings": runtime.settings_store.current.public_dict(),
                     "phone": runtime.phone_hub.phone_status,
                     "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
+                    "remote_session": runtime.orchestrator.get_remote_session_state(),
                     "telemetry": await asyncio.to_thread(collect_telemetry),
                     "wake_word_running": runtime.wake_service.is_running,
                 },
@@ -734,7 +822,10 @@ def create_app(
                 elif t == "cancel":
                     await runtime.orchestrator.instant_voice_cancel("ui_cancel", propagate_remote=True)
                 elif t == "confirm":
-                    runtime.orchestrator.resolve_confirmation(msg.get("confirm_id"), bool(msg.get("approved")))
+                    cid = msg.get("confirm_id")
+                    approved = bool(msg.get("approved"))
+                    if not runtime.orchestrator.resolve_confirmation(cid, approved) and cid:
+                        asyncio.create_task(runtime.orchestrator.resolve_parked_confirm(str(cid), approved))
                 elif t == "directive":
                     text = str(msg.get("text") or "").strip()
                     if text:
@@ -760,6 +851,7 @@ def create_app(
             "telemetry": await asyncio.to_thread(collect_telemetry),
             "phone": runtime.phone_hub.phone_status,
             "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
+            "remote_session": runtime.orchestrator.get_remote_session_state(),
             "wake_word_running": runtime.wake_service.is_running,
             "wake_word_error": runtime.wake_service.last_error,
             "memories": runtime.db.list_memories(),
@@ -817,6 +909,7 @@ def create_app(
             "live_voice_model": runtime.live_client.cached_model or cur.live_voice_model,
             "voice_engine": voice_engine,
             "tools_count": len(runtime.registry.names()),
+            "desktop_interactive": await asyncio.to_thread(_windows_vision.is_desktop_interactive),
         }
 
     @app.get("/ui/check-update")
@@ -917,6 +1010,9 @@ def create_app(
     async def ui_confirm(body: ConfirmRequest, request: Request) -> dict[str, Any]:
         _require_localhost(request)
         ok = runtime.orchestrator.resolve_confirmation(body.confirm_id, body.approved)
+        if not ok and body.confirm_id:
+            p_ok, p_msg, _p_data = await runtime.orchestrator.resolve_parked_confirm(body.confirm_id, body.approved)
+            return {"ok": p_ok, "message": p_msg}
         return {"ok": ok}
 
     @app.post("/ui/directive")
@@ -926,6 +1022,28 @@ def create_app(
             body.text, speak=body.speak, show_overlay=body.show_overlay
         )
         return {"ok": True, "reply": reply}
+
+    @app.get("/ui/remote-session")
+    async def ui_get_remote_session(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return {"ok": True, **runtime.orchestrator.get_remote_session_state()}
+
+    @app.post("/ui/remote-session")
+    async def ui_set_remote_session(body: RemoteSessionRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        raw = (body.target_device or "").strip()
+        if not raw or raw.lower() in ("self", "this", "this pc", "local", "none", "off", "stop"):
+            st = await runtime.orchestrator.clear_remote_session_target()
+            return {"ok": True, **st}
+        targets = runtime.phone_hub.resolve_target_devices(raw)
+        if not targets:
+            raise HTTPException(status_code=404, detail=f"No mesh device matched '{raw}'.")
+        dev = targets[0]
+        if dev.get("is_self"):
+            st = await runtime.orchestrator.clear_remote_session_target()
+            return {"ok": True, **st}
+        st = await runtime.orchestrator.set_remote_session_target(dev["device_id"], dev["display_name"])
+        return {"ok": True, **st}
 
     @app.get("/ui/pairing-qr")
     async def ui_pairing_qr(request: Request) -> dict[str, Any]:

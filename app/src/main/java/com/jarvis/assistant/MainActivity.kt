@@ -44,6 +44,10 @@ class MainActivity : ComponentActivity() {
             val pcLinkState by viewModel.pcLinkState.collectAsState()
             val meshDevices by viewModel.meshDevices.collectAsState()
             val meshStatusMessage by viewModel.meshStatusMessage.collectAsState()
+            val activeRemoteTarget by viewModel.activeRemoteTarget.collectAsState()
+            val activeRemoteProgress by viewModel.activeRemoteProgress.collectAsState()
+            val remoteConfirmBanner by viewModel.remoteConfirmBanner.collectAsState()
+            val pendingConfirmation by viewModel.pendingConfirmation.collectAsState()
             val updateCheckUi by viewModel.updateCheckUi.collectAsState()
 
             StarkTheme(finish = settings.hudColorTheme) {
@@ -62,6 +66,10 @@ class MainActivity : ComponentActivity() {
                         pcLinkState = pcLinkState,
                         meshDevices = meshDevices,
                         meshStatusMessage = meshStatusMessage,
+                        activeRemoteTarget = activeRemoteTarget,
+                        activeRemoteProgress = activeRemoteProgress,
+                        remoteConfirmBanner = remoteConfirmBanner,
+                        pendingConfirmation = pendingConfirmation,
                         registeredToolsCount = viewModel.registeredToolsCount(),
                         updateCheckUi = updateCheckUi,
                         onUpdateSettings = viewModel::updateSettings,
@@ -77,6 +85,9 @@ class MainActivity : ComponentActivity() {
                         onPingMeshDevice = viewModel::pingMeshDevice,
                         onLeaveMesh = viewModel::leaveMesh,
                         onClearMeshStatus = viewModel::clearMeshStatusMessage,
+                        onSelectRemoteTarget = viewModel::selectRemoteTarget,
+                        onResolveRemoteConfirm = viewModel::resolveRemoteConfirmBanner,
+                        onResolveLocalConfirm = viewModel::resolveLocalConfirmation,
                         onCheckForUpdates = viewModel::checkForUpdates,
                         onDeleteMemory = viewModel::deleteMemory,
                         onDeleteProtocol = viewModel::deleteProtocol,

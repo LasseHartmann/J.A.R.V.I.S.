@@ -24,7 +24,9 @@ from .telemetry import get_foreground_window_title
 from .windows_vision import (
     _describe_monitors,
     capture_monitors_jpeg_sync,
+    is_desktop_interactive,
     is_window_privacy_protected,
+    wait_post_navigation_settle,
 )
 
 _RISKY_CLICK_KEYWORDS = (
@@ -675,12 +677,52 @@ class PcLocateAndClickTool(JarvisTool):
         active_title = await asyncio.to_thread(get_foreground_window_title)
         if is_window_privacy_protected(active_title):
             return ToolResult.fail(f"Visual clicking blocked by Privacy Shield on sensitive window '{active_title}'.")
+
+        await asyncio.to_thread(wait_post_navigation_settle)
+
+        captures: list[tuple[str, bytes]] = []
+        try:
+            captures = await asyncio.to_thread(capture_monitors_jpeg_sync, monitor, 1600)
+        except Exception:
+            captures = []
+        if not captures:
+            await asyncio.sleep(0.6)
+            try:
+                captures = await asyncio.to_thread(capture_monitors_jpeg_sync, monitor, 1600)
+            except Exception:
+                captures = []
+
+        if not captures:
+            interactive = await asyncio.to_thread(is_desktop_interactive)
+            if not interactive:
+                return ToolResult.fail(
+                    "Cannot capture display because the Windows desktop is locked or J.A.R.V.I.S. "
+                    "was started in a non-interactive session. Unlock your PC or relaunch J.A.R.V.I.S. from the Start Menu."
+                )
+            # Automatic UI Automation fallback when display pixels cannot be grabbed
+            await asyncio.to_thread(read_ui_tree_sync, 130, target, "")
+            clk_ok, clk_msg = await asyncio.to_thread(click_element_sync, None, target, clicks >= 2)
+            if not clk_ok:
+                await asyncio.to_thread(read_ui_tree_sync, 130, "", "")
+                clk_ok, clk_msg = await asyncio.to_thread(click_element_sync, None, target, clicks >= 2)
+            if clk_ok:
+                typed_note = ""
+                if text_to_type and not is_abort_requested():
+                    await asyncio.sleep(0.18)
+                    t_ok, t_msg = await asyncio.to_thread(type_text_sync, text_to_type, press_enter, clear_first)
+                    typed_note = f" {t_msg}" if t_ok else f" (Typing failed: {t_msg})"
+                new_fg = await asyncio.to_thread(get_foreground_window_title)
+                fg_note = f" Active window: '{new_fg}'." if new_fg else ""
+                return ToolResult.ok(
+                    f"{clk_msg} (via UI Automation fallback).{typed_note}{fg_note}",
+                    data={"fallback": "uia"},
+                )
+            return ToolResult.fail(
+                f"Could not capture desktop monitors and UI Automation fallback could not locate '{target}': {clk_msg}"
+            )
+
         if not ctx.settings_store.current.gemini_api_key.strip():
             return ToolResult.fail("Gemini API key is required for visual screen clicking.")
-
-        captures = await asyncio.to_thread(capture_monitors_jpeg_sync, monitor, 1600)
-        if not captures:
-            return ToolResult.fail("Could not capture desktop monitors.")
 
         prompt = (
             f"Locate the exact UI element on the provided monitor screenshot(s): \"{target}\".\n"

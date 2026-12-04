@@ -117,4 +117,37 @@ class AmbientPillStateTest {
         assertTrue(meshLabel.visible)
         assertEquals("Mesh control", meshLabel.label)
     }
+
+    @Test
+    fun displaysRemoteProgressWhileRunningAndNeverSticksWhenIdle() {
+        val activeRemote = AmbientPillStateResolver.resolve(
+            overlayVisible = false,
+            orchestratorState = JarvisState.EXECUTING,
+            statusDetail = "Step 1 • mesh_device_action",
+            isListening = false,
+            isSpeakingHeadless = false,
+            isAnyTaskRunning = true,
+            remoteProgressLabel = "Desk PC · Opening Chrome"
+        )
+        assertTrue(activeRemote.visible)
+        assertEquals(JarvisState.EXECUTING, activeRemote.state)
+        assertEquals("Desk PC · Opening Chrome", activeRemote.label)
+
+        // Safety invariant: even if remoteProgressLabel hasn't cleared yet, pill MUST stay hidden when idle
+        val staleRemote = AmbientPillStateResolver.resolve(
+            overlayVisible = false,
+            orchestratorState = JarvisState.IDLE,
+            statusDetail = "Standby",
+            isListening = false,
+            isSpeakingHeadless = false,
+            isAnyTaskRunning = false,
+            remoteProgressLabel = "Desk PC · Opening Chrome"
+        )
+        assertFalse(staleRemote.visible)
+
+        // New v5.3.0 remote mesh tools humanize cleanly
+        assertEquals("Mesh control", AmbientPillStateResolver.humanizeActionLabel("Step 1 • mesh_remote_tool"))
+        assertEquals("Mesh control", AmbientPillStateResolver.humanizeActionLabel("Step 1 • mesh_list_remote_tools"))
+        assertEquals("Mesh control", AmbientPillStateResolver.humanizeActionLabel("Step 1 • mesh_remote_session"))
+    }
 }

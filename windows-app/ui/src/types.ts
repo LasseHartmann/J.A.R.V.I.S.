@@ -36,6 +36,24 @@ export interface TelemetryData {
   battery_charging: boolean | null;
   gpu: GpuInfo | null;
   active_window: string;
+  desktop_interactive?: boolean;
+}
+
+export interface RemoteSessionState {
+  active: boolean;
+  target_device_id: string;
+  target_device_name: string;
+  expires_in_sec?: number;
+}
+
+export interface RelayProgressEvent {
+  request_id: string;
+  from_device_id: string;
+  from_device_name: string;
+  step: number;
+  max_steps: number;
+  tool: string;
+  detail: string;
 }
 
 export type DeviceType = "desktop" | "laptop" | "phone" | "tablet" | "tv_hub" | "other";
@@ -157,6 +175,7 @@ export interface AboutInfo {
   live_voice_model?: string;
   voice_engine: string;
   tools_count: number;
+  desktop_interactive?: boolean;
 }
 
 export interface UpdateCheckResult {

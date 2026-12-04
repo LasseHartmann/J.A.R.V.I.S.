@@ -9,9 +9,19 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+data class ParkedRemoteConfirm(
+    val confirmId: String,
+    val toolCall: ToolCall,
+    val assessment: SafetyAssessment,
+    val originDeviceId: String,
+    val createdAtMs: Long
+)
 
 data class OrchestratorOutcome(
     val reply: String,
@@ -31,7 +41,9 @@ class JarvisOrchestrator(
     private val onStateFeedback: (JarvisState) -> Unit = {},
     private val meshDevicesProvider: () -> List<MeshDeviceRecord> = { emptyList() },
     private val selfCapabilitiesProvider: () -> List<String> = { emptyList() },
-    private val recentCrossDeviceTurnsProvider: () -> List<ConversationTurn> = { emptyList() }
+    private val recentCrossDeviceTurnsProvider: () -> List<ConversationTurn> = { emptyList() },
+    private val activeRemoteTargetProvider: () -> Pair<String, String>? = { null },
+    private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
 
     private val _state = MutableStateFlow(JarvisState.IDLE)
@@ -54,6 +66,16 @@ class JarvisOrchestrator(
     @Volatile
     private var confirmationDeferred: CompletableDeferred<Boolean>? = null
     private val abortFlag = AtomicBoolean(false)
+
+    // Per-origin rolling remote directive sessions (max 12 messages, 5 min TTL, isolated from local chat history)
+    private val remoteSessions = ConcurrentHashMap<String, Pair<Long, MutableList<LlmMessage>>>()
+    private val remoteSessionLock = Any()
+
+    // 2-phase deadlock-free parked confirmations for live remote callers (60s TTL)
+    private val parkedRemoteConfirms = ConcurrentHashMap<String, ParkedRemoteConfirm>()
+
+    @Volatile
+    var onSendRemoteConfirmBanner: ((confirmId: String, toolName: String, summary: String, originDeviceId: String) -> Unit)? = null
 
     fun setStateExternal(newState: JarvisState, detail: String = newState.label) {
         _state.value = newState
@@ -94,6 +116,18 @@ class JarvisOrchestrator(
 
     fun allToolSpecs() = toolExecutor.allSpecs()
 
+    fun clearRemoteSession(originDeviceId: String) {
+        val key = originDeviceId.trim().ifBlank { DEFAULT_REMOTE_SESSION_KEY }
+        synchronized(remoteSessionLock) {
+            remoteSessions.remove(key)
+        }
+    }
+
+    fun hasParkedRemoteConfirmation(confirmId: String): Boolean {
+        pruneExpiredParkedConfirms(clock())
+        return parkedRemoteConfirms.containsKey(confirmId.trim())
+    }
+
     fun buildLiveSystemPrompt(settings: JarvisSettings = settingsProvider()): String {
         val toolSpecs = toolExecutor.allSpecs()
         return JarvisPersona.buildSystemPrompt(
@@ -106,8 +140,124 @@ class JarvisOrchestrator(
             selfCapabilities = selfCapabilitiesProvider(),
             meshDevices = meshDevicesProvider(),
             recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
-            forLiveAudio = true
+            forLiveAudio = true,
+            activeRemoteTarget = activeRemoteTargetProvider()
         )
+    }
+
+    /**
+     * Universal Remote Tool RPC: executes any registered local tool on behalf of a mesh peer
+     * through the exact same ToolExecutor + SafetyGuard + Audit Log pipeline.
+     * Always runs enterRun()/exitRun() and resets JarvisState.IDLE in finally so the ambient pill never sticks.
+     */
+    suspend fun executeRemoteTool(
+        toolName: String,
+        arguments: JSONObject,
+        originDeviceId: String = "",
+        liveCaller: Boolean = false
+    ): Pair<Boolean, String> {
+        val cleanName = toolName.trim()
+        if (cleanName.isBlank()) return false to "Missing 'tool_name'."
+        if (toolExecutor.findSpec(cleanName) == null) {
+            return false to "Unknown tool '$cleanName'."
+        }
+        val settings = settingsProvider()
+        val call = ToolCall(
+            id = "rem_${UUID.randomUUID().toString().take(8)}",
+            name = cleanName,
+            arguments = arguments
+        )
+        enterRun()
+        transition(JarvisState.EXECUTING, formatExecutingDetail(1, call))
+        return try {
+            val (result, trace) = runGuardedToolCall(
+                call = call,
+                settings = settings,
+                originDeviceId = originDeviceId,
+                parkIfRequiresConfirm = liveCaller
+            )
+            _liveTraces.value = _liveTraces.value + trace
+            result.success to result.output
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            false to "Remote tool '$cleanName' failed: ${err.message ?: "unknown error"}"
+        } finally {
+            exitRun()
+            transition(JarvisState.IDLE, "Standby")
+        }
+    }
+
+    /**
+     * Resolves a 2-phase parked remote confirmation (from live caller voice reply or 1-tap UI banner).
+     * Executes the parked ToolCall through toolExecutor.execute + audit log on approval, or logs denial cleanly.
+     */
+    suspend fun resolveParkedRemoteConfirmation(
+        confirmId: String,
+        approved: Boolean
+    ): Pair<Boolean, String> {
+        val cid = confirmId.trim()
+        if (cid.isBlank()) return false to "Missing confirmation ID."
+        val now = clock()
+        pruneExpiredParkedConfirms(now)
+        val parked = parkedRemoteConfirms.remove(cid)
+            ?: return false to "Confirmation '$cid' was not found or has expired."
+
+        val argsStr = parked.toolCall.arguments.toString()
+        val startMs = clock()
+        enterRun()
+        return try {
+            if (!approved) {
+                val deniedMsg = "Action '${parked.toolCall.name}' was denied by the user."
+                store.logAudit(
+                    toolName = parked.toolCall.name,
+                    argumentsJson = argsStr,
+                    riskLevel = parked.assessment.riskLevel,
+                    approved = false,
+                    success = false,
+                    summary = deniedMsg
+                )
+                val trace = ToolExecutionTrace(
+                    toolName = parked.toolCall.name,
+                    argumentsSummary = argsStr.take(120),
+                    success = false,
+                    output = deniedMsg,
+                    riskLevel = parked.assessment.riskLevel,
+                    durationMs = (clock() - startMs).coerceAtLeast(0L)
+                )
+                _liveTraces.value = _liveTraces.value + trace
+                false to deniedMsg
+            } else {
+                transition(JarvisState.EXECUTING, "Authorized • ${parked.toolCall.name}")
+                val result = toolExecutor.execute(parked.toolCall)
+                val elapsed = (clock() - startMs).coerceAtLeast(0L)
+                store.logAudit(
+                    toolName = parked.toolCall.name,
+                    argumentsJson = argsStr,
+                    riskLevel = parked.assessment.riskLevel,
+                    approved = true,
+                    success = result.success,
+                    summary = result.output.take(300)
+                )
+                val trace = ToolExecutionTrace(
+                    toolName = parked.toolCall.name,
+                    argumentsSummary = argsStr.take(120),
+                    success = result.success,
+                    output = result.output.take(300),
+                    riskLevel = parked.assessment.riskLevel,
+                    durationMs = elapsed
+                )
+                _liveTraces.value = _liveTraces.value + trace
+                result.success to result.output
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            false to "Authorized tool '${parked.toolCall.name}' threw an error: ${err.message ?: "unknown error"}"
+        } finally {
+            exitRun()
+            transition(JarvisState.IDLE, "Standby")
+        }
     }
 
     /**
@@ -174,7 +324,8 @@ class JarvisOrchestrator(
                 selfCapabilities = selfCapabilitiesProvider(),
                 meshDevices = meshDevicesProvider(),
                 recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
-                forLiveAudio = false
+                forLiveAudio = false,
+                activeRemoteTarget = activeRemoteTargetProvider()
             )
 
             val messages = mutableListOf<LlmMessage>()
@@ -311,6 +462,10 @@ class JarvisOrchestrator(
         recentHistory: List<ChatMessage>,
         detectedLanguageHint: String? = null,
         isRemoteDirective: Boolean = false,
+        originDeviceId: String = "",
+        resetSession: Boolean = false,
+        liveCaller: Boolean = false,
+        onRemoteStepProgress: ((step: Int, maxSteps: Int, toolName: String, detail: String) -> Unit)? = null,
         onStreamingText: ((accumulated: String, delta: String, replyLanguage: SpokenLanguage) -> Unit)? = null
     ): OrchestratorOutcome {
         abortFlag.set(false)
@@ -325,6 +480,13 @@ class JarvisOrchestrator(
 
         // Expand custom/built-in protocols when triggered by name or trigger phrase
         val effectiveInput = expandProtocolIfMatched(rawInput, settings)
+
+        val remoteSessionKey = if (isRemoteDirective) {
+            originDeviceId.trim().ifBlank { DEFAULT_REMOTE_SESSION_KEY }
+        } else ""
+        if (isRemoteDirective && resetSession) {
+            clearRemoteSession(remoteSessionKey)
+        }
 
         enterRun()
         try {
@@ -351,12 +513,28 @@ class JarvisOrchestrator(
                         }
                         return OrchestratorOutcome(abortMsg, traces, aborted = true, replyLanguage = userLang)
                     }
-                    val (result, trace) = runGuardedToolCall(call, settings)
+                    if (isRemoteDirective) {
+                        onRemoteStepProgress?.invoke(1, localPlan.toolCalls.size.coerceAtLeast(1), call.name, formatExecutingDetail(1, call))
+                    }
+                    val (result, trace) = runGuardedToolCall(
+                        call = call,
+                        settings = settings,
+                        originDeviceId = originDeviceId,
+                        parkIfRequiresConfirm = isRemoteDirective && liveCaller
+                    )
                     traces.add(trace)
                     _liveTraces.value = traces.toList()
                     results.add(result)
+                    if (isRemoteDirective && liveCaller && result.output.startsWith(CONFIRMATION_REQUIRED_PREFIX)) {
+                        appendRemoteSessionTurn(remoteSessionKey, effectiveInput, result.output)
+                        transition(JarvisState.IDLE, "Confirmation required")
+                        return OrchestratorOutcome(reply = result.output, traces = traces, replyLanguage = userLang)
+                    }
                 }
                 val reply = localPlan.composeReply(results, settings.userTitle)
+                if (isRemoteDirective) {
+                    appendRemoteSessionTurn(remoteSessionKey, effectiveInput, reply)
+                }
                 val finalLang = JarvisLanguageDetector.detectReplyLanguage(reply, fallback = userLang)
                 transition(JarvisState.IDLE, "Reflex task complete")
                 return OrchestratorOutcome(reply = reply, traces = traces, replyLanguage = finalLang)
@@ -409,14 +587,19 @@ class JarvisOrchestrator(
                 pcLinked = toolSpecs.any { it.name == "pc_bridge_action" },
                 selfCapabilities = selfCapabilitiesProvider(),
                 meshDevices = meshDevicesProvider(),
-                recentCrossDeviceTurns = recentCrossDeviceTurnsProvider()
+                recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
+                activeRemoteTarget = if (isRemoteDirective) null else activeRemoteTargetProvider()
             )
             val messages = mutableListOf<LlmMessage>()
-            recentHistory.takeLast(12).forEach { m ->
-                when (m.role) {
-                    MessageRole.USER -> messages.add(LlmMessage.User(m.content))
-                    MessageRole.ASSISTANT -> messages.add(LlmMessage.Assistant(m.content))
-                    MessageRole.SYSTEM -> Unit
+            if (isRemoteDirective) {
+                messages.addAll(loadRemoteSessionMessages(remoteSessionKey))
+            } else {
+                recentHistory.takeLast(12).forEach { m ->
+                    when (m.role) {
+                        MessageRole.USER -> messages.add(LlmMessage.User(m.content))
+                        MessageRole.ASSISTANT -> messages.add(LlmMessage.Assistant(m.content))
+                        MessageRole.SYSTEM -> Unit
+                    }
                 }
             }
             messages.add(LlmMessage.User(effectiveInput))
@@ -444,6 +627,9 @@ class JarvisOrchestrator(
                     "Neural cycle $step/$maxSteps..."
                 }
                 transition(JarvisState.THINKING, thinkingLabel)
+                if (isRemoteDirective && step > 1) {
+                    onRemoteStepProgress?.invoke(step, maxSteps, "thinking", "Thinking ($step/$maxSteps)")
+                }
                 val tagFilter = StreamingLanguageTagFilter()
                 val response = llmClient.completeStreaming(systemPrompt, messages, toolSpecs) { delta ->
                     if (!abortFlag.get() && delta.isNotEmpty()) {
@@ -504,6 +690,9 @@ class JarvisOrchestrator(
                             taggedLang ?: JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = userLang)
                         }
                     }
+                    if (isRemoteDirective) {
+                        appendRemoteSessionTurn(remoteSessionKey, effectiveInput, finalReply)
+                    }
                     transition(JarvisState.IDLE, "Standby")
                     return OrchestratorOutcome(reply = finalReply, traces = traces, replyLanguage = replyLang)
                 }
@@ -520,10 +709,24 @@ class JarvisOrchestrator(
                         }
                         return OrchestratorOutcome(msg, traces, aborted = true, replyLanguage = userLang)
                     }
-                    transition(JarvisState.EXECUTING, formatExecutingDetail(step, call))
-                    val (result, trace) = runGuardedToolCall(call, settings)
+                    val execDetail = formatExecutingDetail(step, call)
+                    transition(JarvisState.EXECUTING, execDetail)
+                    if (isRemoteDirective) {
+                        onRemoteStepProgress?.invoke(step, maxSteps, call.name, execDetail)
+                    }
+                    val (result, trace) = runGuardedToolCall(
+                        call = call,
+                        settings = settings,
+                        originDeviceId = originDeviceId,
+                        parkIfRequiresConfirm = isRemoteDirective && liveCaller
+                    )
                     traces.add(trace)
                     _liveTraces.value = traces.toList()
+                    if (isRemoteDirective && liveCaller && result.output.startsWith(CONFIRMATION_REQUIRED_PREFIX)) {
+                        appendRemoteSessionTurn(remoteSessionKey, effectiveInput, result.output)
+                        transition(JarvisState.IDLE, "Confirmation required")
+                        return OrchestratorOutcome(reply = result.output, traces = traces, replyLanguage = userLang)
+                    }
                     messages.add(
                         LlmMessage.ToolOutput(
                             toolCallId = call.id,
@@ -542,6 +745,9 @@ class JarvisOrchestrator(
                 "Ich habe das Sicherheitslimit von $maxSteps Schritten erreicht, ${settings.userTitle}.$traceSummary"
             } else {
                 "I reached the maximum autonomous step limit ($maxSteps) for safety, ${settings.userTitle}.$traceSummary"
+            }
+            if (isRemoteDirective) {
+                appendRemoteSessionTurn(remoteSessionKey, effectiveInput, limitMsg)
             }
             return OrchestratorOutcome(
                 reply = limitMsg,
@@ -570,7 +776,9 @@ class JarvisOrchestrator(
 
     private suspend fun runGuardedToolCall(
         call: ToolCall,
-        settings: JarvisSettings
+        settings: JarvisSettings,
+        originDeviceId: String = "",
+        parkIfRequiresConfirm: Boolean = false
     ): Pair<ToolResult, ToolExecutionTrace> {
         val spec = toolExecutor.findSpec(call.name)
         val assessment = SafetyGuard.assess(
@@ -582,9 +790,39 @@ class JarvisOrchestrator(
         )
 
         val argsStr = call.arguments.toString()
-        val startMs = System.currentTimeMillis()
+        val startMs = clock()
 
         if (assessment.requiresConfirmation) {
+            if (parkIfRequiresConfirm) {
+                val now = clock()
+                pruneExpiredParkedConfirms(now)
+                val confirmId = "cnf_${UUID.randomUUID().toString().take(8)}"
+                parkedRemoteConfirms[confirmId] = ParkedRemoteConfirm(
+                    confirmId = confirmId,
+                    toolCall = call,
+                    assessment = assessment,
+                    originDeviceId = originDeviceId,
+                    createdAtMs = now
+                )
+                runCatching {
+                    onSendRemoteConfirmBanner?.invoke(confirmId, call.name, assessment.detail, originDeviceId)
+                }
+                val selfName = settings.effectiveDeviceName()
+                val selfId = settings.deviceId.ifBlank { selfName }
+                val confirmMsg = "$CONFIRMATION_REQUIRED_PREFIX$confirmId]: $selfName requires authorization to ${assessment.detail}. " +
+                    "Ask the user; if approved call mesh_device_action(target_device='$selfId', action='confirm_action', value='$confirmId:approve') or '$confirmId:deny'."
+                val res = ToolResult(call.id, call.name, false, confirmMsg)
+                val trace = ToolExecutionTrace(
+                    toolName = call.name,
+                    argumentsSummary = argsStr.take(120),
+                    success = false,
+                    output = confirmMsg.take(300),
+                    riskLevel = assessment.riskLevel,
+                    durationMs = (clock() - startMs).coerceAtLeast(0L)
+                )
+                return res to trace
+            }
+
             val deferred = CompletableDeferred<Boolean>()
             confirmationDeferred = deferred
             _pendingConfirmation.value = PendingConfirmation(
@@ -601,14 +839,14 @@ class JarvisOrchestrator(
                 val deniedMsg = "Action '${call.name}' was denied by the user."
                 store.logAudit(call.name, argsStr, assessment.riskLevel, approved = false, success = false, summary = deniedMsg)
                 val res = ToolResult(call.id, call.name, false, deniedMsg)
-                val trace = ToolExecutionTrace(call.name, argsStr.take(120), false, deniedMsg, assessment.riskLevel, System.currentTimeMillis() - startMs)
+                val trace = ToolExecutionTrace(call.name, argsStr.take(120), false, deniedMsg, assessment.riskLevel, (clock() - startMs).coerceAtLeast(0L))
                 return res to trace
             }
             transition(JarvisState.EXECUTING, "Authorized • ${call.name}")
         }
 
         val result = toolExecutor.execute(call)
-        val elapsed = System.currentTimeMillis() - startMs
+        val elapsed = (clock() - startMs).coerceAtLeast(0L)
         store.logAudit(
             toolName = call.name,
             argumentsJson = argsStr,
@@ -626,6 +864,55 @@ class JarvisOrchestrator(
             durationMs = elapsed
         )
         return result to trace
+    }
+
+    private fun loadRemoteSessionMessages(sessionKey: String): List<LlmMessage> {
+        val now = clock()
+        synchronized(remoteSessionLock) {
+            // Prune stale sessions
+            val it = remoteSessions.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (now - entry.value.first > REMOTE_SESSION_TTL_MS) {
+                    it.remove()
+                }
+            }
+            val existing = remoteSessions[sessionKey] ?: return emptyList()
+            if (now - existing.first > REMOTE_SESSION_TTL_MS) {
+                remoteSessions.remove(sessionKey)
+                return emptyList()
+            }
+            return existing.second.toList()
+        }
+    }
+
+    private fun appendRemoteSessionTurn(sessionKey: String, userText: String, assistantReply: String) {
+        if (sessionKey.isBlank()) return
+        val now = clock()
+        synchronized(remoteSessionLock) {
+            val prev = remoteSessions[sessionKey]
+            val list = if (prev != null && (now - prev.first) <= REMOTE_SESSION_TTL_MS) {
+                prev.second
+            } else {
+                mutableListOf()
+            }
+            if (userText.isNotBlank()) list.add(LlmMessage.User(userText))
+            if (assistantReply.isNotBlank()) list.add(LlmMessage.Assistant(assistantReply))
+            while (list.size > REMOTE_SESSION_MAX_MESSAGES) {
+                list.removeAt(0)
+            }
+            remoteSessions[sessionKey] = now to list
+        }
+    }
+
+    private fun pruneExpiredParkedConfirms(now: Long) {
+        val it = parkedRemoteConfirms.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (now - entry.value.createdAtMs > PARKED_CONFIRM_TTL_MS) {
+                it.remove()
+            }
+        }
     }
 
     private fun expandProtocolIfMatched(rawInput: String, settings: JarvisSettings): String {
@@ -673,6 +960,12 @@ class JarvisOrchestrator(
     }
 
     companion object {
+        const val REMOTE_SESSION_TTL_MS = 5L * 60L * 1000L
+        const val REMOTE_SESSION_MAX_MESSAGES = 12
+        const val PARKED_CONFIRM_TTL_MS = 60_000L
+        const val CONFIRMATION_REQUIRED_PREFIX = "CONFIRMATION_REQUIRED [confirm_id="
+        private const val DEFAULT_REMOTE_SESSION_KEY = "remote_default"
+
         private val complexityPatterns = listOf(
             // English deep reasoning, coding, debugging & multi-step planning
             "debug", "refactor", "architect", "architecture", "algorithm", "optimize",

@@ -262,7 +262,8 @@ class SmartHomeControlTool(
 class PcBridgeActionTool(
     private val settingsProvider: () -> JarvisSettings,
     private val pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl },
-    private val meshClientProvider: () -> com.jarvis.assistant.link.JarvisPcLinkClient? = { null }
+    private val meshClientProvider: () -> com.jarvis.assistant.link.JarvisPcLinkClient? = { null },
+    private val isLiveVoiceProvider: () -> Boolean = { false }
 ) : JarvisTool {
 
     override val spec = ToolSpec(
@@ -321,7 +322,10 @@ class PcBridgeActionTool(
         args.optString("value").trim().takeIf { it.isNotEmpty() }?.let { v ->
             payload.put("value", v)
             when (action) {
-                "run_directive" -> payload.put("directive", v)
+                "run_directive" -> {
+                    payload.put("directive", v)
+                    payload.put("live_caller", isLiveVoiceProvider())
+                }
                 "open_url" -> payload.put("url", v)
                 "set_clipboard" -> payload.put("text", v)
             }

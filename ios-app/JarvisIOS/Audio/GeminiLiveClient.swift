@@ -44,7 +44,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         "gemini-2.5-flash-native-audio-preview-09-2025"
     ]
 
-    /// Curated core + mesh + Tier 2 `deep_think_specialist` tools (<= 22 tools) so Live stays ultra-fast.
+    /// Curated core + mesh + Tier 2 `deep_think_specialist` tools (<= 28 tools) so Live stays ultra-fast.
     static let curatedLiveToolNames: [String] = [
         "deep_think_specialist",
         "get_device_diagnostics",
@@ -67,7 +67,11 @@ final class GeminiLiveClient: @unchecked Sendable {
         "dismiss_reminder",
         "mesh_list_devices",
         "mesh_device_action",
-        "mesh_intercom_announce"
+        "mesh_intercom_announce",
+        "mesh_handoff_media",
+        "mesh_remote_tool",
+        "mesh_list_remote_tools",
+        "mesh_remote_session"
     ]
 
     private static let liveWsEndpointBase =
@@ -955,9 +959,9 @@ final class GeminiLiveClient: @unchecked Sendable {
         return comps.url
     }
 
-    /// Filters tool specs down to the curated fast subset (<= 22 tools, always prioritizing `deep_think_specialist`).
-    static func curateToolsForLive(_ allSpecs: [ToolSpec], limit: Int = 22) -> [ToolSpec] {
-        let maxCount = max(1, min(limit, 22))
+    /// Filters tool specs down to the curated fast subset (<= 28 tools, always prioritizing `deep_think_specialist`).
+    static func curateToolsForLive(_ allSpecs: [ToolSpec], limit: Int = 28) -> [ToolSpec] {
+        let maxCount = max(1, min(limit, 28))
         var byName: [String: ToolSpec] = [:]
         for spec in allSpecs {
             byName[spec.name] = spec
@@ -971,6 +975,11 @@ final class GeminiLiveClient: @unchecked Sendable {
             }
         }
         return selected
+    }
+
+    /// Cross-platform parity alias for `curateToolsForLive`.
+    static func selectLiveTools(_ allSpecs: [ToolSpec], maxTools: Int = 28) -> [ToolSpec] {
+        curateToolsForLive(allSpecs, limit: maxTools)
     }
 
     /// Defense-in-depth sanitizer removing any `[DE]`/`[EN]` text-tag instructions so Live never speaks literal tags.
@@ -992,7 +1001,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let bareModel = trimmed.hasPrefix("models/") ? String(trimmed.dropFirst(7)) : trimmed
         let cleanPrompt = sanitizeSystemPromptForLive(systemPrompt)
-        let curated = curateToolsForLive(tools, limit: 22)
+        let curated = curateToolsForLive(tools, limit: 28)
 
         var setup: [String: Any] = [
             "model": "models/\(bareModel)",

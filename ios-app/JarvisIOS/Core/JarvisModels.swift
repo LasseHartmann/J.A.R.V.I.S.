@@ -580,7 +580,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
     var batteryPct: Int = -1
     var charging: Bool = false
     var online: Bool = false
-    var appVersion: String = "5.2.4"
+    var appVersion: String = "5.3.0"
     var lastSeenMs: Int64 = 0
     var updatedAtMs: Int64 = 0
     var revoked: Bool = false
@@ -615,7 +615,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct: Int = -1,
         charging: Bool = false,
         online: Bool = false,
-        appVersion: String = "5.2.4",
+        appVersion: String = "5.3.0",
         lastSeenMs: Int64 = 0,
         updatedAtMs: Int64 = 0,
         revoked: Bool = false
@@ -656,7 +656,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
         charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
-        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.2.4"
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.3.0"
         lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
         updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         if let b = try? c.decode(Bool.self, forKey: .revoked) {
@@ -737,7 +737,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
             batteryPct: batt,
             charging: boolVal("charging"),
             online: boolVal("online"),
-            appVersion: (dict["app_version"] as? String) ?? "5.2.4",
+            appVersion: (dict["app_version"] as? String) ?? "5.3.0",
             lastSeenMs: int64Val("last_seen_ms"),
             updatedAtMs: int64Val("updated_at_ms"),
             revoked: boolVal("revoked")
@@ -1054,6 +1054,7 @@ struct PendingConfirmation: Identifiable, Equatable, Sendable {
     var toolName: String
     var summary: String
     var isRemotePc: Bool = false
+    var remoteDeviceName: String = ""
 }
 
 struct ChatMessage: Identifiable, Equatable, Sendable {

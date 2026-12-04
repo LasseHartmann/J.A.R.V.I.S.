@@ -47,8 +47,8 @@ DEFAULT_LIVE_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 
-# Curated core + desktop screen pilot + mesh + Tier 2 deep_think_specialist tools (<= 34 tools so Live stays ~0.4s fast while supporting full screen control)
-MAX_LIVE_TOOLS = 34
+# Curated core + desktop screen pilot + universal mesh RPC + Tier 2 deep_think_specialist tools (<= 38 tools so Live stays ~0.4s fast while supporting full cross-device parity)
+MAX_LIVE_TOOLS = 38
 
 CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "deep_think_specialist",
@@ -81,6 +81,9 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "schedule_reminder",
     "mesh_list_devices",
     "mesh_device_action",
+    "mesh_remote_tool",
+    "mesh_list_remote_tools",
+    "mesh_remote_session",
     "mesh_intercom_announce",
     "mesh_handoff_media",
 )

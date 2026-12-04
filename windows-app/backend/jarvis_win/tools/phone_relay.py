@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import mimetypes
 import re
 import subprocess
@@ -154,7 +155,7 @@ class MeshDeviceActionTool(JarvisTool):
             ToolParam(
                 "action",
                 "string",
-                "Action to execute (e.g. 'run_directive', 'intercom', 'ring_locator', 'open_url', 'media_handoff', 'media_pause', 'navigate_to', 'set_clipboard', 'get_clipboard', 'get_active_url', 'camera_peek', 'analyze_screen', 'list_cameras', 'telemetry', 'status', 'volume', 'brightness', 'media_play_pause', 'media_next', 'media_prev', 'lock', 'notify', 'launch_app', 'beam_screenshot', 'beam_file', 'set_gaming_relay', 'cancel_pc').",
+                "Action to execute (e.g. 'run_directive', 'confirm_action', 'list_tools', 'invoke_tool', 'intercom', 'ring_locator', 'open_url', 'media_handoff', 'media_pause', 'navigate_to', 'set_clipboard', 'get_clipboard', 'get_active_url', 'camera_peek', 'analyze_screen', 'list_cameras', 'telemetry', 'status', 'volume', 'brightness', 'media_play_pause', 'media_next', 'media_prev', 'lock', 'notify', 'launch_app', 'beam_screenshot', 'beam_file', 'set_gaming_relay', 'cancel_pc').",
                 required=True,
             ),
             ToolParam(
@@ -205,8 +206,10 @@ class MeshDeviceActionTool(JarvisTool):
             if args.get(k) is not None and str(args.get(k)).strip() != "":
                 payload[k] = args[k]
 
-        if action == "run_directive" and payload.get("value") and not payload.get("directive"):
-            payload["directive"] = payload["value"]
+        if action == "run_directive":
+            if payload.get("value") and not payload.get("directive"):
+                payload["directive"] = payload["value"]
+            payload["live_caller"] = bool(ctx.is_live_voice)
         if action == "open_url":
             url = str(payload.get("value") or "").strip()
             if not url:
@@ -429,6 +432,189 @@ class MeshHandoffMediaTool(JarvisTool):
         return ToolResult.fail(" | ".join(results))
 
 
+class MeshRemoteTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_remote_tool",
+        description=(
+            "Invokes ANY registered tool directly by exact tool_name and JSON arguments on any J.A.R.V.I.S. mesh device "
+            "(by device_id, display_name, device_type, or 'self') through the target's full ToolRegistry, SafetyGuard, and audit log. "
+            "Use this for exact single-tool remote execution; runs locally with zero network hop when targeting Self."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "target_device",
+                "string",
+                "Target device: device_id, display_name, device_type ('desktop'/'laptop'/'phone'/'tablet'/'tv_hub'), or 'self'.",
+                required=True,
+            ),
+            ToolParam(
+                "tool_name",
+                "string",
+                "Exact name of the tool registered on the target device (e.g. 'pc_set_volume', 'set_flashlight', 'get_calendar_events').",
+                required=True,
+            ),
+            ToolParam(
+                "arguments_json",
+                "string",
+                "Optional JSON object string of arguments to pass to the remote tool (e.g. '{\"level\": 40}').",
+            ),
+            ToolParam(
+                "return_preview",
+                "boolean",
+                "Optional: request a compact visual preview frame back from the target device when supported.",
+            ),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        target_str = str(args.get("target_device") or "").strip()
+        tool_name = str(args.get("tool_name") or "").strip()
+        if not target_str or not tool_name:
+            return ToolResult.fail("Both target_device and tool_name are required.")
+
+        parsed_args: dict[str, Any] = {}
+        if isinstance(args.get("arguments"), dict):
+            parsed_args = dict(args["arguments"])
+        elif args.get("arguments_json") is not None and str(args.get("arguments_json")).strip() != "":
+            raw_json = str(args.get("arguments_json")).strip()
+            try:
+                decoded = json.loads(raw_json)
+            except Exception as exc:
+                return ToolResult.fail(f"Invalid arguments_json: {exc}")
+            if not isinstance(decoded, dict):
+                return ToolResult.fail("arguments_json must be a JSON object.")
+            parsed_args = decoded
+
+        targets = hub.resolve_target_devices(target_str)
+        if not targets:
+            return ToolResult.fail(f"No mesh device matched '{target_str}'. Use mesh_list_devices to view available devices.")
+
+        dev = targets[0]
+        payload: dict[str, Any] = {
+            "tool_name": tool_name,
+            "arguments": parsed_args,
+            "live_caller": bool(ctx.is_live_voice),
+            "return_preview": bool(args.get("return_preview", False)),
+        }
+        if dev.get("is_self"):
+            ok, out, data = await hub.execute_local_action("invoke_tool", payload)
+        else:
+            ok, out, data = await hub.relay_to_device(dev["device_id"], "invoke_tool", payload, timeout_sec=35.0)
+        return ToolResult(success=ok, output=out, data=data)
+
+
+class MeshListRemoteToolsTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_list_remote_tools",
+        description=(
+            "Discovers all registered tools on a target J.A.R.V.I.S. mesh device (including descriptions, risk levels, "
+            "and required parameters), optionally filtered by substring, so you can call them directly with mesh_remote_tool."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "target_device",
+                "string",
+                "Target device: device_id, display_name, device_type ('desktop'/'laptop'/'phone'/'tablet'/'tv_hub'), or 'self'.",
+                required=True,
+            ),
+            ToolParam("filter", "string", "Optional substring to filter tool names or descriptions."),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        target_str = str(args.get("target_device") or "").strip()
+        if not target_str:
+            return ToolResult.fail("target_device is required.")
+        flt = str(args.get("filter") or "").strip()
+
+        targets = hub.resolve_target_devices(target_str)
+        if not targets:
+            return ToolResult.fail(f"No mesh device matched '{target_str}'.")
+        dev = targets[0]
+        payload: dict[str, Any] = {"filter": flt} if flt else {}
+        if dev.get("is_self"):
+            ok, out, data = await hub.execute_local_action("list_tools", payload)
+        else:
+            ok, out, data = await hub.relay_to_device(dev["device_id"], "list_tools", payload, timeout_sec=15.0)
+        return ToolResult(success=ok, output=out, data=data)
+
+
+class MeshRemoteSessionTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_remote_session",
+        description=(
+            "Activates, deactivates, or inspects Remote Control Mode on this PC — continuously routing subsequent "
+            "directives to a chosen mesh device (e.g. 'Control my phone' or 'Control my iPad') until stopped or 10 min idle."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "action",
+                "string",
+                "Remote Control Mode action: 'start', 'stop', or 'status'.",
+                required=True,
+                enum=["start", "stop", "status"],
+            ),
+            ToolParam(
+                "target_device",
+                "string",
+                "Target mesh device name, device_type, or device_id (required when action='start').",
+            ),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        orch = ctx.orchestrator or getattr(ctx.phone_hub, "_orchestrator", None)
+        if orch is None:
+            return ToolResult.fail("Remote Control Mode controller is unavailable.")
+        act = str(args.get("action") or "status").strip().lower()
+
+        if act == "status":
+            st = orch.get_remote_session_state()
+            if st.get("active"):
+                return ToolResult.ok(
+                    f"Remote Control Mode is ACTIVE: controlling {st['target_device_name']} ({st['target_device_id']}). "
+                    "Say 'stop controlling' or 'switch back' to return to this PC.",
+                    data=st,
+                )
+            return ToolResult.ok("Remote Control Mode is inactive (controlling This PC).", data=st)
+
+        if act == "stop":
+            st = await orch.clear_remote_session_target()
+            return ToolResult.ok("Remote Control Mode stopped. Switched back to this PC.", data=st)
+
+        if act == "start":
+            target_str = str(args.get("target_device") or "").strip()
+            if not target_str:
+                return ToolResult.fail("target_device is required when action='start'.")
+            hub = ctx.phone_hub
+            if hub is None:
+                return ToolResult.fail("Mesh hub is unavailable.")
+            targets = hub.resolve_target_devices(target_str)
+            if not targets:
+                return ToolResult.fail(f"No mesh device matched '{target_str}'. Use mesh_list_devices to check available peers.")
+            dev = targets[0]
+            if dev.get("is_self"):
+                st = await orch.clear_remote_session_target()
+                return ToolResult.ok("Target is this PC; Remote Control Mode cleared so commands run locally.", data=st)
+            st = await orch.set_remote_session_target(dev["device_id"], dev["display_name"])
+            return ToolResult.ok(
+                f"Remote Control Mode active: now controlling {dev['display_name']}. "
+                "Say 'stop controlling' or 'switch back' anytime to return to this PC.",
+                data=st,
+            )
+
+        return ToolResult.fail(f"Unsupported mesh_remote_session action '{act}'. Use 'start', 'stop', or 'status'.")
+
+
 # --- Backward-Compatible Smartphone Relay Aliases (upgraded with optional target_device) ---
 
 
@@ -500,7 +686,12 @@ class PhoneRunDirectiveTool(JarvisTool):
         if hub is None or not hub.is_phone_connected:
             return ToolResult.fail("Smartphone is not currently connected. Open Jarvis on your phone or scan the QR code.")
         target = str(args.get("target_device") or "").strip() or None
-        ok, msg, _ = await hub.relay_to_device(target, "run_directive", {"directive": directive}, timeout_sec=110.0)
+        ok, msg, _ = await hub.relay_to_device(
+            target,
+            "run_directive",
+            {"directive": directive, "live_caller": bool(ctx.is_live_voice)},
+            timeout_sec=110.0,
+        )
         return ToolResult(success=ok, output=msg)
 
 
@@ -765,6 +956,9 @@ def phone_relay_tools() -> list[JarvisTool]:
     return [
         MeshListDevicesTool(),
         MeshDeviceActionTool(),
+        MeshRemoteTool(),
+        MeshListRemoteToolsTool(),
+        MeshRemoteSessionTool(),
         MeshRenameDeviceTool(),
         MeshIntercomAnnounceTool(),
         MeshHandoffMediaTool(),

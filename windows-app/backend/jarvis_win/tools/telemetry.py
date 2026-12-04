@@ -191,6 +191,10 @@ def collect_telemetry() -> dict[str, Any]:
     active_win = get_foreground_window_title()
     form_factor = "laptop" if batt is not None else "desktop"
 
+    from . import windows_vision
+
+    desktop_interactive = windows_vision.is_desktop_interactive()
+
     return {
         "os": f"{platform.system()} {platform.release()}",
         "form_factor": form_factor,
@@ -207,6 +211,7 @@ def collect_telemetry() -> dict[str, Any]:
         "active_window": active_win,
         "idle_seconds": round(get_idle_seconds(), 1),
         "unlocked": is_screen_unlocked(),
+        "desktop_interactive": desktop_interactive,
     }
 
 

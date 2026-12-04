@@ -61,6 +61,24 @@ class JarvisAppContainer(context: Context) {
         },
         meshClientProvider = {
             if (::pcLinkClient.isInitialized) pcLinkClient else null
+        },
+        isLiveVoiceProvider = {
+            if (::taskCoordinator.isInitialized) taskCoordinator.isLiveVoiceActive.value else false
+        },
+        getRemoteControlTarget = {
+            if (::taskCoordinator.isInitialized) {
+                taskCoordinator.currentActiveRemoteTargetOrClear()?.let { it.deviceId to it.displayName }
+            } else null
+        },
+        setRemoteControlTarget = { deviceId, displayName ->
+            if (::taskCoordinator.isInitialized) {
+                taskCoordinator.setRemoteControlTarget(deviceId, displayName)
+            }
+        },
+        clearRemoteControlTarget = {
+            if (::taskCoordinator.isInitialized) {
+                taskCoordinator.clearRemoteControlTarget()
+            }
         }
     )
 
@@ -85,6 +103,11 @@ class JarvisAppContainer(context: Context) {
         },
         recentCrossDeviceTurnsProvider = {
             if (::pcLinkClient.isInitialized) pcLinkClient.getRecentCrossDeviceContext() else emptyList()
+        },
+        activeRemoteTargetProvider = {
+            if (::taskCoordinator.isInitialized) {
+                taskCoordinator.currentActiveRemoteTargetOrClear()?.let { it.deviceId to it.displayName }
+            } else null
         }
     )
 
@@ -97,12 +120,6 @@ class JarvisAppContainer(context: Context) {
             soundEffects = soundEffects,
             geminiLiveClient = geminiLiveClient
         )
-        ambientIndicator = JarvisAmbientIndicator(
-            orchestrator = orchestrator,
-            voiceEngine = voiceEngine,
-            settingsStore = settingsStore,
-            taskCoordinator = taskCoordinator
-        )
         pcLinkClient = JarvisPcLinkClient(
             context = appContext,
             settingsStore = settingsStore,
@@ -110,6 +127,14 @@ class JarvisAppContainer(context: Context) {
             telemetryMonitor = telemetryMonitor,
             orchestratorProvider = { orchestrator }
         )
+        ambientIndicator = JarvisAmbientIndicator(
+            orchestrator = orchestrator,
+            voiceEngine = voiceEngine,
+            settingsStore = settingsStore,
+            taskCoordinator = taskCoordinator,
+            remoteProgressFlow = pcLinkClient.activeRemoteProgress
+        )
+        taskCoordinator.pcLinkClientProvider = { pcLinkClient }
         taskCoordinator.onCancelPropagateToPc = { pcLinkClient.sendCancelRelay() }
         taskCoordinator.onInterceptRemoteConfirmation = { pending ->
             pcLinkClient.tryForwardConfirmationToLaptop(pending)
@@ -117,11 +142,38 @@ class JarvisAppContainer(context: Context) {
         taskCoordinator.onTurnCompleted = { userText, assistantReply ->
             pcLinkClient.recordCompletedTurn(userText, assistantReply)
         }
+        orchestrator.onSendRemoteConfirmBanner = { confirmId, toolName, summary, originDeviceId ->
+            pcLinkClient.sendParkedConfirmBanner(confirmId, toolName, summary, originDeviceId)
+        }
         pcLinkClient.onRemoteCancel = {
             taskCoordinator.triggerInstantVoiceCancel(fromRemote = true)
         }
         pcLinkClient.onRemoteConfirmPrompt = { tool, summary ->
             taskCoordinator.promptRemoteConfirmation(tool, summary)
+        }
+        pcLinkClient.onRemoteConfirmPromptWithMeta = { confirmId, fromDeviceId, fromDeviceName, tool, summary ->
+            taskCoordinator.promptRemoteConfirmation(
+                toolName = tool,
+                summary = summary,
+                confirmId = confirmId,
+                fromDeviceId = fromDeviceId,
+                fromDeviceName = fromDeviceName
+            )
+        }
+        pcLinkClient.onRemoteConfirmBanner = { confirmId, fromDeviceId, fromDeviceName, tool, summary ->
+            taskCoordinator.showTwoPhaseRemoteConfirmBanner(
+                confirmId = confirmId,
+                fromDeviceId = fromDeviceId,
+                fromDeviceName = fromDeviceName,
+                toolName = tool,
+                summary = summary
+            )
+        }
+        pcLinkClient.onDismissRemoteConfirmBanner = { confirmId ->
+            taskCoordinator.dismissRemoteConfirmBannerIfMatches(confirmId)
+        }
+        pcLinkClient.onSpeakRemoteReply = { reply, language ->
+            taskCoordinator.speakRemoteReply(reply, language)
         }
         pcLinkClient.onInboundIntercom = { senderName, message, language ->
             val s = settingsStore.current()

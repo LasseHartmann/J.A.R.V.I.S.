@@ -31,6 +31,27 @@ final class PcLinkClient: @unchecked Sendable {
         }
     }
 
+    private final class PendingRelayEntry {
+        let continuation: CheckedContinuation<(Bool, String, [String: Any]?), Never>
+        var lastActivity: Date
+        let startedAt: Date
+        let idleTimeoutSec: Double
+        let hardCapSec: Double
+
+        init(
+            continuation: CheckedContinuation<(Bool, String, [String: Any]?), Never>,
+            idleTimeoutSec: Double,
+            hardCapSec: Double
+        ) {
+            self.continuation = continuation
+            let now = Date()
+            self.lastActivity = now
+            self.startedAt = now
+            self.idleTimeoutSec = idleTimeoutSec
+            self.hardCapSec = hardCapSec
+        }
+    }
+
     private let keychain: KeychainStore
     private let store: JarvisStore
     private let soundFX: StarkSoundEffects
@@ -47,7 +68,7 @@ final class PcLinkClient: @unchecked Sendable {
     private var activeRemoteConfirmId: String?
     private var activeRemoteConfirmOriginDeviceId: String?
     private var seenMsgIds: [String: Date] = [:]
-    private var pendingRelays: [String: CheckedContinuation<(Bool, String, [String: Any]?), Never>] = [:]
+    private var pendingRelays: [String: PendingRelayEntry] = [:]
     private var recentWakeClaims: [WakeClaim] = []
     private var lastReceivedClipboardHash: String = ""
     private var lastPushedClipboardHash: String = ""
@@ -57,13 +78,27 @@ final class PcLinkClient: @unchecked Sendable {
 
     var onStatusChange: ((PcLinkStatus) -> Void)?
     var onRemoteDirective: ((String) async -> String)?
+    /// Detailed remote directive callback: `(directive, originDeviceId, requestId, speakOnTarget, resetSession, liveCaller)`.
+    var onRemoteDirectiveDetailed: ((String, String, String, Bool, Bool, Bool) async -> String)?
     var onRemoteCancel: (() -> Void)?
     var onRemoteConfirmPrompt: ((String, String) async -> Bool)?
+    /// Detailed remote confirmation prompt callback: `(toolName, summary, remoteDeviceName)`.
+    var onRemoteConfirmPromptDetailed: ((String, String, String) async -> Bool)?
     var onRemoteConfirmReply: ((Bool) -> Void)?
+    /// Detailed remote confirmation reply callback: `(confirmId, approved)`.
+    var onRemoteConfirmReplyWithId: ((String, Bool) -> Void)?
     var onSyncMerged: (() -> Void)?
     var onMeshEvent: ((String) -> Void)?
     var onIntercomReceived: ((String, String, String, Bool) -> Void)?
     var onMediaPauseRequested: (() -> Void)?
+
+    // v5.3.0 Universal Remote Tool RPC & Live Progress callbacks
+    var localToolNamesProvider: (() -> [String])?
+    var onListLocalTools: ((String?) -> (String, [[String: Any]]))?
+    var onInvokeLocalTool: ((String, [String: Any], String, Bool) async -> (Bool, String, [String: Any]?))?
+    var onConfirmRemoteAction: ((String, Bool) async -> (Bool, String))?
+    /// Live remote progress callback: `(requestId, peerName, detail, step, maxSteps)`.
+    var onRelayProgressReceived: ((String, String, String, Int, Int) -> Void)?
 
     private var currentStatus = PcLinkStatus()
 
@@ -286,7 +321,7 @@ final class PcLinkClient: @unchecked Sendable {
         let lanUrls = hostPort.map { p in addrs.lanIps.map { "http://\($0):\(p)" } } ?? []
         let vpnUrls = hostPort.map { p in addrs.vpnIps.map { "http://\($0):\(p)" } } ?? []
         let nowMs = Self.nowMs()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.3.0"
         let plat = currentSelfPlatform()
         let existing = store.getMeshDevice(s.deviceId)
         let updatedTs: Int64
@@ -563,7 +598,7 @@ final class PcLinkClient: @unchecked Sendable {
                 "device_type": s.deviceType.rawValue,
                 "platform": currentSelfPlatform(),
                 "capabilities": MeshCapabilities.appleDefault,
-                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4",
+                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.3.0",
                 "provider": s.provider.rawValue,
                 "gemini_model": s.geminiModel,
                 "thinking_level": s.thinkingLevel.rawValue,
@@ -740,7 +775,7 @@ final class PcLinkClient: @unchecked Sendable {
                         lanUrls: lanList,
                         vpnUrls: vpnList,
                         online: true,
-                        appVersion: parsed.schemeVersion == "v2" ? "5.2.4" : "4.1.0",
+                        appVersion: parsed.schemeVersion == "v2" ? "5.3.0" : "4.1.0",
                         lastSeenMs: nowMs,
                         updatedAtMs: nowMs,
                         revoked: false
@@ -1213,24 +1248,32 @@ final class PcLinkClient: @unchecked Sendable {
                 "action": action,
                 "payload": payload
             ]
-            let timeoutSec: Double
+            let idleTimeoutSec: Double
+            let hardCapSec: Double
             if action == "run_directive" {
-                timeoutSec = 110.0
+                idleTimeoutSec = 95.0
+                hardCapSec = 180.0
+            } else if action == "invoke_tool" || action == "confirm_action" {
+                idleTimeoutSec = 55.0
+                hardCapSec = 95.0
             } else if ["analyze_screen", "look_with_camera", "camera_peek"].contains(action) {
-                timeoutSec = 48.0
+                idleTimeoutSec = 48.0
+                hardCapSec = 75.0
             } else {
-                timeoutSec = 18.0
+                idleTimeoutSec = 20.0
+                hardCapSec = 30.0
             }
             let (ok, out, _) = await sendMeshRelayAndAwaitResult(
                 requestId: reqId,
                 envelopeBody: msg,
                 toDeviceId: device.deviceId,
-                timeoutSec: timeoutSec
+                idleTimeoutSec: idleTimeoutSec,
+                hardCapSec: hardCapSec
             )
             if ok { return (true, out) }
-            // Never fall back to HTTP POST /action for run_directive after already sending over WS,
-            // otherwise a slow multi-step task would execute twice on the target device.
-            if action == "run_directive" {
+            // Never fall back to HTTP POST /action for run_directive / invoke_tool / confirm_action
+            // after already sending over WS, otherwise a slow remote task could execute twice.
+            if action == "run_directive" || action == "invoke_tool" || action == "confirm_action" {
                 return (false, out)
             }
             // If WS relay failed/timed out for a read/simple action and peer has HTTP endpoints, try direct HTTP fallback
@@ -1257,38 +1300,71 @@ final class PcLinkClient: @unchecked Sendable {
         requestId: String,
         envelopeBody: [String: Any],
         toDeviceId: String,
-        timeoutSec: Double
+        idleTimeoutSec: Double,
+        hardCapSec: Double
     ) async -> (Bool, String, [String: Any]?) {
         await withCheckedContinuation { (cont: CheckedContinuation<(Bool, String, [String: Any]?), Never>) in
+            let entry = PendingRelayEntry(
+                continuation: cont,
+                idleTimeoutSec: idleTimeoutSec,
+                hardCapSec: max(idleTimeoutSec, hardCapSec)
+            )
             withLock {
-                pendingRelays[requestId] = cont
+                pendingRelays[requestId] = entry
             }
             sendEnvelope(envelopeBody, toDeviceId: toDeviceId)
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
-                self?.completePendingRelay(
-                    requestId: requestId,
-                    result: (false, "Timed out waiting for mesh response from device.", nil)
-                )
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self else { return }
+                    let check: (stillPending: Bool, timedOut: Bool) = self.withLock {
+                        guard let current = self.pendingRelays[requestId] else {
+                            return (false, false)
+                        }
+                        let now = Date()
+                        let idleElapsed = now.timeIntervalSince(current.lastActivity)
+                        let totalElapsed = now.timeIntervalSince(current.startedAt)
+                        if idleElapsed >= current.idleTimeoutSec || totalElapsed >= current.hardCapSec {
+                            return (true, true)
+                        }
+                        return (true, false)
+                    }
+                    if !check.stillPending { return }
+                    if check.timedOut {
+                        self.completePendingRelay(
+                            requestId: requestId,
+                            result: (false, "Timed out waiting for mesh response from device.", nil)
+                        )
+                        return
+                    }
+                }
             }
+        }
+    }
+
+    private func bumpPendingRelayActivity(requestId: String) {
+        guard !requestId.isEmpty else { return }
+        let now = Date()
+        withLock {
+            pendingRelays[requestId]?.lastActivity = now
         }
     }
 
     private func completePendingRelay(requestId: String, result: (Bool, String, [String: Any]?)) {
-        let cont: CheckedContinuation<(Bool, String, [String: Any]?), Never>? = withLock {
+        let entry: PendingRelayEntry? = withLock {
             pendingRelays.removeValue(forKey: requestId)
         }
-        cont?.resume(returning: result)
+        entry?.continuation.resume(returning: result)
     }
 
     private func cancelAllPendingRelays(reason: String) {
-        let all: [CheckedContinuation<(Bool, String, [String: Any]?), Never>] = withLock {
+        let all: [PendingRelayEntry] = withLock {
             let values = Array(pendingRelays.values)
             pendingRelays.removeAll()
             return values
         }
-        for cont in all {
-            cont.resume(returning: (false, reason, nil))
+        for entry in all {
+            entry.continuation.resume(returning: (false, reason, nil))
         }
     }
 
@@ -1344,20 +1420,90 @@ final class PcLinkClient: @unchecked Sendable {
         ], toDeviceId: "*")
     }
 
-    func tryForwardConfirmationToPc(confirmId: String, toolName: String, summary: String) -> Bool {
+    func sendRelayProgress(
+        toDeviceId: String,
+        requestId: String,
+        step: Int,
+        maxSteps: Int,
+        tool: String,
+        detail: String
+    ) {
+        let target = toDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rid = requestId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, !rid.isEmpty else { return }
+        let s = settingsProvider()
+        let fromName = s.deviceName.isEmpty
+            ? (s.deviceType == .tablet ? "Apple Tablet" : "Apple Phone")
+            : s.deviceName
+        sendEnvelope([
+            "type": "relay_progress",
+            "request_id": rid,
+            "step": step,
+            "max_steps": maxSteps,
+            "tool": tool,
+            "detail": detail,
+            "from_device_name": fromName,
+            "ts_ms": Self.nowMs()
+        ], toDeviceId: target)
+    }
+
+    func tryForwardConfirmationToPc(
+        confirmId: String,
+        toolName: String,
+        summary: String,
+        toDeviceId explicitOrigin: String? = nil
+    ) -> Bool {
+        let cleanedExplicit = (explicitOrigin ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let (active, originId): (Bool, String) = withLock {
             let hasConnected = peerSockets.values.contains { $0.connected }
-            let ok = activePcDirectiveDepth > 0 && hasConnected
+            let ok = (activePcDirectiveDepth > 0 || !cleanedExplicit.isEmpty) && hasConnected
             if ok { activeRemoteConfirmId = confirmId }
-            return (ok, activeRemoteConfirmOriginDeviceId ?? "*")
+            let resolvedOrigin: String
+            if !cleanedExplicit.isEmpty {
+                resolvedOrigin = cleanedExplicit
+            } else if let tracked = activeRemoteConfirmOriginDeviceId, !tracked.isEmpty {
+                resolvedOrigin = tracked
+            } else {
+                resolvedOrigin = "*"
+            }
+            return (ok, resolvedOrigin)
         }
         guard active else { return false }
+        let s = settingsProvider()
+        let fromName = s.deviceName.isEmpty
+            ? (s.deviceType == .tablet ? "Apple Tablet" : "Apple Phone")
+            : s.deviceName
         sendEnvelope([
             "type": "confirm_prompt",
             "confirm_id": confirmId,
             "tool": toolName,
-            "summary": summary
+            "summary": summary,
+            "from_device_name": fromName
         ], toDeviceId: originId)
+        return true
+    }
+
+    @discardableResult
+    func sendTargetedConfirmPrompt(
+        toDeviceId: String,
+        confirmId: String,
+        toolName: String,
+        summary: String
+    ) -> Bool {
+        let target = toDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, isConnected else { return false }
+        let s = settingsProvider()
+        let fromName = s.deviceName.isEmpty
+            ? (s.deviceType == .tablet ? "Apple Tablet" : "Apple Phone")
+            : s.deviceName
+        sendEnvelope([
+            "type": "confirm_prompt",
+            "confirm_id": confirmId,
+            "tool": toolName,
+            "summary": summary,
+            "from_device_name": fromName,
+            "two_phase": true
+        ], toDeviceId: target)
         return true
     }
 
@@ -1505,8 +1651,9 @@ final class PcLinkClient: @unchecked Sendable {
     private func sendHelloAndHeartbeat(to sock: PeerSocket) async {
         let s = keychain.ensureSelfIdentity()
         let dev = await AppleDeviceTelemetry.snapshot()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.3.0"
         let plat = currentSelfPlatform()
+        let toolNames = localToolNamesProvider?() ?? []
         let hello: [String: Any] = [
             "type": "hello",
             "device_id": s.deviceId,
@@ -1515,6 +1662,7 @@ final class PcLinkClient: @unchecked Sendable {
             "device_type": s.deviceType.rawValue,
             "platform": plat,
             "capabilities": MeshCapabilities.appleDefault,
+            "tool_names": toolNames,
             "app_version": version
         ]
         sendEnvelope(hello, toDeviceId: "*", on: [sock])
@@ -1525,7 +1673,7 @@ final class PcLinkClient: @unchecked Sendable {
         let s = settingsProvider()
         let dev = await AppleDeviceTelemetry.snapshot()
         let activeRems = store.listReminders(activeOnly: true).count
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.4"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.3.0"
         let plat = currentSelfPlatform()
         if !s.deviceId.isEmpty {
             store.updateMeshDeviceRuntimeStatus(
@@ -1923,23 +2071,57 @@ final class PcLinkClient: @unchecked Sendable {
             onRemoteCancel?()
 
         case "confirm_reply":
-            let approved = (msg["approved"] as? Bool) ?? false
+            let cid = ((msg["confirm_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let approved = Self.boolFromAny(msg["approved"])
             withLock {
-                activeRemoteConfirmId = nil
-                activeRemoteConfirmOriginDeviceId = nil
+                if cid.isEmpty || activeRemoteConfirmId == cid {
+                    activeRemoteConfirmId = nil
+                }
             }
-            onRemoteConfirmReply?(approved)
+            if let detailed = onRemoteConfirmReplyWithId {
+                detailed(cid, approved)
+            } else {
+                onRemoteConfirmReply?(approved)
+            }
 
         case "confirm_prompt":
             let cid = (msg["confirm_id"] as? String) ?? ""
             let tool = (msg["tool"] as? String) ?? "mesh_action"
             let summary = (msg["summary"] as? String) ?? "confirm remote device action"
-            let approved = await (onRemoteConfirmPrompt?(tool, summary) ?? false)
+            let remoteName = ((msg["from_device_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { $0.isEmpty ? nil : $0 }
+                ?? store.getMeshDevice(fromDeviceId)?.displayName
+                ?? "Remote Device"
+            let approved: Bool
+            if let detailedPrompt = onRemoteConfirmPromptDetailed {
+                approved = await detailedPrompt(tool, summary, remoteName)
+            } else {
+                approved = await (onRemoteConfirmPrompt?(tool, summary) ?? false)
+            }
             sendEnvelope([
                 "type": "confirm_reply",
                 "confirm_id": cid,
                 "approved": approved
             ], toDeviceId: fromDeviceId.isEmpty ? "*" : fromDeviceId)
+
+        case "relay_progress":
+            let rid = ((msg["request_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let step = Self.intFromAny(msg["step"], fallback: 0)
+            let maxSteps = Self.intFromAny(msg["max_steps"], fallback: 0)
+            let tool = ((msg["tool"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawDetail = ((msg["detail"] as? String) ?? (msg["message"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = rawDetail.isEmpty ? (tool.isEmpty ? "Working..." : tool) : rawDetail
+            let peerName = ((msg["from_device_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { $0.isEmpty ? nil : $0 }
+                ?? store.getMeshDevice(fromDeviceId)?.displayName
+                ?? "Remote Device"
+            if !rid.isEmpty {
+                bumpPendingRelayActivity(requestId: rid)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onRelayProgressReceived?(rid, peerName, detail, step, maxSteps)
+            }
 
         case "relay_tool":
             let rid = (msg["request_id"] as? String) ?? ""
@@ -1948,7 +2130,8 @@ final class PcLinkClient: @unchecked Sendable {
             let (ok, out, extra) = await executeInboundPcRelay(
                 action: action,
                 payload: payload,
-                originDeviceId: fromDeviceId
+                originDeviceId: fromDeviceId,
+                requestId: rid
             )
             var reply: [String: Any] = [
                 "type": "relay_result",
@@ -1989,28 +2172,45 @@ final class PcLinkClient: @unchecked Sendable {
             }
             return (true, "Captured \(lens) camera frame (\(jpeg.count / 1024) KB).", ["jpeg_b64": jpeg.base64EncodedString()])
         default:
-            return await executeInboundPcRelay(action: action, payload: payload, originDeviceId: "")
+            return await executeInboundPcRelay(action: action, payload: payload, originDeviceId: "", requestId: "")
         }
     }
 
     private func executeInboundPcRelay(
         action: String,
         payload: [String: Any],
-        originDeviceId: String
+        originDeviceId: String,
+        requestId: String = ""
     ) async -> (Bool, String, [String: Any]?) {
         switch action {
-        case "ring_locator", "ping_device":
-            soundFX.play(.locatorBeacon)
-            return (true, "Ringing Stark locator beacon on Apple device.", nil)
+        case "list_tools":
+            let filterRaw = (payload["filter"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let filter = (filterRaw?.isEmpty == false) ? filterRaw : nil
+            guard let handler = onListLocalTools else {
+                return (false, "Local tool listing is unavailable.", nil)
+            }
+            let (formatted, toolsArr) = handler(filter)
+            return (true, formatted, ["tools": toolsArr])
 
-        case "status", "telemetry":
-            let snap = await AppleDeviceTelemetry.snapshot()
-            return (true, snap.summary, nil)
-
-        case "run_directive":
-            let directive = ((payload["directive"] as? String) ?? (payload["value"] as? String) ?? "")
+        case "invoke_tool":
+            let toolName = ((payload["tool_name"] as? String) ?? (payload["value"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !directive.isEmpty else { return (false, "Empty directive.", nil) }
+            guard !toolName.isEmpty else { return (false, "Missing 'tool_name'.", nil) }
+            var argsDict: [String: Any] = [:]
+            if let direct = payload["arguments"] as? [String: Any] {
+                argsDict = direct
+            } else if let rawJson = (payload["arguments_json"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawJson.isEmpty {
+                guard let data = rawJson.data(using: .utf8),
+                      let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return (false, "Invalid 'arguments_json' for tool '\(toolName)'.", nil)
+                }
+                argsDict = parsed
+            }
+            let liveCaller = Self.boolFromAny(payload["live_caller"])
+            guard let invokeHandler = onInvokeLocalTool else {
+                return (false, "Local tool invocation is unavailable.", nil)
+            }
             withLock {
                 activePcDirectiveDepth += 1
                 if !originDeviceId.isEmpty {
@@ -2026,7 +2226,70 @@ final class PcLinkClient: @unchecked Sendable {
                     }
                 }
             }
-            let reply = await (onRemoteDirective?(directive) ?? "Executed on Apple device.")
+            return await invokeHandler(toolName, argsDict, originDeviceId, liveCaller)
+
+        case "confirm_action":
+            var confirmId = ((payload["confirm_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var approved = Self.boolFromAny(payload["approved"])
+            if confirmId.isEmpty,
+               let rawVal = (payload["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawVal.isEmpty {
+                let parts: [String] = rawVal.split(separator: ":", maxSplits: 1).map { (sub: Substring) -> String in
+                    String(sub).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if parts.count == 2 {
+                    confirmId = parts[0]
+                    let verdict = parts[1].lowercased()
+                    approved = (verdict == "approve" || verdict == "approved" || verdict == "yes" || verdict == "true" || verdict == "1")
+                } else {
+                    confirmId = rawVal
+                }
+            }
+            guard !confirmId.isEmpty else {
+                return (false, "Missing confirmation ID (expected '<confirm_id>:approve' or '<confirm_id>:deny').", nil)
+            }
+            guard let confirmHandler = onConfirmRemoteAction else {
+                return (false, "Remote action confirmation handler is unavailable.", nil)
+            }
+            let (ok, msg) = await confirmHandler(confirmId, approved)
+            return (ok, msg, nil)
+
+        case "ring_locator", "ping_device":
+            soundFX.play(.locatorBeacon)
+            return (true, "Ringing Stark locator beacon on Apple device.", nil)
+
+        case "status", "telemetry":
+            let snap = await AppleDeviceTelemetry.snapshot()
+            return (true, snap.summary, nil)
+
+        case "run_directive":
+            let directive = ((payload["directive"] as? String) ?? (payload["value"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !directive.isEmpty else { return (false, "Empty directive.", nil) }
+            let speakOnTarget = Self.boolFromAny(payload["speak_on_target"])
+            let resetSession = Self.boolFromAny(payload["reset_session"])
+            let liveCaller = Self.boolFromAny(payload["live_caller"])
+            withLock {
+                activePcDirectiveDepth += 1
+                if !originDeviceId.isEmpty {
+                    activeRemoteConfirmOriginDeviceId = originDeviceId
+                }
+            }
+            defer {
+                withLock {
+                    activePcDirectiveDepth = max(0, activePcDirectiveDepth - 1)
+                    activeRemoteConfirmId = nil
+                    if activePcDirectiveDepth == 0 {
+                        activeRemoteConfirmOriginDeviceId = nil
+                    }
+                }
+            }
+            let reply: String
+            if let detailed = onRemoteDirectiveDetailed {
+                reply = await detailed(directive, originDeviceId, requestId, speakOnTarget, resetSession, liveCaller)
+            } else {
+                reply = await (onRemoteDirective?(directive) ?? "Executed on Apple device.")
+            }
             return (true, reply, nil)
 
         case "open_url":
@@ -2273,6 +2536,24 @@ final class PcLinkClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return body()
+    }
+
+    private static func boolFromAny(_ raw: Any?, defaultValue: Bool = false) -> Bool {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.intValue != 0 }
+        if let s = raw as? String {
+            let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ["1", "true", "yes", "approve", "approved"].contains(lower) { return true }
+            if ["0", "false", "no", "deny", "denied"].contains(lower) { return false }
+        }
+        return defaultValue
+    }
+
+    private static func intFromAny(_ raw: Any?, fallback: Int = 0) -> Int {
+        if let i = raw as? Int { return i }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String, let v = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return v }
+        return fallback
     }
 
     private static func normalizeBaseUrl(_ raw: String) -> String {

@@ -69,7 +69,8 @@ class MeshListDevicesTool(
 
 class MeshDeviceActionTool(
     private val settingsProvider: () -> JarvisSettings,
-    private val meshClientProvider: () -> JarvisPcLinkClient?
+    private val meshClientProvider: () -> JarvisPcLinkClient?,
+    private val isLiveVoiceProvider: () -> Boolean = { false }
 ) : JarvisTool {
 
     override val spec = ToolSpec(
@@ -85,13 +86,13 @@ class MeshDeviceActionTool(
             ToolParam(
                 name = "action",
                 type = "string",
-                description = "Action to execute: ping, ring_locator, intercom, status, telemetry, open_url, get_active_url, navigate_to, launch_app, window_control, analyze_screen, list_cameras, look_with_camera, camera_peek, receive_file, beam_screenshot, media_pause, media_handoff, run_directive, set_clipboard, get_clipboard, cancel, lock_pc, brightness, media_play_pause, media_next, media_prev, volume_mute, volume_up, volume_down, notify.",
+                description = "Action to execute: run_directive, confirm_action, list_tools, invoke_tool, ping, ring_locator, intercom, status, telemetry, open_url, get_active_url, navigate_to, launch_app, window_control, analyze_screen, list_cameras, look_with_camera, camera_peek, receive_file, beam_screenshot, media_pause, media_handoff, set_clipboard, get_clipboard, cancel, lock_pc, brightness, media_play_pause, media_next, media_prev, volume_mute, volume_up, volume_down, notify.",
                 required = true
             ),
             ToolParam(
                 name = "value",
                 type = "string",
-                description = "Primary argument: URL for open_url, COMPLETE multi-step natural-language goal for run_directive (include every detail/step in one directive), clipboard text for set_clipboard, app name for launch_app, vision question, brightness %, or notification message."
+                description = "Primary argument: COMPLETE multi-step natural-language goal for run_directive, '<confirm_id>:approve' or '<confirm_id>:deny' for confirm_action, URL for open_url, clipboard text for set_clipboard, app name for launch_app, vision question, brightness %, or notification message."
             ),
             ToolParam(
                 name = "camera",
@@ -173,6 +174,15 @@ class MeshDeviceActionTool(
                         "navigate_to" -> if (!has("destination")) put("destination", v)
                     }
                 }
+            }
+            if (action == "run_directive" || action == "invoke_tool") {
+                put("live_caller", isLiveVoiceProvider())
+            }
+            if (args.has("reset_session") && !args.isNull("reset_session")) {
+                put("reset_session", args.optBoolean("reset_session", false))
+            }
+            if (args.has("speak_on_target") && !args.isNull("speak_on_target")) {
+                put("speak_on_target", args.optBoolean("speak_on_target", false))
             }
         }
 
@@ -371,5 +381,210 @@ class MeshRenameDeviceTool(
             message = summary,
             data = updated.toWireJson()
         )
+    }
+}
+
+class MeshRemoteTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?,
+    private val isLiveVoiceProvider: () -> Boolean = { false }
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_remote_tool",
+        description = "Directly invokes ANY specific registered tool on another device in the J.A.R.V.I.S. Mesh (e.g., set_volume, open_app, navigate_to, send_whatsapp, run_powershell, create_apple_reminder) with structured JSON arguments and zero extra LLM round-trip. Call mesh_list_remote_tools first if unsure of exact tool names or parameters.",
+        params = listOf(
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Target device selector: device_id, display name (or substring), device_type (desktop, laptop, phone, tablet, tv_hub), or 'self'.",
+                required = true
+            ),
+            ToolParam(
+                name = "tool_name",
+                type = "string",
+                description = "Exact registered tool name to invoke on the target device.",
+                required = true
+            ),
+            ToolParam(
+                name = "arguments_json",
+                type = "string",
+                description = "Optional JSON object string of arguments for the remote tool (e.g. '{\"app_name\":\"Spotify\"}').",
+                required = false
+            ),
+            ToolParam(
+                name = "return_preview",
+                type = "boolean",
+                description = "Optional boolean requesting post-action preview/context when supported (default false).",
+                required = false
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val client = meshClientProvider()
+            ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+        val selector = args.optString("target_device").trim()
+        val toolName = args.optString("tool_name").trim()
+        if (selector.isBlank() || toolName.isBlank()) {
+            return ToolExecutionOutput(false, "Both 'target_device' and 'tool_name' are required.")
+        }
+
+        val parsedArgs: JSONObject = when {
+            args.optJSONObject("arguments") != null -> args.optJSONObject("arguments")!!
+            args.optString("arguments_json").trim().isNotEmpty() -> {
+                val raw = args.optString("arguments_json").trim()
+                runCatching { JSONObject(raw) }.getOrElse {
+                    return ToolExecutionOutput(false, "Invalid 'arguments_json': must be a valid JSON object string.")
+                }
+            }
+            else -> JSONObject()
+        }
+
+        val settings = settingsProvider()
+        val allDevices = client.meshDevices.value
+        val target = MeshTargetResolver.resolve(selector, settings.deviceId, allDevices).firstOrNull()
+            ?: run {
+                val available = allDevices.filter { !it.revoked }.joinToString(", ") { "${it.displayName} (${it.deviceType})" }
+                return ToolExecutionOutput(
+                    false,
+                    "No mesh device matched '$selector'. Available devices: ${available.ifBlank { "none" }}."
+                )
+            }
+
+        val payload = JSONObject()
+            .put("tool_name", toolName)
+            .put("arguments", parsedArgs)
+            .put("arguments_json", parsedArgs.toString())
+            .put("live_caller", isLiveVoiceProvider())
+            .put("return_preview", args.optBoolean("return_preview", false))
+
+        val res = client.executeActionOnDevice(target, "invoke_tool", payload)
+        return ToolExecutionOutput(res.success, res.output, res.data)
+    }
+}
+
+class MeshListRemoteToolsTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_list_remote_tools",
+        description = "Lists registered tools (names, descriptions, risk levels, and parameters) available on another device in the J.A.R.V.I.S. Mesh so you can call them directly with mesh_remote_tool.",
+        params = listOf(
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Target device selector: device_id, display name, device_type (desktop, laptop, phone, tablet, tv_hub), or 'self'.",
+                required = true
+            ),
+            ToolParam(
+                name = "filter",
+                type = "string",
+                description = "Optional case-insensitive keyword filter to narrow the returned tool list.",
+                required = false
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val client = meshClientProvider()
+            ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+        val selector = args.optString("target_device").trim()
+        if (selector.isBlank()) {
+            return ToolExecutionOutput(false, "'target_device' is required.")
+        }
+        val filter = args.optString("filter").trim()
+        val settings = settingsProvider()
+        val target = MeshTargetResolver.resolve(selector, settings.deviceId, client.meshDevices.value).firstOrNull()
+            ?: return ToolExecutionOutput(false, "No mesh device matched '$selector'.")
+
+        val payload = JSONObject().apply {
+            if (filter.isNotBlank()) put("filter", filter)
+        }
+        val res = client.executeActionOnDevice(target, "list_tools", payload)
+        return ToolExecutionOutput(res.success, res.output, res.data)
+    }
+}
+
+class MeshRemoteSessionTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?,
+    private val getRemoteTarget: () -> Pair<String, String>? = { null },
+    private val setRemoteTarget: (deviceId: String, displayName: String) -> Unit = { _, _ -> },
+    private val clearRemoteTarget: () -> Unit = {}
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_remote_session",
+        description = "Starts, stops, or checks Remote Control Mode so all subsequent commands automatically route to a chosen mesh device (with 10-minute idle auto-return to this device).",
+        params = listOf(
+            ToolParam(
+                name = "action",
+                type = "string",
+                description = "Session action: 'start' to begin controlling target_device, 'stop' to return control to this device, or 'status' to check the current target.",
+                required = true,
+                enumValues = listOf("start", "stop", "status")
+            ),
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Target device selector required when action='start' (device_id, display name, or device_type).",
+                required = false
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val action = args.optString("action").trim().lowercase()
+        val settings = settingsProvider()
+        val selfName = settings.effectiveDeviceName()
+
+        return when (action) {
+            "status" -> {
+                val active = getRemoteTarget()
+                if (active == null) {
+                    ToolExecutionOutput(true, "Controlling this device locally ($selfName).")
+                } else {
+                    ToolExecutionOutput(
+                        true,
+                        "Remote Control Mode active: controlling ${active.second} (id=${active.first}).",
+                        JSONObject().put("device_id", active.first).put("display_name", active.second)
+                    )
+                }
+            }
+
+            "stop" -> {
+                clearRemoteTarget()
+                ToolExecutionOutput(true, "Exited Remote Control Mode. Returned control to $selfName.")
+            }
+
+            "start" -> {
+                val selector = args.optString("target_device").trim()
+                if (selector.isBlank()) {
+                    return ToolExecutionOutput(false, "'target_device' is required when action='start'.")
+                }
+                val client = meshClientProvider()
+                    ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+                val target = MeshTargetResolver.resolve(selector, settings.deviceId, client.meshDevices.value).firstOrNull()
+                    ?: return ToolExecutionOutput(false, "No mesh device matched '$selector'.")
+                if (target.isSelf || target.deviceId == settings.deviceId) {
+                    clearRemoteTarget()
+                    return ToolExecutionOutput(true, "Returned control to this device ($selfName).")
+                }
+                setRemoteTarget(target.deviceId, target.displayName)
+                ToolExecutionOutput(
+                    true,
+                    "Remote Control Mode active: now controlling ${target.displayName} (${target.deviceType}). Subsequent commands will route directly to ${target.displayName} until you say 'stop controlling' or 10 minutes of inactivity.",
+                    JSONObject().put("device_id", target.deviceId).put("display_name", target.displayName)
+                )
+            }
+
+            else -> ToolExecutionOutput(false, "Unsupported action '$action'. Expected 'start', 'stop', or 'status'.")
+        }
     }
 }

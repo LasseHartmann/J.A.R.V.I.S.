@@ -80,6 +80,29 @@ def should_escalate_to_strong_model(text: str, settings: JarvisWinSettings) -> b
     return bool(_COMPLEXITY_KEYWORDS_RE.search(clean))
 
 
+_REMOTE_SESSION_TTL_SEC = 300.0
+_REMOTE_SESSION_MAX_MSGS = 12
+_PARKED_CONFIRM_TTL_SEC = 60.0
+_REMOTE_CONTROL_TTL_SEC = 600.0
+
+_REMOTE_EXIT_PHRASES: tuple[str, ...] = (
+    "stop controlling",
+    "switch back",
+    "exit remote",
+    "zurück zu diesem gerät",
+    "zurueck zu diesem geraet",
+    "fernsteuerung beenden",
+)
+
+
+def is_remote_session_exit_phrase(text: str) -> bool:
+    """Returns True if user asks to exit Remote Control Mode and switch back to this PC."""
+    low = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not low:
+        return False
+    return any(p in low for p in _REMOTE_EXIT_PHRASES)
+
+
 @dataclass
 class PendingConfirmation:
     confirm_id: str
@@ -121,6 +144,11 @@ class JarvisOrchestrator:
         self._disarm_cancel_monitor = disarm_cancel_monitor or (lambda: None)
 
         self._history: list[LlmMessage] = []
+        self._remote_sessions: dict[str, tuple[float, list[LlmMessage]]] = {}
+        self._parked_remote_confirms: dict[str, dict[str, Any]] = {}
+        self._remote_target_device_id: str | None = None
+        self._remote_target_name: str = ""
+        self._remote_target_ts: float = 0.0
         self._last_turn_ts = 0.0
         self._state = "IDLE"
         self._caption = ""
@@ -131,6 +159,8 @@ class JarvisOrchestrator:
         self._active_live_session: GeminiLiveSession | None = None
         self._pending_confirm: PendingConfirmation | None = None
         self._from_phone_relay: bool = False
+        self._remote_origin_device_id: str | None = None
+        self._remote_live_caller: bool = False
         self._lock = asyncio.Lock()
         self._reminder_task: asyncio.Task | None = None
 
@@ -255,6 +285,275 @@ class JarvisOrchestrator:
         pc.future.set_result(bool(approved))
         return True
 
+    # --- Remote Control Mode (Sticky Target Device Takeover) ---
+
+    def _check_remote_session_expiry(self) -> bool:
+        if not self._remote_target_device_id:
+            return False
+        if (time.monotonic() - self._remote_target_ts) > _REMOTE_CONTROL_TTL_SEC:
+            self._remote_target_device_id = None
+            self._remote_target_name = ""
+            self._remote_target_ts = 0.0
+            return True
+        return False
+
+    def get_remote_session_state(self) -> dict[str, Any]:
+        self._check_remote_session_expiry()
+        active = bool(self._remote_target_device_id)
+        rem = max(0, int(_REMOTE_CONTROL_TTL_SEC - (time.monotonic() - self._remote_target_ts))) if active else 0
+        return {
+            "active": active,
+            "target_device_id": self._remote_target_device_id or "",
+            "target_device_name": self._remote_target_name if active else "",
+            "expires_in_sec": rem,
+        }
+
+    async def set_remote_session_target(self, device_id: str, display_name: str) -> dict[str, Any]:
+        clean_id = (device_id or "").strip()
+        clean_name = (display_name or clean_id).strip()
+        if not clean_id:
+            return await self.clear_remote_session_target()
+        self._remote_target_device_id = clean_id
+        self._remote_target_name = clean_name
+        self._remote_target_ts = time.monotonic()
+        state = self.get_remote_session_state()
+        await self._emit_ui(
+            {
+                "type": "remote_session",
+                "active": True,
+                "target_device_id": clean_id,
+                "target_device_name": clean_name,
+            }
+        )
+        return state
+
+    async def clear_remote_session_target(self) -> dict[str, Any]:
+        self._remote_target_device_id = None
+        self._remote_target_name = ""
+        self._remote_target_ts = 0.0
+        await self._emit_ui(
+            {
+                "type": "remote_session",
+                "active": False,
+                "target_device_id": "",
+                "target_device_name": "",
+            }
+        )
+        return self.get_remote_session_state()
+
+    # --- Parked 2-Phase Deadlock-Free Remote Confirmations & Direct Remote Tool RPC ---
+
+    def _prune_parked_confirms(self) -> None:
+        now = time.monotonic()
+        expired = [cid for cid, item in self._parked_remote_confirms.items() if (now - item["created_at"]) > _PARKED_CONFIRM_TTL_SEC]
+        for cid in expired:
+            self._parked_remote_confirms.pop(cid, None)
+
+    async def _park_remote_confirmation(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        origin_device_id: str | None,
+        summary: str,
+    ) -> tuple[str, str]:
+        self._prune_parked_confirms()
+        cid = f"cnf_{uuid.uuid4().hex[:8]}"
+        origin = (origin_device_id or "").strip()
+        self._parked_remote_confirms[cid] = {
+            "confirm_id": cid,
+            "tool_name": tool_name,
+            "arguments": dict(arguments),
+            "origin_device_id": origin,
+            "summary": summary,
+            "created_at": time.monotonic(),
+        }
+        if self._phone_hub is not None and self._phone_hub.is_phone_connected:
+            try:
+                await self._phone_hub.send_confirm_prompt(
+                    cid,
+                    tool_name,
+                    summary,
+                    to_device_id=origin or "*",
+                )
+            except Exception as exc:
+                log.warning("Could not send targeted confirm_prompt for parked confirmation %s: %s", cid, exc)
+
+        s = self._settings_store.current
+        self_name = s.device_name or "Windows PC"
+        self_id = s.device_id
+        prompt_msg = (
+            f"CONFIRMATION_REQUIRED [confirm_id={cid}]: {self_name} requires authorization to {summary}. "
+            f"Ask the user; if approved call mesh_device_action(target_device='{self_id}', "
+            f"action='confirm_action', value='{cid}:approve') or '{cid}:deny'."
+        )
+        return cid, prompt_msg
+
+    async def _attach_optional_preview(self, result: ToolResult, return_preview: bool) -> ToolResult:
+        if not return_preview or not result.success:
+            return result
+        if isinstance(result.data, dict) and (result.data.get("preview_jpeg_b64") or result.data.get("jpeg_b64")):
+            return result
+        try:
+            import base64
+            from ..tools.telemetry import get_foreground_window_title
+            from ..tools.windows_vision import capture_monitors_jpeg_sync, is_window_privacy_protected
+
+            fg = await asyncio.to_thread(get_foreground_window_title)
+            if not is_window_privacy_protected(fg):
+                caps = await asyncio.to_thread(capture_monitors_jpeg_sync, "primary", 640)
+                if caps:
+                    data = dict(result.data or {})
+                    data["preview_jpeg_b64"] = base64.b64encode(caps[0][1]).decode("ascii")
+                    return ToolResult(success=result.success, output=result.output, data=data)
+        except Exception:
+            pass
+        return result
+
+    async def execute_remote_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        origin_device_id: str | None = None,
+        live_caller: bool = False,
+        return_preview: bool = False,
+    ) -> ToolResult:
+        """Executes a single registered tool via universal remote tool RPC through ToolRegistry + SafetyGuard + audit log."""
+        s = self._settings_store.current
+        tool = self._registry.get(tool_name)
+        if tool is None:
+            return ToolResult.fail(f"Unknown tool '{tool_name}'.")
+
+        args_dict = dict(arguments or {})
+        needs_confirm, confirm_summary = tool.requires_confirmation(args_dict, s.safety_mode)
+        if needs_confirm:
+            if live_caller:
+                cid, msg = await self._park_remote_confirmation(
+                    tool_name=tool_name,
+                    arguments=args_dict,
+                    origin_device_id=origin_device_id,
+                    summary=confirm_summary,
+                )
+                return ToolResult.fail(
+                    msg,
+                    data={
+                        "confirmation_required": True,
+                        "confirm_id": cid,
+                        "tool_name": tool_name,
+                        "summary": confirm_summary,
+                    },
+                )
+            lang = detect_spoken_language(confirm_summary, s.language_mode)
+            approved = await self._request_confirmation(
+                tool_name=tool_name,
+                summary=confirm_summary,
+                arguments=args_dict,
+                speak=False,
+                language=lang,
+                origin_device_id=origin_device_id,
+            )
+            if not approved:
+                self._sound_fx.play(StarkCue.ABORT)
+                self._db.log_audit(
+                    tool_name,
+                    json.dumps(args_dict, ensure_ascii=False),
+                    tool.spec.risk_level.value,
+                    approved=False,
+                    success=False,
+                    summary="Cancelled by user.",
+                )
+                return ToolResult.fail("Action cancelled by the user.")
+
+        tool_ctx = ToolContext(
+            settings_store=self._settings_store,
+            db=self._db,
+            gemini_factory=self.build_gemini_client,
+            phone_hub=self._phone_hub,
+            notify_ui=self._emit_ui,
+            orchestrator=self,
+            is_live_voice=False,
+        )
+        self._sound_fx.play(StarkCue.EXECUTE)
+        try:
+            result = await tool.execute(args_dict, tool_ctx)
+        except Exception as exc:
+            log.exception("Remote tool %s failed: %s", tool_name, exc)
+            result = ToolResult.fail(f"Tool '{tool_name}' error: {exc}")
+
+        self._db.log_audit(
+            tool_name,
+            json.dumps(args_dict, ensure_ascii=False),
+            tool.spec.risk_level.value,
+            approved=True,
+            success=result.success,
+            summary=result.output[:300],
+        )
+        return await self._attach_optional_preview(result, return_preview)
+
+    async def resolve_parked_confirm(
+        self,
+        confirm_id: str,
+        approved: bool,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Resolves a parked 2-phase remote confirmation (via confirm_action RPC or 1-tap UI confirm_reply)."""
+        self._prune_parked_confirms()
+        cid = (confirm_id or "").strip()
+        entry = self._parked_remote_confirms.pop(cid, None)
+        if entry is None:
+            return False, f"Confirmation '{cid}' not found or expired.", None
+
+        tool_name = str(entry["tool_name"])
+        arguments = dict(entry.get("arguments") or {})
+        summary = str(entry.get("summary") or tool_name)
+        tool = self._registry.get(tool_name)
+        if tool is None:
+            return False, f"Unknown tool '{tool_name}'.", None
+
+        if not approved:
+            self._sound_fx.play(StarkCue.ABORT)
+            self._db.log_audit(
+                tool_name,
+                json.dumps(arguments, ensure_ascii=False),
+                tool.spec.risk_level.value,
+                approved=False,
+                success=False,
+                summary=f"Denied remote confirmation ({cid}).",
+            )
+            return (
+                True,
+                f"Action cancelled by user (denied: {summary}).",
+                {"confirm_id": cid, "approved": False, "cancelled": True, "tool_name": tool_name},
+            )
+
+        tool_ctx = ToolContext(
+            settings_store=self._settings_store,
+            db=self._db,
+            gemini_factory=self.build_gemini_client,
+            phone_hub=self._phone_hub,
+            notify_ui=self._emit_ui,
+            orchestrator=self,
+            is_live_voice=False,
+        )
+        self._sound_fx.play(StarkCue.EXECUTE)
+        try:
+            result = await tool.execute(arguments, tool_ctx)
+        except Exception as exc:
+            log.exception("Confirmed remote tool %s failed: %s", tool_name, exc)
+            result = ToolResult.fail(f"Tool '{tool_name}' error: {exc}")
+
+        self._db.log_audit(
+            tool_name,
+            json.dumps(arguments, ensure_ascii=False),
+            tool.spec.risk_level.value,
+            approved=True,
+            success=result.success,
+            summary=result.output[:300],
+        )
+        data = dict(result.data or {})
+        data.setdefault("confirm_id", cid)
+        data.setdefault("approved", True)
+        data.setdefault("tool_name", tool_name)
+        return result.success, result.output, data
+
     async def trigger_voice_session(self, source: str = "hotkey") -> None:
         """Wakes the 3D orb, listens with VAD, and processes a spoken request."""
         if self._active_task and not self._active_task.done():
@@ -264,32 +563,134 @@ class JarvisOrchestrator:
 
         self._active_task = asyncio.create_task(self._run_voice_session(source))
 
+    async def _speak_text_locally(self, text: str, language_hint: str = "") -> None:
+        clean = (text or "").strip()
+        s = self._settings_store.current
+        if not clean or not s.tts_enabled:
+            return
+        loop = asyncio.get_running_loop()
+        lang = detect_spoken_language(language_hint or clean, s.language_mode)
+        sp = SpeechStreamSession(
+            tts_client=self._tts_client,
+            api_key=s.gemini_api_key if s.neural_jarvis_voice else "",
+            voice_name=s.voice_profile,
+            language=lang,
+            dsp_enabled=s.intercom_dsp_enabled,
+            on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
+        )
+        self._active_speech = sp
+        try:
+            sp.start()
+            await self._set_state("SPEAKING", clean)
+            await sp.enqueue(clean)
+            await sp.finish()
+        finally:
+            self._active_speech = None
+
     async def run_text_directive(
         self,
         text: str,
         speak: bool = True,
         show_overlay: bool = False,
         from_phone_relay: bool = False,
+        origin_device_id: str | None = None,
+        request_id: str | None = None,
+        reset_session: bool = False,
+        live_caller: bool = False,
+        return_preview: bool = False,
     ) -> str:
         """Processes a typed directive from the HUD, phone relay, or protocol."""
         clean = text.strip()
         if not clean:
             return ""
+
+        # Handle Remote Control Mode (local directives only)
+        if not from_phone_relay:
+            if self._check_remote_session_expiry():
+                await self._emit_ui(
+                    {
+                        "type": "remote_session",
+                        "active": False,
+                        "target_device_id": "",
+                        "target_device_name": "",
+                    }
+                )
+            if self._remote_target_device_id:
+                target_id = self._remote_target_device_id
+                target_name = self._remote_target_name or target_id
+                if is_remote_session_exit_phrase(clean):
+                    await self.clear_remote_session_target()
+                    s = self._settings_store.current
+                    lang = detect_spoken_language(clean, s.language_mode)
+                    reply = (
+                        f"Fernsteuerung von {target_name} beendet. Ich bin wieder auf diesem PC, {s.user_title}."
+                        if lang == "de"
+                        else f"Exited remote control of {target_name}. Back on this PC, {s.user_title}."
+                    )
+                    if speak:
+                        await self._speak_text_locally(reply, language_hint=clean)
+                        await self._set_state("IDLE", "", overlay_visible=False if show_overlay else None)
+                    await self._emit_ui({"type": "transcript", "user": clean, "assistant": reply})
+                    return reply
+
+                # Proxy directly to locked remote device and speak reply locally
+                self._remote_target_ts = time.monotonic()
+                async with self._lock:
+                    self._pause_wake_word()
+                    self._capture_cancel.clear()
+                    try:
+                        await self._set_state(
+                            "EXECUTING",
+                            f"Controlling {target_name}...",
+                            overlay_visible=True if show_overlay else None,
+                        )
+                        if self._phone_hub is None:
+                            reply = f"Mesh hub unavailable while controlling {target_name}."
+                        else:
+                            _ok, reply, _data = await self._phone_hub.relay_to_device(
+                                target_id,
+                                "run_directive",
+                                {"directive": clean, "live_caller": False},
+                            )
+                            reply = reply or f"Completed on {target_name}."
+                        if speak and reply:
+                            await self._speak_text_locally(reply, language_hint=clean)
+                        await self._emit_ui({"type": "transcript", "user": clean, "assistant": reply})
+                        return reply
+                    except asyncio.CancelledError:
+                        return "Cancelled."
+                    finally:
+                        await self._set_state("IDLE", "", overlay_visible=False if show_overlay else None)
+                        self._resume_wake_word()
+
         async with self._lock:
             self._pause_wake_word()
             self._capture_cancel.clear()
             self._from_phone_relay = from_phone_relay
+            self._remote_origin_device_id = (origin_device_id or "").strip() or None
+            self._remote_live_caller = bool(live_caller)
             try:
                 if show_overlay:
                     await self._set_state("THINKING", clean, overlay_visible=True)
                 else:
                     await self._set_state("THINKING", clean)
-                reply = await self._execute_turn(user_text=clean, audio_wav=None, speak=speak)
+                reply = await self._execute_turn(
+                    user_text=clean,
+                    audio_wav=None,
+                    speak=speak,
+                    origin_device_id=self._remote_origin_device_id,
+                    request_id=request_id,
+                    reset_session=reset_session,
+                    live_caller=live_caller,
+                    return_preview=return_preview,
+                )
                 return reply
             except asyncio.CancelledError:
                 return "Cancelled."
             finally:
                 self._from_phone_relay = False
+                self._remote_origin_device_id = None
+                self._remote_live_caller = False
                 await self._set_state("IDLE", "", overlay_visible=False if show_overlay else None)
                 self._resume_wake_word()
 
@@ -410,12 +811,29 @@ class JarvisOrchestrator:
         needs_confirm, confirm_summary = tool.requires_confirmation(arguments, s.safety_mode)
         approved = True
         if needs_confirm:
+            if self._from_phone_relay and self._remote_live_caller:
+                cid, msg = await self._park_remote_confirmation(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    origin_device_id=self._remote_origin_device_id,
+                    summary=confirm_summary,
+                )
+                return ToolResult.fail(
+                    msg,
+                    data={
+                        "confirmation_required": True,
+                        "confirm_id": cid,
+                        "tool_name": tool_name,
+                        "summary": confirm_summary,
+                    },
+                )
             approved = await self._request_confirmation(
                 tool_name=tool_name,
                 summary=confirm_summary,
                 arguments=arguments,
                 speak=speak,
                 language=language,
+                origin_device_id=self._remote_origin_device_id,
             )
         if not approved:
             self._sound_fx.play(StarkCue.ABORT)
@@ -483,6 +901,17 @@ class JarvisOrchestrator:
             cross_device_history=cross_device_ctx,
             for_live_audio=True,
         )
+        remote_state = self.get_remote_session_state()
+        if remote_state.get("active") and remote_state.get("target_device_id"):
+            r_id = remote_state["target_device_id"]
+            r_name = remote_state["target_device_name"] or r_id
+            live_prompt += (
+                f"\n\n## ACTIVE REMOTE CONTROL MODE (LOCKED TARGET: {r_name}, id={r_id})\n"
+                f"- The user has explicitly locked J.A.R.V.I.S. onto remote device '{r_name}' (device_id='{r_id}').\n"
+                f"- Route ALL user commands and questions to '{r_name}' via mesh_device_action(target_device='{r_id}', action='run_directive', value='<complete request>') "
+                f"or mesh_remote_tool(target_device='{r_id}', ...) unless the user explicitly asks to stop controlling or switch back "
+                f"(in which case call mesh_remote_session(action='stop'))."
+            )
         all_specs = self._registry.specs()
         eligible_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
         live_tools = select_live_tools(eligible_specs)
@@ -492,6 +921,8 @@ class JarvisOrchestrator:
             gemini_factory=self.build_gemini_client,
             phone_hub=self._phone_hub,
             notify_ui=self._emit_ui,
+            orchestrator=self,
+            is_live_voice=True,
         )
 
         session = await self._live_client.open_session(
@@ -622,7 +1053,16 @@ class JarvisOrchestrator:
             self._active_live_session = None
 
     async def _execute_turn(
-        self, user_text: str, audio_wav: bytes | None, speak: bool, play_done_cue: bool = True
+        self,
+        user_text: str,
+        audio_wav: bytes | None,
+        speak: bool,
+        play_done_cue: bool = True,
+        origin_device_id: str | None = None,
+        request_id: str | None = None,
+        reset_session: bool = False,
+        live_caller: bool = False,
+        return_preview: bool = False,
     ) -> str:
         s = self._settings_store.current
         loop = asyncio.get_running_loop()
@@ -640,6 +1080,8 @@ class JarvisOrchestrator:
             gemini_factory=self.build_gemini_client,
             phone_hub=self._phone_hub,
             notify_ui=self._emit_ui,
+            orchestrator=self,
+            is_live_voice=False,
         )
 
         # Check custom/built-in Stark protocol shortcuts for typed directives
@@ -739,9 +1181,25 @@ class JarvisOrchestrator:
             user_msg = LlmMessage(role="user", content=effective_text)
 
         is_remote_directive = bool(self._from_phone_relay and audio_wav is None)
+        origin_key = (origin_device_id or "").strip() or "_default_remote"
         if is_remote_directive:
-            # Isolate cross-device directives from unrelated prior local PC chat turns
-            turn_history: list[LlmMessage] = [user_msg]
+            # Per-origin rolling remote session store (max 12 messages, 300s TTL, isolated from local self._history)
+            now_mono = time.monotonic()
+            stale_keys = [
+                k for k, (ts, _msgs) in self._remote_sessions.items() if (now_mono - ts) > _REMOTE_SESSION_TTL_SEC
+            ]
+            for k in stale_keys:
+                self._remote_sessions.pop(k, None)
+            if reset_session:
+                self._remote_sessions.pop(origin_key, None)
+            prior_entry = self._remote_sessions.get(origin_key)
+            if prior_entry is not None and (now_mono - prior_entry[0]) <= _REMOTE_SESSION_TTL_SEC:
+                turn_history = list(prior_entry[1])
+            else:
+                turn_history = []
+            turn_history.append(user_msg)
+            if len(turn_history) > _REMOTE_SESSION_MAX_MSGS:
+                turn_history = turn_history[-_REMOTE_SESSION_MAX_MSGS:]
         else:
             self._history.append(user_msg)
             # Keep conversation window compact (drop heavy audio_wav bytes from prior turns)
@@ -799,8 +1257,10 @@ class JarvisOrchestrator:
         detected_lang = turn_lang or "en"
 
         executed_traces: list[str] = []
+        max_steps = 14
+        parked_confirm_reply: str | None = None
         try:
-            for step in range(14):
+            for step in range(max_steps):
                 if self._capture_cancel.is_set():
                     break
                 streamed_any_sentence = False
@@ -913,6 +1373,25 @@ class JarvisOrchestrator:
                 for tc in resp.tool_calls:
                     if self._capture_cancel.is_set():
                         break
+                    if is_remote_directive and self._phone_hub is not None and request_id:
+                        arg_preview = ""
+                        if isinstance(tc.arguments, dict) and tc.arguments:
+                            for k in ("target", "url", "app_name", "command", "query", "window_title", "tool_name", "value"):
+                                if tc.arguments.get(k):
+                                    arg_preview = str(tc.arguments[k])[:60]
+                                    break
+                        detail = f"{tc.name}: {arg_preview}" if arg_preview else f"Running {tc.name}"
+                        try:
+                            await self._phone_hub.send_relay_progress(
+                                to_device_id=origin_device_id or "*",
+                                request_id=request_id,
+                                step=step + 1,
+                                max_steps=max_steps,
+                                tool=tc.name,
+                                detail=detail,
+                            )
+                        except Exception:
+                            pass
                     result = await self._execute_single_tool(
                         tool_name=tc.name,
                         arguments=tc.arguments,
@@ -929,9 +1408,22 @@ class JarvisOrchestrator:
                             content=result.output,
                         )
                     )
+                    if live_caller and isinstance(result.data, dict) and result.data.get("confirmation_required"):
+                        parked_confirm_reply = result.output
+                        break
+
+                if parked_confirm_reply is not None:
+                    final_reply = parked_confirm_reply
+                    break
 
             if not final_reply and executed_traces:
                 final_reply = "Completed steps on PC: " + "; ".join(executed_traces[-3:])
+
+            if is_remote_directive:
+                self._remote_sessions[origin_key] = (
+                    time.monotonic(),
+                    turn_history[-_REMOTE_SESSION_MAX_MSGS:],
+                )
 
             if speech_session is not None:
                 await speech_session.finish()
@@ -965,6 +1457,7 @@ class JarvisOrchestrator:
         arguments: dict[str, Any],
         speak: bool,
         language: str,
+        origin_device_id: str | None = None,
     ) -> bool:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[bool] = loop.create_future()
@@ -976,13 +1469,18 @@ class JarvisOrchestrator:
         self._sound_fx.play(StarkCue.AUTH_ALERT)
         await self._set_state("AWAITING_AUTH", summary, overlay_visible=True)
 
-        # Cross-Device Remote Confirmation Passthrough: if triggered from the linked phone,
-        # mirror the confirmation prompt onto the phone so the user can approve from either device!
-        if self._from_phone_relay and self._phone_hub is not None and self._phone_hub.is_phone_connected:
+        # Cross-Device Remote Confirmation Passthrough: if triggered from a linked device,
+        # route confirmation prompt strictly to origin_device_id so user can approve from either device!
+        if (self._from_phone_relay or origin_device_id) and self._phone_hub is not None and self._phone_hub.is_phone_connected:
             try:
-                await self._phone_hub.send_confirm_prompt(cid, tool_name, summary)
+                await self._phone_hub.send_confirm_prompt(
+                    cid,
+                    tool_name,
+                    summary,
+                    to_device_id=(origin_device_id or "*"),
+                )
             except Exception as exc:
-                log.warning("Could not forward confirm_prompt to phone: %s", exc)
+                log.warning("Could not forward confirm_prompt to peer: %s", exc)
 
         # Speak confirmation prompt via Gemini Neural TTS (matching Android v2.1.0!)
         s = self._settings_store.current
@@ -1065,7 +1563,8 @@ class JarvisOrchestrator:
 
         s = self._settings_store.current
         lang = detect_spoken_language(summary, s.language_mode)
-        if s.tts_enabled:
+        in_live_session = self._active_live_session is not None
+        if s.tts_enabled and not in_live_session:
             prompt_text = (
                 f"Bestätigung für dein Handy erforderlich: {summary}. Soll ich fortfahren?"
                 if lang == "de"
@@ -1088,7 +1587,7 @@ class JarvisOrchestrator:
         voice_cancel = threading.Event()
 
         async def _voice_listen() -> None:
-            if not s.gemini_api_key.strip() or self._capture_cancel.is_set():
+            if in_live_session or not s.gemini_api_key.strip() or self._capture_cancel.is_set():
                 return
             wav = await asyncio.to_thread(
                 capture_utterance_wav,

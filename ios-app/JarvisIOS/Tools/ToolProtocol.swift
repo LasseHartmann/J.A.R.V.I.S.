@@ -22,6 +22,8 @@ final class ToolRuntimeContext: @unchecked Sendable {
     let intercomHandler: (String, String) async -> (Bool, String)
     let mediaHandoffHandler: (String, String?, Bool) async -> (Bool, String)
     let beamImageHandler: (String, String) async -> (Bool, String)
+    let isLiveVoice: Bool
+    let remoteSessionHandler: (String, String?) async -> (Bool, String)
 
     init(
         keychain: KeychainStore,
@@ -46,6 +48,10 @@ final class ToolRuntimeContext: @unchecked Sendable {
         },
         beamImageHandler: @escaping (String, String) async -> (Bool, String) = { _, _ in
             (false, "No image loaded to beam.")
+        },
+        isLiveVoice: Bool = false,
+        remoteSessionHandler: @escaping (String, String?) async -> (Bool, String) = { _, _ in
+            (false, "Remote control session unavailable.")
         }
     ) {
         self.keychain = keychain
@@ -61,6 +67,8 @@ final class ToolRuntimeContext: @unchecked Sendable {
         self.intercomHandler = intercomHandler
         self.mediaHandoffHandler = mediaHandoffHandler
         self.beamImageHandler = beamImageHandler
+        self.isLiveVoice = isLiveVoice
+        self.remoteSessionHandler = remoteSessionHandler
     }
 }
 
@@ -118,9 +126,13 @@ final class ToolRegistry: @unchecked Sendable {
         order.count
     }
 
+    func allToolNames() -> [String] {
+        order
+    }
+
     func activeSpecs() -> [ToolSpec] {
         let linked = isPcLinked
-        return order.compactMap { name in
+        return order.compactMap { (name: String) -> ToolSpec? in
             if name == "pc_bridge_action" && !linked { return nil }
             return tools[name]?.spec
         }

@@ -118,11 +118,16 @@ class OpenUrlTool(
         if (shouldRouteToGoogleMaps(normalized) && isPackageInstalled(context, GOOGLE_MAPS_PACKAGE)) {
             intent.setPackage(GOOGLE_MAPS_PACKAGE)
         }
-        return runCatching {
-            context.startActivity(intent)
+        val launched = InstalledAppsRepository.startActivityWithBalFallback(context, intent) || run {
+            if (intent.`package` != null) {
+                val unpackaged = Intent(Intent.ACTION_VIEW, Uri.parse(normalized)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                InstalledAppsRepository.startActivityWithBalFallback(context, unpackaged)
+            } else false
+        }
+        return if (launched) {
             ToolExecutionOutput(true, "Opened $normalized.")
-        }.getOrElse { err ->
-            ToolExecutionOutput(false, "Unable to open URL '$normalized': ${err.message}")
+        } else {
+            ToolExecutionOutput(false, "Unable to open URL '$normalized'.")
         }
     }
 
@@ -183,17 +188,10 @@ class NavigateToTool(
             }
         }
 
-        val launched = runCatching {
-            context.startActivity(primaryIntent)
-            true
-        }.getOrElse {
-            // Fallback without package pin if another maps app is preferred
-            runCatching {
-                val fallback = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(destination)}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(fallback)
-                true
-            }.getOrDefault(false)
+        val launched = InstalledAppsRepository.startActivityWithBalFallback(context, primaryIntent) || run {
+            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(destination)}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            InstalledAppsRepository.startActivityWithBalFallback(context, fallback)
         }
 
         return if (launched) {
@@ -247,11 +245,10 @@ class WebSearchTool(
         prepareScreenForPilot()
         val uri = Uri.parse("https://www.google.com/search?q=${Uri.encode(query)}")
         val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching {
-            context.startActivity(intent)
+        return if (InstalledAppsRepository.startActivityWithBalFallback(context, intent)) {
             ToolExecutionOutput(true, "Opened web search for '$query'.")
-        }.getOrElse { err ->
-            ToolExecutionOutput(false, "Unable to launch web search: ${err.message}")
+        } else {
+            ToolExecutionOutput(false, "Unable to launch web search for '$query'.")
         }
     }
 }

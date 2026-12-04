@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import com.jarvis.assistant.services.JarvisAccessibilityService
 
 data class LaunchableApp(
     val label: String,
@@ -63,10 +64,7 @@ class InstalledAppsRepository(context: Context) {
     fun launchApp(packageName: String): Boolean {
         val launchIntent = appContext.packageManager.getLaunchIntentForPackage(packageName) ?: return false
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        return runCatching {
-            appContext.startActivity(launchIntent)
-            true
-        }.getOrDefault(false)
+        return startActivityWithBalFallback(appContext, launchIntent)
     }
 
     private fun scoreAppMatch(app: LaunchableApp, query: String): Int {
@@ -89,5 +87,35 @@ class InstalledAppsRepository(context: Context) {
 
     companion object {
         private const val CACHE_TTL_MS = 60_000L
+
+        /**
+         * Android 14/15 Background Activity Launch (BAL) safe launcher:
+         * Accessibility Services hold Android's official BAL exemption so remote/background launches
+         * succeed reliably even when Jarvis is not in the foreground; falls back cleanly to context.startActivity.
+         */
+        fun startActivityWithBalFallback(context: Context, intent: Intent): Boolean {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val a11y = JarvisAccessibilityService.instance
+            if (a11y != null) {
+                val viaA11y = runCatching {
+                    a11y.startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                if (viaA11y) return true
+            }
+            return runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrElse {
+                if (a11y != null) {
+                    runCatching {
+                        a11y.startActivity(intent)
+                        true
+                    }.getOrDefault(false)
+                } else {
+                    false
+                }
+            }
+        }
     }
 }

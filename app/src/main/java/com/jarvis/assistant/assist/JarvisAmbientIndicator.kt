@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -39,18 +40,23 @@ object AmbientPillStateResolver {
         statusDetail: String,
         isListening: Boolean,
         isSpeakingHeadless: Boolean,
-        isAnyTaskRunning: Boolean = true
+        isAnyTaskRunning: Boolean = true,
+        remoteProgressLabel: String = ""
     ): AmbientPillSnapshot {
         if (overlayVisible) {
             return AmbientPillSnapshot(visible = false)
         }
 
+        val cleanRemote = remoteProgressLabel.trim()
         return when {
             orchestratorState == JarvisState.AWAITING_AUTH ->
                 AmbientPillSnapshot(true, JarvisState.AWAITING_AUTH, if (isListening) "Listening" else "Confirm?")
 
             isListening ->
                 AmbientPillSnapshot(true, JarvisState.LISTENING, "Listening")
+
+            cleanRemote.isNotBlank() && isAnyTaskRunning ->
+                AmbientPillSnapshot(true, JarvisState.EXECUTING, cleanRemote.take(28))
 
             orchestratorState == JarvisState.EXECUTING && isAnyTaskRunning ->
                 AmbientPillSnapshot(true, JarvisState.EXECUTING, humanizeActionLabel(statusDetail))
@@ -87,7 +93,12 @@ object AmbientPillStateResolver {
             lower.contains("control_ir_device") -> "IR blaster"
             lower.contains("smart_home") -> "Smart home"
             lower.contains("alexa") -> "Amazon Alexa"
-            lower.contains("mesh_device_action") || lower.contains("mesh_intercom") || lower.contains("mesh_handoff") -> "Mesh control"
+            lower.contains("mesh_device_action") ||
+                lower.contains("mesh_intercom") ||
+                lower.contains("mesh_handoff") ||
+                lower.contains("mesh_remote_tool") ||
+                lower.contains("mesh_list_remote_tools") ||
+                lower.contains("mesh_remote_session") -> "Mesh control"
             lower.contains("pc_bridge") -> "PC bridge"
             lower.contains("protocol") -> "Updating routine"
             lower.contains("reminder") -> "Scheduling"
@@ -122,7 +133,8 @@ class JarvisAmbientIndicator(
     private val orchestrator: JarvisOrchestrator,
     private val voiceEngine: JarvisVoiceEngine,
     private val settingsStore: SecureSettingsStore,
-    private val taskCoordinator: JarvisTaskCoordinator
+    private val taskCoordinator: JarvisTaskCoordinator,
+    private val remoteProgressFlow: StateFlow<String> = MutableStateFlow("")
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -180,29 +192,31 @@ class JarvisAmbientIndicator(
             CoreInputs(overlayVis, orchState, detail, listening, headlessSpeak)
         }
 
-        val activeTaskFlow = combine(
+        val activeTaskAndRemoteFlow = combine(
             taskCoordinator.taskActive,
             taskCoordinator.isLiveVoiceActive,
-            orchestrator.isBusy
-        ) { taskActive, liveActive, orchBusy ->
-            taskActive || liveActive || orchBusy
+            orchestrator.isBusy,
+            remoteProgressFlow
+        ) { taskActive, liveActive, orchBusy, remoteProg ->
+            (taskActive || liveActive || orchBusy) to remoteProg
         }
 
         collectJob = scope.launch {
             combine(
                 coreFlow,
-                activeTaskFlow,
+                activeTaskAndRemoteFlow,
                 voiceEngine.isSpeaking,
                 settingsStore.settings,
                 previewOverride
-            ) { core, anyTaskRunning, speakingNow, settings, override ->
+            ) { core, (anyTaskRunning, remoteProg), speakingNow, settings, override ->
                 val resolved = override ?: AmbientPillStateResolver.resolve(
                     overlayVisible = core.overlayVisible,
                     orchestratorState = core.state,
                     statusDetail = core.detail,
                     isListening = core.isListening,
                     isSpeakingHeadless = core.isSpeakingHeadless && speakingNow,
-                    isAnyTaskRunning = anyTaskRunning
+                    isAnyTaskRunning = anyTaskRunning,
+                    remoteProgressLabel = remoteProg
                 )
                 resolved to settings.hudColorTheme
             }.collectLatest { (snapshot, theme) ->

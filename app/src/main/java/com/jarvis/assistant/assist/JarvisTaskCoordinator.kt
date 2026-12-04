@@ -7,11 +7,13 @@ import com.jarvis.assistant.agent.JarvisLanguageDetector
 import com.jarvis.assistant.agent.JarvisOrchestrator
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.JarvisState
+import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MessageRole
 import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.data.JarvisRepository
 import com.jarvis.assistant.data.SecureSettingsStore
+import com.jarvis.assistant.link.JarvisPcLinkClient
 import com.jarvis.assistant.voice.GeminiLiveClient
 import com.jarvis.assistant.voice.JarvisSpeechOptions
 import com.jarvis.assistant.voice.JarvisVoiceEngine
@@ -19,6 +21,7 @@ import com.jarvis.assistant.voice.LiveSessionConfig
 import com.jarvis.assistant.voice.SentenceChunker
 import com.jarvis.assistant.voice.StarkCue
 import com.jarvis.assistant.voice.StarkSoundEffects
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,6 +33,59 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+
+data class ActiveRemoteTarget(
+    val deviceId: String,
+    val displayName: String,
+    val updatedAtMs: Long
+)
+
+data class RemoteConfirmationBanner(
+    val confirmId: String,
+    val fromDeviceId: String,
+    val fromDeviceName: String,
+    val toolName: String,
+    val summary: String,
+    val twoPhase: Boolean = false
+)
+
+object RemoteControlPolicy {
+    const val IDLE_TIMEOUT_MS = 600_000L // 10 minutes
+
+    private val exitPhrases = listOf(
+        "stop controlling",
+        "switch back",
+        "exit remote",
+        "leave remote",
+        "end remote",
+        "back to this phone",
+        "back to this device",
+        "control this phone",
+        "zurück zu diesem gerät",
+        "zurueck zu diesem geraet",
+        "zurück zu diesem handy",
+        "fernsteuerung beenden",
+        "fernsteuerung stoppen",
+        "remote beenden"
+    )
+
+    fun isQuickExitCommand(spoken: String): Boolean {
+        val norm = spoken.trim().lowercase()
+            .removePrefix("hey jarvis")
+            .removePrefix("ok jarvis")
+            .removePrefix("okay jarvis")
+            .removePrefix("hallo jarvis")
+            .removePrefix("jarvis")
+            .trim(',', '.', '!', '?', ' ')
+        if (norm.isBlank()) return false
+        return exitPhrases.any { norm.contains(it) }
+    }
+
+    fun isExpired(target: ActiveRemoteTarget, nowMs: Long = System.currentTimeMillis()): Boolean =
+        (nowMs - target.updatedAtMs) >= IDLE_TIMEOUT_MS
+}
 
 interface OverlaySessionHandle {
     fun isOverlayVisible(): Boolean
@@ -80,6 +136,20 @@ class JarvisTaskCoordinator(
     private val _headlessSpeechActive = MutableStateFlow(false)
     val headlessSpeechActive: StateFlow<Boolean> = _headlessSpeechActive.asStateFlow()
 
+    private val _activeRemoteTarget = MutableStateFlow<ActiveRemoteTarget?>(null)
+    val activeRemoteTarget: StateFlow<ActiveRemoteTarget?> = _activeRemoteTarget.asStateFlow()
+
+    private val _remoteConfirmBanner = MutableStateFlow<RemoteConfirmationBanner?>(null)
+    val remoteConfirmBanner: StateFlow<RemoteConfirmationBanner?> = _remoteConfirmBanner.asStateFlow()
+
+    @Volatile
+    private var pendingRemoteConfirmDeferred: CompletableDeferred<Boolean>? = null
+    @Volatile
+    private var twoPhaseBannerExpiryJob: Job? = null
+
+    @Volatile
+    var pcLinkClientProvider: (() -> JarvisPcLinkClient?) = { null }
+
     @Volatile
     var onCancelPropagateToPc: (() -> Unit)? = null
 
@@ -119,6 +189,116 @@ class JarvisTaskCoordinator(
     }
 
     fun isTaskActive(): Boolean = activeTaskJob?.isActive == true
+
+    fun setRemoteControlTarget(deviceId: String, displayName: String) {
+        val cleanId = deviceId.trim()
+        val cleanName = displayName.trim().ifBlank { cleanId }
+        if (cleanId.isBlank()) {
+            clearRemoteControlTarget()
+            return
+        }
+        _activeRemoteTarget.value = ActiveRemoteTarget(
+            deviceId = cleanId,
+            displayName = cleanName,
+            updatedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    fun clearRemoteControlTarget() {
+        _activeRemoteTarget.value = null
+    }
+
+    fun currentActiveRemoteTargetOrClear(nowMs: Long = System.currentTimeMillis()): ActiveRemoteTarget? {
+        val current = _activeRemoteTarget.value ?: return null
+        if (RemoteControlPolicy.isExpired(current, nowMs)) {
+            _activeRemoteTarget.value = null
+            return null
+        }
+        return current
+    }
+
+    fun showTwoPhaseRemoteConfirmBanner(
+        confirmId: String,
+        fromDeviceId: String,
+        fromDeviceName: String,
+        toolName: String,
+        summary: String
+    ) {
+        twoPhaseBannerExpiryJob?.cancel()
+        val banner = RemoteConfirmationBanner(
+            confirmId = confirmId,
+            fromDeviceId = fromDeviceId,
+            fromDeviceName = fromDeviceName.ifBlank { "Mesh Device" },
+            toolName = toolName,
+            summary = summary,
+            twoPhase = true
+        )
+        _remoteConfirmBanner.value = banner
+        soundEffects.play(StarkCue.AUTH_ALERT)
+        twoPhaseBannerExpiryJob = appScope.launch {
+            delay(JarvisOrchestrator.PARKED_CONFIRM_TTL_MS)
+            if (_remoteConfirmBanner.value?.confirmId == confirmId) {
+                _remoteConfirmBanner.value = null
+            }
+        }
+    }
+
+    fun dismissRemoteConfirmBannerIfMatches(confirmId: String) {
+        val cid = confirmId.trim()
+        if (cid.isNotBlank() && _remoteConfirmBanner.value?.confirmId == cid) {
+            twoPhaseBannerExpiryJob?.cancel()
+            _remoteConfirmBanner.value = null
+        }
+    }
+
+    /**
+     * Handles 1-tap Approve / Deny on the Android UI Remote Confirmation Banner.
+     * Supports BOTH blocking `confirm_prompt` and 2-phase parked live confirmations.
+     */
+    fun resolveRemoteConfirmBanner(approved: Boolean) {
+        val banner = _remoteConfirmBanner.value ?: return
+        twoPhaseBannerExpiryJob?.cancel()
+        _remoteConfirmBanner.value = null
+
+        if (!banner.twoPhase) {
+            pendingRemoteConfirmDeferred?.complete(approved)
+            voiceEngine.stopSpeaking()
+            voiceEngine.stopListening()
+            return
+        }
+
+        // 2-phase parked confirmation: relay confirm_action directly back to the peer
+        val client = pcLinkClientProvider() ?: return
+        val target = client.meshDevices.value.firstOrNull { it.deviceId == banner.fromDeviceId }
+            ?: MeshDeviceRecord(
+                deviceId = banner.fromDeviceId,
+                displayName = banner.fromDeviceName,
+                online = true
+            )
+        val verb = if (approved) "approve" else "deny"
+        appScope.launch {
+            val payload = JSONObject()
+                .put("confirm_id", banner.confirmId)
+                .put("approved", approved)
+                .put("value", "${banner.confirmId}:$verb")
+            client.executeActionOnDevice(target, "confirm_action", payload)
+        }
+    }
+
+    fun speakRemoteReply(reply: String, language: SpokenLanguage) {
+        val s = settingsStore.current()
+        if (!s.ttsEnabled || reply.isBlank()) return
+        appScope.launch {
+            _headlessSpeechActive.value = true
+            voiceEngine.speak(
+                text = reply,
+                options = buildSpeechOptions(s, language = language),
+                onFinished = {
+                    _headlessSpeechActive.value = false
+                }
+            )
+        }
+    }
 
     fun isLiveVoiceEligible(settings: JarvisSettings = settingsStore.current()): Boolean =
         settings.provider == AiProvider.GEMINI &&
@@ -409,6 +589,94 @@ class JarvisTaskCoordinator(
         )
         repository.addMessage(ChatMessage(role = MessageRole.USER, content = spoken))
 
+        // Remote Control Mode: quick-exit or direct transparent proxy to the selected mesh peer!
+        val activeRemote = currentActiveRemoteTargetOrClear()
+        if (activeRemote != null) {
+            if (RemoteControlPolicy.isQuickExitCommand(spoken)) {
+                clearRemoteControlTarget()
+                val exitReply = if (lastSpokenLanguage == SpokenLanguage.GERMAN) {
+                    "Fernsteuerung beendet. Zurück auf diesem Gerät, ${settingsSnapshot.userTitle}."
+                } else {
+                    "Exited Remote Control Mode. Switched back to this device, ${settingsSnapshot.userTitle}."
+                }
+                repository.addMessage(ChatMessage(role = MessageRole.ASSISTANT, content = exitReply))
+                soundEffects.play(StarkCue.DONE)
+                val ov = activeOverlay
+                if (ov != null && ov.isOverlayVisible()) {
+                    ov.onDirectiveReplyReady(exitReply, shouldExitImmediately = false, replyLanguage = lastSpokenLanguage)
+                } else if (settingsSnapshot.ttsEnabled) {
+                    _headlessSpeechActive.value = true
+                    voiceEngine.speak(
+                        text = exitReply,
+                        options = buildSpeechOptions(settingsSnapshot, language = lastSpokenLanguage),
+                        onFinished = { _headlessSpeechActive.value = false }
+                    )
+                }
+                return
+            }
+
+            val client = pcLinkClientProvider()
+            if (client != null) {
+                _activeRemoteTarget.value = activeRemote.copy(updatedAtMs = System.currentTimeMillis())
+                _taskActive.value = true
+                voiceEngine.startCancelMonitor(settingsSnapshot.languageMode) {
+                    triggerInstantVoiceCancel()
+                }
+                activeTaskJob = appScope.launch {
+                    try {
+                        orchestrator.setStateExternal(JarvisState.EXECUTING, "Remote • ${activeRemote.displayName}")
+                        val targetRec = client.meshDevices.value.firstOrNull { it.deviceId == activeRemote.deviceId }
+                            ?: MeshDeviceRecord(
+                                deviceId = activeRemote.deviceId,
+                                displayName = activeRemote.displayName,
+                                online = true
+                            )
+                        val payload = JSONObject()
+                            .put("directive", spoken)
+                            .put("value", spoken)
+                            .put("live_caller", false)
+                        val relayRes = client.executeActionOnDevice(targetRec, "run_directive", payload)
+                        val replyText = relayRes.output.ifBlank {
+                            if (relayRes.success) "Done on ${activeRemote.displayName}, ${settingsSnapshot.userTitle}."
+                            else "${activeRemote.displayName} could not complete that request, ${settingsSnapshot.userTitle}."
+                        }
+                        val replyLang = JarvisLanguageDetector.detectReplyLanguage(replyText, fallback = lastSpokenLanguage)
+                        lastSpokenLanguage = replyLang
+                        repository.addMessage(ChatMessage(role = MessageRole.ASSISTANT, content = replyText))
+                        onTurnCompleted?.invoke(spoken, replyText)
+                        soundEffects.play(StarkCue.DONE)
+                        val ov = activeOverlay
+                        if (ov != null && ov.isOverlayVisible()) {
+                            ov.onDirectiveReplyReady(replyText, shouldExitImmediately = false, replyLanguage = replyLang)
+                        } else if (settingsStore.current().ttsEnabled) {
+                            _headlessSpeechActive.value = true
+                            voiceEngine.speak(
+                                text = replyText,
+                                options = buildSpeechOptions(settingsStore.current(), language = replyLang),
+                                onFinished = {
+                                    _headlessSpeechActive.value = false
+                                    voiceEngine.stopCancelMonitor()
+                                }
+                            )
+                        } else {
+                            voiceEngine.stopCancelMonitor()
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        voiceEngine.stopCancelMonitor()
+                        _headlessSpeechActive.value = false
+                        throw ce
+                    } finally {
+                        orchestrator.resetToIdle()
+                        _taskActive.value = false
+                        if (!voiceEngine.isSpeaking.value && !_headlessSpeechActive.value) {
+                            voiceEngine.stopCancelMonitor()
+                        }
+                    }
+                }
+                return
+            }
+        }
+
         _taskActive.value = true
         // Arm instant voice "cancel" / "stop" / "abbrechen" kill-switch across THINKING, EXECUTING, and SPEAKING!
         voiceEngine.startCancelMonitor(settingsSnapshot.languageMode) {
@@ -575,41 +843,69 @@ class JarvisTaskCoordinator(
     }
 
     /**
-     * Speaks a confirmation prompt on the phone for a sensitive action requested on the linked Windows PC
-     * (e.g. phone told PC to run PowerShell or shut down) and returns true if the user approves verbally.
+     * Speaks a confirmation prompt AND displays a 1-tap Approve/Deny banner in the Android UI
+     * for a sensitive action requested on a remote mesh peer. Whichever resolves first (tap or voice) wins.
      */
-    suspend fun promptRemoteConfirmation(toolName: String, summary: String): Boolean {
+    suspend fun promptRemoteConfirmation(
+        toolName: String,
+        summary: String,
+        confirmId: String = "",
+        fromDeviceId: String = "",
+        fromDeviceName: String = "Mesh Device"
+    ): Boolean {
         val settings = settingsStore.current()
+        val peerLabel = fromDeviceName.trim().ifBlank { "Mesh Device" }
         val lang = JarvisLanguageDetector.detect(summary, mode = settings.languageMode, fallback = lastSpokenLanguage)
         val prompt = if (lang == SpokenLanguage.GERMAN) {
-            "PC-Bestätigung erforderlich: $summary. Soll ich fortfahren, ${settings.userTitle}?"
+            "Bestätigung für $peerLabel erforderlich: $summary. Soll ich fortfahren, ${settings.userTitle}?"
         } else {
-            "PC authorization required: $summary. Shall I proceed, ${settings.userTitle}?"
+            "Authorization required on $peerLabel: $summary. Shall I proceed, ${settings.userTitle}?"
         }
-        val decision = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        val decision = CompletableDeferred<Boolean>()
+        pendingRemoteConfirmDeferred = decision
+        _remoteConfirmBanner.value = RemoteConfirmationBanner(
+            confirmId = confirmId,
+            fromDeviceId = fromDeviceId,
+            fromDeviceName = peerLabel,
+            toolName = toolName,
+            summary = summary,
+            twoPhase = false
+        )
         soundEffects.play(StarkCue.AUTH_ALERT)
-        withContext(Dispatchers.Main.immediate) {
-            voiceEngine.stopCancelMonitor()
-            voiceEngine.speak(
-                text = prompt,
-                options = buildSpeechOptions(settings, instantLocal = false, language = lang),
-                onFinished = {
-                    if (decision.isCompleted) return@speak
-                    soundEffects.play(StarkCue.WAKE)
-                    voiceEngine.startListening(
-                        languageMode = settings.languageMode,
-                        onFinalResult = { spoken ->
-                            val approved = VoiceCommandClassifier.parseConfirmation(spoken) ?: false
-                            if (!decision.isCompleted) decision.complete(approved)
-                        },
-                        onError = {
-                            if (!decision.isCompleted) decision.complete(false)
+        return try {
+            // If Gemini Live voice is currently active, keep mic conflict-free and let the user use the 1-tap UI banner
+            if (!isLiveVoiceActive.value) {
+                withContext(Dispatchers.Main.immediate) {
+                    voiceEngine.stopCancelMonitor()
+                    voiceEngine.speak(
+                        text = prompt,
+                        options = buildSpeechOptions(settings, instantLocal = false, language = lang),
+                        onFinished = {
+                            if (decision.isCompleted) return@speak
+                            soundEffects.play(StarkCue.WAKE)
+                            voiceEngine.startListening(
+                                languageMode = settings.languageMode,
+                                onFinalResult = { spoken ->
+                                    val approved = VoiceCommandClassifier.parseConfirmation(spoken) ?: false
+                                    if (!decision.isCompleted) decision.complete(approved)
+                                },
+                                onError = {
+                                    if (!decision.isCompleted) decision.complete(false)
+                                }
+                            )
                         }
                     )
                 }
-            )
+            }
+            withTimeoutOrNull(22_000L) { decision.await() } ?: false
+        } finally {
+            if (pendingRemoteConfirmDeferred === decision) {
+                pendingRemoteConfirmDeferred = null
+            }
+            if (_remoteConfirmBanner.value?.confirmId == confirmId && _remoteConfirmBanner.value?.twoPhase == false) {
+                _remoteConfirmBanner.value = null
+            }
         }
-        return kotlinx.coroutines.withTimeoutOrNull(22_000L) { decision.await() } ?: false
     }
 
     private fun handleConfirmationRequest(pending: PendingConfirmation) {

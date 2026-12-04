@@ -14,9 +14,18 @@ import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshGlobalConfigRecord
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
 import com.jarvis.assistant.agent.PersonaStyle
+import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.SafetyMode
+import com.jarvis.assistant.assist.ActiveRemoteTarget
+import com.jarvis.assistant.assist.RemoteControlPolicy
 import com.jarvis.assistant.tools.MeshHandoffMediaTool
 import com.jarvis.assistant.tools.MeshIntercomAnnounceTool
+import com.jarvis.assistant.tools.MeshListRemoteToolsTool
+import com.jarvis.assistant.tools.MeshRemoteSessionTool
+import com.jarvis.assistant.tools.MeshRemoteTool
+import com.jarvis.assistant.tools.ToolParam
+import com.jarvis.assistant.tools.ToolSpec
+import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -640,5 +649,149 @@ class MeshProtocolV5Test {
         assertTrue(prompt.contains("mesh_intercom_announce"))
         assertTrue(prompt.contains("mesh_handoff_media"))
         assertTrue(prompt.contains("dismiss_reminder"))
+    }
+
+    @Test
+    fun v53UniversalRemoteRpcPayloadFormattingAndParsing() {
+        val specs = listOf(
+            ToolSpec(
+                name = "set_volume",
+                description = "Adjust device audio volume.",
+                params = listOf(
+                    ToolParam("percent", "integer", "Volume percentage", required = true),
+                    ToolParam("stream", "string", "Audio stream", required = false)
+                ),
+                defaultRisk = RiskLevel.SAFE
+            ),
+            ToolSpec(
+                name = "send_sms",
+                description = "Send an SMS text message.",
+                params = listOf(
+                    ToolParam("phone_number", "string", "Recipient", required = true),
+                    ToolParam("message", "string", "Body", required = true)
+                ),
+                defaultRisk = RiskLevel.SENSITIVE
+            )
+        )
+
+        val allOutcome = JarvisPcLinkClient.formatToolListPayload("Pocket Phone", specs, filter = "")
+        assertTrue(allOutcome.success)
+        assertTrue(allOutcome.output.contains("Pocket Phone tools (2):"))
+        val arr = allOutcome.data!!.getJSONArray("tools")
+        assertEquals(2, arr.length())
+        assertEquals("set_volume", arr.getJSONObject(0).getString("name"))
+        assertEquals("safe", arr.getJSONObject(0).getString("risk"))
+        val volParams = arr.getJSONObject(0).getJSONArray("params")
+        assertEquals(2, volParams.length())
+        assertEquals("percent", volParams.getJSONObject(0).getString("name"))
+        assertTrue(volParams.getJSONObject(0).getBoolean("required"))
+        assertFalse(volParams.getJSONObject(1).getBoolean("required"))
+
+        // Filter narrows results case-insensitively
+        val filtered = JarvisPcLinkClient.formatToolListPayload("Pocket Phone", specs, filter = "SMS")
+        assertTrue(filtered.success)
+        assertEquals(1, filtered.data!!.getJSONArray("tools").length())
+        assertEquals("send_sms", filtered.data!!.getJSONArray("tools").getJSONObject(0).getString("name"))
+
+        // confirm_action parser handles BOTH '<id>:approve'/':deny' AND explicit fields
+        assertEquals(
+            "cnf_12345678" to true,
+            JarvisPcLinkClient.parseConfirmActionPayload(JSONObject().put("value", "cnf_12345678:approve"))
+        )
+        assertEquals(
+            "cnf_12345678" to false,
+            JarvisPcLinkClient.parseConfirmActionPayload(JSONObject().put("value", "cnf_12345678:deny"))
+        )
+        assertEquals(
+            "cnf_99887766" to true,
+            JarvisPcLinkClient.parseConfirmActionPayload(
+                JSONObject().put("confirm_id", "cnf_99887766").put("approved", true)
+            )
+        )
+        assertNull(JarvisPcLinkClient.parseConfirmActionPayload(JSONObject()))
+
+        // invoke_tool argument parser handles both JSONObject and arguments_json string
+        val parsedFromObj = JarvisPcLinkClient.parseInvokeToolArguments(
+            JSONObject().put("arguments", JSONObject().put("percent", 55))
+        )
+        assertEquals(55, parsedFromObj.getInt("percent"))
+        val parsedFromStr = JarvisPcLinkClient.parseInvokeToolArguments(
+            JSONObject().put("arguments_json", """{"app_name":"Spotify"}""")
+        )
+        assertEquals("Spotify", parsedFromStr.getString("app_name"))
+    }
+
+    @Test
+    fun v53RemoteControlPolicyQuickExitAndAutoReturn() {
+        // EN + DE quick-exit phrases
+        assertTrue(RemoteControlPolicy.isQuickExitCommand("Stop controlling my PC"))
+        assertTrue(RemoteControlPolicy.isQuickExitCommand("Hey Jarvis, switch back"))
+        assertTrue(RemoteControlPolicy.isQuickExitCommand("exit remote"))
+        assertTrue(RemoteControlPolicy.isQuickExitCommand("Jarvis, zurück zu diesem Gerät"))
+        assertTrue(RemoteControlPolicy.isQuickExitCommand("Fernsteuerung beenden"))
+        assertFalse(RemoteControlPolicy.isQuickExitCommand("Open Chrome and search weather"))
+
+        // 10-minute (600_000ms) idle auto-return
+        val target = ActiveRemoteTarget("dev_desk", "Desk PC", updatedAtMs = 1_000_000L)
+        assertFalse(RemoteControlPolicy.isExpired(target, nowMs = 1_000_000L + 599_999L))
+        assertTrue(RemoteControlPolicy.isExpired(target, nowMs = 1_000_000L + 600_000L))
+    }
+
+    @Test
+    fun v53CallerToolsSpecsSessionLifecycleAndThreeTierPersona() = runTest {
+        val remoteToolSpec = MeshRemoteTool({ JarvisSettings() }, { null }).spec
+        assertEquals("mesh_remote_tool", remoteToolSpec.name)
+        assertEquals(
+            listOf("target_device", "tool_name", "arguments_json", "return_preview"),
+            remoteToolSpec.params.map { it.name }
+        )
+        assertTrue(remoteToolSpec.params[0].required)
+        assertTrue(remoteToolSpec.params[1].required)
+        assertFalse(remoteToolSpec.params[2].required)
+
+        val listSpec = MeshListRemoteToolsTool({ JarvisSettings() }, { null }).spec
+        assertEquals("mesh_list_remote_tools", listSpec.name)
+        assertEquals(listOf("target_device", "filter"), listSpec.params.map { it.name })
+        assertTrue(listSpec.params[0].required)
+        assertFalse(listSpec.params[1].required)
+
+        var activeTarget: Pair<String, String>? = null
+        val sessionTool = MeshRemoteSessionTool(
+            settingsProvider = { JarvisSettings(deviceId = "dev_self", deviceName = "Pocket Phone") },
+            meshClientProvider = { null },
+            getRemoteTarget = { activeTarget },
+            setRemoteTarget = { id, name -> activeTarget = id to name },
+            clearRemoteTarget = { activeTarget = null }
+        )
+        assertEquals("mesh_remote_session", sessionTool.spec.name)
+        assertEquals(listOf("start", "stop", "status"), sessionTool.spec.params[0].enumValues)
+
+        val statusLocal = sessionTool.execute(JSONObject().put("action", "status"))
+        assertTrue(statusLocal.success)
+        assertTrue(statusLocal.message.contains("locally"))
+
+        activeTarget = "dev_desk" to "Desk PC"
+        val statusRemote = sessionTool.execute(JSONObject().put("action", "status"))
+        assertTrue(statusRemote.success)
+        assertTrue(statusRemote.message.contains("Desk PC"))
+
+        val stopOut = sessionTool.execute(JSONObject().put("action", "stop"))
+        assertTrue(stopOut.success)
+        assertNull(activeTarget)
+
+        // Persona contains 3-tier routing + 2-phase confirmation rule + Active Remote Control Mode block
+        val prompt = JarvisPersona.buildSystemPrompt(
+            settings = JarvisSettings(deviceId = "dev_self", deviceName = "Pocket Phone"),
+            telemetryContext = "Battery: 91%",
+            memories = emptyList(),
+            pcLinked = true,
+            activeRemoteTarget = "dev_desk" to "Desk PC"
+        )
+        assertTrue(prompt.contains("mesh_remote_tool"))
+        assertTrue(prompt.contains("mesh_list_remote_tools"))
+        assertTrue(prompt.contains("mesh_remote_session"))
+        assertTrue(prompt.contains("CONFIRMATION_REQUIRED [confirm_id="))
+        assertTrue(prompt.contains("## Active Remote Control Mode"))
+        assertTrue(prompt.contains("Desk PC"))
     }
 }

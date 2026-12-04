@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.2.4"
-    assert is_newer_version("5.3.0", "5.2.4") is True
-    assert is_newer_version("5.10.0", "5.2.4") is True
-    assert is_newer_version("5.2.4", "5.2.4") is False
-    assert is_newer_version("5.2.3", "5.2.4") is False
+    assert __version__ == "5.3.0"
+    assert is_newer_version("5.4.0", "5.3.0") is True
+    assert is_newer_version("5.10.0", "5.3.0") is True
+    assert is_newer_version("5.3.0", "5.3.0") is False
+    assert is_newer_version("5.2.4", "5.3.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.2.4"
-        assert body["build"] == 28
+        assert body["version"] == "5.3.0"
+        assert body["build"] == 29
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -1941,9 +1941,10 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         assert body["strong_model"] == "gemini-4-neon"
         assert body["live_voice_mode_enabled"] is True
         assert body["live_voice_model"] == "gemini-4-live"
-        assert body["tools_count"] >= 51
+        assert body["tools_count"] >= 54
         assert body["mesh_devices_count"] >= 1
         assert body["voice_engine"]
+        assert isinstance(body["desktop_interactive"], bool)
 
 
 def test_gemini_live_protocol_builders_parser_and_dsp(tmp_path: Path) -> None:
@@ -2299,5 +2300,732 @@ async def test_cross_device_remote_directive_model_upgrade_value_fallback_and_ov
     # Overlay was never popped over the desktop while executing the remote directive
     assert all(ev.get("overlayVisible") is not True for ev in ui_events)
     db.close()
+
+
+def test_v530_universal_remote_tool_rpc_hello_and_curated_live_tools(tmp_path: Path) -> None:
+    """Tests v5.3.0 hello tool_names, list_tools, invoke_tool, mesh_remote_tool, mesh_list_remote_tools, Live curation & persona."""
+    import threading
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools.base import ToolContext
+
+    assert MAX_LIVE_TOOLS == 38
+    for tname in ("mesh_remote_tool", "mesh_list_remote_tools", "mesh_remote_session"):
+        assert tname in CURATED_LIVE_TOOL_NAMES
+
+    store = SettingsStore(tmp_path / "v53_rpc_settings.json")
+    store.update({"device_name": "Studio PC", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v53_rpc.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        tok = store.current.pc_bridge_token
+        live_selected = [sp.name for sp in select_live_tools(rt.registry.specs())]
+        assert len(live_selected) <= MAX_LIVE_TOOLS
+        for tname in ("mesh_remote_tool", "mesh_list_remote_tools", "mesh_remote_session"):
+            assert tname in live_selected
+
+        prompt = build_system_prompt(store.current, "CPU 8%", "Phone Online", [], [], phone_linked=True)
+        assert "mesh_remote_tool" in prompt
+        assert "mesh_list_remote_tools" in prompt
+        assert "mesh_remote_session" in prompt
+        assert "CONFIRMATION_REQUIRED" in prompt
+
+        with client.websocket_connect(f"/ws/mesh?token={tok}") as peer_ws:
+            hello = json.loads(peer_ws.receive_text())
+            assert hello["type"] == "hello"
+            assert isinstance(hello.get("tool_names"), list)
+            assert "pc_get_telemetry" in hello["tool_names"]
+            assert "mesh_remote_tool" in hello["tool_names"]
+            assert json.loads(peer_ws.receive_text())["type"] == "sync_delta"
+
+            peer_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "device_id": "dev_peer_rpc1",
+                        "device_name": "Field Phone",
+                        "device_type": "phone",
+                        "platform": "android",
+                        "capabilities": ["whatsapp", "flashlight"],
+                        "tool_names": ["set_flashlight", "send_whatsapp"],
+                    }
+                )
+            )
+            peer_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_peer_rpc1"}))
+            assert json.loads(peer_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 1) Inbound list_tools with substring filter returns formatted text + structured schema list
+            peer_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "rpc_list_1",
+                        "from_device_id": "dev_peer_rpc1",
+                        "action": "list_tools",
+                        "payload": {"filter": "telemetry"},
+                    }
+                )
+            )
+            res_list = json.loads(peer_ws.receive_text())
+            assert res_list["type"] == "relay_result"
+            assert res_list["request_id"] == "rpc_list_1"
+            assert res_list["success"] is True
+            assert "pc_get_telemetry" in res_list["output"]
+            tools_arr = res_list["data"]["tools"]
+            assert any(t["name"] == "pc_get_telemetry" and t["risk"] == "SAFE" for t in tools_arr)
+            assert all("params" in t and "description" in t for t in tools_arr)
+
+            # 2) Inbound invoke_tool executes directly through ToolRegistry + audit log
+            peer_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "rpc_inv_1",
+                        "from_device_id": "dev_peer_rpc1",
+                        "action": "invoke_tool",
+                        "payload": {"tool_name": "pc_get_telemetry", "arguments_json": "{}"},
+                    }
+                )
+            )
+            res_inv = json.loads(peer_ws.receive_text())
+            assert res_inv["success"] is True
+            assert "CPU" in res_inv["output"]
+            assert any(log["tool_name"] == "pc_get_telemetry" and log["success"] == 1 for log in db.list_audit_logs(10))
+
+            # 3) Local mesh_list_remote_tools + mesh_remote_tool targeting 'self' (zero network hop)
+            ctx_live = ToolContext(
+                settings_store=store,
+                db=db,
+                gemini_factory=rt.orchestrator.build_gemini_client,
+                phone_hub=rt.phone_hub,
+                notify_ui=rt.broadcast_ui,
+                orchestrator=rt.orchestrator,
+                is_live_voice=True,
+            )
+            self_list = asyncio.run_coroutine_threadsafe(
+                rt.registry.get("mesh_list_remote_tools").execute({"target_device": "self", "filter": "mesh_remote"}, ctx_live),  # type: ignore[union-attr]
+                rt.loop,  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert self_list.success is True
+            assert any(t["name"] == "mesh_remote_tool" for t in self_list.data["tools"])  # type: ignore[index]
+
+            self_inv = asyncio.run_coroutine_threadsafe(
+                rt.registry.get("mesh_remote_tool").execute(  # type: ignore[union-attr]
+                    {"target_device": "self", "tool_name": "pc_get_telemetry", "arguments_json": "{}"}, ctx_live
+                ),
+                rt.loop,  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert self_inv.success is True and "CPU" in self_inv.output
+
+            # 4) Outbound mesh_remote_tool from Live voice relays invoke_tool with live_caller=True to peer
+            captured_peer_req: list[dict] = []
+
+            def _peer_responder() -> None:
+                req = json.loads(peer_ws.receive_text())
+                captured_peer_req.append(req)
+                peer_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "relay_result",
+                            "request_id": req["request_id"],
+                            "from_device_id": "dev_peer_rpc1",
+                            "to_device_id": store.current.device_id,
+                            "success": True,
+                            "output": "Flashlight turned ON.",
+                            "data": {"enabled": True},
+                        }
+                    )
+                )
+
+            t = threading.Thread(target=_peer_responder, daemon=True)
+            t.start()
+            remote_res = asyncio.run_coroutine_threadsafe(
+                rt.registry.get("mesh_remote_tool").execute(  # type: ignore[union-attr]
+                    {
+                        "target_device": "Field Phone",
+                        "tool_name": "set_flashlight",
+                        "arguments_json": '{"enabled": true}',
+                    },
+                    ctx_live,
+                ),
+                rt.loop,  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            t.join(timeout=5.0)
+            assert remote_res.success is True
+            assert "Flashlight turned ON" in remote_res.output
+            assert captured_peer_req[0]["action"] == "invoke_tool"
+            assert captured_peer_req[0]["payload"]["tool_name"] == "set_flashlight"
+            assert captured_peer_req[0]["payload"]["arguments"] == {"enabled": True}
+            assert captured_peer_req[0]["payload"]["live_caller"] is True
+
+
+@pytest.mark.asyncio
+async def test_v530_stateful_per_origin_sessions_and_relay_progress(tmp_path: Path) -> None:
+    """Tests per-origin rolling remote session history, reset_session=True, local history isolation, and relay_progress emission."""
+    from jarvis_win.agent.gemini_client import LlmMessage, LlmResponse, ToolCall
+
+    store = SettingsStore(tmp_path / "v53_sess_settings.json")
+    store.update({"gemini_api_key": "fake-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v53_sess.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    rt = app.state.runtime
+    orch = rt.orchestrator
+    orch._history.append(LlmMessage(role="user", content="Unrelated local desktop turn"))
+
+    seen_histories: list[list[str]] = []
+    call_idx = 0
+
+    class _MultiStepStub:
+        async def complete_streaming(self, _sys, messages, _tools, _on_delta):
+            nonlocal call_idx
+            call_idx += 1
+            seen_histories.append([f"{m.role}:{m.content}" for m in messages])
+            if call_idx == 1:
+                # Turn 1 from Phone A invokes a tool so relay_progress emits!
+                return LlmResponse(
+                    text="",
+                    tool_calls=[ToolCall(id="tc_p1", name="pc_get_telemetry", arguments={})],
+                )
+            return LlmResponse(text=f"[EN] Reply #{call_idx}", tool_calls=[])
+
+    orch.build_llm_client = lambda **_kw: _MultiStepStub()  # type: ignore[assignment]
+
+    ws_frames: list[dict] = []
+
+    class _FakeWs:
+        async def send_text(self, raw: str) -> None:
+            ws_frames.append(json.loads(raw))
+
+    # Turn 1 from dev_phone_a -> calls pc_get_telemetry -> emits relay_progress BEFORE relay_result!
+    await rt.phone_hub._execute_inbound_phone_relay(
+        _FakeWs(),
+        request_id="req_prog_1",
+        action="run_directive",
+        payload={"directive": "Check system CPU load"},
+        reply_to="dev_phone_a",
+    )
+    prog_frames = [f for f in ws_frames if f.get("type") == "relay_progress"]
+    res_frames = [f for f in ws_frames if f.get("type") == "relay_result"]
+    assert len(prog_frames) == 1
+    assert prog_frames[0]["request_id"] == "req_prog_1"
+    assert prog_frames[0]["step"] == 1 and prog_frames[0]["max_steps"] == 14
+    assert prog_frames[0]["tool"] == "pc_get_telemetry"
+    assert len(res_frames) == 1 and res_frames[0]["success"] is True
+
+    # Turn 2 from SAME origin (dev_phone_a) inherits rolling session context from Turn 1
+    ws_frames.clear()
+    await rt.phone_hub._execute_inbound_phone_relay(
+        _FakeWs(),
+        request_id="req_prog_2",
+        action="run_directive",
+        payload={"directive": "And how much RAM was that?"},
+        reply_to="dev_phone_a",
+    )
+    turn2_hist = seen_histories[-1]
+    assert any("Check system CPU load" in entry for entry in turn2_hist)
+    assert any("And how much RAM was that?" in entry for entry in turn2_hist)
+    assert all("Unrelated local desktop turn" not in entry for entry in turn2_hist)
+
+    # Turn from DIFFERENT origin (dev_tablet_b) is completely isolated from dev_phone_a
+    await rt.phone_hub._execute_inbound_phone_relay(
+        _FakeWs(),
+        request_id="req_tab_1",
+        action="run_directive",
+        payload={"directive": "Fresh tablet goal"},
+        reply_to="dev_tablet_b",
+    )
+    tab_hist = seen_histories[-1]
+    assert len(tab_hist) == 1 and "Fresh tablet goal" in tab_hist[0]
+
+    # Turn 3 from dev_phone_a with reset_session=True clears its history cleanly
+    await rt.phone_hub._execute_inbound_phone_relay(
+        _FakeWs(),
+        request_id="req_prog_3",
+        action="run_directive",
+        payload={"directive": "Start over cleanly", "reset_session": True},
+        reply_to="dev_phone_a",
+    )
+    reset_hist = seen_histories[-1]
+    assert len(reset_hist) == 1 and "Start over cleanly" in reset_hist[0]
+
+    # Local _history remained completely untouched throughout
+    assert len(orch._history) == 1 and orch._history[0].content == "Unrelated local desktop turn"
+    db.close()
+
+
+def test_v530_parked_2phase_confirmations_and_targeted_routing(tmp_path: Path) -> None:
+    """Tests deadlock-free 2-phase CONFIRMATION_REQUIRED, targeted confirm_prompt, confirm_action approve/deny, and confirm_reply."""
+    from jarvis_win.tools.base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
+
+    executed_args: list[dict] = []
+
+    class _MockSensitiveTool(JarvisTool):
+        spec = ToolSpec(
+            name="mock_sensitive_op",
+            description="Sensitive test operation.",
+            risk_level=RiskLevel.SENSITIVE,
+            params=[ToolParam("target", "string", "Target name", required=True)],
+        )
+
+        def confirmation_summary(self, args: dict) -> str:
+            return f"run sensitive op on {args.get('target', 'unknown')}"
+
+        async def execute(self, args: dict, ctx: ToolContext) -> ToolResult:
+            executed_args.append(dict(args))
+            return ToolResult.ok(f"Sensitive op succeeded on {args.get('target')}.")
+
+    store = SettingsStore(tmp_path / "v53_cnf_settings.json")
+    store.update({"device_name": "Workstation X", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v53_cnf.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    app.state.runtime.registry.register(_MockSensitiveTool())
+
+    with TestClient(app) as client:
+        tok = store.current.pc_bridge_token
+        with client.websocket_connect(f"/ws/mesh?token={tok}") as ph_ws, client.websocket_connect(
+            f"/ws/mesh?token={tok}"
+        ) as tb_ws:
+            for ws, did, name, dtype in (
+                (ph_ws, "dev_ph_cnf", "Caller Phone", "phone"),
+                (tb_ws, "dev_tb_cnf", "Bystander Tablet", "tablet"),
+            ):
+                assert json.loads(ws.receive_text())["type"] == "hello"
+                assert json.loads(ws.receive_text())["type"] == "sync_delta"
+                ws.send_text(json.dumps({"type": "hello", "device_id": did, "device_name": name, "device_type": dtype}))
+                ws.send_text(json.dumps({"type": "heartbeat", "device_id": did}))
+                assert json.loads(ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 1) Live caller invokes sensitive tool -> returns CONFIRMATION_REQUIRED + targeted confirm_prompt ONLY to ph_ws
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "cnf_inv_1",
+                        "from_device_id": "dev_ph_cnf",
+                        "action": "invoke_tool",
+                        "payload": {
+                            "tool_name": "mock_sensitive_op",
+                            "arguments": {"target": "reactor"},
+                            "live_caller": True,
+                        },
+                    }
+                )
+            )
+            f1 = json.loads(ph_ws.receive_text())
+            f2 = json.loads(ph_ws.receive_text())
+            by_type = {f1["type"]: f1, f2["type"]: f2}
+            assert "confirm_prompt" in by_type and "relay_result" in by_type
+            cp = by_type["confirm_prompt"]
+            rr = by_type["relay_result"]
+            assert cp["to_device_id"] == "dev_ph_cnf"
+            assert cp["from_device_name"] == "Workstation X"
+            cid1 = cp["confirm_id"]
+            assert f"CONFIRMATION_REQUIRED [confirm_id={cid1}]" in rr["output"]
+            assert f"value='{cid1}:approve'" in rr["output"]
+            assert executed_args == []
+
+            # Bystander tablet did NOT receive the targeted confirm_prompt
+            tb_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_tb_cnf"}))
+            assert json.loads(tb_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 2) Approve via confirm_action(value="<cid>:approve") -> executes tool and returns output!
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "cnf_act_1",
+                        "from_device_id": "dev_ph_cnf",
+                        "action": "confirm_action",
+                        "payload": {"value": f"{cid1}:approve"},
+                    }
+                )
+            )
+            app_res = json.loads(ph_ws.receive_text())
+            assert app_res["type"] == "relay_result" and app_res["request_id"] == "cnf_act_1"
+            assert app_res["success"] is True
+            assert "Sensitive op succeeded on reactor" in app_res["output"]
+            assert executed_args == [{"target": "reactor"}]
+
+            # 3) Park a second confirmation and DENY via confirm_action(value="<cid>:deny")
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "cnf_inv_2",
+                        "from_device_id": "dev_ph_cnf",
+                        "action": "invoke_tool",
+                        "payload": {
+                            "tool_name": "mock_sensitive_op",
+                            "arguments": {"target": "vault"},
+                            "live_caller": True,
+                        },
+                    }
+                )
+            )
+            g1 = json.loads(ph_ws.receive_text())
+            g2 = json.loads(ph_ws.receive_text())
+            cid2 = (g1 if g1["type"] == "confirm_prompt" else g2)["confirm_id"]
+
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "cnf_act_2",
+                        "from_device_id": "dev_ph_cnf",
+                        "action": "confirm_action",
+                        "payload": {"value": f"{cid2}:deny"},
+                    }
+                )
+            )
+            deny_res = json.loads(ph_ws.receive_text())
+            assert deny_res["request_id"] == "cnf_act_2" and deny_res["success"] is True
+            assert "cancelled" in deny_res["output"].lower() or "denied" in deny_res["output"].lower()
+            assert executed_args == [{"target": "reactor"}]  # vault was NOT executed!
+
+            # 4) Park a third confirmation and approve via 1-tap UI confirm_reply frame!
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "relay_tool",
+                        "request_id": "cnf_inv_3",
+                        "from_device_id": "dev_ph_cnf",
+                        "action": "invoke_tool",
+                        "payload": {
+                            "tool_name": "mock_sensitive_op",
+                            "arguments": {"target": "shield"},
+                            "live_caller": True,
+                        },
+                    }
+                )
+            )
+            h1 = json.loads(ph_ws.receive_text())
+            h2 = json.loads(ph_ws.receive_text())
+            cid3 = (h1 if h1["type"] == "confirm_prompt" else h2)["confirm_id"]
+            ph_ws.send_text(json.dumps({"type": "confirm_reply", "confirm_id": cid3, "approved": True}))
+            ph_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_ph_cnf"}))
+            assert json.loads(ph_ws.receive_text())["type"] == "heartbeat_ack"
+            # Wait briefly for async task completion
+            import time as _t
+
+            deadline = _t.monotonic() + 2.0
+            while len(executed_args) < 2 and _t.monotonic() < deadline:
+                _t.sleep(0.05)
+            assert executed_args[-1] == {"target": "shield"}
+
+
+def test_v530_remote_control_mode_rest_tool_quick_exit_and_relay_progress_ui(tmp_path: Path) -> None:
+    """Tests Remote Control Mode (mesh_remote_session, /ui/remote-session, /ui/bootstrap, proxying, quick-exit, and relay_progress UI)."""
+    import threading
+    from jarvis_win.tools.base import ToolContext
+
+    store = SettingsStore(tmp_path / "v53_rcm_settings.json")
+    store.update({"device_name": "Command PC", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v53_rcm.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        tok = store.current.pc_bridge_token
+
+        # Bootstrap & GET /ui/remote-session start inactive
+        boot = client.get("/ui/bootstrap").json()
+        assert boot["remote_session"]["active"] is False
+        assert client.get("/ui/remote-session").json()["active"] is False
+
+        with client.websocket_connect("/ws/ui") as ui_ws, client.websocket_connect(f"/ws/mesh?token={tok}") as ph_ws:
+            init_ev = json.loads(ui_ws.receive_text())
+            assert init_ev["type"] == "init" and init_ev["remote_session"]["active"] is False
+            assert json.loads(ph_ws.receive_text())["type"] == "hello"
+            assert json.loads(ph_ws.receive_text())["type"] == "sync_delta"
+
+            ph_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "device_id": "dev_rcm_phone",
+                        "device_name": "Pocket Phone",
+                        "device_type": "phone",
+                        "platform": "android",
+                    }
+                )
+            )
+            ph_ws.send_text(json.dumps({"type": "heartbeat", "device_id": "dev_rcm_phone"}))
+            assert json.loads(ph_ws.receive_text())["type"] == "heartbeat_ack"
+
+            # 1) Start Remote Control Mode via POST /ui/remote-session
+            set_res = client.post("/ui/remote-session", json={"target_device": "Pocket Phone"})
+            assert set_res.status_code == 200
+            body = set_res.json()
+            assert body["active"] is True
+            assert body["target_device_id"] == "dev_rcm_phone"
+            assert body["target_device_name"] == "Pocket Phone"
+
+            saw_rs_ev = False
+            for _ in range(10):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "remote_session" and ev.get("active") is True:
+                    saw_rs_ev = True
+                    break
+            assert saw_rs_ev is True
+
+            # 2) Local directive proxies directly to Pocket Phone AND peer streams relay_progress back to UI!
+            def _phone_exec() -> None:
+                req = json.loads(ph_ws.receive_text())
+                assert req["type"] == "relay_tool" and req["action"] == "run_directive"
+                assert req["payload"]["directive"] == "Open calendar"
+                ph_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "relay_progress",
+                            "request_id": req["request_id"],
+                            "from_device_id": "dev_rcm_phone",
+                            "from_device_name": "Pocket Phone",
+                            "to_device_id": store.current.device_id,
+                            "step": 1,
+                            "max_steps": 6,
+                            "tool": "open_app",
+                            "detail": "Opening Calendar",
+                        }
+                    )
+                )
+                ph_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "relay_result",
+                            "request_id": req["request_id"],
+                            "from_device_id": "dev_rcm_phone",
+                            "to_device_id": store.current.device_id,
+                            "success": True,
+                            "output": "Calendar opened on Pocket Phone.",
+                        }
+                    )
+                )
+
+            t = threading.Thread(target=_phone_exec, daemon=True)
+            t.start()
+            dir_res = client.post("/ui/directive", json={"text": "Open calendar", "speak": False})
+            t.join(timeout=5.0)
+            assert dir_res.status_code == 200
+            assert "Calendar opened on Pocket Phone" in dir_res.json()["reply"]
+
+            saw_progress = False
+            for _ in range(12):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "relay_progress":
+                    assert ev["from_device_name"] == "Pocket Phone"
+                    assert ev["step"] == 1 and ev["max_steps"] == 6 and ev["tool"] == "open_app"
+                    saw_progress = True
+                    break
+            assert saw_progress is True
+
+            # 3) Voice/text quick-exit phrase exits Remote Control Mode locally without touching phone!
+            exit_res = client.post("/ui/directive", json={"text": "switch back", "speak": False})
+            assert exit_res.status_code == 200
+            assert "Back on this PC" in exit_res.json()["reply"]
+            assert client.get("/ui/remote-session").json()["active"] is False
+
+            # 4) mesh_remote_session tool start / status / German quick-exit ('fernsteuerung beenden')
+            ctx = ToolContext(
+                settings_store=store,
+                db=db,
+                gemini_factory=rt.orchestrator.build_gemini_client,
+                phone_hub=rt.phone_hub,
+                notify_ui=rt.broadcast_ui,
+                orchestrator=rt.orchestrator,
+            )
+            sess_tool = rt.registry.get("mesh_remote_session")
+            assert sess_tool is not None
+            r_start = asyncio.run_coroutine_threadsafe(
+                sess_tool.execute({"action": "start", "target_device": "dev_rcm_phone"}, ctx),
+                rt.loop,  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert r_start.success is True and r_start.data["active"] is True  # type: ignore[index]
+
+            r_stat = asyncio.run_coroutine_threadsafe(
+                sess_tool.execute({"action": "status"}, ctx),
+                rt.loop,  # type: ignore[arg-type]
+            ).result(timeout=5.0)
+            assert r_stat.success is True and "Pocket Phone" in r_stat.output
+
+            exit_de = client.post("/ui/directive", json={"text": "Fernsteuerung beenden", "speak": False})
+            assert exit_de.status_code == 200 and "Fernsteuerung" in exit_de.json()["reply"]
+            assert client.get("/ui/remote-session").json()["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_v530_screen_capture_uia_fallback_and_desktop_interactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests PcLocateAndClickTool automatic UIA fallback, locked/non-interactive message, and desktop_interactive in /health & /ui/about."""
+    import jarvis_win.tools.windows_uia as uia_mod
+    import jarvis_win.tools.windows_vision as vis_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.windows_uia import PcLocateAndClickTool
+
+    store = SettingsStore(tmp_path / "v53_vis_settings.json")
+    store.update({"gemini_api_key": "fake-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v53_vis.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    # 1) /health, /ui/about, and collect_telemetry report desktop_interactive accurately
+    with TestClient(app) as client:
+        monkeypatch.setattr(vis_mod, "is_desktop_interactive", lambda: False)
+        assert collect_telemetry()["desktop_interactive"] is False
+        assert client.get("/health").json()["desktop_interactive"] is False
+        assert client.get("/ui/about").json()["desktop_interactive"] is False
+
+        monkeypatch.setattr(vis_mod, "is_desktop_interactive", lambda: True)
+        assert collect_telemetry()["desktop_interactive"] is True
+        assert client.get("/health").json()["desktop_interactive"] is True
+        assert client.get("/ui/about").json()["desktop_interactive"] is True
+
+    # 2) Post-navigation settle wait triggers briefly after mark_app_navigation()
+    vis_mod.mark_app_navigation()
+    slept = vis_mod.wait_post_navigation_settle(window_sec=0.08, max_wait_sec=0.05)
+    assert slept > 0.0
+
+    # 3) PcLocateAndClickTool: capture fails + non-interactive desktop -> clear actionable message
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(uia_mod.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(uia_mod, "wait_post_navigation_settle", lambda: 0.0)
+    monkeypatch.setattr(uia_mod, "get_foreground_window_title", lambda: "Chrome")
+    monkeypatch.setattr(uia_mod, "capture_monitors_jpeg_sync", lambda _m, _w=1600: [])
+    monkeypatch.setattr(uia_mod, "is_desktop_interactive", lambda: False)
+
+    db2 = JarvisDatabase(tmp_path / "v53_vis_2.db")
+    app2 = create_app(settings_store=store, db=db2, enable_hardware=False)
+    ctx = ToolContext(
+        settings_store=store,
+        db=db2,
+        gemini_factory=app2.state.runtime.orchestrator.build_gemini_client,
+        phone_hub=app2.state.runtime.phone_hub,
+    )
+    tool = PcLocateAndClickTool()
+    locked_res = await tool.execute({"target": "Search"}, ctx)
+    assert locked_res.success is False
+    assert "non-interactive session" in locked_res.output
+    assert "Start Menu" in locked_res.output
+
+    # 4) PcLocateAndClickTool: capture fails + interactive desktop -> automatic UIA fallback clicks target!
+    monkeypatch.setattr(uia_mod, "is_desktop_interactive", lambda: True)
+    uia_reads: list[str] = []
+    uia_clicks: list[str] = []
+
+    def _fake_read_ui(_max: int = 130, flt: str = "", _win: str = "") -> tuple[bool, str]:
+        uia_reads.append(flt)
+        return True, '[1] Button: "Play" @(400,300)'
+
+    def _fake_click_el(_idx, text, _dbl: bool = False) -> tuple[bool, str]:
+        uia_clicks.append(str(text))
+        return True, f'Clicked [Button] "{text}" at (400, 300).'
+
+    monkeypatch.setattr(uia_mod, "read_ui_tree_sync", _fake_read_ui)
+    monkeypatch.setattr(uia_mod, "click_element_sync", _fake_click_el)
+
+    fb_res = await tool.execute({"target": "Play"}, ctx)
+    assert fb_res.success is True
+    assert "UI Automation fallback" in fb_res.output
+    assert fb_res.data == {"fallback": "uia"}
+    assert uia_reads == ["Play"] and uia_clicks == ["Play"]
+    db2.close()
+
+
+@pytest.mark.asyncio
+async def test_v530_relay_progress_resets_idle_timeout_and_live_directive_parks_confirm(tmp_path: Path) -> None:
+    """Tests that inbound relay_progress resets idle timeout on long multi-step directives and live_caller run_directive parks sensitive tools."""
+    from jarvis_win.agent.gemini_client import LlmResponse, ToolCall
+
+    store = SettingsStore(tmp_path / "v53_prog_to_settings.json")
+    store.update({"gemini_api_key": "fake-key", "device_name": "Alpha PC", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v53_prog_to.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    rt = app.state.runtime
+    hub = rt.phone_hub
+
+    # 1) Inbound relay_progress keeps a pending run_directive alive past idle_timeout_sec!
+    sent_to_peer: list[dict] = []
+
+    class _FakePeerWs:
+        async def send_text(self, raw: str) -> None:
+            sent_to_peer.append(json.loads(raw))
+
+    fake_ws = _FakePeerWs()
+    hub._companions[fake_ws] = {
+        "device_id": "dev_slow_peer",
+        "device_name": "Slow Peer",
+        "device_type": "phone",
+        "platform": "android",
+        "capabilities": [],
+        "last_seen_ms": 0,
+    }
+
+    async def _simulate_progress_then_done() -> None:
+        while not sent_to_peer:
+            await asyncio.sleep(0.02)
+        rid = sent_to_peer[0]["request_id"]
+        for step in (1, 2, 3):
+            await asyncio.sleep(0.18)
+            await hub._dispatch_phone_message(
+                fake_ws,
+                {
+                    "type": "relay_progress",
+                    "request_id": rid,
+                    "from_device_id": "dev_slow_peer",
+                    "from_device_name": "Slow Peer",
+                    "to_device_id": store.current.device_id,
+                    "step": step,
+                    "max_steps": 3,
+                    "tool": f"step_tool_{step}",
+                    "detail": f"Working step {step}",
+                },
+            )
+        await asyncio.sleep(0.10)
+        await hub._dispatch_phone_message(
+            fake_ws,
+            {
+                "type": "relay_result",
+                "request_id": rid,
+                "from_device_id": "dev_slow_peer",
+                "to_device_id": store.current.device_id,
+                "success": True,
+                "output": "Finished after 3 progress heartbeats!",
+            },
+        )
+
+    sim_task = asyncio.create_task(_simulate_progress_then_done())
+    ok, out, _data = await hub.relay_to_device(
+        "dev_slow_peer",
+        "run_directive",
+        {"directive": "Long multi-step flow"},
+        idle_timeout_sec=0.38,
+        hard_cap_sec=3.0,
+    )
+    await sim_task
+    assert ok is True
+    assert "Finished after 3 progress heartbeats" in out
+
+    # 2) run_directive with live_caller=True hitting sensitive pc_run_powershell parks cleanly without blocking
+    class _SensitiveDirectiveStub:
+        async def complete_streaming(self, _sys, _msgs, _tools, _on_delta):
+            return LlmResponse(
+                text="",
+                tool_calls=[ToolCall(id="tc_ps_1", name="pc_run_powershell", arguments={"command": "Get-Date"})],
+            )
+
+    rt.orchestrator.build_llm_client = lambda **_kw: _SensitiveDirectiveStub()  # type: ignore[assignment]
+    reply = await rt._handle_remote_directive(
+        "Run Get-Date in PowerShell",
+        origin_device_id="dev_slow_peer",
+        request_id="req_live_ps",
+        live_caller=True,
+    )
+    assert "CONFIRMATION_REQUIRED [confirm_id=" in reply
+    assert "action='confirm_action'" in reply
+    db.close()
+
 
 

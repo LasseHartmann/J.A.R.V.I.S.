@@ -10,6 +10,7 @@ import webbrowser
 from typing import Any
 
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
+from .windows_vision import mark_app_navigation
 
 # Win32 Virtual-Key codes
 _VK_MEDIA_NEXT = 0xB0
@@ -113,6 +114,7 @@ class PcOpenUrlTool(JarvisTool):
         if not raw.startswith(("http://", "https://")):
             raw = "https://" + raw
         await asyncio.to_thread(webbrowser.open, raw)
+        mark_app_navigation()
         return ToolResult.ok(f"Opened {raw} in your default browser.")
 
 

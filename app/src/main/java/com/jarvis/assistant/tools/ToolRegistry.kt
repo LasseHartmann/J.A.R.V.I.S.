@@ -23,7 +23,11 @@ class ToolRegistry(
     private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
     prepareScreenForPilot: suspend () -> Unit = {},
     pcBaseUrlProvider: () -> String = { settingsProvider().pcBridgeUrl },
-    private val meshClientProvider: () -> JarvisPcLinkClient? = { null }
+    private val meshClientProvider: () -> JarvisPcLinkClient? = { null },
+    private val isLiveVoiceProvider: () -> Boolean = { false },
+    private val getRemoteControlTarget: () -> Pair<String, String>? = { null },
+    private val setRemoteControlTarget: (String, String) -> Unit = { _, _ -> },
+    private val clearRemoteControlTarget: () -> Unit = {}
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
@@ -92,10 +96,19 @@ class ToolRegistry(
             AlexaTriggerRoutineTool(settingsProvider),
             AlexaAnnounceTool(settingsProvider),
             AlexaAppCommandTool(context, prepareScreenForPilot),
-            PcBridgeActionTool(settingsProvider, pcBaseUrlProvider, meshClientProvider),
-            // Unified N-Device Mesh Tools (v5.0.0)
+            PcBridgeActionTool(settingsProvider, pcBaseUrlProvider, meshClientProvider, isLiveVoiceProvider),
+            // Unified N-Device Mesh Tools (v5.0.0 — v5.3.0 Universal 1:1 Parity)
             MeshListDevicesTool(settingsProvider, meshClientProvider),
-            MeshDeviceActionTool(settingsProvider, meshClientProvider),
+            MeshDeviceActionTool(settingsProvider, meshClientProvider, isLiveVoiceProvider),
+            MeshRemoteTool(settingsProvider, meshClientProvider, isLiveVoiceProvider),
+            MeshListRemoteToolsTool(settingsProvider, meshClientProvider),
+            MeshRemoteSessionTool(
+                settingsProvider = settingsProvider,
+                meshClientProvider = meshClientProvider,
+                getRemoteTarget = getRemoteControlTarget,
+                setRemoteTarget = setRemoteControlTarget,
+                clearRemoteTarget = clearRemoteControlTarget
+            ),
             MeshRenameDeviceTool(settingsProvider, meshClientProvider),
             MeshIntercomAnnounceTool(settingsProvider, meshClientProvider),
             MeshHandoffMediaTool(settingsProvider, meshClientProvider),
@@ -124,7 +137,9 @@ class ToolRegistry(
                     "control_ir_device" -> hasIrBlaster
                     "pc_bridge_action" -> pcLinked
                     "mesh_list_devices", "mesh_rename_device" -> meshClient != null
-                    "mesh_device_action", "mesh_intercom_announce", "mesh_handoff_media" -> meshClient != null && (hasMeshRemote || pcLinked)
+                    "mesh_device_action", "mesh_intercom_announce", "mesh_handoff_media",
+                    "mesh_remote_tool", "mesh_list_remote_tools", "mesh_remote_session" ->
+                        meshClient != null && (hasMeshRemote || pcLinked)
                     else -> true
                 }
             }

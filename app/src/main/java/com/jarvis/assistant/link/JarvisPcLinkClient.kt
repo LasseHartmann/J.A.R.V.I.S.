@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
@@ -44,6 +45,7 @@ import com.jarvis.assistant.agent.MeshGlobalConfigRecord
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
 import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.agent.PersonaStyle
+import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.agent.VoiceprintSensitivity
 import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.data.JarvisRepository
@@ -51,9 +53,11 @@ import com.jarvis.assistant.data.SecureSettingsStore
 import com.jarvis.assistant.device.CameraPeekHelper
 import com.jarvis.assistant.device.DeviceSetupHelper
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
+import com.jarvis.assistant.device.InstalledAppsRepository
 import com.jarvis.assistant.services.JarvisAccessibilityService
 import com.jarvis.assistant.services.ReminderScheduler
 import com.jarvis.assistant.services.ScreenTreeSerializer
+import com.jarvis.assistant.tools.ToolSpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -222,11 +226,15 @@ class JarvisPcLinkClient(
     private val _meshDevices = MutableStateFlow<List<MeshDeviceRecord>>(emptyList())
     val meshDevices: StateFlow<List<MeshDeviceRecord>> = _meshDevices.asStateFlow()
 
+    private val _activeRemoteProgress = MutableStateFlow("")
+    val activeRemoteProgress: StateFlow<String> = _activeRemoteProgress.asStateFlow()
+
     private val deduplicator = MeshMsgDeduplicator()
     private val outboundLinks = ConcurrentHashMap<String, OutboundWsLink>() // keyed by normalized endpoint URL
     private val inboundLinks = ConcurrentHashMap<String, InboundWsLink>()   // keyed by sessionId
     private val discoveredEndpoints = ConcurrentHashMap<String, Long>()     // baseUrl -> discoveredAtMs
     private val pendingRelayWaiters = ConcurrentHashMap<String, CompletableDeferred<MeshRelayOutcome>>()
+    private val pendingRelayHeartbeats = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var discoveredBaseUrl: String? = null
@@ -248,6 +256,18 @@ class JarvisPcLinkClient(
 
     @Volatile
     var onRemoteConfirmPrompt: (suspend (tool: String, summary: String) -> Boolean)? = null
+
+    @Volatile
+    var onRemoteConfirmPromptWithMeta: (suspend (confirmId: String, fromDeviceId: String, fromDeviceName: String, tool: String, summary: String) -> Boolean)? = null
+
+    @Volatile
+    var onRemoteConfirmBanner: ((confirmId: String, fromDeviceId: String, fromDeviceName: String, tool: String, summary: String) -> Unit)? = null
+
+    @Volatile
+    var onDismissRemoteConfirmBanner: ((confirmId: String) -> Unit)? = null
+
+    @Volatile
+    var onSpeakRemoteReply: ((reply: String, language: SpokenLanguage) -> Unit)? = null
 
     @Volatile
     var onSettingsRemotelyApplied: (() -> Unit)? = null
@@ -353,11 +373,40 @@ class JarvisPcLinkClient(
         val cid = "ph_cnf_${UUID.randomUUID().toString().take(8)}"
         activeRemoteConfirmId.set(cid)
         val summary = pending.detail.ifBlank { pending.title }
-        val targetId = activeDirectiveSenderId.get().orEmpty().ifBlank { "*" }
+        val targetId = activeDirectiveSenderId.get().orEmpty().trim().ifBlank { "*" }
+        val selfName = settingsStore.current().effectiveDeviceName()
         val msg = wrapEnvelope("confirm_prompt", toDeviceId = targetId) {
             put("confirm_id", cid)
             put("tool", pending.toolCall.name)
             put("summary", summary)
+            put("from_device_name", selfName)
+            put("two_phase", false)
+        }
+        return sendTargetedOrBroadcast(targetId, msg)
+    }
+
+    /**
+     * Sends a non-blocking 1-tap confirmation UI banner strictly to [originDeviceId]
+     * for a 2-phase parked confirmation triggered by a live voice caller.
+     */
+    fun sendParkedConfirmBanner(
+        confirmId: String,
+        toolName: String,
+        summary: String,
+        originDeviceId: String
+    ): Boolean {
+        val links = allActiveLinks()
+        if (links.isEmpty()) return false
+        val selfId = settingsStore.current().deviceId
+        val targetId = originDeviceId.trim().ifBlank { activeDirectiveSenderId.get().orEmpty().trim() }
+        if (targetId.isBlank() || targetId == selfId) return false
+        val selfName = settingsStore.current().effectiveDeviceName()
+        val msg = wrapEnvelope("confirm_prompt", toDeviceId = targetId) {
+            put("confirm_id", confirmId)
+            put("tool", toolName)
+            put("summary", summary)
+            put("from_device_name", selfName)
+            put("two_phase", true)
         }
         return sendTargetedOrBroadcast(targetId, msg)
     }
@@ -693,7 +742,7 @@ class JarvisPcLinkClient(
 
         val normAction = action.trim().lowercase()
         val relayTimeoutMs = when (normAction) {
-            "run_directive" -> DIRECTIVE_RELAY_TIMEOUT_MS
+            "run_directive" -> DIRECTIVE_IDLE_TIMEOUT_MS
             "analyze_screen", "look_with_camera", "camera_peek", "beam_screenshot", "receive_file" -> MEDIA_RELAY_TIMEOUT_MS
             else -> RELAY_TIMEOUT_MS
         }
@@ -702,6 +751,13 @@ class JarvisPcLinkClient(
             val reqId = "req_${UUID.randomUUID().toString().take(10)}"
             val deferred = CompletableDeferred<MeshRelayOutcome>()
             pendingRelayWaiters[reqId] = deferred
+            pendingRelayHeartbeats[reqId] = System.currentTimeMillis()
+            if (normAction == "run_directive" || normAction == "invoke_tool") {
+                val toolHint = if (normAction == "invoke_tool") {
+                    payload.optString("tool_name").ifBlank { payload.optString("value") }.replace('_', ' ').trim()
+                } else "Working..."
+                _activeRemoteProgress.value = "${target.displayName} · ${toolHint.ifBlank { "Working..." }}"
+            }
             val msg = wrapEnvelope("relay_tool", toDeviceId = target.deviceId) {
                 put("request_id", reqId)
                 put("action", normAction)
@@ -710,9 +766,27 @@ class JarvisPcLinkClient(
             val sent = sendTargetedOrBroadcast(target.deviceId, msg)
             if (sent) {
                 val awaited = try {
-                    withTimeoutOrNull(relayTimeoutMs) { deferred.await() }
+                    if (normAction == "run_directive") {
+                        awaitRelayWithProgressHeartbeat(
+                            reqId = reqId,
+                            deferred = deferred,
+                            idleTimeoutMs = DIRECTIVE_IDLE_TIMEOUT_MS,
+                            hardCapMs = DIRECTIVE_HARD_CAP_MS
+                        )
+                    } else {
+                        withTimeoutOrNull(relayTimeoutMs) { deferred.await() }
+                    }
                 } finally {
                     pendingRelayWaiters.remove(reqId)
+                    pendingRelayHeartbeats.remove(reqId)
+                    if (pendingRelayWaiters.isEmpty()) {
+                        _activeRemoteProgress.value = ""
+                    }
+                    if (normAction == "confirm_action") {
+                        parseConfirmActionPayload(payload)?.first?.let { cid ->
+                            onDismissRemoteConfirmBanner?.invoke(cid)
+                        }
+                    }
                 }
                 if (awaited != null) return awaited
                 // Never fall through to HTTP POST /action after a directive/action was already transmitted over WS;
@@ -723,6 +797,10 @@ class JarvisPcLinkClient(
                 )
             } else {
                 pendingRelayWaiters.remove(reqId)
+                pendingRelayHeartbeats.remove(reqId)
+                if (pendingRelayWaiters.isEmpty()) {
+                    _activeRemoteProgress.value = ""
+                }
             }
         }
 
@@ -744,6 +822,26 @@ class JarvisPcLinkClient(
             false,
             "${target.displayName} (${target.deviceType}) is currently offline or unreachable on the mesh."
         )
+    }
+
+    private suspend fun awaitRelayWithProgressHeartbeat(
+        reqId: String,
+        deferred: CompletableDeferred<MeshRelayOutcome>,
+        idleTimeoutMs: Long,
+        hardCapMs: Long
+    ): MeshRelayOutcome? {
+        val startMs = System.currentTimeMillis()
+        while (true) {
+            if (deferred.isCompleted) return deferred.await()
+            val now = System.currentTimeMillis()
+            val lastBeat = pendingRelayHeartbeats[reqId] ?: startMs
+            val remainingIdle = (lastBeat + idleTimeoutMs) - now
+            val remainingHard = (startMs + hardCapMs) - now
+            val waitMs = minOf(remainingIdle, remainingHard)
+            if (waitMs <= 0L) return null
+            val res = withTimeoutOrNull(waitMs.coerceAtMost(2_000L)) { deferred.await() }
+            if (res != null) return res
+        }
     }
 
     private suspend fun postHttpActionToEndpoints(
@@ -770,7 +868,11 @@ class JarvisPcLinkClient(
                         MeshRelayOutcome(true, msg, parsed)
                     } else {
                         val err = parsed?.optString("error").orEmpty().ifBlank { txt.take(160) }
-                        MeshRelayOutcome(false, "$deviceLabel returned HTTP ${resp.code}: $err", parsed)
+                        if (err.startsWith(JarvisOrchestrator.CONFIRMATION_REQUIRED_PREFIX)) {
+                            MeshRelayOutcome(false, err, parsed)
+                        } else {
+                            MeshRelayOutcome(false, "$deviceLabel returned HTTP ${resp.code}: $err", parsed)
+                        }
                     }
                 }
             }
@@ -1380,7 +1482,12 @@ class JarvisPcLinkClient(
         if (action.isBlank()) {
             return false to JSONObject().put("ok", false).put("error", "Missing action")
         }
-        val outcome = executeLocalMeshAction(action, body, senderDeviceId = body.optString("from_device_id"))
+        val outcome = executeLocalMeshAction(
+            action = action,
+            payload = body,
+            senderDeviceId = body.optString("from_device_id"),
+            requestId = body.optString("request_id")
+        )
         val resp = JSONObject()
             .put("ok", outcome.success)
             .put("message", outcome.output)
@@ -1555,6 +1662,7 @@ class JarvisPcLinkClient(
     private fun sendHelloAndSync(link: MeshSocketLink) {
         val s = settingsStore.current()
         val selfRec = buildSelfDeviceRecord(repository.getMeshDevice(s.deviceId))
+        val toolNames = runCatching { orchestratorProvider().allToolSpecs().map { it.name } }.getOrDefault(emptyList())
         val hello = wrapEnvelope("hello", toDeviceId = link.peerDeviceId ?: "*") {
             put("device_id", s.deviceId)
             put("hostname", s.effectiveDeviceName())
@@ -1562,6 +1670,7 @@ class JarvisPcLinkClient(
             put("device_type", s.deviceType)
             put("platform", "android")
             put("capabilities", JSONArray(selfRec.capabilities))
+            put("tool_names", JSONArray(toolNames))
             put("lan_urls", JSONArray(selfRec.lanUrls))
             put("vpn_urls", JSONArray(selfRec.vpnUrls))
             put("app_version", BuildConfig.VERSION_NAME)
@@ -1865,29 +1974,69 @@ class JarvisPcLinkClient(
             }
 
             "confirm_reply" -> {
-                val cid = msg.optString("confirm_id")
-                val expected = activeRemoteConfirmId.get()
-                if (expected == null || cid.isBlank() || cid == expected) {
-                    activeRemoteConfirmId.set(null)
-                    val approved = msg.optBoolean("approved", false)
-                    orchestratorProvider().resolveConfirmation(approved)
+                val cid = msg.optString("confirm_id").trim()
+                val approved = msg.optBoolean("approved", false)
+                val orch = orchestratorProvider()
+                if (cid.isNotBlank() && orch.hasParkedRemoteConfirmation(cid)) {
+                    scope.launch {
+                        orch.resolveParkedRemoteConfirmation(cid, approved)
+                    }
+                } else {
+                    val expected = activeRemoteConfirmId.get()
+                    if (expected == null || cid.isBlank() || cid == expected) {
+                        activeRemoteConfirmId.set(null)
+                        orch.resolveConfirmation(approved)
+                    }
                 }
             }
 
             "confirm_prompt" -> {
-                val cid = msg.optString("confirm_id")
+                val cid = msg.optString("confirm_id").trim()
                 val tool = msg.optString("tool", "mesh_action")
                 val summary = msg.optString("summary", "confirm remote device action")
+                val fromDeviceName = msg.optString("from_device_name").trim()
+                    .ifBlank { resolveSenderDisplayName(fromId) }
+                val twoPhase = msg.optBoolean("two_phase", false)
                 val replyTarget = fromId.ifBlank { "*" }
-                scope.launch {
-                    val approved = runCatching {
-                        onRemoteConfirmPrompt?.invoke(tool, summary) ?: false
-                    }.getOrDefault(false)
-                    val reply = wrapEnvelope("confirm_reply", toDeviceId = replyTarget) {
-                        put("confirm_id", cid)
-                        put("approved", approved)
+                if (twoPhase) {
+                    onRemoteConfirmBanner?.invoke(cid, fromId, fromDeviceName, tool, summary)
+                } else {
+                    scope.launch {
+                        val approved = runCatching {
+                            onRemoteConfirmPromptWithMeta?.invoke(cid, fromId, fromDeviceName, tool, summary)
+                                ?: onRemoteConfirmPrompt?.invoke(tool, summary)
+                                ?: false
+                        }.getOrDefault(false)
+                        val reply = wrapEnvelope("confirm_reply", toDeviceId = replyTarget) {
+                            put("confirm_id", cid)
+                            put("approved", approved)
+                        }
+                        sendTargetedOrBroadcast(replyTarget, reply)
                     }
-                    sendTargetedOrBroadcast(replyTarget, reply)
+                }
+            }
+
+            "relay_progress" -> {
+                val rid = msg.optString("request_id").trim()
+                val detail = msg.optString("detail").trim()
+                    .ifBlank { msg.optString("tool").trim().replace('_', ' ') }
+                val step = msg.optInt("step", 0)
+                val maxSteps = msg.optInt("max_steps", 0)
+                if (rid.isNotBlank() && pendingRelayWaiters.containsKey(rid)) {
+                    pendingRelayHeartbeats[rid] = System.currentTimeMillis()
+                }
+                val peerName = resolveSenderDisplayName(fromId)
+                val label = buildString {
+                    append(peerName)
+                    if (detail.isNotBlank()) {
+                        append(" · ")
+                        append(detail)
+                    } else if (step > 0 && maxSteps > 0) {
+                        append(" · Step $step/$maxSteps")
+                    }
+                }
+                if (label.isNotBlank()) {
+                    _activeRemoteProgress.value = label
                 }
             }
 
@@ -1931,7 +2080,7 @@ class JarvisPcLinkClient(
                 val payload = msg.optJSONObject("payload") ?: JSONObject()
                 val replyTarget = fromId.ifBlank { "*" }
                 scope.launch {
-                    val outcome = executeLocalMeshAction(action, payload, senderDeviceId = fromId)
+                    val outcome = executeLocalMeshAction(action, payload, senderDeviceId = fromId, requestId = rid)
                     val reply = wrapEnvelope("relay_result", toDeviceId = replyTarget) {
                         put("request_id", rid)
                         put("success", outcome.success)
@@ -2093,10 +2242,72 @@ class JarvisPcLinkClient(
     private suspend fun executeLocalMeshAction(
         action: String,
         payload: JSONObject,
-        senderDeviceId: String
+        senderDeviceId: String,
+        requestId: String = ""
     ): MeshRelayOutcome {
-        val selfName = settingsStore.current().effectiveDeviceName()
+        val selfSettings = settingsStore.current()
+        val selfName = selfSettings.effectiveDeviceName()
+        val selfId = selfSettings.deviceId
         return when (action) {
+            "list_tools" -> {
+                val filter = payload.optString("filter").ifBlank { payload.optString("value") }.trim()
+                val specs = orchestratorProvider().allToolSpecs()
+                formatToolListPayload(selfName, specs, filter)
+            }
+
+            "invoke_tool" -> {
+                val toolName = payload.optString("tool_name")
+                    .ifBlank { payload.optString("value") }
+                    .trim()
+                if (toolName.isBlank()) {
+                    return MeshRelayOutcome(false, "Missing 'tool_name' for invoke_tool.")
+                }
+                val argsObj = parseInvokeToolArguments(payload)
+                val liveCaller = payload.optBoolean("live_caller", false)
+                val isRemoteSender = senderDeviceId.isNotBlank() && senderDeviceId != selfId
+                val wakeLock = if (toolName in UI_APP_TOOL_NAMES) acquireBriefScreenWakeLock("invoke_$toolName") else null
+                if (isRemoteSender) {
+                    activeLaptopDirectiveCount.incrementAndGet()
+                    activeDirectiveSenderId.set(senderDeviceId)
+                }
+                try {
+                    val (ok, output) = orchestratorProvider().executeRemoteTool(
+                        toolName = toolName,
+                        arguments = argsObj,
+                        originDeviceId = senderDeviceId,
+                        liveCaller = liveCaller
+                    )
+                    MeshRelayOutcome(success = ok, output = output)
+                } catch (err: Throwable) {
+                    MeshRelayOutcome(false, "Remote tool '$toolName' failed on $selfName: ${err.message}")
+                } finally {
+                    releaseWakeLockSafely(wakeLock)
+                    if (isRemoteSender) {
+                        activeLaptopDirectiveCount.decrementAndGet()
+                        activeRemoteConfirmId.set(null)
+                        activeDirectiveSenderId.set(null)
+                    }
+                }
+            }
+
+            "confirm_action" -> {
+                val parsed = parseConfirmActionPayload(payload)
+                    ?: return MeshRelayOutcome(false, "Missing confirmation payload (expected '<confirm_id>:approve' or '<confirm_id>:deny').")
+                val (confirmId, approved) = parsed
+                val orch = orchestratorProvider()
+                if (orch.hasParkedRemoteConfirmation(confirmId)) {
+                    val (ok, output) = orch.resolveParkedRemoteConfirmation(confirmId, approved)
+                    MeshRelayOutcome(success = ok, output = output)
+                } else if (activeRemoteConfirmId.get() == confirmId) {
+                    activeRemoteConfirmId.set(null)
+                    orch.resolveConfirmation(approved)
+                    MeshRelayOutcome(true, if (approved) "Approved confirmation $confirmId." else "Denied confirmation $confirmId.")
+                } else {
+                    val (ok, output) = orch.resolveParkedRemoteConfirmation(confirmId, approved)
+                    MeshRelayOutcome(success = ok, output = output)
+                }
+            }
+
             "ring_locator", "ping", "ring" -> {
                 playPhoneLocatorAlarm()
                 MeshRelayOutcome(true, "Ringing Stark locator beacon on $selfName.")
@@ -2141,13 +2352,38 @@ class JarvisPcLinkClient(
                     .ifBlank { payload.optString("text") }
                     .trim()
                 if (directive.isBlank()) return MeshRelayOutcome(false, "Empty directive.")
+                val speakOnTarget = payload.optBoolean("speak_on_target", false)
+                val resetSession = payload.optBoolean("reset_session", false)
+                val liveCaller = payload.optBoolean("live_caller", false)
+                val isRemoteSender = senderDeviceId.isNotBlank() && senderDeviceId != selfId
+                val replyTarget = if (isRemoteSender) senderDeviceId else ""
                 activeLaptopDirectiveCount.incrementAndGet()
-                if (senderDeviceId.isNotBlank() && senderDeviceId != settingsStore.current().deviceId) {
+                if (isRemoteSender) {
                     activeDirectiveSenderId.set(senderDeviceId)
                 }
+                val wakeLock = acquireBriefScreenWakeLock("directive")
                 val orch = orchestratorProvider()
                 try {
-                    val outcome = orch.processUserInput(directive, emptyList(), isRemoteDirective = true)
+                    val outcome = orch.processUserInput(
+                        rawInput = directive,
+                        recentHistory = emptyList(),
+                        isRemoteDirective = true,
+                        originDeviceId = senderDeviceId,
+                        resetSession = resetSession,
+                        liveCaller = liveCaller,
+                        onRemoteStepProgress = { step, maxSteps, toolName, detail ->
+                            if (requestId.isNotBlank() && replyTarget.isNotBlank()) {
+                                val progressFrame = wrapEnvelope("relay_progress", toDeviceId = replyTarget) {
+                                    put("request_id", requestId)
+                                    put("step", step)
+                                    put("max_steps", maxSteps)
+                                    put("tool", toolName)
+                                    put("detail", detail)
+                                }
+                                sendTargetedOrBroadcast(replyTarget, progressFrame)
+                            }
+                        }
+                    )
                     val isLocked = runCatching {
                         (context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
                     }.getOrDefault(false)
@@ -2158,10 +2394,14 @@ class JarvisPcLinkClient(
                         " (Note: $selfName's screen is currently locked — unlock it to allow UI screen control.)"
                     } else ""
                     val replyText = (outcome.reply.ifBlank { "Executed on $selfName." } + lockedHint).trim()
+                    if (speakOnTarget && !outcome.aborted && !replyText.startsWith(JarvisOrchestrator.CONFIRMATION_REQUIRED_PREFIX)) {
+                        runCatching { onSpeakRemoteReply?.invoke(replyText, outcome.replyLanguage) }
+                    }
                     MeshRelayOutcome(success = !outcome.aborted, output = replyText)
                 } catch (err: Throwable) {
                     MeshRelayOutcome(false, "Execution error on $selfName: ${err.message}")
                 } finally {
+                    releaseWakeLockSafely(wakeLock)
                     orch.resetToIdle()
                     activeLaptopDirectiveCount.decrementAndGet()
                     activeRemoteConfirmId.set(null)
@@ -2173,14 +2413,18 @@ class JarvisPcLinkClient(
                 val rawUrl = payload.optString("url").ifBlank { payload.optString("value") }.trim()
                 if (rawUrl.isBlank()) return MeshRelayOutcome(false, "Missing URL for handoff.")
                 val url = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
-                runCatching {
+                val wakeLock = acquireBriefScreenWakeLock("open_url")
+                try {
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    context.startActivity(intent)
-                    MeshRelayOutcome(true, "Opened $url on $selfName.")
-                }.getOrElse { err ->
-                    MeshRelayOutcome(false, "Could not open URL on $selfName: ${err.message}")
+                    if (InstalledAppsRepository.startActivityWithBalFallback(context, intent)) {
+                        MeshRelayOutcome(true, "Opened $url on $selfName.")
+                    } else {
+                        MeshRelayOutcome(false, "Could not open URL on $selfName.")
+                    }
+                } finally {
+                    releaseWakeLockSafely(wakeLock)
                 }
             }
 
@@ -2195,21 +2439,26 @@ class JarvisPcLinkClient(
                     "bicycling" -> Uri.parse("google.navigation:q=$encodedDest&mode=b")
                     else -> Uri.parse("google.navigation:q=$encodedDest&mode=d")
                 }
-                runCatching {
+                val wakeLock = acquireBriefScreenWakeLock("navigate")
+                try {
                     val intent = Intent(Intent.ACTION_VIEW, navUri).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         if (mode != "transit") setPackage("com.google.android.apps.maps")
                     }
-                    runCatching { context.startActivity(intent) }.getOrElse {
+                    val ok = InstalledAppsRepository.startActivityWithBalFallback(context, intent) || run {
                         val fallback = Intent(
                             Intent.ACTION_VIEW,
                             Uri.parse("https://www.google.com/maps/dir/?api=1&destination=$encodedDest&travelmode=$mode")
                         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(fallback)
+                        InstalledAppsRepository.startActivityWithBalFallback(context, fallback)
                     }
-                    MeshRelayOutcome(true, "Started Google Maps $mode navigation to $dest on $selfName.")
-                }.getOrElse { err ->
-                    MeshRelayOutcome(false, "Could not launch navigation on $selfName: ${err.message}")
+                    if (ok) {
+                        MeshRelayOutcome(true, "Started Google Maps $mode navigation to $dest on $selfName.")
+                    } else {
+                        MeshRelayOutcome(false, "Could not launch navigation on $selfName.")
+                    }
+                } finally {
+                    releaseWakeLockSafely(wakeLock)
                 }
             }
 
@@ -2269,14 +2518,18 @@ class JarvisPcLinkClient(
                 val rawUrl = payload.optString("url").ifBlank { payload.optString("value") }.trim()
                 if (rawUrl.isBlank()) return MeshRelayOutcome(false, "Missing URL for media handoff.")
                 val url = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
-                runCatching {
+                val wakeLock = acquireBriefScreenWakeLock("media_handoff")
+                try {
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    context.startActivity(intent)
-                    MeshRelayOutcome(true, "Opened handed-off media/page $url on $selfName.")
-                }.getOrElse { err ->
-                    MeshRelayOutcome(false, "Could not open handed-off URL on $selfName: ${err.message}")
+                    if (InstalledAppsRepository.startActivityWithBalFallback(context, intent)) {
+                        MeshRelayOutcome(true, "Opened handed-off media/page $url on $selfName.")
+                    } else {
+                        MeshRelayOutcome(false, "Could not open handed-off URL on $selfName.")
+                    }
+                } finally {
+                    releaseWakeLockSafely(wakeLock)
                 }
             }
 
@@ -2357,6 +2610,23 @@ class JarvisPcLinkClient(
 
             else -> MeshRelayOutcome(false, "Unsupported Android mesh action '$action'.")
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireBriefScreenWakeLock(tagSuffix: String): PowerManager.WakeLock? = runCatching {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+        val wl = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "jarvis:remote_$tagSuffix"
+        )
+        wl.setReferenceCounted(false)
+        wl.acquire(10_000L)
+        wl
+    }.getOrNull()
+
+    private fun releaseWakeLockSafely(wl: PowerManager.WakeLock?) {
+        if (wl == null) return
+        runCatching { if (wl.isHeld) wl.release() }
     }
 
     private fun resolveSenderDisplayName(senderDeviceId: String): String {
@@ -2528,7 +2798,7 @@ class JarvisPcLinkClient(
         }
         postBeamedFileNotification(filename, relPath, viewIntent)
         if (openAfter) {
-            runCatching { context.startActivity(viewIntent) }
+            InstalledAppsRepository.startActivityWithBalFallback(context, viewIntent)
         }
         MeshRelayOutcome(true, "Saved '$filename' (${bytes.size / 1024} KB) to $relPath on $selfName.")
     }.getOrElse { err ->
@@ -2678,11 +2948,103 @@ class JarvisPcLinkClient(
         private const val ARBITRATION_WINDOW_MS = 65L
         private const val RELAY_TIMEOUT_MS = 22_000L
         private const val MEDIA_RELAY_TIMEOUT_MS = 45_000L
-        private const val DIRECTIVE_RELAY_TIMEOUT_MS = 110_000L
+        const val DIRECTIVE_IDLE_TIMEOUT_MS = 95_000L
+        const val DIRECTIVE_HARD_CAP_MS = 180_000L
         private const val PEER_ONLINE_FRESHNESS_MS = 75_000L
         const val MAX_BEAM_FILE_BYTES = 25 * 1024 * 1024
         const val CONVERSATION_CONTINUITY_WINDOW_MS = 30L * 60L * 1000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        private val UI_APP_TOOL_NAMES = setOf(
+            "open_app", "open_url", "web_search", "navigate_to", "send_whatsapp",
+            "play_music", "switch_spotify_device", "locate_and_tap", "read_screen",
+            "tap_element", "tap_coordinates", "type_text", "scroll_screen",
+            "global_action", "analyze_screen_vision", "alexa_app_command", "open_system_panel"
+        )
+
+        fun formatToolListPayload(
+            deviceName: String,
+            specs: List<ToolSpec>,
+            filter: String = ""
+        ): MeshRelayOutcome {
+            val cleanFilter = filter.trim().lowercase()
+            val filtered = if (cleanFilter.isBlank()) {
+                specs
+            } else {
+                specs.filter { spec ->
+                    spec.name.lowercase().contains(cleanFilter) ||
+                        spec.description.lowercase().contains(cleanFilter)
+                }
+            }
+            val toolsArray = JSONArray()
+            filtered.forEach { spec ->
+                val paramsArr = JSONArray()
+                spec.params.forEach { p ->
+                    paramsArr.put(
+                        JSONObject()
+                            .put("name", p.name)
+                            .put("type", p.type)
+                            .put("required", p.required)
+                    )
+                }
+                toolsArray.put(
+                    JSONObject()
+                        .put("name", spec.name)
+                        .put("description", spec.description)
+                        .put("risk", spec.defaultRisk.name.lowercase())
+                        .put("params", paramsArr)
+                )
+            }
+            val formattedList = if (filtered.isEmpty()) {
+                if (cleanFilter.isBlank()) "No tools registered on $deviceName."
+                else "No tools on $deviceName matched filter '$filter'."
+            } else {
+                "$deviceName tools (${filtered.size}):\n" + filtered.joinToString("\n") { spec ->
+                    val paramSig = spec.params.joinToString(", ") { p ->
+                        if (p.required) "${p.name}*" else p.name
+                    }
+                    "- ${spec.name}($paramSig) [${spec.defaultRisk.name.lowercase()}]: ${spec.description.take(120)}"
+                }
+            }
+            return MeshRelayOutcome(
+                success = true,
+                output = formattedList,
+                data = JSONObject().put("tools", toolsArray)
+            )
+        }
+
+        fun parseInvokeToolArguments(payload: JSONObject): JSONObject {
+            payload.optJSONObject("arguments")?.let { return it }
+            val rawArgs = payload.opt("arguments")
+            if (rawArgs is String && rawArgs.trim().startsWith("{")) {
+                runCatching { return JSONObject(rawArgs.trim()) }
+            }
+            val argsJson = payload.optString("arguments_json").trim()
+            if (argsJson.startsWith("{")) {
+                runCatching { return JSONObject(argsJson) }
+            }
+            return JSONObject()
+        }
+
+        fun parseConfirmActionPayload(payload: JSONObject): Pair<String, Boolean>? {
+            val explicitId = payload.optString("confirm_id").trim()
+            if (explicitId.isNotBlank() && payload.has("approved")) {
+                return explicitId to payload.optBoolean("approved", false)
+            }
+            val rawVal = payload.optString("value").trim()
+            if (rawVal.contains(":")) {
+                val cid = rawVal.substringBefore(":").trim()
+                val verb = rawVal.substringAfter(":").trim().lowercase()
+                if (cid.isNotBlank()) {
+                    val approved = verb in setOf("approve", "approved", "yes", "true", "confirm", "allow", "1")
+                    return cid to approved
+                }
+            }
+            if (explicitId.isNotBlank()) {
+                return explicitId to payload.optBoolean("approved", false)
+            }
+            return null
+        }
 
         fun findDeviceWithCapability(
             devices: List<MeshDeviceRecord>,

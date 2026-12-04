@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bell,
+  ChevronDown,
   Copy,
   Cpu,
   ExternalLink,
@@ -44,7 +45,9 @@ import {
   PerDeviceSettings,
   PhoneStatus,
   ProtocolItem,
+  RelayProgressEvent,
   ReminderItem,
+  RemoteSessionState,
   TelemetryData,
   UpdateCheckResult,
 } from "../types";
@@ -111,6 +114,15 @@ export const HudView: React.FC = () => {
   const [directiveText, setDirectiveText] = useState("");
   const [lastReply, setLastReply] = useState("");
   const [sendingDirective, setSendingDirective] = useState(false);
+  const [caption, setCaption] = useState("");
+  const [relayProgress, setRelayProgress] = useState<RelayProgressEvent | null>(null);
+  const [remoteSession, setRemoteSession] = useState<RemoteSessionState>({
+    active: false,
+    target_device_id: "",
+    target_device_name: "",
+  });
+  const [targetPickerOpen, setTargetPickerOpen] = useState(false);
+  const targetPickerRef = useRef<HTMLDivElement | null>(null);
 
   // QR Modal & Mesh Devices Manager
   const [qrModal, setQrModal] = useState<PairingQrPayload | null>(null);
@@ -130,7 +142,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("5.2.4");
+  const [appVersion, setAppVersion] = useState("5.3.0");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [oaiKeyDraft, setOaiKeyDraft] = useState("");
   const [oaiBaseUrlDraft, setOaiBaseUrlDraft] = useState("https://api.openai.com/v1");
@@ -169,6 +181,14 @@ export const HudView: React.FC = () => {
       setPhone(data.phone);
       if (Array.isArray(data.mesh_devices)) {
         setMeshDevices(data.mesh_devices);
+      }
+      if (data.remote_session) {
+        setRemoteSession({
+          active: Boolean(data.remote_session.active),
+          target_device_id: String(data.remote_session.target_device_id || ""),
+          target_device_name: String(data.remote_session.target_device_name || ""),
+          expires_in_sec: Number(data.remote_session.expires_in_sec || 0),
+        });
       }
       setSelfNameDraft(data.settings?.device_name || "");
       setSelfTypeDraft(data.settings?.device_type || "desktop");
@@ -263,6 +283,16 @@ export const HudView: React.FC = () => {
   }, [tab, refreshAbout]);
 
   useEffect(() => {
+    const onDocClick = (ev: MouseEvent) => {
+      if (targetPickerRef.current && !targetPickerRef.current.contains(ev.target as Node)) {
+        setTargetPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
+
+  useEffect(() => {
     const finish = resolveFinish(settings?.hud_color_theme);
     const root = document.documentElement.style;
     root.setProperty("--accent", finish.primary);
@@ -293,11 +323,41 @@ export const HudView: React.FC = () => {
             }
             if (msg.phone) setPhone(msg.phone);
             if (Array.isArray(msg.mesh_devices)) setMeshDevices(msg.mesh_devices);
+            if (msg.remote_session) {
+              setRemoteSession({
+                active: Boolean(msg.remote_session.active),
+                target_device_id: String(msg.remote_session.target_device_id || ""),
+                target_device_name: String(msg.remote_session.target_device_name || ""),
+              });
+            }
             if (msg.telemetry) setTelemetry(msg.telemetry);
             setWakeRunning(Boolean(msg.wake_word_running));
           } else if (msg.type === "state") {
-            setState(msg.state || "IDLE");
+            const nextState = (msg.state || "IDLE") as JarvisState;
+            setState(nextState);
+            setCaption(String(msg.caption || ""));
+            if (nextState === "IDLE") setRelayProgress(null);
             setPendingConfirm(msg.pendingConfirmation || null);
+          } else if (msg.type === "remote_session") {
+            setRemoteSession({
+              active: Boolean(msg.active),
+              target_device_id: String(msg.target_device_id || ""),
+              target_device_name: String(msg.target_device_name || ""),
+            });
+          } else if (msg.type === "relay_progress") {
+            const prog: RelayProgressEvent = {
+              request_id: String(msg.request_id || ""),
+              from_device_id: String(msg.from_device_id || ""),
+              from_device_name: String(msg.from_device_name || "Mesh Device"),
+              step: Number(msg.step || 0),
+              max_steps: Number(msg.max_steps || 0),
+              tool: String(msg.tool || ""),
+              detail: String(msg.detail || ""),
+            };
+            setRelayProgress(prog);
+            setCaption(
+              `${prog.from_device_name} · Step ${prog.step}/${prog.max_steps}: ${prog.detail || prog.tool}`
+            );
           } else if (msg.type === "rms") {
             setRms(Number(msg.level || 0));
           } else if (msg.type === "telemetry") {
@@ -369,6 +429,38 @@ export const HudView: React.FC = () => {
     } finally {
       setSendingDirective(false);
       void refreshBootstrap();
+    }
+  };
+
+  const selectRemoteTarget = async (targetDevice: string) => {
+    setTargetPickerOpen(false);
+    try {
+      const res = await api<{
+        ok?: boolean;
+        active?: boolean;
+        target_device_id?: string;
+        target_device_name?: string;
+        detail?: string;
+      }>("/ui/remote-session", {
+        method: "POST",
+        body: JSON.stringify({ target_device: targetDevice }),
+      });
+      if (res.ok) {
+        setRemoteSession({
+          active: Boolean(res.active),
+          target_device_id: String(res.target_device_id || ""),
+          target_device_name: String(res.target_device_name || ""),
+        });
+        showToast(
+          res.active
+            ? `Remote Control: ${res.target_device_name}`
+            : "Switched back to This PC"
+        );
+      } else {
+        showToast(res.detail || "Could not switch target device.");
+      }
+    } catch {
+      showToast("Could not update remote target.");
     }
   };
 
@@ -538,6 +630,10 @@ export const HudView: React.FC = () => {
   };
 
   const themeKey = settings?.hud_color_theme || "JARVIS_AMBER";
+  const onlineMeshPeers = meshDevices.filter(
+    (d) => !d.is_self && d.device_id !== settings?.device_id && Boolean(d.online)
+  );
+  const meshOnlineTotal = 1 + onlineMeshPeers.length;
 
   return (
     <>
@@ -551,8 +647,90 @@ export const HudView: React.FC = () => {
         </div>
         <div className="titlebar-controls">
           {toastMsg && (
-            <span style={{ fontSize: 12, color: "var(--accent)", marginRight: 10 }}>{toastMsg}</span>
+            <span style={{ fontSize: 12, color: "var(--accent)", marginRight: 6 }}>{toastMsg}</span>
           )}
+          <span
+            className={`badge ${onlineMeshPeers.length > 0 ? "badge-ok" : "badge-off"}`}
+            style={{ fontSize: 10.5, padding: "2px 8px" }}
+            title="Unified N-Device Mesh status"
+          >
+            {onlineMeshPeers.length > 0 ? `Mesh · ${meshOnlineTotal} online` : "Standalone"}
+          </span>
+          <div className="target-picker-wrap" ref={targetPickerRef}>
+            <button
+              type="button"
+              className={`target-picker-pill ${remoteSession.active ? "controlling" : ""}`}
+              onClick={() => setTargetPickerOpen((v) => !v)}
+              title="Select target device for directives"
+            >
+              {remoteSession.active ? (
+                <>
+                  <Network size={12} />
+                  <span>Controlling: {remoteSession.target_device_name}</span>
+                  <span
+                    role="button"
+                    aria-label="Exit Remote Control"
+                    title="Exit Remote Control (This PC)"
+                    className="target-picker-exit"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void selectRemoteTarget("");
+                    }}
+                  >
+                    <X size={10} />
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Monitor size={12} />
+                  <span>This PC</span>
+                  <ChevronDown size={11} />
+                </>
+              )}
+            </button>
+            {targetPickerOpen && (
+              <div className="target-picker-menu">
+                <button
+                  type="button"
+                  className={`target-picker-item ${!remoteSession.active ? "active" : ""}`}
+                  onClick={() => void selectRemoteTarget("")}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Monitor size={13} color="var(--accent)" />
+                    This PC ({settings?.device_name || "Local"})
+                  </span>
+                  {!remoteSession.active && <span className="mesh-dot online" />}
+                </button>
+                {onlineMeshPeers.map((peer) => {
+                  const selected =
+                    remoteSession.active && remoteSession.target_device_id === peer.device_id;
+                  return (
+                    <button
+                      key={peer.device_id}
+                      type="button"
+                      className={`target-picker-item ${selected ? "active" : ""}`}
+                      onClick={() => void selectRemoteTarget(peer.device_id)}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                        {renderDeviceIcon(peer.device_type)}
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {peer.display_name}
+                        </span>
+                      </span>
+                      <span className="mesh-chip" style={{ fontSize: 10 }}>
+                        {selected ? "Active" : peer.platform}
+                      </span>
+                    </button>
+                  );
+                })}
+                {onlineMeshPeers.length === 0 && (
+                  <div style={{ fontSize: 11, color: "var(--text-tertiary)", padding: "5px 8px" }}>
+                    No other online mesh devices
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <button
             className="win-btn"
             title="Link Phone via QR"
@@ -660,11 +838,21 @@ export const HudView: React.FC = () => {
                 />
                 <div className="hero-status">
                   {state === "IDLE"
-                    ? settings?.hotkey_enabled
-                      ? `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or press ${settings?.hotkey || "Alt+Space"}`
-                      : `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or click the orb`
+                    ? remoteSession.active
+                      ? `Controlling ${remoteSession.target_device_name} • Say "switch back" to return to This PC`
+                      : settings?.hotkey_enabled
+                        ? `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or press ${settings?.hotkey || "Alt+Space"}`
+                        : `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or click the orb`
                     : state}
                 </div>
+
+                {(relayProgress || (state !== "IDLE" && caption)) && (
+                  <div className="hero-progress-caption">
+                    {relayProgress
+                      ? `${relayProgress.from_device_name} · Step ${relayProgress.step}/${relayProgress.max_steps} — ${relayProgress.detail || relayProgress.tool}`
+                      : caption}
+                  </div>
+                )}
 
                 {pendingConfirm && (
                   <div className="overlay-auth-card" style={{ width: "100%", maxWidth: 520 }}>
@@ -685,7 +873,11 @@ export const HudView: React.FC = () => {
                 <form className="directive-bar" onSubmit={(e) => void handleDirectiveSubmit(e)}>
                   <input
                     className="input"
-                    placeholder="Type a directive for PC or Phone (EN / DE)..."
+                    placeholder={
+                      remoteSession.active
+                        ? `Controlling ${remoteSession.target_device_name} — type a directive (or "switch back")...`
+                        : "Type a directive for PC or Phone (EN / DE)..."
+                    }
                     value={directiveText}
                     onChange={(e) => setDirectiveText(e.target.value)}
                   />
@@ -2024,7 +2216,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 24}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 29}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">
@@ -2049,7 +2241,7 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Version &amp; Build</div>
                     <div className="stat-value">
-                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 24})
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 29})
                     </div>
                   </div>
                   <div className="stat-tile">
@@ -2102,6 +2294,14 @@ export const HudView: React.FC = () => {
                     <div className="stat-label">Mesh ID</div>
                     <div className="stat-value" style={{ fontFamily: "monospace", fontSize: 13 }}>
                       {aboutInfo?.mesh_id || settings?.mesh_id || "—"}
+                    </div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Desktop Session</div>
+                    <div className="stat-value">
+                      {(aboutInfo?.desktop_interactive ?? telemetry?.desktop_interactive ?? true)
+                        ? "Interactive (Capture Ready)"
+                        : "Locked / Non-Interactive"}
                     </div>
                   </div>
                 </div>

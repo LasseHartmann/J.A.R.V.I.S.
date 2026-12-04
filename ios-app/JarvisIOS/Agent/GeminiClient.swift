@@ -555,6 +555,42 @@ final class GeminiClient: @unchecked Sendable {
         return Self.extractFirstText(from: data) ?? "No live web results found."
     }
 
+    func transcribeAudio(wavData: Data, languageMode: LanguageMode) async -> String {
+        guard !apiKey.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else {
+            return ""
+        }
+        let prompt: String
+        switch languageMode {
+        case .germanOnly:
+            prompt = "Transkribiere exakt, was der Nutzer in diesem Audio sagt. Gib ausschließlich den gesprochenen Text zurück, ohne Zusätze oder Anführungszeichen."
+        case .englishOnly:
+            prompt = "Transcribe accurately what the user says in this audio. Output ONLY the spoken transcript with no extra commentary or quotes."
+        case .bilingualEnDe:
+            prompt = "Transcribe accurately what the user says in this audio (English or German). Preserve the exact spoken language. Output ONLY the spoken transcript with no extra commentary or quotes."
+        }
+        let payload: [String: Any] = [
+            "contents": [[
+                "role": "user",
+                "parts": [
+                    ["inlineData": ["mimeType": "audio/wav", "data": wavData.base64EncodedString()]],
+                    ["text": prompt]
+                ]
+            ]],
+            "generationConfig": buildGenerationConfig(temperature: 0.0, maxOutputTokens: 256, thinkingLevelOverride: .minimal)
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        guard let (data, _) = try? await session.data(for: req),
+              let raw = Self.extractFirstText(from: data) else {
+            return ""
+        }
+        return raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+    }
+
     func classifyVoiceConfirmation(wavData: Data) async -> String {
         guard !apiKey.isEmpty,
               let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else {

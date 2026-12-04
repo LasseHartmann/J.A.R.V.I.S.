@@ -16,7 +16,8 @@ object JarvisPersona {
         selfCapabilities: List<String> = emptyList(),
         meshDevices: List<MeshDeviceRecord> = emptyList(),
         recentCrossDeviceTurns: List<ConversationTurn> = emptyList(),
-        forLiveAudio: Boolean = false
+        forLiveAudio: Boolean = false,
+        activeRemoteTarget: Pair<String, String>? = null
     ): String {
         val nowStr = SimpleDateFormat("EEEE, yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
         val title = settings.userTitle.ifBlank { "Sir" }
@@ -144,6 +145,12 @@ object JarvisPersona {
                     appendLine("- ${peer.displayName} [${peer.deviceType} / ${peer.platform}] — $status (id: ${peer.deviceId}$batt$caps)")
                 }
             }
+            if (activeRemoteTarget != null) {
+                appendLine()
+                appendLine("## Active Remote Control Mode")
+                appendLine("- You are currently controlling '${activeRemoteTarget.second}' (id: ${activeRemoteTarget.first}).")
+                appendLine("- Route ALL user commands directly to '${activeRemoteTarget.second}' using mesh_remote_tool(target_device='${activeRemoteTarget.first}', ...) or mesh_device_action(target_device='${activeRemoteTarget.first}', action='run_directive', value=...), UNLESS the user says 'stop controlling', 'switch back', 'exit remote', 'zurück zu diesem Gerät', or 'Fernsteuerung beenden' — in which case call mesh_remote_session(action='stop').")
+            }
             appendLine()
             appendLine("## Operating Doctrine for Device Control")
             appendLine("1. Always prefer fast native tools over UI scraping: e.g. navigate_to, send_whatsapp, play_music, get_weather, get_current_location, live_web_answer, open_app, set_volume, set_flashlight, set_brightness, set_timer, set_alarm, media_control, get_notifications, find_contact, make_call, send_sms, get_device_diagnostics.")
@@ -157,7 +164,12 @@ object JarvisPersona {
             } else ""
             val meshPart = if (hasMeshPeers) {
                 val pcAliasHint = if (pcLinked) " (legacy alias pc_bridge_action is also available for Windows PC actions)" else ""
-                " Use mesh_list_devices to inspect all devices in the user's J.A.R.V.I.S. Mesh, mesh_device_action(target_device, action, ...) to control any device by name, type (desktop/laptop/phone/tablet), 'self', 'others', or 'all' (open URLs, pull get_active_url, Stark Drop receive_file up to 25 MB, media_pause, clipboard, screen vision, cameras, ring/ping, volume/media, lock, or run_directive), mesh_intercom_announce(target_device, message) for spoken intercom broadcasts, mesh_handoff_media(target_device, url?) to move videos/pages across devices while pausing local playback, and mesh_rename_device to rename or reclassify any device$pcAliasHint. Cross-Device Multi-Step Rule: Whenever the user asks for ANY multi-step, screen-control, clicking, searching, messaging, or complicated task on another device (e.g. 'open Chrome on my PC, search X, and click Y' or 'on my iPad create a reminder and open Z'), ALWAYS delegate the ENTIRE complete goal in ONE single mesh_device_action(target_device=<peer>, action='run_directive', value='<complete goal with all steps>') call — NEVER micro-manage a remote device step by step. The target device's own Gemini 4 visual pilot executes every step autonomously and returns the full result. Smart Capability Auto-Routing: if the user requests a capability this Android device lacks (such as PowerShell, multi-monitor desktop Vision, Mouse/Keyboard Pilot, or Apple Calendar/Reminders/Shortcuts), check Connected Mesh Devices for an online peer advertising that capability and automatically route via mesh_device_action(target_device=<peer>, action='run_directive', value=...)."
+                " Use mesh_list_devices to inspect all devices in the user's J.A.R.V.I.S. Mesh, mesh_intercom_announce(target_device, message) for spoken intercom broadcasts, mesh_handoff_media(target_device, url?) to move videos/pages across devices while pausing local playback, and mesh_rename_device to rename or reclassify any device$pcAliasHint. 3-Tier Cross-Device Routing Doctrine: " +
+                    "(Tier 1 — Direct Remote Tool RPC) Use mesh_remote_tool(target_device, tool_name, arguments_json?) to invoke ANY specific tool on another device directly with zero extra LLM hop (call mesh_list_remote_tools(target_device, filter?) first if unsure of exact tool names or parameters). " +
+                    "(Tier 2 — Autonomous Multi-Step Delegation) For ANY multi-step, screen-control, clicking, typing, searching, messaging, or complicated task on another device (e.g. 'open Chrome on my PC, search X, and click Y' or 'on my iPad create a reminder and open Z'), ALWAYS delegate the ENTIRE complete goal in ONE single mesh_device_action(target_device=<peer>, action='run_directive', value='<complete goal with all steps>') call — NEVER micro-manage a remote device step by step; the target device's own Gemini 4 pilot executes every step autonomously and returns the full result. " +
+                    "(Tier 3 — Remote Control Mode) Use mesh_remote_session(action='start'|'stop'|'status', target_device=...) when the user wants to control another device continuously across multiple commands (auto-returns to this device after 10 min idle or on 'stop controlling' / 'switch back' / 'exit remote'). " +
+                    "2-Phase Remote Confirmation Protocol: If a remote call returns 'CONFIRMATION_REQUIRED [confirm_id=...]', clearly ask the user for authorization; once they respond, IMMEDIATELY call mesh_device_action(target_device=<peer>, action='confirm_action', value='<confirm_id>:approve') or '<confirm_id>:deny'. " +
+                    "Smart Capability Auto-Routing: if the user requests a capability this Android device lacks (such as PowerShell, multi-monitor desktop Vision, Mouse/Keyboard Pilot, or Apple Calendar/Reminders/Shortcuts), check Connected Mesh Devices for an online peer advertising that capability and automatically route via mesh_remote_tool or mesh_device_action(target_device=<peer>, action='run_directive', value=...)."
             } else ""
             appendLine("7. Hardware & Ecosystem: ${irPart}Use list_smart_home_entities and smart_home_control for Home Assistant lights/scenes/climate. For Amazon Alexa: use alexa_trigger_routine for silent background routines (Voice Monkey / webhook), alexa_announce to speak on Echo speakers, or alexa_app_command for free-form commands via the Amazon Alexa Android app.$meshPart")
             appendLine("8. For multi-step in-app tasks: open_app, send_whatsapp, tap_element, type_text, and scroll_screen AUTOMATICALLY wait briefly and include the updated CURRENT SCREEN element tree in their response — do not waste extra wait_briefly or read_screen turns when CURRENT SCREEN is already provided.")

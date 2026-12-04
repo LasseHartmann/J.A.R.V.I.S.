@@ -68,7 +68,8 @@ struct MeshDeviceActionTool: JarvisTool {
                     "set_clipboard", "get_clipboard", "navigate_to", "ring_locator", "ping_device",
                     "intercom", "media_pause", "media_handoff", "beam_image", "beam_screenshot",
                     "cancel_pc", "lock_pc", "brightness", "media_play_pause", "media_next", "media_prev",
-                    "volume_mute", "volume_up", "volume_down", "notify"
+                    "volume_mute", "volume_up", "volume_down", "notify",
+                    "list_tools", "invoke_tool", "confirm_action"
                 ]
             ),
             ToolParamSpec("value", "string", "URL, app name, Vision question, COMPLETE multi-step natural-language directive for run_directive (include every detail/step in one call), clipboard text, brightness %, or notification message."),
@@ -116,8 +117,120 @@ struct MeshDeviceActionTool: JarvisTool {
             if action == "set_clipboard" && payload["text"] == nil { payload["text"] = val }
             if action == "navigate_to" && payload["destination"] == nil { payload["destination"] = val }
         }
+        if action == "run_directive" || action == "invoke_tool" {
+            payload["live_caller"] = ctx.isLiveVoice
+        }
 
         let (ok, msg) = await ctx.meshRelayHandler(target, action, payload)
+        return ok ? .ok(msg) : .fail(msg)
+    }
+}
+
+/// Directly invokes ANY single native tool on a remote J.A.R.V.I.S. mesh device with exact JSON arguments (v5.3.0).
+struct MeshRemoteTool: JarvisTool {
+    let spec = ToolSpec(
+        name: "mesh_remote_tool",
+        description: "Directly invokes ANY single native tool on another J.A.R.V.I.S. mesh device with exact JSON arguments (1:1 cross-device parity without an extra LLM hop). Use mesh_list_remote_tools if unsure of the exact tool name or arguments.",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec("target_device", "string", "Target device ID, display name (or substring), or device type (desktop, laptop, phone, tablet, tv_hub).", required: true),
+            ToolParamSpec("tool_name", "string", "Exact native tool name on the target device (e.g. get_calendar_events, whatsapp_send_message, run_powershell, analyze_screen).", required: true),
+            ToolParamSpec("arguments_json", "string", "Optional JSON object string of arguments for the remote tool, e.g. '{\"query\":\"standup\"}'."),
+            ToolParamSpec("return_preview", "boolean", "Optional flag requesting a compact preview when supported (default false).")
+        ]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        guard let target = (args["target_device"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+            return .fail("Missing 'target_device'.")
+        }
+        guard let toolName = (args["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !toolName.isEmpty else {
+            return .fail("Missing 'tool_name'.")
+        }
+
+        var parsedArgs: [String: Any] = [:]
+        if let directDict = args["arguments"] as? [String: Any] {
+            parsedArgs = directDict
+        } else if let rawJson = (args["arguments_json"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawJson.isEmpty {
+            guard let data = rawJson.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return .fail("Invalid 'arguments_json': expected a valid JSON object string.")
+            }
+            parsedArgs = obj
+        }
+
+        let returnPreview: Bool
+        if let b = args["return_preview"] as? Bool {
+            returnPreview = b
+        } else if let n = args["return_preview"] as? NSNumber {
+            returnPreview = n.intValue != 0
+        } else {
+            returnPreview = false
+        }
+
+        var payload: [String: Any] = [
+            "tool_name": toolName,
+            "arguments": parsedArgs,
+            "live_caller": ctx.isLiveVoice,
+            "return_preview": returnPreview
+        ]
+        if let rawJson = (args["arguments_json"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawJson.isEmpty {
+            payload["arguments_json"] = rawJson
+        }
+
+        let (ok, msg) = await ctx.meshRelayHandler(target, "invoke_tool", payload)
+        return ok ? .ok(msg) : .fail(msg)
+    }
+}
+
+/// Lists all registered native tools on a remote J.A.R.V.I.S. mesh device (v5.3.0).
+struct MeshListRemoteToolsTool: JarvisTool {
+    let spec = ToolSpec(
+        name: "mesh_list_remote_tools",
+        description: "Lists the native tools (names, risk levels, parameters, and descriptions) registered on another J.A.R.V.I.S. mesh device, optionally filtered by keyword.",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec("target_device", "string", "Target device ID, display name (or substring), or device type (desktop, laptop, phone, tablet, tv_hub).", required: true),
+            ToolParamSpec("filter", "string", "Optional keyword filter to narrow down remote tools (e.g. 'calendar', 'whatsapp', 'window', 'camera').")
+        ]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        guard let target = (args["target_device"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+            return .fail("Missing 'target_device'.")
+        }
+        var payload: [String: Any] = [:]
+        if let filter = (args["filter"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !filter.isEmpty {
+            payload["filter"] = filter
+        }
+        let (ok, msg) = await ctx.meshRelayHandler(target, "list_tools", payload)
+        return ok ? .ok(msg) : .fail(msg)
+    }
+}
+
+/// Starts, stops, or checks Remote Control Mode locking this Apple device onto a target mesh peer (v5.3.0).
+struct MeshRemoteSessionTool: JarvisTool {
+    let spec = ToolSpec(
+        name: "mesh_remote_session",
+        description: "Activates, deactivates, or checks Remote Control Mode so all subsequent voice and text turns on this Apple device control a chosen remote mesh device directly (with live progress updates and 10-minute idle auto-return).",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec("action", "string", "Remote control session action.", required: true, enumValues: ["start", "stop", "status"]),
+            ToolParamSpec("target_device", "string", "Target mesh device ID, display name, or device type (required when action='start').")
+        ]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        guard let action = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              ["start", "stop", "status"].contains(action) else {
+            return .fail("Invalid 'action': expected 'start', 'stop', or 'status'.")
+        }
+        let targetRaw = (args["target_device"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (targetRaw?.isEmpty == false) ? targetRaw : nil
+        if action == "start" && target == nil {
+            return .fail("Missing 'target_device' to start remote control mode.")
+        }
+        let (ok, msg) = await ctx.remoteSessionHandler(action, target)
         return ok ? .ok(msg) : .fail(msg)
     }
 }
@@ -245,6 +358,9 @@ struct PcBridgeActionTool: JarvisTool {
             if action == "open_url" && payload["url"] == nil { payload["url"] = val }
             if action == "run_directive" && payload["directive"] == nil { payload["directive"] = val }
             if action == "set_clipboard" && payload["text"] == nil { payload["text"] = val }
+        }
+        if action == "run_directive" {
+            payload["live_caller"] = ctx.isLiveVoice
         }
         let (ok, msg) = await ctx.meshRelayHandler("pc", action, payload)
         if ok || action == "run_directive" {

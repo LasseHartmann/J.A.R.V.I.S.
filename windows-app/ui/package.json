@@ -1,6 +1,6 @@
 {
   "name": "jarvis-windows",
-  "version": "5.2.4",
+  "version": "5.3.0",
   "description": "J.A.R.V.I.S. for Windows — Standalone Desktop AI Assistant & Unified N-Device Mesh Node",
   "main": "dist-electron/main.js",
   "scripts": {

@@ -13,6 +13,7 @@ import android.provider.ContactsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.jarvis.assistant.agent.RiskLevel
+import com.jarvis.assistant.device.InstalledAppsRepository
 import com.jarvis.assistant.services.JarvisAccessibilityService
 import com.jarvis.assistant.services.JarvisNotificationListenerService
 import com.jarvis.assistant.services.ScreenSnapshot
@@ -75,15 +76,11 @@ class SendWhatsAppTool(
             setPackage(WHATSAPP_PACKAGE)
         }
 
-        val opened = runCatching {
-            context.startActivity(intent)
-            true
-        }.getOrElse {
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                true
-            }.getOrDefault(false)
-        }
+        val opened = InstalledAppsRepository.startActivityWithBalFallback(context, intent) ||
+            InstalledAppsRepository.startActivityWithBalFallback(
+                context,
+                Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
 
         if (!opened) {
             return ToolExecutionOutput(false, "WhatsApp is not installed or blocked from launching.")
@@ -210,23 +207,16 @@ class PlayMusicTool(
             }
         }
 
-        val ok = runCatching {
-            context.startActivity(mediaIntent)
-            true
-        }.getOrElse {
-            // Fallback for YouTube video search or Spotify search URI
-            runCatching {
-                val fallbackUri = when (targetPkg) {
-                    PKG_SPOTIFY -> Uri.parse("spotify:search:${Uri.encode(query)}")
-                    else -> Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
-                }
-                val fallback = Intent(Intent.ACTION_VIEW, fallbackUri).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    if (targetPkg != null && hasPkg(targetPkg)) setPackage(targetPkg)
-                }
-                context.startActivity(fallback)
-                true
-            }.getOrDefault(false)
+        val ok = InstalledAppsRepository.startActivityWithBalFallback(context, mediaIntent) || run {
+            val fallbackUri = when (targetPkg) {
+                PKG_SPOTIFY -> Uri.parse("spotify:search:${Uri.encode(query)}")
+                else -> Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
+            }
+            val fallback = Intent(Intent.ACTION_VIEW, fallbackUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (targetPkg != null && hasPkg(targetPkg)) setPackage(targetPkg)
+            }
+            InstalledAppsRepository.startActivityWithBalFallback(context, fallback)
         }
 
         val appLabel = when (targetPkg) {
@@ -508,7 +498,7 @@ class SwitchSpotifyDeviceTool(
                 val launch = context.packageManager.getLaunchIntentForPackage(PKG_SPOTIFY)
                     ?: return ToolExecutionOutput(false, "Spotify is not installed on this device.")
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                runCatching { context.startActivity(launch) }
+                InstalledAppsRepository.startActivityWithBalFallback(context, launch)
                 for (i in 0 until 8) {
                     delay(350L)
                     val cur = a11y.captureScreenSnapshot()

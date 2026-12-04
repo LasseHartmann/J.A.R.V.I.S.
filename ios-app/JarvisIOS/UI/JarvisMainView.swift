@@ -103,47 +103,54 @@ struct JarvisMainView: View {
                     .foregroundStyle(.white)
             }
 
-            // Unified Mesh / PC / Standalone status pill
-            Button {
-                showSettings = true
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(meshPillDotColor)
-                        .frame(width: 6, height: 6)
-                    Text(meshPillLabel)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.06), in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            // Live Wake Mic status pill
-            if orchestrator.settings.foregroundWakeEnabled || !orchestrator.wakeStatusText.isEmpty {
-                Button {
-                    handleWakeStatusTap()
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(wakeDotColor)
-                            .frame(width: 6, height: 6)
-                        Text(compactWakePillLabel)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.78))
-                            .lineLimit(1)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // Unified Mesh / PC / Standalone status pill
+                    Button {
+                        showSettings = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(meshPillDotColor)
+                                .frame(width: 6, height: 6)
+                            Text(meshPillLabel)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.06), in: Capsule())
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.06), in: Capsule())
+                    .buttonStyle(.plain)
+
+                    // Target-device picker pill + Remote Control Mode Exit button (v5.3.0)
+                    targetDevicePickerPill
+
+                    // Live Wake Mic status pill
+                    if orchestrator.settings.foregroundWakeEnabled || !orchestrator.wakeStatusText.isEmpty {
+                        Button {
+                            handleWakeStatusTap()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(wakeDotColor)
+                                    .frame(width: 6, height: 6)
+                                Text(compactWakePillLabel)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.78))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.06), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                 Image(systemName: orchestrator.pendingSharedImage != nil ? "photo.fill.on.rectangle.fill" : "photo")
@@ -175,6 +182,88 @@ struct JarvisMainView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
+    }
+
+    private var onlineRemotePeers: [MeshDeviceRecord] {
+        orchestrator.meshDevices.filter { (dev: MeshDeviceRecord) -> Bool in
+            !dev.revoked && dev.online && dev.deviceId != orchestrator.settings.deviceId
+        }
+    }
+
+    private var defaultSelfTargetLabel: String {
+        orchestrator.settings.deviceType == .tablet ? "This iPad" : "This iPhone"
+    }
+
+    private var targetDevicePickerPill: some View {
+        let isRemoteActive = orchestrator.activeRemoteTargetId != nil
+        return HStack(spacing: 5) {
+            Menu {
+                Button {
+                    orchestrator.clearRemoteControlTarget()
+                } label: {
+                    if !isRemoteActive {
+                        Label("\(defaultSelfTargetLabel) (Active)", systemImage: "checkmark")
+                    } else {
+                        Label(defaultSelfTargetLabel, systemImage: orchestrator.settings.deviceType.symbolName)
+                    }
+                }
+
+                if !onlineRemotePeers.isEmpty {
+                    Divider()
+                    ForEach(onlineRemotePeers) { peer in
+                        Button {
+                            orchestrator.setRemoteControlTarget(deviceId: peer.deviceId, displayName: peer.displayName)
+                        } label: {
+                            if orchestrator.activeRemoteTargetId == peer.deviceId {
+                                Label("\(peer.displayName) (Active)", systemImage: "checkmark")
+                            } else {
+                                Label(peer.displayName, systemImage: peer.deviceType.symbolName)
+                            }
+                        }
+                    }
+                } else {
+                    Divider()
+                    Text("No other online mesh devices")
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isRemoteActive ? "scope" : "target")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isRemoteActive ? accent : .white.opacity(0.72))
+                    Text(isRemoteActive ? "Controlling: \(orchestrator.activeRemoteTargetName)" : defaultSelfTargetLabel)
+                        .font(.caption2.weight(isRemoteActive ? .semibold : .medium))
+                        .foregroundStyle(isRemoteActive ? accent : .white.opacity(0.78))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(isRemoteActive ? accent.opacity(0.85) : .white.opacity(0.45))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    isRemoteActive ? accent.opacity(0.18) : Color.white.opacity(0.06),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(isRemoteActive ? accent.opacity(0.65) : Color.clear, lineWidth: 1)
+                )
+            }
+
+            if isRemoteActive {
+                Button {
+                    orchestrator.clearRemoteControlTarget()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(accent)
+                        .frame(width: 22, height: 22)
+                        .background(accent.opacity(0.18), in: Circle())
+                        .overlay(Circle().stroke(accent.opacity(0.55), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Exit remote control mode")
+            }
+        }
     }
 
     // MARK: - Central 3D Orb & Controls
@@ -224,6 +313,25 @@ struct JarvisMainView: View {
                             .padding(.vertical, 6)
                             .background(Color.red.opacity(0.14), in: Capsule())
                     }
+                    .padding(.top, 4)
+                }
+
+                if !orchestrator.remoteProgressBanner.isEmpty {
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                            .tint(accent)
+                        Text(orchestrator.remoteProgressBanner)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(accent.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().stroke(accent.opacity(0.42), lineWidth: 1))
+                    .padding(.horizontal, 20)
                     .padding(.top, 4)
                 }
 
@@ -350,6 +458,9 @@ struct JarvisMainView: View {
             if !orchestrator.keychain.hasActiveApiKey(for: orchestrator.settings) {
                 return "Open Settings to add a Gemini API key (or scan Windows PC QR)"
             }
+            if orchestrator.activeRemoteTargetId != nil {
+                return "Remote Control · Controlling \(orchestrator.activeRemoteTargetName)"
+            }
             if orchestrator.settings.foregroundWakeEnabled {
                 if orchestrator.isWakeMonitorActive {
                     return "Standby · Say \"\(orchestrator.settings.wakePhrase.displayName)\" or tap the orb"
@@ -364,9 +475,16 @@ struct JarvisMainView: View {
         return orchestrator.state.label
     }
 
+    private func confirmationHeaderTitle(_ pending: PendingConfirmation) -> String {
+        if !pending.remoteDeviceName.isEmpty {
+            return "\(pending.remoteDeviceName) · Confirmation Required"
+        }
+        return pending.isRemotePc ? "Remote Device Confirmation Required" : "Authorization Required"
+    }
+
     private func confirmationCard(_ pending: PendingConfirmation) -> some View {
         VStack(spacing: 12) {
-            Text(pending.isRemotePc ? "Windows PC Confirmation Required" : "Authorization Required")
+            Text(confirmationHeaderTitle(pending))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(accent)
             Text(pending.summary)
@@ -377,7 +495,7 @@ struct JarvisMainView: View {
                 Button {
                     orchestrator.resolveConfirmation(true)
                 } label: {
-                    Text("Authorize")
+                    Text("Approve")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
@@ -387,7 +505,7 @@ struct JarvisMainView: View {
                 Button {
                     orchestrator.resolveConfirmation(false)
                 } label: {
-                    Text("Cancel")
+                    Text("Deny")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
@@ -456,7 +574,12 @@ struct JarvisMainView: View {
 
     private var bottomDirectiveBar: some View {
         HStack(spacing: 10) {
-            TextField("Type a directive (EN / DE)...", text: $directiveInput)
+            TextField(
+                orchestrator.activeRemoteTargetId != nil
+                    ? "Send directive to \(orchestrator.activeRemoteTargetName)..."
+                    : "Type a directive (EN / DE)...",
+                text: $directiveInput
+            )
                 .textFieldStyle(.plain)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14)

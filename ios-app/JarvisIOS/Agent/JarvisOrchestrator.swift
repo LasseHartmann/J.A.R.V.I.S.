@@ -323,6 +323,29 @@ final class JarvisOrchestrator: ObservableObject {
     @Published var wakeStatusText: String = ""
     @Published var voiceEngineStatus: String = ""
     @Published var voiceEngineError: String = ""
+    @Published var activeRemoteTargetId: String? = nil
+    @Published var activeRemoteTargetName: String = ""
+    @Published var remoteProgressBanner: String = ""
+
+    private struct RemoteSessionEntry {
+        var updatedAt: Date
+        var messages: [LlmTurnMessage]
+    }
+
+    private struct ParkedRemoteConfirm {
+        let confirmId: String
+        let originDeviceId: String
+        let toolName: String
+        let arguments: [String: Any]
+        let summary: String
+        let riskLevel: RiskLevel
+        let createdAt: Date
+    }
+
+    private static let remoteSessionTtlSec: TimeInterval = 300.0
+    private static let remoteSessionMaxMessages: Int = 12
+    private static let parkedConfirmTtlSec: TimeInterval = 60.0
+    private static let remoteControlIdleTimeoutSec: TimeInterval = 600.0
 
     let keychain: KeychainStore
     let store: JarvisStore
@@ -334,6 +357,9 @@ final class JarvisOrchestrator: ObservableObject {
     private(set) var pcLink: PcLinkClient!
 
     private var history: [LlmTurnMessage] = []
+    private var remoteSessions: [String: RemoteSessionEntry] = [:]
+    private var parkedRemoteConfirms: [String: ParkedRemoteConfirm] = [:]
+    private var activeRemoteTargetDate: Date = .distantPast
     private var lastTurnDate: Date = .distantPast
     private var activeTask: Task<Void, Never>?
     private var activeSpeechBridge: TurnSpeechBridge?
@@ -342,6 +368,7 @@ final class JarvisOrchestrator: ObservableObject {
     private var cancelRequested = false
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var isFromPcRelay = false
+    private var isLiveTurnActive = false
 
     init(keychain: KeychainStore = KeychainStore(), store: JarvisStore = JarvisStore()) {
         self.keychain = keychain
@@ -412,6 +439,9 @@ final class JarvisOrchestrator: ObservableObject {
             DeepThinkSpecialistTool(),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
+            MeshRemoteTool(),
+            MeshListRemoteToolsTool(),
+            MeshRemoteSessionTool(),
             MeshRenameDeviceTool(),
             MeshIntercomAnnounceTool(),
             MeshHandoffMediaTool(),
@@ -466,9 +496,69 @@ final class JarvisOrchestrator: ObservableObject {
                 self?.handleInboundMediaPause()
             }
         }
+        let reg = self.registry!
+        link.localToolNamesProvider = {
+            reg.allToolNames()
+        }
+        link.onListLocalTools = { [weak link, keychain] filter in
+            let s = keychain.loadSettings()
+            let devName = s.deviceName.isEmpty
+                ? (s.deviceType == .tablet ? "Apple Tablet" : "Apple Phone")
+                : s.deviceName
+            let plat = link?.currentSelfPlatform() ?? DeviceType.detectApplePlatformNonIsolated()
+            return JarvisOrchestrator.formatLocalTools(
+                specs: reg.activeSpecs(),
+                deviceName: devName,
+                platform: plat,
+                filter: filter
+            )
+        }
+        link.onInvokeLocalTool = { [weak self] toolName, arguments, originDeviceId, liveCaller in
+            guard let self else { return (false, "Orchestrator unavailable.", nil) }
+            return await self.executeRemoteTool(
+                toolName: toolName,
+                arguments: arguments,
+                originDeviceId: originDeviceId,
+                liveCaller: liveCaller
+            )
+        }
+        link.onConfirmRemoteAction = { [weak self] confirmId, approved in
+            guard let self else { return (false, "Orchestrator unavailable.") }
+            return await self.resolveParkedRemoteConfirmation(confirmId: confirmId, approved: approved)
+        }
         link.onRemoteDirective = { [weak self] directive in
             guard let self else { return "Unavailable." }
             return await self.runTextDirective(directive, speak: false, fromPcRelay: true)
+        }
+        link.onRemoteDirectiveDetailed = { [weak self] directive, originDeviceId, requestId, speakOnTarget, resetSession, liveCaller in
+            guard let self else { return "Unavailable." }
+            return await self.runTextDirective(
+                directive,
+                speak: speakOnTarget,
+                fromPcRelay: true,
+                originDeviceId: originDeviceId,
+                relayRequestId: requestId,
+                resetRemoteSession: resetSession,
+                remoteLiveCaller: liveCaller
+            )
+        }
+        link.onRelayProgressReceived = { [weak self] _, peerName, detail, step, maxSteps in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let stepPrefix: String
+                if step > 0 && maxSteps > 0 {
+                    stepPrefix = "[\(step)/\(maxSteps)] "
+                } else if step > 0 {
+                    stepPrefix = "[\(step)] "
+                } else {
+                    stepPrefix = ""
+                }
+                let banner = "\(peerName): \(stepPrefix)\(detail)"
+                self.remoteProgressBanner = banner
+                if self.state != .idle {
+                    self.caption = banner
+                }
+            }
         }
         link.onRemoteCancel = { [weak self] in
             Task { @MainActor [weak self] in
@@ -477,11 +567,29 @@ final class JarvisOrchestrator: ObservableObject {
         }
         link.onRemoteConfirmPrompt = { [weak self] tool, summary in
             guard let self else { return false }
-            return await self.promptRemotePcConfirmation(toolName: tool, summary: summary)
+            return await self.promptRemotePcConfirmation(toolName: tool, summary: summary, remoteDeviceName: "")
+        }
+        link.onRemoteConfirmPromptDetailed = { [weak self] tool, summary, remoteDeviceName in
+            guard let self else { return false }
+            return await self.promptRemotePcConfirmation(
+                toolName: tool,
+                summary: summary,
+                remoteDeviceName: remoteDeviceName
+            )
         }
         link.onRemoteConfirmReply = { [weak self] approved in
             Task { @MainActor [weak self] in
                 self?.resolveConfirmation(approved)
+            }
+        }
+        link.onRemoteConfirmReplyWithId = { [weak self] confirmId, approved in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !confirmId.isEmpty && self.hasParkedRemoteConfirmation(confirmId) {
+                    _ = await self.resolveParkedRemoteConfirmation(confirmId: confirmId, approved: approved)
+                } else {
+                    self.resolveConfirmation(approved)
+                }
             }
         }
 
@@ -742,6 +850,7 @@ final class JarvisOrchestrator: ObservableObject {
         activeTask?.cancel()
         activeTask = nil
         rmsLevel = 0
+        remoteProgressBanner = ""
         if state != .idle {
             soundFX.play(.abort)
         }
@@ -751,6 +860,296 @@ final class JarvisOrchestrator: ObservableObject {
             pcLink.sendCancelRelay()
         }
         refreshForegroundWakeMonitor()
+    }
+
+    // MARK: - Remote Control Mode (v5.3.0)
+
+    nonisolated static func isRemoteSessionExitPhrase(_ text: String) -> Bool {
+        let lower = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "!", with: "")
+            .replacingOccurrences(of: ".", with: "")
+            .replacingOccurrences(of: "?", with: "")
+            .replacingOccurrences(of: ",", with: " ")
+        guard !lower.isEmpty else { return false }
+        let triggers: [String] = [
+            "stop controlling",
+            "switch back",
+            "exit remote",
+            "leave remote",
+            "end remote",
+            "back to this device",
+            "return to this device",
+            "control this device",
+            "zurück zu diesem gerät",
+            "zurueck zu diesem geraet",
+            "fernsteuerung beenden",
+            "fernsteuerung stoppen",
+            "remote modus beenden",
+            "remote beenden"
+        ]
+        return triggers.contains { (phrase: String) -> Bool in
+            lower.contains(phrase)
+        }
+    }
+
+    func setRemoteControlTarget(deviceId: String?, displayName: String = "") {
+        let cleanId = (deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, cleanId != settings.deviceId else {
+            clearRemoteControlTarget()
+            return
+        }
+        let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = !cleanName.isEmpty
+            ? cleanName
+            : (store.getMeshDevice(cleanId)?.displayName ?? cleanId)
+        activeRemoteTargetId = cleanId
+        activeRemoteTargetName = resolvedName
+        activeRemoteTargetDate = Date()
+        remoteProgressBanner = ""
+    }
+
+    func clearRemoteControlTarget() {
+        activeRemoteTargetId = nil
+        activeRemoteTargetName = ""
+        activeRemoteTargetDate = .distantPast
+        remoteProgressBanner = ""
+    }
+
+    func activeRemoteTargetIfValid() -> (id: String, name: String)? {
+        guard let targetId = activeRemoteTargetId, !targetId.isEmpty else { return nil }
+        if Date().timeIntervalSince(activeRemoteTargetDate) > Self.remoteControlIdleTimeoutSec {
+            clearRemoteControlTarget()
+            showToast("Remote control timed out after 10 min — back to this device.")
+            return nil
+        }
+        let name = activeRemoteTargetName.isEmpty ? targetId : activeRemoteTargetName
+        return (targetId, name)
+    }
+
+    func handleRemoteSessionTool(action: String, targetDevice: String?) async -> (Bool, String) {
+        let norm = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch norm {
+        case "status":
+            if let active = activeRemoteTargetIfValid() {
+                return (true, "Remote Control Mode is active, targeting '\(active.name)' (\(active.id)).")
+            }
+            return (true, "Remote Control Mode is off. Commands execute locally on this Apple device.")
+
+        case "stop":
+            if let prev = activeRemoteTargetIfValid() {
+                clearRemoteControlTarget()
+                return (true, "Stopped controlling '\(prev.name)'. Switched back to this Apple device.")
+            }
+            clearRemoteControlTarget()
+            return (true, "Already controlling this Apple device.")
+
+        case "start":
+            guard let rawTarget = targetDevice?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty else {
+                return (false, "Specify 'target_device' to start Remote Control Mode.")
+            }
+            let selfId = settings.deviceId
+            let matches = pcLink.resolveTargetDevices(rawTarget).filter { (dev: MeshDeviceRecord) -> Bool in
+                dev.deviceId != selfId
+            }
+            guard let peer = matches.first else {
+                return (false, "No remote mesh device matched '\(rawTarget)'. Use mesh_list_devices to inspect peers.")
+            }
+            setRemoteControlTarget(deviceId: peer.deviceId, displayName: peer.displayName)
+            return (
+                true,
+                "Remote Control Mode active: now controlling '\(peer.displayName)'. Subsequent voice and text commands will execute directly on '\(peer.displayName)'. Say 'stop controlling' or 'switch back' to return."
+            )
+
+        default:
+            return (false, "Unsupported remote session action '\(action)'.")
+        }
+    }
+
+    // MARK: - Universal Remote Tool RPC & 2-Phase Confirmations (v5.3.0)
+
+    nonisolated static func formatLocalTools(
+        specs: [ToolSpec],
+        deviceName: String,
+        platform: String,
+        filter: String?
+    ) -> (String, [[String: Any]]) {
+        let query = (filter ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered: [ToolSpec]
+        if query.isEmpty {
+            filtered = specs
+        } else {
+            filtered = specs.filter { (spec: ToolSpec) -> Bool in
+                spec.name.lowercased().contains(query) || spec.description.lowercased().contains(query)
+            }
+        }
+
+        let toolsArr: [[String: Any]] = filtered.map { (spec: ToolSpec) -> [String: Any] in
+            let paramsArr: [[String: Any]] = spec.params.map { (p: ToolParamSpec) -> [String: Any] in
+                var entry: [String: Any] = [
+                    "name": p.name,
+                    "type": p.type,
+                    "description": p.description,
+                    "required": p.required
+                ]
+                if let enums = p.enumValues {
+                    entry["enum"] = enums
+                }
+                return entry
+            }
+            return [
+                "name": spec.name,
+                "description": spec.description,
+                "risk_level": spec.riskLevel.rawValue,
+                "parameters": paramsArr
+            ]
+        }
+
+        var lines: [String] = ["\(deviceName) (\(platform)) — \(filtered.count) tool(s):"]
+        for spec in filtered {
+            let paramSig = spec.params.map { (p: ToolParamSpec) -> String in
+                p.required ? "\(p.name)*" : p.name
+            }.joined(separator: ", ")
+            lines.append("- \(spec.name)(\(paramSig)) [\(spec.riskLevel.rawValue)]: \(spec.description)")
+        }
+        return (lines.joined(separator: "\n"), toolsArr)
+    }
+
+    private func pruneExpiredParkedConfirms() {
+        let now = Date()
+        parkedRemoteConfirms = parkedRemoteConfirms.filter { (pair: (key: String, value: ParkedRemoteConfirm)) -> Bool in
+            now.timeIntervalSince(pair.value.createdAt) <= Self.parkedConfirmTtlSec
+        }
+    }
+
+    private func hasParkedRemoteConfirmation(_ confirmId: String) -> Bool {
+        pruneExpiredParkedConfirms()
+        return parkedRemoteConfirms[confirmId] != nil
+    }
+
+    private func parkRemoteConfirmation(
+        tool: any JarvisTool,
+        args: [String: Any],
+        summary: String,
+        originDeviceId: String
+    ) -> String {
+        pruneExpiredParkedConfirms()
+        let confirmId = "cnf_\(UUID().uuidString.prefix(8))"
+        parkedRemoteConfirms[confirmId] = ParkedRemoteConfirm(
+            confirmId: confirmId,
+            originDeviceId: originDeviceId,
+            toolName: tool.spec.name,
+            arguments: args,
+            summary: summary,
+            riskLevel: tool.spec.riskLevel,
+            createdAt: Date()
+        )
+        if !originDeviceId.isEmpty {
+            _ = pcLink.sendTargetedConfirmPrompt(
+                toDeviceId: originDeviceId,
+                confirmId: confirmId,
+                toolName: tool.spec.name,
+                summary: summary
+            )
+        }
+        let selfName = settings.deviceName.isEmpty
+            ? (settings.deviceType == .tablet ? "Apple Tablet" : "Apple Phone")
+            : settings.deviceName
+        let selfId = settings.deviceId.isEmpty ? selfName : settings.deviceId
+        return "CONFIRMATION_REQUIRED [confirm_id=\(confirmId)]: \(selfName) requires authorization to \(summary). Ask the user; if approved call mesh_device_action(target_device='\(selfId)', action='confirm_action', value='\(confirmId):approve') or '\(confirmId):deny'."
+    }
+
+    func executeRemoteTool(
+        toolName: String,
+        arguments: [String: Any],
+        originDeviceId: String,
+        liveCaller: Bool
+    ) async -> (Bool, String, [String: Any]?) {
+        let cleanName = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let tool = registry.tool(named: cleanName) else {
+            return (false, "Unknown tool '\(cleanName)' on this Apple device. Call mesh_list_remote_tools to inspect available tools.", nil)
+        }
+
+        let (needsConfirm, summary) = tool.requiresConfirmation(args: arguments, safetyMode: settings.safetyMode)
+        if needsConfirm {
+            if liveCaller {
+                let prompt = parkRemoteConfirmation(
+                    tool: tool,
+                    args: arguments,
+                    summary: summary,
+                    originDeviceId: originDeviceId
+                )
+                return (true, prompt, ["confirmation_required": true])
+            }
+            let prevRelay = isFromPcRelay
+            isFromPcRelay = true
+            let approved = await requestConfirmation(
+                toolName: cleanName,
+                summary: summary,
+                isRemotePc: false,
+                remoteOriginDeviceId: originDeviceId
+            )
+            isFromPcRelay = prevRelay
+            if !approved {
+                soundFX.play(.abort)
+                store.logAudit(
+                    toolName: cleanName,
+                    riskLevel: tool.spec.riskLevel,
+                    approved: false,
+                    success: false,
+                    summary: "Remote tool cancelled by user."
+                )
+                return (false, "Action cancelled by the user.", nil)
+            }
+        }
+
+        let turnClient = buildGeminiClient()
+        let ctx = buildToolRuntimeContext(turnSettings: settings, turnClient: turnClient, isLiveVoice: false)
+        soundFX.play(.execute)
+        let res = await tool.execute(args: arguments, ctx: ctx)
+        store.logAudit(
+            toolName: cleanName,
+            riskLevel: tool.spec.riskLevel,
+            approved: true,
+            success: res.success,
+            summary: res.message
+        )
+        return (res.success, res.message, nil)
+    }
+
+    func resolveParkedRemoteConfirmation(confirmId: String, approved: Bool) async -> (Bool, String) {
+        pruneExpiredParkedConfirms()
+        let cleanId = confirmId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parked = parkedRemoteConfirms.removeValue(forKey: cleanId) else {
+            return (false, "No pending confirmation found for '\(cleanId)' (it may have expired or already been resolved).")
+        }
+        if !approved {
+            soundFX.play(.abort)
+            store.logAudit(
+                toolName: parked.toolName,
+                riskLevel: parked.riskLevel,
+                approved: false,
+                success: false,
+                summary: "Remote confirmation denied by user (\(cleanId))."
+            )
+            return (true, "Denied: '\(parked.toolName)' was cancelled.")
+        }
+        guard let tool = registry.tool(named: parked.toolName) else {
+            return (false, "Tool '\(parked.toolName)' is no longer registered.")
+        }
+        let turnClient = buildGeminiClient()
+        let ctx = buildToolRuntimeContext(turnSettings: settings, turnClient: turnClient, isLiveVoice: false)
+        soundFX.play(.execute)
+        let res = await tool.execute(args: parked.arguments, ctx: ctx)
+        store.logAudit(
+            toolName: parked.toolName,
+            riskLevel: tool.spec.riskLevel,
+            approved: true,
+            success: res.success,
+            summary: res.message
+        )
+        return (res.success, res.message)
     }
 
     func resolveConfirmation(_ approved: Bool) {
@@ -792,6 +1191,12 @@ final class JarvisOrchestrator: ObservableObject {
         state = .listening
         caption = "Listening..."
 
+        if activeRemoteTargetIfValid() != nil {
+            await runRemoteControlVoiceLoop()
+            await finishVoiceLoopUI()
+            return
+        }
+
         let geminiApiKey = keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
         var useLiveMode = settings.provider == .gemini
             && settings.liveVoiceModeEnabled
@@ -801,6 +1206,13 @@ final class JarvisOrchestrator: ObservableObject {
         if useLiveMode {
             var liveTurns = 0
             while !cancelRequested && state != .error && liveTurns < 6 {
+                if activeRemoteTargetIfValid() != nil {
+                    if liveTurns > 0 && settings.continuousConversation {
+                        await runRemoteControlVoiceLoop()
+                    }
+                    await finishVoiceLoopUI()
+                    return
+                }
                 if liveTurns > 0 {
                     try? await Task.sleep(nanoseconds: 220_000_000)
                     if cancelRequested { break }
@@ -818,6 +1230,11 @@ final class JarvisOrchestrator: ObservableObject {
                     liveTurns += 1
                     if !settings.continuousConversation {
                         break
+                    }
+                    if activeRemoteTargetIfValid() != nil {
+                        await runRemoteControlVoiceLoop()
+                        await finishVoiceLoopUI()
+                        return
                     }
                     continue
                 }
@@ -862,6 +1279,47 @@ final class JarvisOrchestrator: ObservableObject {
         await finishVoiceLoopUI()
     }
 
+    private func runRemoteControlVoiceLoop() async {
+        var turns = 0
+        while !cancelRequested && state != .error && turns < 6 {
+            guard let remote = activeRemoteTargetIfValid() else { break }
+            if turns > 0 {
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                if cancelRequested { break }
+            }
+            state = .listening
+            caption = turns == 0
+                ? "Listening → \(remote.name)..."
+                : "Follow-up → \(remote.name)..."
+            guard let wav = await voiceCapture.captureUtteranceWAV(
+                maxDurationSec: turns == 0 ? 11.0 : 10.0,
+                startTimeoutSec: turns == 0 ? 5.0 : 4.2,
+                silenceTailSec: turns == 0 ? 0.78 : 0.72,
+                onRms: { [weak self] lvl in
+                    Task { @MainActor [weak self] in self?.rmsLevel = lvl }
+                }
+            ), !cancelRequested else {
+                if turns == 0 && !cancelRequested && !VoiceCaptureEngine.isMicrophonePermissionGranted() {
+                    showToast("Enable Microphone access in iOS Settings to speak with J.A.R.V.I.S.")
+                }
+                break
+            }
+            state = .thinking
+            caption = "Transcribing for \(remote.name)..."
+            let transcript = await buildGeminiClient(thinkingLevelOverride: .minimal)
+                .transcribeAudio(wavData: wav, languageMode: settings.languageMode)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cancelRequested || transcript.isEmpty {
+                break
+            }
+            _ = await runTextDirective(transcript, speak: settings.ttsEnabled, fromPcRelay: false)
+            turns += 1
+            if !settings.continuousConversation || activeRemoteTargetIfValid() == nil {
+                break
+            }
+        }
+    }
+
     private func runTier1BFollowUpLoop(startingTurnCount: Int) async {
         var turns = startingTurnCount
         while settings.continuousConversation && !cancelRequested && state != .error && turns < 5 {
@@ -900,6 +1358,8 @@ final class JarvisOrchestrator: ObservableObject {
         activeTurnToken &+= 1
         let turnToken = activeTurnToken
         lastTurnDate = Date()
+        isLiveTurnActive = true
+        defer { isLiveTurnActive = false }
 
         let devSnap = AppleDeviceTelemetry.snapshot()
         refreshMeshDevices()
@@ -923,7 +1383,7 @@ final class JarvisOrchestrator: ObservableObject {
 
         let turnSettings = settings
         let turnClient = buildGeminiClient()
-        let ctx = buildToolRuntimeContext(turnSettings: turnSettings, turnClient: turnClient)
+        let ctx = buildToolRuntimeContext(turnSettings: turnSettings, turnClient: turnClient, isLiveVoice: true)
         let activeSpecs = registry.activeSpecs()
         let linkRef = pcLink!
 
@@ -1035,7 +1495,8 @@ final class JarvisOrchestrator: ObservableObject {
 
     private func buildToolRuntimeContext(
         turnSettings: JarvisSettings,
-        turnClient: GeminiClient
+        turnClient: GeminiClient,
+        isLiveVoice: Bool = false
     ) -> ToolRuntimeContext {
         let turnImage = pendingSharedImage
         let linkRef = pcLink!
@@ -1053,8 +1514,16 @@ final class JarvisOrchestrator: ObservableObject {
                     LocalReminderScheduler.syncAll(self.store.listReminders(activeOnly: true))
                 }
             },
-            meshRelayHandler: { target, action, payload in
-                await linkRef.relayToDevice(target: target, action: action, payload: payload)
+            meshRelayHandler: { [weak self] target, action, payload in
+                let result = await linkRef.relayToDevice(target: target, action: action, payload: payload)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.remoteProgressBanner = ""
+                    if action == "confirm_action", self.pendingConfirmation != nil {
+                        self.pendingConfirmation = nil
+                    }
+                }
+                return result
             },
             meshRenameHandler: { [weak self] target, newName, newType in
                 let result = await linkRef.renameDevice(target: target, newName: newName, newType: newType)
@@ -1082,14 +1551,126 @@ final class JarvisOrchestrator: ObservableObject {
                     mimeType: "image/jpeg",
                     bytes: imgBytes
                 )
+            },
+            isLiveVoice: isLiveVoice,
+            remoteSessionHandler: { [weak self] action, target in
+                guard let self else { return (false, "Orchestrator unavailable.") }
+                return await self.handleRemoteSessionTool(action: action, targetDevice: target)
             }
         )
     }
 
     @discardableResult
-    func runTextDirective(_ text: String, speak: Bool = true, fromPcRelay: Bool = false) async -> String {
+    func runTextDirective(
+        _ text: String,
+        speak: Bool = true,
+        fromPcRelay: Bool = false,
+        originDeviceId: String = "",
+        relayRequestId: String = "",
+        resetRemoteSession: Bool = false,
+        remoteLiveCaller: Bool = false
+    ) async -> String {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return "" }
+
+        if fromPcRelay && resetRemoteSession {
+            let originKey = originDeviceId.isEmpty ? "_default_remote" : originDeviceId
+            remoteSessions.removeValue(forKey: originKey)
+        }
+
+        // Remote Control Mode proxy for local typed/voice directives
+        if !fromPcRelay, let remote = activeRemoteTargetIfValid() {
+            if Self.isRemoteSessionExitPhrase(clean) {
+                clearRemoteControlTarget()
+                let lang = LanguageDetector.detect(text: clean, mode: settings.languageMode)
+                let title = settings.userTitle.isEmpty ? "Sir" : settings.userTitle
+                let exitReply = lang == .german
+                    ? "Fernsteuerung beendet. Ich bin wieder auf diesem Gerät aktiv, \(title)."
+                    : "Remote control ended. Back on this device, \(title)."
+                messages.append(ChatMessage(isUser: true, text: clean))
+                messages.append(ChatMessage(isUser: false, text: exitReply))
+                if messages.count > 40 { messages.removeFirst(messages.count - 40) }
+                if speak && settings.ttsEnabled {
+                    voiceCapture.stopMonitor()
+                    state = .speaking
+                    caption = exitReply
+                    await tts.speak(
+                        text: exitReply,
+                        apiKey: keychain.getSecret(.geminiApiKey),
+                        neuralEnabled: settings.neuralJarvisVoice,
+                        voiceProfile: settings.voiceProfile,
+                        language: lang,
+                        dspEnabled: settings.intercomDspEnabled,
+                        onRms: { [weak self] lvl in
+                            Task { @MainActor [weak self] in self?.rmsLevel = lvl }
+                        }
+                    )
+                    state = .idle
+                    caption = ""
+                    rmsLevel = 0
+                    refreshForegroundWakeMonitor()
+                }
+                return exitReply
+            }
+
+            activeRemoteTargetDate = Date()
+            voiceCapture.stopMonitor()
+            cancelRequested = false
+            state = .executing
+            remoteProgressBanner = "\(remote.name): Sending directive..."
+            caption = remoteProgressBanner
+            armCancelMonitorForActiveTurn()
+            messages.append(ChatMessage(isUser: true, text: clean))
+            if messages.count > 40 { messages.removeFirst(messages.count - 40) }
+
+            defer {
+                voiceCapture.stopMonitor()
+                remoteProgressBanner = ""
+                state = .idle
+                caption = ""
+                rmsLevel = 0
+                refreshForegroundWakeMonitor()
+            }
+
+            let (ok, rawReply) = await pcLink.relayToDevice(
+                target: remote.id,
+                action: "run_directive",
+                payload: ["directive": clean, "value": clean, "live_caller": false]
+            )
+            remoteProgressBanner = ""
+            if cancelRequested { return "Cancelled." }
+
+            let parsed = LanguageDetector.parseAndStripTag(rawReply)
+            let sanitized = SentenceChunker.sanitizeForSpeech(parsed.cleanedText)
+            let finalReply = ok
+                ? (sanitized.isEmpty ? "Completed on \(remote.name)." : sanitized)
+                : "[\(remote.name)] \(sanitized.isEmpty ? "Remote directive failed." : sanitized)"
+            messages.append(ChatMessage(isUser: false, text: finalReply))
+            if messages.count > 40 { messages.removeFirst(messages.count - 40) }
+
+            if speak && settings.ttsEnabled && !finalReply.isEmpty {
+                voiceCapture.stopMonitor()
+                state = .speaking
+                caption = finalReply
+                let replyLang = parsed.language ?? LanguageDetector.detect(text: finalReply, mode: settings.languageMode)
+                await tts.speak(
+                    text: finalReply,
+                    apiKey: keychain.getSecret(.geminiApiKey),
+                    neuralEnabled: settings.neuralJarvisVoice,
+                    voiceProfile: settings.voiceProfile,
+                    language: replyLang,
+                    dspEnabled: settings.intercomDspEnabled,
+                    onRms: { [weak self] lvl in
+                        Task { @MainActor [weak self] in self?.rmsLevel = lvl }
+                    }
+                )
+                if !tts.lastEngineSummary.isEmpty {
+                    voiceEngineStatus = tts.lastEngineSummary
+                    voiceEngineError = tts.lastDiagnosticError
+                }
+            }
+            return finalReply
+        }
 
         let lowered = clean.lowercased()
         let matchesProtocol = store.listProtocols().contains { !$0.triggerPhrase.isEmpty && lowered.contains($0.triggerPhrase.lowercased()) }
@@ -1149,7 +1730,15 @@ final class JarvisOrchestrator: ObservableObject {
         }
         messages.append(ChatMessage(isUser: true, text: clean))
         if messages.count > 40 { messages.removeFirst(messages.count - 40) }
-        return await executeTurn(userText: clean, audioWav: nil, speak: speak)
+        return await executeTurn(
+            userText: clean,
+            audioWav: nil,
+            speak: speak,
+            originDeviceId: originDeviceId,
+            relayRequestId: relayRequestId,
+            resetRemoteSession: resetRemoteSession,
+            remoteLiveCaller: remoteLiveCaller
+        )
     }
 
     /// Returns `(modelOverride, thinkingOverride)` when a turn should upgrade above `settings.geminiModel`
@@ -1228,7 +1817,15 @@ final class JarvisOrchestrator: ObservableObject {
         }
     }
 
-    private func executeTurn(userText: String, audioWav: Data?, speak: Bool) async -> String {
+    private func executeTurn(
+        userText: String,
+        audioWav: Data?,
+        speak: Bool,
+        originDeviceId: String = "",
+        relayRequestId: String = "",
+        resetRemoteSession: Bool = false,
+        remoteLiveCaller: Bool = false
+    ) async -> String {
         activeTurnToken &+= 1
         let turnToken = activeTurnToken
 
@@ -1275,10 +1872,23 @@ final class JarvisOrchestrator: ObservableObject {
             userMsg = LlmTurnMessage(role: .user, content: effectiveText, imageJpeg: pendingSharedImage)
         }
         let isRemoteDirective = isFromPcRelay && (audioWav == nil)
+        let remoteOriginKey = originDeviceId.isEmpty ? "_default_remote" : originDeviceId
         var turnMessages: [LlmTurnMessage]
         if isRemoteDirective {
-            // Isolate remote mesh directives from unrelated prior local chat turns
-            turnMessages = [userMsg]
+            // Stateful per-origin rolling remote session (300s TTL, max 12 messages), strictly isolated from local history
+            let now = Date()
+            remoteSessions = remoteSessions.filter { (pair: (key: String, value: RemoteSessionEntry)) -> Bool in
+                now.timeIntervalSince(pair.value.updatedAt) <= Self.remoteSessionTtlSec
+            }
+            if resetRemoteSession {
+                remoteSessions.removeValue(forKey: remoteOriginKey)
+            }
+            var sessionMsgs = remoteSessions[remoteOriginKey]?.messages ?? []
+            sessionMsgs.append(userMsg)
+            if sessionMsgs.count > Self.remoteSessionMaxMessages {
+                sessionMsgs.removeFirst(sessionMsgs.count - Self.remoteSessionMaxMessages)
+            }
+            turnMessages = sessionMsgs
         } else {
             history.append(userMsg)
             if history.count > 12 { history.removeFirst(history.count - 12) }
@@ -1310,53 +1920,8 @@ final class JarvisOrchestrator: ObservableObject {
         let turnClient = modelOverride != nil
             ? buildGeminiClient(modelOverride: modelOverride!.model, thinkingLevelOverride: modelOverride!.thinking)
             : buildGeminiClient()
-        let turnImage = pendingSharedImage
         let linkRef = pcLink!
-        let turnPcUrl = linkRef.activeBaseUrl()
-        let ctx = ToolRuntimeContext(
-            keychain: keychain,
-            store: store,
-            settingsProvider: { turnSettings },
-            geminiFactory: { turnClient },
-            pcBaseUrlProvider: { turnPcUrl },
-            sharedImageProvider: { turnImage },
-            onReminderChanged: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    LocalReminderScheduler.syncAll(self.store.listReminders(activeOnly: true))
-                }
-            },
-            meshRelayHandler: { target, action, payload in
-                await linkRef.relayToDevice(target: target, action: action, payload: payload)
-            },
-            meshRenameHandler: { [weak self] target, newName, newType in
-                let result = await linkRef.renameDevice(target: target, newName: newName, newType: newType)
-                await MainActor.run { [weak self] in
-                    self?.refreshMeshDevices()
-                }
-                return result
-            },
-            onlineDeviceIdsProvider: {
-                linkRef.onlineDeviceIds()
-            },
-            intercomHandler: { target, message in
-                await linkRef.sendIntercom(target: target, message: message)
-            },
-            mediaHandoffHandler: { target, url, pauseLocal in
-                await linkRef.handoffMedia(target: target, url: url, pauseLocal: pauseLocal)
-            },
-            beamImageHandler: { target, filename in
-                guard let imgBytes = turnImage else {
-                    return (false, "No photo or screenshot is loaded yet. Attach an image or run the Screenshot Shortcut first.")
-                }
-                return await linkRef.beamFileToDevice(
-                    target: target,
-                    filename: filename,
-                    mimeType: "image/jpeg",
-                    bytes: imgBytes
-                )
-            }
-        )
+        let ctx = buildToolRuntimeContext(turnSettings: turnSettings, turnClient: turnClient, isLiveVoice: false)
 
         let initialTypedLanguage: SpokenLanguage?
         if audioWav == nil && !userText.isEmpty {
@@ -1424,8 +1989,9 @@ final class JarvisOrchestrator: ObservableObject {
         var encounteredError = false
         var executedTraces: [String] = []
 
+        let maxSteps = 14
         do {
-            for _ in 0..<14 {
+            for stepNumber in 1...maxSteps {
                 if cancelRequested {
                     speechBridge.cancel()
                     return "Cancelled."
@@ -1477,11 +2043,41 @@ final class JarvisOrchestrator: ObservableObject {
                         turnMessages.append(LlmTurnMessage(role: .tool, content: "Unknown tool '\(tc.name)'.", toolName: tc.name, toolCallId: tc.id))
                         continue
                     }
+                    if isRemoteDirective && !originDeviceId.isEmpty && !relayRequestId.isEmpty {
+                        linkRef.sendRelayProgress(
+                            toDeviceId: originDeviceId,
+                            requestId: relayRequestId,
+                            step: stepNumber,
+                            maxSteps: maxSteps,
+                            tool: tc.name,
+                            detail: "Running \(tc.name)..."
+                        )
+                    }
                     let args = tc.decodedArguments()
                     let (needsConfirm, summary) = tool.requiresConfirmation(args: args, safetyMode: settings.safetyMode)
                     var approved = true
                     if needsConfirm {
-                        approved = await requestConfirmation(toolName: tc.name, summary: summary, isRemotePc: false)
+                        if isRemoteDirective && remoteLiveCaller {
+                            let parkedPrompt = parkRemoteConfirmation(
+                                tool: tool,
+                                args: args,
+                                summary: summary,
+                                originDeviceId: originDeviceId
+                            )
+                            turnMessages.append(LlmTurnMessage(role: .tool, content: parkedPrompt, toolName: tc.name, toolCallId: tc.id))
+                            remoteSessions[remoteOriginKey] = RemoteSessionEntry(
+                                updatedAt: Date(),
+                                messages: Array(turnMessages.suffix(Self.remoteSessionMaxMessages))
+                            )
+                            speechBridge.cancel()
+                            return parkedPrompt
+                        }
+                        approved = await requestConfirmation(
+                            toolName: tc.name,
+                            summary: summary,
+                            isRemotePc: false,
+                            remoteOriginDeviceId: originDeviceId
+                        )
                         if approved && !cancelRequested {
                             armCancelMonitorForActiveTurn()
                         }
@@ -1504,7 +2100,12 @@ final class JarvisOrchestrator: ObservableObject {
                     caption = "Analyzing..."
                 }
             }
-            if !isRemoteDirective {
+            if isRemoteDirective {
+                remoteSessions[remoteOriginKey] = RemoteSessionEntry(
+                    updatedAt: Date(),
+                    messages: Array(turnMessages.suffix(Self.remoteSessionMaxMessages))
+                )
+            } else {
                 history = turnMessages
                 if history.count > 12 { history.removeFirst(history.count - 12) }
             }
@@ -1545,9 +2146,20 @@ final class JarvisOrchestrator: ObservableObject {
 
     // MARK: - Hard Safety Rails (Local + Cross-Device Confirmation)
 
-    private func requestConfirmation(toolName: String, summary: String, isRemotePc: Bool) async -> Bool {
+    private func requestConfirmation(
+        toolName: String,
+        summary: String,
+        isRemotePc: Bool,
+        remoteDeviceName: String = "",
+        remoteOriginDeviceId: String = ""
+    ) async -> Bool {
         let cid = "ios_cnf_\(UUID().uuidString.prefix(8))"
-        if isFromPcRelay && pcLink.tryForwardConfirmationToPc(confirmId: cid, toolName: toolName, summary: summary) {
+        if isFromPcRelay && pcLink.tryForwardConfirmationToPc(
+            confirmId: cid,
+            toolName: toolName,
+            summary: summary,
+            toDeviceId: remoteOriginDeviceId.isEmpty ? nil : remoteOriginDeviceId
+        ) {
             return await waitForConfirmDecision(timeoutSec: 24.0)
         }
 
@@ -1556,13 +2168,21 @@ final class JarvisOrchestrator: ObservableObject {
         soundFX.play(.authAlert)
         state = .awaitingAuth
         caption = summary
-        pendingConfirmation = PendingConfirmation(id: cid, toolName: toolName, summary: summary, isRemotePc: isRemotePc)
+        pendingConfirmation = PendingConfirmation(
+            id: cid,
+            toolName: toolName,
+            summary: summary,
+            isRemotePc: isRemotePc,
+            remoteDeviceName: remoteDeviceName
+        )
 
         let lang = activeSpeechBridge?.resolvedLanguage ?? LanguageDetector.detect(text: summary, mode: settings.languageMode)
         if settings.ttsEnabled {
+            let prefixDe = !remoteDeviceName.isEmpty ? "\(remoteDeviceName)-" : (isRemotePc ? "Remote-" : "")
+            let prefixEn = !remoteDeviceName.isEmpty ? "\(remoteDeviceName) " : (isRemotePc ? "Remote " : "")
             let prompt = lang == .german
-                ? "\(isRemotePc ? "PC-" : "")Bestätigung erforderlich: \(summary). Soll ich fortfahren?"
-                : "\(isRemotePc ? "PC " : "")Authorization required: \(summary). Shall I proceed?"
+                ? "\(prefixDe)Bestätigung erforderlich: \(summary). Soll ich fortfahren?"
+                : "\(prefixEn)Authorization required: \(summary). Shall I proceed?"
             await tts.speak(
                 text: prompt,
                 apiKey: keychain.getSecret(.geminiApiKey),
@@ -1596,20 +2216,58 @@ final class JarvisOrchestrator: ObservableObject {
         return approved
     }
 
-    private func promptRemotePcConfirmation(toolName: String, summary: String) async -> Bool {
-        let approved = await requestConfirmation(toolName: toolName, summary: summary, isRemotePc: true)
-        state = .idle
-        caption = ""
-        refreshForegroundWakeMonitor()
+    private func promptRemotePcConfirmation(
+        toolName: String,
+        summary: String,
+        remoteDeviceName: String = ""
+    ) async -> Bool {
+        if isLiveTurnActive {
+            // During Gemini Live audio, avoid colliding with the live mic/speaker engine:
+            // show the 1-tap Approve/Deny card directly while Gemini Live also handles spoken approval.
+            let cid = "rem_cnf_\(UUID().uuidString.prefix(8))"
+            soundFX.play(.authAlert)
+            pendingConfirmation = PendingConfirmation(
+                id: cid,
+                toolName: toolName,
+                summary: summary,
+                isRemotePc: true,
+                remoteDeviceName: remoteDeviceName
+            )
+            let approved = await waitForConfirmDecision(timeoutSec: 24.0)
+            pendingConfirmation = nil
+            return approved
+        }
+        let prevState = state
+        let approved = await requestConfirmation(
+            toolName: toolName,
+            summary: summary,
+            isRemotePc: true,
+            remoteDeviceName: remoteDeviceName
+        )
+        if prevState == .idle {
+            state = .idle
+            caption = ""
+            refreshForegroundWakeMonitor()
+        } else {
+            state = prevState
+        }
         return approved
     }
 
     private func waitForConfirmDecision(timeoutSec: Double) async -> Bool {
-        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+        if let stale = confirmContinuation {
+            confirmContinuation = nil
+            stale.resume(returning: false)
+        }
+        let expectedId = pendingConfirmation?.id
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             confirmContinuation = cont
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
-                self?.resolveConfirmation(false)
+                guard let self else { return }
+                if expectedId == nil || self.pendingConfirmation?.id == expectedId {
+                    self.resolveConfirmation(false)
+                }
             }
         }
     }

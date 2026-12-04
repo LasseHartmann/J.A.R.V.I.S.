@@ -301,9 +301,11 @@ class JarvisAssistController(
         val settings = container.settingsStore.current()
         val title = settings.userTitle
         val deFollowUp = container.taskCoordinator.lastSpokenLanguage == SpokenLanguage.GERMAN
+        val remoteTarget = container.taskCoordinator.currentActiveRemoteTargetOrClear()
+        val listenTag = if (remoteTarget != null) "Controlling ${remoteTarget.displayName}" else "Listening"
         overlayView.updateState(
             JarvisState.LISTENING,
-            "Listening",
+            listenTag,
             if (isFollowUp) {
                 if (deFollowUp) "Noch etwas, $title?" else "Anything else, $title?"
             } else "",

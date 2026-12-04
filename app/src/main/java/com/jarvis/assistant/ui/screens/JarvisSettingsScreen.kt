@@ -26,8 +26,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -59,9 +64,12 @@ import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
+import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.agent.ThinkingLevel
+import com.jarvis.assistant.assist.ActiveRemoteTarget
 import com.jarvis.assistant.assist.JarvisAssistActivity
+import com.jarvis.assistant.assist.RemoteConfirmationBanner
 import com.jarvis.assistant.device.DeviceTelemetry
 import com.jarvis.assistant.device.DeviceSetupHelper
 import com.jarvis.assistant.link.HostQrSession
@@ -85,6 +93,10 @@ fun JarvisSettingsScreen(
     pcLinkState: PcLinkState = PcLinkState(),
     meshDevices: List<MeshDeviceRecord> = emptyList(),
     meshStatusMessage: String = "",
+    activeRemoteTarget: ActiveRemoteTarget? = null,
+    activeRemoteProgress: String = "",
+    remoteConfirmBanner: RemoteConfirmationBanner? = null,
+    pendingConfirmation: PendingConfirmation? = null,
     registeredToolsCount: Int = 0,
     updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
@@ -100,6 +112,9 @@ fun JarvisSettingsScreen(
     onPingMeshDevice: (String) -> Unit = {},
     onLeaveMesh: () -> Unit = {},
     onClearMeshStatus: () -> Unit = {},
+    onSelectRemoteTarget: (String?, String?) -> Unit = { _, _ -> },
+    onResolveRemoteConfirm: (Boolean) -> Unit = {},
+    onResolveLocalConfirm: (Boolean) -> Unit = {},
     onCheckForUpdates: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
     onDeleteProtocol: (Long) -> Unit = {},
@@ -173,13 +188,131 @@ fun JarvisSettingsScreen(
         )
     }
 
-    LazyColumn(
+    val remotePeersTop = meshDevices.filter { !it.revoked && !it.isSelf && it.deviceId != settings.deviceId }
+    val onlinePeersTop = remotePeersTop.filter { it.online }
+
+    Column(
         modifier = modifier
             .fillMaxSize()
-            .background(JarvisPalette.Obsidian),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp)
+            .background(JarvisPalette.Obsidian)
     ) {
+        // COMPACT TOP BAR: MESH STATUS PILL + TARGET DEVICE PICKER PILL
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Mesh Status Pill
+            Surface(
+                color = JarvisPalette.PillSurface,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(0.6.dp, JarvisPalette.HairlineStrong),
+                modifier = Modifier.clickable { activeSheet = ActiveSettingsSheet.MESH_ADD_DEVICE_QR }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (onlinePeersTop.isNotEmpty()) JarvisPalette.Success else JarvisPalette.TextTertiary)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (onlinePeersTop.isNotEmpty()) {
+                            "Mesh · ${onlinePeersTop.size} online"
+                        } else if (remotePeersTop.isNotEmpty()) {
+                            "Mesh · Offline"
+                        } else {
+                            "Mesh · Standalone"
+                        },
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = JarvisPalette.TextSecondary,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Spacer(Modifier.width(8.dp))
+
+            // Target Device Picker Pill (Remote Control Mode)
+            TargetDevicePickerPill(
+                selfName = settings.effectiveDeviceName(),
+                activeRemoteTarget = activeRemoteTarget,
+                remotePeers = remotePeersTop,
+                accent = accent,
+                onSelectTarget = onSelectRemoteTarget
+            )
+        }
+
+        // 1-TAP REMOTE / LOCAL CONFIRMATION BANNER
+        if (remoteConfirmBanner != null) {
+            ConfirmationActionBanner(
+                headerTitle = "Authorize · ${remoteConfirmBanner.fromDeviceName}",
+                toolName = remoteConfirmBanner.toolName,
+                summary = remoteConfirmBanner.summary,
+                accent = accent,
+                onApprove = { onResolveRemoteConfirm(true) },
+                onDeny = { onResolveRemoteConfirm(false) },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+        } else if (pendingConfirmation != null) {
+            ConfirmationActionBanner(
+                headerTitle = pendingConfirmation.title,
+                toolName = pendingConfirmation.toolCall.name,
+                summary = pendingConfirmation.detail.ifBlank { pendingConfirmation.reason },
+                accent = accent,
+                onApprove = { onResolveLocalConfirm(true) },
+                onDeny = { onResolveLocalConfirm(false) },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+        }
+
+        // LIVE REMOTE PROGRESS STRIP
+        if (activeRemoteProgress.isNotBlank()) {
+            Surface(
+                color = accent.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(0.6.dp, accent.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(accent)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = activeRemoteProgress,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = JarvisPalette.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp)
+        ) {
         // SERENE PURE-BLACK FLOATING HERO
         item {
             Column(
@@ -415,6 +548,7 @@ fun JarvisSettingsScreen(
                         MeshDeviceRow(
                             device = peer,
                             isSelf = false,
+                            isControlled = activeRemoteTarget?.deviceId == peer.deviceId,
                             accent = accent,
                             onClick = {
                                 onClearMeshStatus()
@@ -557,6 +691,7 @@ fun JarvisSettingsScreen(
         }
 
         item { Spacer(Modifier.height(16.dp)) }
+        }
     }
 
     activeSheet?.let { sheet ->
@@ -836,9 +971,318 @@ private fun FinishSwatchRow(
 }
 
 @Composable
+private fun TargetDevicePickerPill(
+    selfName: String,
+    activeRemoteTarget: ActiveRemoteTarget?,
+    remotePeers: List<MeshDeviceRecord>,
+    accent: Color,
+    onSelectTarget: (String?, String?) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val isControllingRemote = activeRemoteTarget != null
+    val onlinePeers = remotePeers.filter { it.online }
+    val offlinePeers = remotePeers.filter { !it.online }
+
+    Box {
+        Surface(
+            color = if (isControllingRemote) accent.copy(alpha = 0.16f) else JarvisPalette.PillSurface,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(
+                0.7.dp,
+                if (isControllingRemote) accent.copy(alpha = 0.72f) else JarvisPalette.HairlineStrong
+            ),
+            modifier = Modifier.clickable { expanded = true }
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+            ) {
+                if (isControllingRemote) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(accent)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Controlling: ${activeRemoteTarget.displayName}",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = 0.20f))
+                            .clickable {
+                                expanded = false
+                                onSelectTarget(null, null)
+                            }
+                    ) {
+                        Icon(
+                            imageVector = JarvisIcons.Close,
+                            contentDescription = "Exit Remote Control",
+                            tint = accent,
+                            modifier = Modifier.size(11.dp)
+                        )
+                    }
+                } else {
+                    Icon(
+                        imageVector = JarvisIcons.Phone,
+                        contentDescription = null,
+                        tint = JarvisPalette.TextSecondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "This Phone",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = JarvisPalette.TextPrimary,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = JarvisIcons.ChevronDown,
+                        contentDescription = "Choose Target Device",
+                        tint = JarvisPalette.TextSecondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = JarvisPalette.Graphite
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(JarvisPalette.Success)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
+                            Text(
+                                text = "This Phone",
+                                fontSize = 13.5.sp,
+                                fontWeight = if (!isControllingRemote) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (!isControllingRemote) accent else JarvisPalette.TextPrimary
+                            )
+                            Text(
+                                text = selfName,
+                                fontSize = 11.sp,
+                                color = JarvisPalette.TextSecondary
+                            )
+                        }
+                        if (!isControllingRemote) {
+                            Spacer(Modifier.width(8.dp))
+                            Icon(JarvisIcons.Check, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                },
+                onClick = {
+                    expanded = false
+                    onSelectTarget(null, null)
+                }
+            )
+
+            if (onlinePeers.isNotEmpty() || offlinePeers.isNotEmpty()) {
+                HorizontalDivider(thickness = 0.5.dp, color = JarvisPalette.Hairline)
+            }
+
+            onlinePeers.forEach { peer ->
+                val isSelected = activeRemoteTarget?.deviceId == peer.deviceId
+                DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(JarvisPalette.Success)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Text(
+                                    text = peer.displayName,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isSelected) accent else JarvisPalette.TextPrimary
+                                )
+                                Text(
+                                    text = "${MeshDeviceType.fromWire(peer.deviceType).displayName} · Online",
+                                    fontSize = 11.sp,
+                                    color = JarvisPalette.TextSecondary
+                                )
+                            }
+                            if (isSelected) {
+                                Spacer(Modifier.width(8.dp))
+                                Icon(JarvisIcons.Check, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelectTarget(peer.deviceId, peer.displayName)
+                    }
+                )
+            }
+
+            offlinePeers.forEach { peer ->
+                DropdownMenuItem(
+                    enabled = false,
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(JarvisPalette.TextTertiary)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = peer.displayName,
+                                    fontSize = 13.sp,
+                                    color = JarvisPalette.TextTertiary
+                                )
+                                Text(
+                                    text = "${MeshDeviceType.fromWire(peer.deviceType).displayName} · Offline",
+                                    fontSize = 11.sp,
+                                    color = JarvisPalette.TextTertiary
+                                )
+                            }
+                        }
+                    },
+                    onClick = {}
+                )
+            }
+
+            if (isControllingRemote) {
+                HorizontalDivider(thickness = 0.5.dp, color = JarvisPalette.Hairline)
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "Exit Remote Control",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = JarvisPalette.Warning
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelectTarget(null, null)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfirmationActionBanner(
+    headerTitle: String,
+    toolName: String,
+    summary: String,
+    accent: Color,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = JarvisPalette.Warning.copy(alpha = 0.11f),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(0.9.dp, JarvisPalette.Warning.copy(alpha = 0.65f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = JarvisIcons.Shield,
+                    contentDescription = null,
+                    tint = JarvisPalette.Warning,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = headerTitle,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = JarvisPalette.Warning,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Surface(
+                    color = JarvisPalette.Elevated,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(0.5.dp, JarvisPalette.HairlineStrong)
+                ) {
+                    Text(
+                        text = toolName,
+                        fontSize = 10.5.sp,
+                        color = JarvisPalette.TextSecondary,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = summary,
+                fontSize = 13.5.sp,
+                color = JarvisPalette.TextPrimary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onDeny,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.8.dp, JarvisPalette.HairlineStrong),
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Deny", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextPrimary)
+                }
+                Button(
+                    onClick = onApprove,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent,
+                        contentColor = Color(0xFF0A0A0C)
+                    ),
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Approve", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MeshDeviceRow(
     device: MeshDeviceRecord,
     isSelf: Boolean,
+    isControlled: Boolean = false,
     accent: Color,
     onClick: () -> Unit
 ) {
@@ -881,15 +1325,19 @@ private fun MeshDeviceRow(
                 )
                 Spacer(Modifier.width(8.dp))
                 Surface(
-                    color = if (isSelf) accent.copy(alpha = 0.16f) else JarvisPalette.Elevated,
+                    color = if (isSelf || isControlled) accent.copy(alpha = 0.16f) else JarvisPalette.Elevated,
                     shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(0.5.dp, if (isSelf) accent.copy(alpha = 0.5f) else JarvisPalette.HairlineStrong)
+                    border = BorderStroke(0.5.dp, if (isSelf || isControlled) accent.copy(alpha = 0.5f) else JarvisPalette.HairlineStrong)
                 ) {
                     Text(
-                        text = if (isSelf) "This Device · $typeLabel" else typeLabel,
+                        text = when {
+                            isSelf -> "This Device · $typeLabel"
+                            isControlled -> "Controlling · $typeLabel"
+                            else -> typeLabel
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
-                        color = if (isSelf) accent else JarvisPalette.TextSecondary,
+                        color = if (isSelf || isControlled) accent else JarvisPalette.TextSecondary,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                     )
                 }

@@ -14,7 +14,10 @@ import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
+import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.agent.SpokenLanguage
+import com.jarvis.assistant.assist.ActiveRemoteTarget
+import com.jarvis.assistant.assist.RemoteConfirmationBanner
 import com.jarvis.assistant.device.DeviceTelemetry
 import com.jarvis.assistant.link.HostQrSession
 import com.jarvis.assistant.link.PcLinkState
@@ -88,6 +91,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val reminders: StateFlow<List<JarvisReminder>> = container.repository.reminders
     val pcLinkState: StateFlow<PcLinkState> = container.pcLinkClient.state
     val meshDevices: StateFlow<List<MeshDeviceRecord>> = container.pcLinkClient.meshDevices
+    val activeRemoteTarget: StateFlow<ActiveRemoteTarget?> = container.taskCoordinator.activeRemoteTarget
+    val activeRemoteProgress: StateFlow<String> = container.pcLinkClient.activeRemoteProgress
+    val remoteConfirmBanner: StateFlow<RemoteConfirmationBanner?> = container.taskCoordinator.remoteConfirmBanner
+    val pendingConfirmation: StateFlow<PendingConfirmation?> = container.orchestrator.pendingConfirmation
 
     private val _meshStatusMessage = MutableStateFlow("")
     val meshStatusMessage: StateFlow<String> = _meshStatusMessage.asStateFlow()
@@ -247,6 +254,22 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun clearMeshStatusMessage() {
         _meshStatusMessage.value = ""
+    }
+
+    fun selectRemoteTarget(deviceId: String?, displayName: String? = null) {
+        if (deviceId.isNullOrBlank()) {
+            container.taskCoordinator.clearRemoteControlTarget()
+        } else {
+            container.taskCoordinator.setRemoteControlTarget(deviceId, displayName.orEmpty().ifBlank { deviceId })
+        }
+    }
+
+    fun resolveRemoteConfirmBanner(approved: Boolean) {
+        container.taskCoordinator.resolveRemoteConfirmBanner(approved)
+    }
+
+    fun resolveLocalConfirmation(approved: Boolean) {
+        container.orchestrator.resolveConfirmation(approved)
     }
 
     fun pairWithPcQr(qrUri: String, syncSecretsAndData: Boolean) {
