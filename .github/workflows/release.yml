@@ -139,8 +139,20 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - name: Checkout repository to Windows-safe directory
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "jarvis-src"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          git init $dest
+          Set-Location $dest
+          git remote add origin "https://x-access-token:${env:GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -154,6 +166,7 @@ jobs:
 
       - name: Install Python backend deps & run pytest
         shell: pwsh
+        working-directory: ${{ runner.temp }}\jarvis-src
         run: |
           cd windows-app\backend
           python -m venv .venv
@@ -163,6 +176,7 @@ jobs:
 
       - name: Install Electron UI deps
         shell: pwsh
+        working-directory: ${{ runner.temp }}\jarvis-src
         run: |
           cd windows-app\ui
           npm install
@@ -171,17 +185,19 @@ jobs:
 
       - name: Build standalone Windows Portable & Installer (.exe)
         shell: pwsh
+        working-directory: ${{ runner.temp }}\jarvis-src
         run: .\windows-app\scripts\build_windows.ps1
 
       - name: Upload Windows .exe artifacts to GitHub Release
         shell: pwsh
+        working-directory: ${{ runner.temp }}\jarvis-src
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $exes = Get-ChildItem "windows-app\ui\release" -Filter "*.exe" | Select-Object -ExpandProperty FullName
-          if ($exes) {
-            gh release upload "$tag" @exes --clobber
+          $exes = @(Get-ChildItem "windows-app\ui\release" -Filter "*.exe" | Select-Object -ExpandProperty FullName)
+          if ($exes.Count -gt 0) {
+            gh release upload "$tag" @exes --repo "${{ github.repository }}" --clobber
           }
 
   release-ios:
