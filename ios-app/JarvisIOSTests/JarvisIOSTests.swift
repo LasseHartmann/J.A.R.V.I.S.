@@ -722,12 +722,15 @@ final class JarvisIOSTests: XCTestCase {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
 
         // 10 turns -> trimmed to rolling 8 turns
-        let turns = (1...10).map { idx in
-            MeshConversationTurn(
-                role: idx % 2 == 1 ? "user" : "assistant",
+        let turns: [MeshConversationTurn] = (1...10).map { (idx: Int) -> MeshConversationTurn in
+            let role: String = (idx % 2 == 1) ? "user" : "assistant"
+            let offsetMs = Int64(10 - idx) * Int64(1000)
+            let ts: Int64 = nowMs - offsetMs
+            return MeshConversationTurn(
+                role: role,
                 text: "Turn \(idx) message",
-                tsMs: nowMs - Int64((10 - idx) * 1000),
-                deviceName: idx % 2 == 1 ? "Main Desktop" : "Main Desktop"
+                tsMs: ts,
+                deviceName: "Main Desktop"
             )
         }
 
