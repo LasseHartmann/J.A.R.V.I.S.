@@ -514,7 +514,7 @@ enum ImageCanvasEngine {
             let intensity = clampDouble(firstDouble(in: params, keys: ["intensity", "value", "amount"]) ?? 0.85, min: 0.0, max: 1.0)
             return applySimpleCIFilter(image: image, filterName: "CISepiaTone", parameters: [kCIInputIntensityKey: intensity])
         case "invert", "negative":
-            return applySimpleCIFilter(image: image, filterName: "CIColorInvert", parameters: [:])
+            return opInvert(image: image)
         case "blur", "gaussian_blur":
             let radius = clampDouble(firstDouble(in: params, keys: ["radius", "value", "amount", "strength"]) ?? 8.0, min: 0.5, max: 60.0)
             return opGaussianBlur(image: image, radius: radius)
@@ -890,6 +890,46 @@ enum ImageCanvasEngine {
         filter.setValue(radius, forKey: kCIInputRadiusKey)
         guard let output = filter.outputImage?.cropped(to: extent) else { return nil }
         return renderCIImage(output, extent: extent)
+    }
+
+    private static func opInvert(image: UIImage) -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let width = cg.width
+        let height = cg.height
+        guard width > 0, height > 0 else { return nil }
+
+        let bytesPerRow = width * 4
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        ctx.draw(cg, in: CGRect(x: 0.0, y: 0.0, width: CGFloat(width), height: CGFloat(height)))
+        var i = 0
+        let count = bytes.count
+        while i + 3 < count {
+            let a = Int(bytes[i + 3])
+            if a == 255 {
+                bytes[i] = 255 &- bytes[i]
+                bytes[i + 1] = 255 &- bytes[i + 1]
+                bytes[i + 2] = 255 &- bytes[i + 2]
+            } else if a > 0 {
+                bytes[i] = UInt8(max(0, min(a, a - Int(bytes[i]))))
+                bytes[i + 1] = UInt8(max(0, min(a, a - Int(bytes[i + 1]))))
+                bytes[i + 2] = UInt8(max(0, min(a, a - Int(bytes[i + 2]))))
+            }
+            i += 4
+        }
+        guard let outCG = ctx.makeImage() else { return nil }
+        return UIImage(cgImage: outCG, scale: 1.0, orientation: .up)
     }
 
     private static func opPixelate(image: UIImage, scale: Double) -> UIImage? {
