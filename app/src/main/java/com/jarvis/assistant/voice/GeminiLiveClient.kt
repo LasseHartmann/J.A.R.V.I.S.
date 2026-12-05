@@ -837,6 +837,7 @@ class GeminiLiveClient(
             "tap_coordinates",
             "analyze_screen_vision",
             "show_visual_overlay",
+            "draw_on_screen",
             "dismiss_visual_overlay",
             "open_app",
             "play_music",

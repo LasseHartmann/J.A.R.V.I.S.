@@ -472,6 +472,7 @@ final class JarvisOrchestrator: ObservableObject {
             DeepThinkSpecialistTool(),
             EndConversationTool(),
             ShowVisualOverlayTool(store: overlayStore),
+            DrawOnScreenTool(store: overlayStore),
             DismissVisualOverlayTool(store: overlayStore),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),

@@ -44,11 +44,12 @@ final class GeminiLiveClient: @unchecked Sendable {
         "gemini-2.5-flash-native-audio-preview-09-2025"
     ]
 
-    /// Curated core + mesh + Tier 2 `deep_think_specialist` tools (<= 30 tools) so Live stays ultra-fast.
+    /// Curated core + mesh + Tier 2 `deep_think_specialist` tools (<= 32 tools) so Live stays ultra-fast.
     static let curatedLiveToolNames: [String] = [
         "deep_think_specialist",
         "end_conversation",
         "show_visual_overlay",
+        "draw_on_screen",
         "dismiss_visual_overlay",
         "get_device_diagnostics",
         "get_calendar_events",
@@ -966,9 +967,9 @@ final class GeminiLiveClient: @unchecked Sendable {
         return comps.url
     }
 
-    /// Filters tool specs down to the curated fast subset (<= 30 tools, always prioritizing `deep_think_specialist`).
-    static func curateToolsForLive(_ allSpecs: [ToolSpec], limit: Int = 30) -> [ToolSpec] {
-        let maxCount = max(1, min(limit, 30))
+    /// Filters tool specs down to the curated fast subset (<= 32 tools, always prioritizing `deep_think_specialist`).
+    static func curateToolsForLive(_ allSpecs: [ToolSpec], limit: Int = 32) -> [ToolSpec] {
+        let maxCount = max(1, min(limit, 32))
         var byName: [String: ToolSpec] = [:]
         for spec in allSpecs {
             byName[spec.name] = spec
@@ -985,7 +986,7 @@ final class GeminiLiveClient: @unchecked Sendable {
     }
 
     /// Cross-platform parity alias for `curateToolsForLive`.
-    static func selectLiveTools(_ allSpecs: [ToolSpec], maxTools: Int = 30) -> [ToolSpec] {
+    static func selectLiveTools(_ allSpecs: [ToolSpec], maxTools: Int = 32) -> [ToolSpec] {
         curateToolsForLive(allSpecs, limit: maxTools)
     }
 
@@ -1018,7 +1019,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let bareModel = trimmed.hasPrefix("models/") ? String(trimmed.dropFirst(7)) : trimmed
         let cleanPrompt = sanitizeSystemPromptForLive(systemPrompt)
-        let curated = curateToolsForLive(tools, limit: 30)
+        let curated = curateToolsForLive(tools, limit: 32)
         let cleanLang = languageCode.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var speechConfig: [String: Any] = [

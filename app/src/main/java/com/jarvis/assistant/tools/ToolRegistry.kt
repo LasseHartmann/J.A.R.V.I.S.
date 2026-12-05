@@ -50,8 +50,9 @@ class ToolRegistry(
             AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot),
             LookWithCameraTool(context, settingsProvider),
             DeepThinkSpecialistTool(context, settingsProvider, prepareScreenForPilot),
-            // Over-System / Over-App Holographic Visualisations (v5.4.0)
+            // Over-System / Over-App Holographic Visualisations & Direct Drawing (v5.5.0)
             ShowVisualOverlayTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
+            DrawOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             DismissVisualOverlayTool(resolvedVisualOverlayManager),
             // Live Web Grounding, GPS, Weather & Public Transit
             LiveWebAnswerTool(settingsProvider),

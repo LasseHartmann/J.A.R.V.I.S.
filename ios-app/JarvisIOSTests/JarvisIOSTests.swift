@@ -1250,7 +1250,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertFalse(livePrompt.contains("[DE]"))
         XCTAssertFalse(livePrompt.contains("[EN]"))
 
-        // Build tool specs including all curated tools + extras to verify <= 30 curation
+        // Build tool specs including all curated tools + extras to verify <= 32 curation
         var manyTools: [ToolSpec] = GeminiLiveClient.curatedLiveToolNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Curated \(name)", riskLevel: .safe, params: [
                 ToolParamSpec("task", "string", "Input", required: true)
@@ -1285,7 +1285,7 @@ final class JarvisIOSTests: XCTestCase {
 
         let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
-        XCTAssertLessThanOrEqual(decls.count, 30)
+        XCTAssertLessThanOrEqual(decls.count, 32)
         let declNames: [String] = decls.compactMap { (d: [String: Any]) -> String? in d["name"] as? String }
         XCTAssertTrue(declNames.contains("deep_think_specialist"))
         XCTAssertTrue(declNames.contains("mesh_device_action"))
@@ -1491,9 +1491,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.4", currentVersion: "5.3.0"))
 
-        // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 30 cap
+        // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 30)
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
         XCTAssertTrue(curatedNames.contains("mesh_handoff_media"))
         XCTAssertTrue(curatedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(curatedNames.contains("mesh_list_remote_tools"))
@@ -1506,7 +1506,7 @@ final class JarvisIOSTests: XCTestCase {
             allSpecs.append(ToolSpec(name: "overflow_tool_\(i)", description: "Overflow \(i)", riskLevel: .safe, params: []))
         }
         let selected = GeminiLiveClient.selectLiveTools(allSpecs)
-        XCTAssertLessThanOrEqual(selected.count, 30)
+        XCTAssertLessThanOrEqual(selected.count, 32)
         let selectedNames: [String] = selected.map { (s: ToolSpec) -> String in s.name }
         XCTAssertTrue(selectedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(selectedNames.contains("mesh_list_remote_tools"))
@@ -1887,10 +1887,10 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(box.wasFired())
         XCTAssertTrue(res.message.lowercased().contains("sign-off"))
 
-        // Curated Gemini Live tool list includes end_conversation and respects <= 30 cap
+        // Curated Gemini Live tool list includes end_conversation and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
         XCTAssertTrue(curatedNames.contains("end_conversation"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 30)
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -1899,7 +1899,7 @@ final class JarvisIOSTests: XCTestCase {
             allSpecs.append(ToolSpec(name: "extra_tool_\(i)", description: "Extra \(i)", riskLevel: .safe, params: []))
         }
         let selected = GeminiLiveClient.selectLiveTools(allSpecs)
-        XCTAssertLessThanOrEqual(selected.count, 30)
+        XCTAssertLessThanOrEqual(selected.count, 32)
         let selectedNames: [String] = selected.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(selectedNames.contains("end_conversation"))
         XCTAssertFalse(selectedNames.contains("extra_tool_1"))
@@ -2007,11 +2007,11 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(applied.voiceProfileDe, .enceladus)
         XCTAssertTrue(applied.hasDistinctBilingualVoices)
 
-        // Semver checks for v5.4.0
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.5.0", currentVersion: "5.4.0"))
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.1", currentVersion: "5.4.0"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.4.0"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.2", currentVersion: "5.4.0"))
+        // Semver checks for v5.5.0
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.6.0", currentVersion: "5.5.0"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.5.1", currentVersion: "5.5.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.5.0", currentVersion: "5.5.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.5.0"))
     }
 
     // MARK: - v5.3.2 British RP & Hochdeutsch Accent LanguageCode Locks
@@ -2116,13 +2116,13 @@ final class JarvisIOSTests: XCTestCase {
     // MARK: - v5.4.0 Over-System / Over-App AI Visualisations Tests
 
     func testV540VisualOverlayPresetsStoreToolsAndLiveCuration() async throws {
-        // 1. All 7 VisualOverlayPreset wire values, aliases & isScreenAnnotation flags
+        // 1. All 9 VisualOverlayPreset wire values, aliases & isScreenAnnotation flags
         let wireValues: [String] = VisualOverlayPreset.allCases.map { (preset: VisualOverlayPreset) -> String in
             preset.rawValue
         }
         XCTAssertEqual(
             wireValues,
-            ["timeline", "bullet_points", "highlight", "circle", "callout", "steps", "stats"]
+            ["timeline", "bullet_points", "highlight", "circle", "callout", "steps", "stats", "custom", "draw"]
         )
         XCTAssertFalse(VisualOverlayPreset.timeline.isScreenAnnotation)
         XCTAssertFalse(VisualOverlayPreset.bulletPoints.isScreenAnnotation)
@@ -2308,11 +2308,11 @@ final class JarvisIOSTests: XCTestCase {
         let afterDismissAll = await overlayStore.activeOverlays
         XCTAssertTrue(afterDismissAll.isEmpty)
 
-        // 6. GeminiLiveClient.curateToolsForLive prioritizes show_visual_overlay & dismiss_visual_overlay within <= 30 cap
+        // 6. GeminiLiveClient.curateToolsForLive prioritizes show_visual_overlay & dismiss_visual_overlay within <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
         XCTAssertTrue(curatedNames.contains("show_visual_overlay"))
         XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 30)
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -2321,7 +2321,7 @@ final class JarvisIOSTests: XCTestCase {
             allSpecs.append(ToolSpec(name: "overflow_visual_\(idx)", description: "Overflow \(idx)", riskLevel: .safe, params: []))
         }
         let liveSelected = GeminiLiveClient.curateToolsForLive(allSpecs)
-        XCTAssertLessThanOrEqual(liveSelected.count, 30)
+        XCTAssertLessThanOrEqual(liveSelected.count, 32)
         let liveSelectedNames: [String] = liveSelected.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(liveSelectedNames.contains("show_visual_overlay"))
         XCTAssertTrue(liveSelectedNames.contains("dismiss_visual_overlay"))
@@ -2337,5 +2337,314 @@ final class JarvisIOSTests: XCTestCase {
         )
         XCTAssertTrue(personaPrompt.contains("show_visual_overlay"))
         XCTAssertTrue(personaPrompt.contains("dismiss_visual_overlay"))
+    }
+
+    // MARK: - v5.5.0 Self-Made Custom Visualisations & Direct Over-Screen Drawing Tests
+
+    func testV550CustomSelfMadeVisualsAndDrawOnScreen() async throws {
+        // 1. VisualOverlayPreset.custom & .draw wire mapping, flags & badges
+        XCTAssertEqual(VisualOverlayPreset.custom.rawValue, "custom")
+        XCTAssertEqual(VisualOverlayPreset.draw.rawValue, "draw")
+        XCTAssertFalse(VisualOverlayPreset.custom.isScreenAnnotation)
+        XCTAssertTrue(VisualOverlayPreset.draw.isScreenAnnotation)
+        XCTAssertEqual(VisualOverlayPreset.custom.badgeLabel, "CUSTOM HUD")
+        XCTAssertEqual(VisualOverlayPreset.draw.badgeLabel, "DRAWING")
+
+        for alias in ["custom", "html", "svg", "diagram", "chart", "widget"] {
+            XCTAssertEqual(VisualOverlayPreset.fromWire(alias), .custom, "Expected \(alias) -> .custom")
+        }
+        for alias in ["draw", "sketch", "annotate", "doodle", "freehand"] {
+            XCTAssertEqual(VisualOverlayPreset.fromWire(alias), .draw, "Expected \(alias) -> .draw")
+        }
+
+        // 2. VisualOverlayParser.parseDrawShapes across all 7 primitives + wrapper + code fences + target preservation
+        let wrappedShapesJson = """
+        ```json
+        {
+          "shapes": [
+            {"type":"freehand","points":[[100,200],[300,250],[500,150]],"color":"#52D6FC","stroke_width":4,"smooth":true,"closed":false,"label":"Trajectory"},
+            {"type":"arrow","x1":150,"y1":300,"x2":750,"y2":450,"curve":0.25,"color":"amber","from_target":"Input Box","to_target":"Submit Button","label":"Flow"},
+            {"type":"line","x1":0.1,"y1":0.8,"x2":0.9,"y2":0.8,"dashed":true,"color":"emerald"},
+            {"type":"rect","box_2d":[200,300,450,700],"fill":true,"corner_radius":12,"target":"Export Panel","label":"Export"},
+            {"type":"circle","box_2d":[100,200,300,400],"color":"red","fill":false,"target":"Alert Icon"},
+            {"type":"text","x":500,"y":120,"text":"Primary Target","badge":true,"text_size":16,"color":"white"},
+            {"type":"svg_path","svg_path":"M 100 100 L 400 100 Q 500 200 400 300 Z","color":"cyan","stroke_width":3.5}
+          ]
+        }
+        ```
+        """
+        let shapes = VisualOverlayParser.parseDrawShapes(raw: wrappedShapesJson)
+        XCTAssertEqual(shapes.count, 7)
+
+        // freehand
+        XCTAssertEqual(shapes[0].type, "freehand")
+        XCTAssertEqual(shapes[0].points.count, 3)
+        XCTAssertEqual(shapes[0].points[0].x, 0.10, accuracy: 0.001)
+        XCTAssertEqual(shapes[0].points[0].y, 0.20, accuracy: 0.001)
+        XCTAssertEqual(shapes[0].points[2].x, 0.50, accuracy: 0.001)
+        XCTAssertEqual(shapes[0].color, "#52D6FC")
+        XCTAssertEqual(shapes[0].strokeWidth, 4.0, accuracy: 0.001)
+        XCTAssertTrue(shapes[0].smooth)
+        XCTAssertFalse(shapes[0].closed)
+        XCTAssertEqual(shapes[0].label, "Trajectory")
+
+        // arrow
+        XCTAssertEqual(shapes[1].type, "arrow")
+        XCTAssertEqual(shapes[1].x1, 0.15, accuracy: 0.001)
+        XCTAssertEqual(shapes[1].y1, 0.30, accuracy: 0.001)
+        XCTAssertEqual(shapes[1].x2, 0.75, accuracy: 0.001)
+        XCTAssertEqual(shapes[1].y2, 0.45, accuracy: 0.001)
+        XCTAssertEqual(shapes[1].curve, 0.25, accuracy: 0.001)
+        XCTAssertEqual(shapes[1].fromTarget, "Input Box")
+        XCTAssertEqual(shapes[1].toTarget, "Submit Button")
+
+        // line (0..1 normalized coordinates preserved)
+        XCTAssertEqual(shapes[2].type, "line")
+        XCTAssertEqual(shapes[2].x1, 0.10, accuracy: 0.001)
+        XCTAssertEqual(shapes[2].y1, 0.80, accuracy: 0.001)
+        XCTAssertEqual(shapes[2].x2, 0.90, accuracy: 0.001)
+        XCTAssertTrue(shapes[2].dashed)
+
+        // rect with box_2d [ymin, xmin, ymax, xmax] + target
+        XCTAssertEqual(shapes[3].type, "rect")
+        XCTAssertEqual(shapes[3].x1, 0.30, accuracy: 0.001)
+        XCTAssertEqual(shapes[3].y1, 0.20, accuracy: 0.001)
+        XCTAssertEqual(shapes[3].x2, 0.70, accuracy: 0.001)
+        XCTAssertEqual(shapes[3].y2, 0.45, accuracy: 0.001)
+        XCTAssertTrue(shapes[3].fill)
+        XCTAssertEqual(shapes[3].cornerRadius, 12.0, accuracy: 0.001)
+        XCTAssertEqual(shapes[3].target, "Export Panel")
+
+        // circle with box_2d
+        XCTAssertEqual(shapes[4].type, "circle")
+        XCTAssertEqual(shapes[4].x1, 0.30, accuracy: 0.001)
+        XCTAssertEqual(shapes[4].y1, 0.20, accuracy: 0.001)
+        XCTAssertEqual(shapes[4].rx, 0.10, accuracy: 0.001)
+        XCTAssertEqual(shapes[4].ry, 0.10, accuracy: 0.001)
+        XCTAssertEqual(shapes[4].target, "Alert Icon")
+
+        // text
+        XCTAssertEqual(shapes[5].type, "text")
+        XCTAssertEqual(shapes[5].x1, 0.50, accuracy: 0.001)
+        XCTAssertEqual(shapes[5].y1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(shapes[5].text, "Primary Target")
+        XCTAssertTrue(shapes[5].badge)
+        XCTAssertEqual(shapes[5].textSize, 16.0, accuracy: 0.001)
+
+        // svg_path
+        XCTAssertEqual(shapes[6].type, "svg_path")
+        XCTAssertTrue(shapes[6].svgPath.contains("Q 500 200 400 300"))
+
+        // Shape count cap (48) & stroke point cap (256)
+        let manyRawShapes: [[String: Any]] = (0..<60).map { (idx: Int) -> [String: Any] in
+            ["type": "line", "x1": 100, "y1": idx * 10, "x2": 900, "y2": idx * 10]
+        }
+        XCTAssertEqual(VisualOverlayParser.parseDrawShapeArray(manyRawShapes).count, 48)
+
+        let hugePoints: [[Int]] = (0..<310).map { (idx: Int) -> [Int] in [idx * 3, 500] }
+        let cappedStrokeDict: [String: Any] = ["type": "freehand", "points": hugePoints]
+        let cappedStroke = VisualOverlayParser.parseDrawShapeArray([cappedStrokeDict])
+        XCTAssertEqual(cappedStroke.count, 1)
+        XCTAssertEqual(cappedStroke[0].points.count, 256)
+
+        // Multi-target Vision grounding parser + applier
+        let multiVisionRaw = """
+        {"targets": {
+            "Input Box": {"found": true, "box_2d": [100, 100, 200, 300]},
+            "Submit Button": {"found": true, "box_2d": [600, 700, 700, 900]},
+            "Export Panel": {"found": true, "box_2d": [50, 800, 150, 950]}
+        }}
+        """
+        let groundedBoxes = VisualOverlayParser.parseMultiTargetVisionBoxes(raw: multiVisionRaw)
+        XCTAssertEqual(groundedBoxes.count, 3)
+        let appliedGround = VisualOverlayParser.applyGroundedBoxes(shapes: shapes, boxes: groundedBoxes)
+        XCTAssertEqual(appliedGround.resolvedCount, 2)
+        // Arrow updated from Input Box center (0.20, 0.15) to Submit Button center (0.80, 0.65)
+        XCTAssertEqual(appliedGround.shapes[1].x1, 0.20, accuracy: 0.001)
+        XCTAssertEqual(appliedGround.shapes[1].y1, 0.15, accuracy: 0.001)
+        XCTAssertEqual(appliedGround.shapes[1].x2, 0.80, accuracy: 0.001)
+        XCTAssertEqual(appliedGround.shapes[1].y2, 0.65, accuracy: 0.001)
+        // Rect updated to Export Panel box_2d
+        XCTAssertEqual(appliedGround.shapes[3].x1, 0.80, accuracy: 0.001)
+        XCTAssertEqual(appliedGround.shapes[3].y1, 0.05, accuracy: 0.001)
+        XCTAssertEqual(appliedGround.shapes[3].x2, 0.95, accuracy: 0.001)
+        XCTAssertEqual(appliedGround.shapes[3].y2, 0.15, accuracy: 0.001)
+
+        // 3. VisualOverlayParser.parseSvgPathCommands (M/m, L/l, H/h, V/v, Q/q, C/c, Z/z)
+        let pathD = "M10-20 30 40 l 5 5 H 80 h -10 V 90 v -5 Q 100 110 120 130 q 10 10 20 0 C 1 2 3 4 5 6 c 7 8 9 10 11 12 Z"
+        let cmds = VisualOverlayParser.parseSvgPathCommands(pathD)
+        XCTAssertEqual(cmds, [
+            .moveTo(x: 10, y: -20, relative: false),
+            .lineTo(x: 30, y: 40, relative: false),
+            .lineTo(x: 5, y: 5, relative: true),
+            .horizontalLineTo(x: 80, relative: false),
+            .horizontalLineTo(x: -10, relative: true),
+            .verticalLineTo(y: 90, relative: false),
+            .verticalLineTo(y: -5, relative: true),
+            .quadCurveTo(cx: 100, cy: 110, x: 120, y: 130, relative: false),
+            .quadCurveTo(cx: 10, cy: 10, x: 20, y: 0, relative: true),
+            .cubicCurveTo(c1x: 1, c1y: 2, c2x: 3, c2y: 4, x: 5, y: 6, relative: false),
+            .cubicCurveTo(c1x: 7, c1y: 8, c2x: 9, c2y: 10, x: 11, y: 12, relative: true),
+            .closePath
+        ])
+
+        // 4. VisualOverlayHtmlBuilder.wrapCustomHtml CSP & Stark CSS variables
+        let wrappedFrag = VisualOverlayHtmlBuilder.wrapCustomHtml(
+            rawHtml: "```html\n<div class=\"card\">Telemetry Chart</div>\n```",
+            accentHex: "#52d6fc"
+        )
+        XCTAssertTrue(wrappedFrag.contains("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:"))
+        XCTAssertTrue(wrappedFrag.contains("--accent: #52D6FC;"))
+        XCTAssertTrue(wrappedFrag.contains("--accent-soft:"))
+        XCTAssertTrue(wrappedFrag.contains("--text:"))
+        XCTAssertTrue(wrappedFrag.contains("--muted:"))
+        XCTAssertTrue(wrappedFrag.contains("--border:"))
+        XCTAssertTrue(wrappedFrag.contains("Telemetry Chart"))
+        XCTAssertFalse(wrappedFrag.contains("```"))
+
+        let wrappedFullDoc = VisualOverlayHtmlBuilder.wrapCustomHtml(
+            rawHtml: "<!DOCTYPE html><html><head><title>Chart</title></head><body><svg></svg></body></html>",
+            accentHex: "invalid-hex"
+        )
+        XCTAssertTrue(wrappedFullDoc.contains("Content-Security-Policy"))
+        XCTAssertTrue(wrappedFullDoc.contains("--accent: #F0B44C;"))
+
+        // 5. ShowVisualOverlayTool with preset="custom" (html & svg shorthand)
+        let suite = "com.jarvis.tests.v550vis.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v550_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v550svc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {}
+        )
+
+        let overlayStore = await VisualOverlayStore()
+        let showTool = ShowVisualOverlayTool(store: overlayStore)
+        let drawTool = DrawOnScreenTool(store: overlayStore)
+
+        let missingHtmlRes = await showTool.execute(args: ["preset": "custom", "title": "Empty"], ctx: ctx)
+        XCTAssertFalse(missingHtmlRes.success)
+
+        let customHtmlRes = await showTool.execute(
+            args: [
+                "preset": "custom",
+                "title": "Latency Sparkline",
+                "html": "<div><h3>0.39s</h3><canvas id='c'></canvas></div>",
+                "card_width": 480,
+                "card_height": 300,
+                "duration_sec": 0
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(customHtmlRes.success)
+        var currentOverlays = await overlayStore.activeOverlays
+        XCTAssertEqual(currentOverlays.count, 1)
+        XCTAssertEqual(currentOverlays[0].preset, .custom)
+        XCTAssertTrue(currentOverlays[0].html.contains("0.39s"))
+        XCTAssertEqual(currentOverlays[0].cardWidth, 480, accuracy: 0.1)
+        XCTAssertEqual(currentOverlays[0].cardHeight, 300, accuracy: 0.1)
+
+        let customSvgRes = await showTool.execute(
+            args: [
+                "preset": "svg",
+                "title": "Architecture Diagram",
+                "svg": "<svg viewBox='0 0 200 100'><circle cx='50' cy='50' r='30'/></svg>",
+                "duration_sec": 0
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(customSvgRes.success)
+        currentOverlays = await overlayStore.activeOverlays
+        XCTAssertEqual(currentOverlays.count, 1)
+        XCTAssertEqual(currentOverlays[0].preset, .custom)
+        XCTAssertTrue(currentOverlays[0].html.contains("<svg"))
+
+        // 6. DrawOnScreenTool layering (replace=false default) vs replace=true
+        await overlayStore.clearAll()
+        XCTAssertEqual(drawTool.spec.name, "draw_on_screen")
+        XCTAssertEqual(drawTool.spec.riskLevel, .safe)
+
+        let invalidDrawRes = await drawTool.execute(args: ["shapes_json": "[]"], ctx: ctx)
+        XCTAssertFalse(invalidDrawRes.success)
+
+        let layer1Res = await drawTool.execute(
+            args: [
+                "title": "Sketch Layer 1",
+                "shapes_json": "[{\"type\":\"arrow\",\"x1\":100,\"y1\":200,\"x2\":600,\"y2\":500,\"curve\":0.2}]",
+                "duration_sec": 0
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(layer1Res.success)
+
+        let layer2Res = await drawTool.execute(
+            args: [
+                "title": "Sketch Layer 2",
+                "shapes_json": "[{\"type\":\"circle\",\"x\":600,\"y\":500,\"r\":80,\"color\":\"cyan\"}]",
+                "duration_sec": 999
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(layer2Res.success)
+
+        currentOverlays = await overlayStore.activeOverlays
+        XCTAssertEqual(currentOverlays.count, 2, "draw_on_screen should layer by default (replace=false)")
+        XCTAssertEqual(currentOverlays[0].preset, .draw)
+        XCTAssertEqual(currentOverlays[1].preset, .draw)
+        XCTAssertEqual(currentOverlays[1].durationSec, 180.0, accuracy: 0.001, "duration_sec must clamp to 0..180")
+
+        let replaceRes = await drawTool.execute(
+            args: [
+                "title": "Fresh Canvas",
+                "shapes_json": "[{\"type\":\"text\",\"x\":500,\"y\":300,\"text\":\"Clean Slate\"}]",
+                "duration_sec": 0,
+                "replace": true
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(replaceRes.success)
+        currentOverlays = await overlayStore.activeOverlays
+        XCTAssertEqual(currentOverlays.count, 1)
+        XCTAssertEqual(currentOverlays[0].title, "Fresh Canvas")
+        XCTAssertEqual(currentOverlays[0].shapes.first?.text, "Clean Slate")
+
+        // 7. GeminiLiveClient.curateToolsForLive includes draw_on_screen within <= 32 cap + Persona doctrine
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertTrue(curatedNames.contains("draw_on_screen"))
+        XCTAssertTrue(curatedNames.contains("show_visual_overlay"))
+        XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+
+        var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
+            ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
+        }
+        for idx in 1...6 {
+            allSpecs.append(ToolSpec(name: "overflow_v550_\(idx)", description: "Overflow \(idx)", riskLevel: .safe, params: []))
+        }
+        let curatedSpecs = GeminiLiveClient.curateToolsForLive(allSpecs)
+        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
+        XCTAssertTrue(curatedSpecNames.contains("draw_on_screen"))
+        XCTAssertFalse(curatedSpecNames.contains("overflow_v550_1"))
+
+        let personaPrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: true
+        )
+        XCTAssertTrue(personaPrompt.contains("preset='custom'"))
+        XCTAssertTrue(personaPrompt.contains("draw_on_screen"))
     }
 }

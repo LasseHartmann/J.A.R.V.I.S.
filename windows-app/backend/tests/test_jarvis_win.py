@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.4.0"
-    assert is_newer_version("5.5.0", "5.4.0") is True
-    assert is_newer_version("5.10.0", "5.4.0") is True
-    assert is_newer_version("5.4.0", "5.4.0") is False
-    assert is_newer_version("5.3.2", "5.4.0") is False
+    assert __version__ == "5.5.0"
+    assert is_newer_version("5.6.0", "5.5.0") is True
+    assert is_newer_version("5.10.0", "5.5.0") is True
+    assert is_newer_version("5.5.0", "5.5.0") is False
+    assert is_newer_version("5.4.0", "5.5.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.4.0"
-        assert body["build"] == 32
+        assert body["version"] == "5.5.0"
+        assert body["build"] == 33
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -3599,6 +3599,8 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
     )
 
     assert VALID_VISUAL_PRESETS == (
+        "custom",
+        "draw",
         "timeline",
         "bullet_points",
         "highlight",
@@ -3607,7 +3609,7 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
         "steps",
         "stats",
     )
-    assert SCREEN_ANNOTATION_PRESETS == ("highlight", "circle", "callout")
+    assert SCREEN_ANNOTATION_PRESETS == ("draw", "highlight", "circle", "callout")
 
     # 1) Tolerant items_json parsing (JSON arrays, wrapped objects, and plain newline/bullet text)
     tl_json = parse_visual_items(
@@ -3642,7 +3644,7 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
         events.append(payload)
 
     manager = VisualOverlayManager(emit_ui=_capture_emit)
-    show_tool, dismiss_tool = visual_overlay_tools(manager)
+    show_tool, _draw_tool, dismiss_tool = visual_overlay_tools(manager)
 
     store = SettingsStore(tmp_path / "v540_vis_settings.json")
     store.update({"gemini_api_key": "fake-vision-key", "gemini_model": "gemini-3.8-flash-lite"})
@@ -3770,10 +3772,18 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
             assert r.data is not None and r.data["overlay"]["preset"] == preset_name
             assert len(r.data["overlay"]["items"]) >= 1
 
-        # All 7 overlays stacked cleanly (<= 8 max)
+        # All 7 v5.4.0 built-in overlays stacked cleanly (<= 8 max)
         active = manager.active_items()
         assert len(active) == 7
-        assert {it["preset"] for it in active} == set(VALID_VISUAL_PRESETS)
+        assert {it["preset"] for it in active} == {
+            "timeline",
+            "bullet_points",
+            "highlight",
+            "circle",
+            "callout",
+            "steps",
+            "stats",
+        }
 
         # 2f) Dismiss one specific overlay by ID, then clear all
         first_id = active[0]["id"]
@@ -3900,6 +3910,364 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
             assert r_dis.json()["removed"] == 1 and r_dis.json()["items"] == []
             ev_dis2 = json.loads(ui_ws.receive_text())
             assert ev_dis2["type"] == "visual_overlay" and ev_dis2["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_v550_custom_self_made_visuals_and_draw_on_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive v5.5.0 test covering self-made custom HTML/SVG visuals, all 7 draw_on_screen vector
+    primitives, coordinate clamping, layering vs replace, one-shot multi-target Vision grounding,
+    Privacy Shield protection, Gemini Live tool curation, and updated persona doctrine."""
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import RiskLevel, ToolContext
+    from jarvis_win.tools.visual_overlay import (
+        MAX_CUSTOM_HTML_BYTES,
+        SCREEN_ANNOTATION_PRESETS,
+        VALID_VISUAL_PRESETS,
+        DrawOnScreenTool,
+        VisualOverlayManager,
+        parse_draw_shapes,
+        visual_overlay_tools,
+    )
+
+    assert "custom" in VALID_VISUAL_PRESETS and "draw" in VALID_VISUAL_PRESETS
+    assert "draw" in SCREEN_ANNOTATION_PRESETS
+
+    events: list[dict] = []
+
+    async def _capture_emit(payload: dict) -> None:
+        events.append(payload)
+
+    manager = VisualOverlayManager(emit_ui=_capture_emit)
+    tools = visual_overlay_tools(manager)
+    assert len(tools) == 3
+    show_tool, draw_tool, dismiss_tool = tools
+    assert isinstance(draw_tool, DrawOnScreenTool)
+    assert draw_tool.spec.name == "draw_on_screen"
+    assert draw_tool.spec.risk_level == RiskLevel.SAFE
+
+    store = SettingsStore(tmp_path / "v550_vis_settings.json")
+    store.update({"gemini_api_key": "fake-vision-key", "gemini_model": "gemini-3.8-flash-lite"})
+    db = JarvisDatabase(tmp_path / "v550_vis.db")
+
+    vision_calls: list[tuple[str | None, str | None, str]] = []
+
+    class _FakeMultiTargetVision:
+        def __init__(self, model_name: str | None = None, thinking: str | None = None) -> None:
+            self.model_name = model_name
+            self.thinking = thinking
+
+        async def analyze_images(self, images, prompt, system_instruction=""):
+            vision_calls.append((self.model_name, self.thinking, prompt))
+            return json.dumps(
+                {
+                    "monitor_number": 2,
+                    "targets": {
+                        "Run button": {"found": True, "box_2d": [100, 200, 160, 280]},
+                        "Terminal panel": {"found": True, "box_2d": [700, 600, 900, 920]},
+                        "Search input": {"found": True, "box_2d": [40, 300, 80, 520]},
+                    },
+                }
+            )
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _FakeMultiTargetVision(m, t),
+        phone_hub=None,
+        notify_ui=_capture_emit,
+    )
+
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Visual Studio Code")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [
+            ("Monitor 1 (Left, Primary, 1920x1080)", b"\xff\xd8fake1"),
+            ("Monitor 2 (Right, Secondary, 2560x1440)", b"\xff\xd8fake2"),
+        ],
+    )
+    monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 2 if str(m) == "2" else 0)
+
+    try:
+        # 1) show_visual_overlay(preset="custom", html=..., card_width=..., card_height=...)
+        res_html = await show_tool.execute(
+            {
+                "preset": "custom",
+                "title": "Architecture Comparison",
+                "subtitle": "Interactive benchmark",
+                "html": '<div class="chart"><canvas id="c"></canvas><button onclick="1">Toggle</button></div>',
+                "card_width": 640,
+                "card_height": 420,
+                "accent_color": "cyan",
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_html.success is True and res_html.data is not None
+        ov_html = res_html.data["overlay"]
+        assert ov_html["preset"] == "custom"
+        assert "<canvas id=\"c\">" in ov_html["html"]
+        assert ov_html["card_width"] == 640
+        assert ov_html["card_height"] == 420
+        assert ov_html["interactive"] is True
+
+        # Clamping bounds & 64 KB size cap + unsafe iframe stripping
+        huge_html = "<div>" + ("A" * (MAX_CUSTOM_HTML_BYTES + 2000)) + "</div><iframe src='http://evil'></iframe>"
+        res_clamped = await show_tool.execute(
+            {
+                "preset": "custom",
+                "title": "Clamped",
+                "html": huge_html,
+                "card_width": 9999,
+                "card_height": 50,
+                "interactive": False,
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_clamped.success is True and res_clamped.data is not None
+        ov_clamp = res_clamped.data["overlay"]
+        assert ov_clamp["card_width"] == 920
+        assert ov_clamp["card_height"] == 140
+        assert ov_clamp["interactive"] is False
+        assert len(ov_clamp["html"].encode("utf-8")) <= MAX_CUSTOM_HTML_BYTES
+        assert "<iframe" not in ov_clamp["html"].lower()
+
+        # 2) show_visual_overlay(preset="custom", svg=...) shorthand wraps cleanly into html
+        res_svg = await show_tool.execute(
+            {
+                "preset": "custom",
+                "title": "Sin Wave Plot",
+                "svg": '<svg viewBox="0 0 200 100"><path d="M 0 50 Q 50 0 100 50 T 200 50" stroke="var(--accent)" fill="none"/></svg>',
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_svg.success is True and res_svg.data is not None
+        ov_svg = res_svg.data["overlay"]
+        assert ov_svg["preset"] == "custom"
+        assert "jarvis-svg-wrap" in ov_svg["html"]
+        assert "<svg viewBox=" in ov_svg["html"]
+        assert ov_svg["card_width"] == 440
+        assert ov_svg["card_height"] == 380
+        assert ov_svg["interactive"] is True
+
+        # 3) draw_on_screen with all 7 vector primitives + coordinate clamping + fenced wrapper parsing
+        all_7_shapes = {
+            "shapes": [
+                {
+                    "type": "freehand",
+                    "points": [[-50, 100], [200, 120], [450, 1050]],
+                    "color": "#38BDF8",
+                    "stroke_width": 5,
+                    "smooth": True,
+                    "closed": False,
+                    "label": "Sketch",
+                },
+                {
+                    "type": "line",
+                    "from": [100, 200],
+                    "to": [900, 200],
+                    "color": "amber",
+                    "dashed": True,
+                    "label": "Baseline",
+                },
+                {
+                    "type": "arrow",
+                    "from": [120, 300],
+                    "to": [680, 420],
+                    "curve": 0.35,
+                    "color": "emerald",
+                    "label": "Flow",
+                },
+                {
+                    "type": "rect",
+                    "x": 150,
+                    "y": 500,
+                    "width": 240,
+                    "height": 120,
+                    "corner_radius": 14,
+                    "color": "cyan",
+                    "fill": True,
+                    "label": "Region",
+                },
+                {
+                    "type": "circle",
+                    "x": 750,
+                    "y": 600,
+                    "radius": 65,
+                    "color": "red",
+                    "label": "Focus",
+                },
+                {
+                    "type": "text",
+                    "x": 500,
+                    "y": 80,
+                    "text": "Architecture Overview",
+                    "size": 22,
+                    "badge": True,
+                    "color": "white",
+                },
+                {
+                    "type": "svg_path",
+                    "d": "M 300 780 Q 450 700 600 780",
+                    "color": "theme",
+                    "stroke_width": 3,
+                    "label": "Arc",
+                },
+            ]
+        }
+        fenced_payload = "```json\n" + json.dumps(all_7_shapes) + "\n```"
+        parsed_preview = parse_draw_shapes(fenced_payload)
+        assert [s["type"] for s in parsed_preview] == [
+            "freehand",
+            "line",
+            "arrow",
+            "rect",
+            "circle",
+            "text",
+            "svg_path",
+        ]
+        # Coordinate clamping check on freehand points (-50 -> 0.0, 1050 -> 1000.0)
+        assert parsed_preview[0]["points"][0] == [0.0, 100.0]
+        assert parsed_preview[0]["points"][2] == [450.0, 1000.0]
+
+        # Clear custom card, draw layer 1 (replace=True), then draw layer 2 (default replace=False)
+        res_d1 = await draw_tool.execute(
+            {
+                "shapes_json": fenced_payload,
+                "title": "System Sketch",
+                "accent_color": "amber",
+                "duration_sec": 0,
+                "replace": True,
+            },
+            ctx,
+        )
+        assert res_d1.success is True and res_d1.data is not None
+        assert res_d1.data["shape_count"] == 7
+        assert res_d1.data["grounded_via_vision"] is False
+        assert len(vision_calls) == 0
+        assert len(manager.active_items()) == 1
+        assert manager.active_items()[0]["preset"] == "draw"
+
+        # Layer a second stroke with default replace=False
+        res_d2 = await draw_tool.execute(
+            {
+                "shapes_json": json.dumps([{"type": "circle", "x": 500, "y": 500, "radius": 40, "color": "cyan"}]),
+                "title": "Layer 2",
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_d2.success is True
+        assert len(manager.active_items()) == 2  # Layered without wiping Layer 1!
+
+        # Also verify show_visual_overlay(preset="draw", shapes_json=...) replaces cleanly when replace=True
+        res_d3 = await show_tool.execute(
+            {
+                "preset": "draw",
+                "title": "Replaced Drawing",
+                "shapes_json": json.dumps([{"type": "line", "from": [10, 10], "to": [990, 990]}]),
+                "replace": True,
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_d3.success is True
+        assert len(manager.active_items()) == 1
+        assert manager.active_items()[0]["title"] == "Replaced Drawing"
+
+        # 4) Vision multi-target grounding: ONE Vision call grounds from_target -> to_target arrow + target rect!
+        grounded_shapes_json = json.dumps(
+            [
+                {
+                    "type": "arrow",
+                    "from_target": "Run button",
+                    "to_target": "Terminal panel",
+                    "curve": 0.2,
+                    "color": "emerald",
+                    "label": "Output flow",
+                },
+                {
+                    "type": "rect",
+                    "target": "Search input",
+                    "color": "cyan",
+                    "label": "Query box",
+                },
+            ]
+        )
+        res_vis_draw = await draw_tool.execute(
+            {
+                "shapes_json": grounded_shapes_json,
+                "title": "Grounded Flow",
+                "replace": True,
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_vis_draw.success is True and res_vis_draw.data is not None
+        assert res_vis_draw.data["grounded_via_vision"] is True
+        assert len(vision_calls) == 1  # ONE single multi-target Vision call!
+        assert vision_calls[0][0] == "gemini-4-hydrogen" and vision_calls[0][1] == "LOW"
+        ov_gd = res_vis_draw.data["overlay"]
+        assert ov_gd["monitor_index"] == 2
+        arrow_sh, rect_sh = ov_gd["shapes"]
+        # Run button box [100, 200, 160, 280] -> center [240.0, 130.0]
+        # Terminal panel box [700, 600, 900, 920] -> center [760.0, 800.0]
+        assert arrow_sh["from"] == [240.0, 130.0]
+        assert arrow_sh["to"] == [760.0, 800.0]
+        # Search input box [40, 300, 80, 520] -> x=300, y=40, w=220, h=40
+        assert rect_sh["x"] == 300.0 and rect_sh["y"] == 40.0
+        assert rect_sh["width"] == 220.0 and rect_sh["height"] == 40.0
+        assert rect_sh["box_2d"] == [40.0, 300.0, 80.0, 520.0]
+
+        # Privacy Shield blocks Vision target grounding for draw_on_screen on banking/vault windows
+        monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Bitwarden Password Manager")
+        res_priv = await draw_tool.execute({"shapes_json": grounded_shapes_json}, ctx)
+        assert res_priv.success is False
+        assert "Privacy Shield" in res_priv.output
+        assert len(vision_calls) == 1  # Never called Vision!
+
+        # Clean up manager
+        await dismiss_tool.execute({}, ctx)
+        assert manager.active_items() == []
+    finally:
+        manager.stop()
+        db.close()
+
+    # 5) GeminiLiveClient Live tool curation + Persona Operating Doctrine rule 11
+    assert MAX_LIVE_TOOLS == 40
+    assert len(CURATED_LIVE_TOOL_NAMES) <= MAX_LIVE_TOOLS
+    assert "draw_on_screen" in CURATED_LIVE_TOOL_NAMES
+    assert "show_visual_overlay" in CURATED_LIVE_TOOL_NAMES
+    assert "dismiss_visual_overlay" in CURATED_LIVE_TOOL_NAMES
+
+    store_app = SettingsStore(tmp_path / "v550_app_settings.json")
+    store_app.update({"tts_enabled": False, "sound_effects_enabled": False})
+    db_app = JarvisDatabase(tmp_path / "v550_app.db")
+    app = create_app(settings_store=store_app, db=db_app, enable_hardware=False)
+    with TestClient(app):
+        rt = app.state.runtime
+        assert rt.registry.get("draw_on_screen") is not None
+        live_selected = [sp.name for sp in select_live_tools(rt.registry.specs())]
+        assert len(live_selected) <= MAX_LIVE_TOOLS
+        assert "draw_on_screen" in live_selected
+        assert "show_visual_overlay" in live_selected
+
+        prompt = build_system_prompt(store_app.current, "CPU 10%", "Not connected.", [], [])
+        assert "preset='custom'" in prompt
+        assert "draw_on_screen" in prompt
+        assert "from_target" in prompt and "to_target" in prompt
+
+        # All opt-in defaults remain untouched
+        assert store_app.current.hotkey_enabled is False
+        assert store_app.current.show_overlay_captions is False
+        assert store_app.current.live_clipboard_auto_sync is False
+
 
 
 

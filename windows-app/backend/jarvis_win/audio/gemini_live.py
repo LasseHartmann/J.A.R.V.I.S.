@@ -54,6 +54,7 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "end_conversation",
     "deep_think_specialist",
     "show_visual_overlay",
+    "draw_on_screen",
     "dismiss_visual_overlay",
     "pc_locate_and_click",
     "pc_type_text",

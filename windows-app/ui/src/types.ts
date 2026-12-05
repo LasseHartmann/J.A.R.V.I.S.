@@ -247,6 +247,8 @@ export interface PairingQrPayload {
 }
 
 export type VisualPreset =
+  | "custom"
+  | "draw"
   | "timeline"
   | "bullet_points"
   | "highlight"
@@ -264,6 +266,46 @@ export type VisualPosition =
   | "center";
 
 export type VisualAccentColor = "theme" | "amber" | "cyan" | "emerald" | "red" | "white";
+
+export type DrawShapeType =
+  | "freehand"
+  | "line"
+  | "arrow"
+  | "rect"
+  | "circle"
+  | "text"
+  | "svg_path";
+
+export interface DrawShape {
+  type: DrawShapeType;
+  color?: string;
+  stroke_width?: number;
+  fill?: boolean;
+  dashed?: boolean;
+  label?: string;
+  points?: [number, number][];
+  smooth?: boolean;
+  closed?: boolean;
+  from?: [number, number];
+  to?: [number, number];
+  curve?: number;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  corner_radius?: number;
+  radius?: number;
+  rx?: number;
+  ry?: number;
+  box_2d?: [number, number, number, number];
+  text?: string;
+  size?: number;
+  badge?: boolean;
+  d?: string;
+  target?: string;
+  from_target?: string;
+  to_target?: string;
+}
 
 export interface VisualOverlayItemData {
   time?: string;
@@ -283,6 +325,11 @@ export interface VisualOverlayEntry {
   title: string;
   subtitle: string;
   items: VisualOverlayItemData[];
+  html?: string;
+  shapes?: DrawShape[];
+  card_width?: number | null;
+  card_height?: number | null;
+  interactive?: boolean;
   box_2d: [number, number, number, number] | null;
   x: number | null;
   y: number | null;

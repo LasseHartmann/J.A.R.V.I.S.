@@ -8,11 +8,13 @@ import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PathMeasure
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.text.Layout
@@ -20,12 +22,21 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.data.SecureSettingsStore
 import kotlinx.coroutines.CoroutineDispatcher
@@ -56,6 +67,8 @@ enum class VisualPreset(
     val isScreenAnnotation: Boolean,
     val defaultDurationSec: Float
 ) {
+    CUSTOM("custom", isScreenAnnotation = false, defaultDurationSec = 25f),
+    DRAW("draw", isScreenAnnotation = true, defaultDurationSec = 25f),
     TIMELINE("timeline", isScreenAnnotation = false, defaultDurationSec = 18f),
     BULLET_POINTS("bullet_points", isScreenAnnotation = false, defaultDurationSec = 18f),
     HIGHLIGHT("highlight", isScreenAnnotation = true, defaultDurationSec = 10f),
@@ -70,6 +83,8 @@ enum class VisualPreset(
             if (clean.isEmpty()) return null
             return entries.firstOrNull { it.wireName == clean || it.name.lowercase() == clean }
                 ?: when (clean) {
+                    "custom", "html", "svg", "diagram", "chart", "widget" -> CUSTOM
+                    "draw", "sketch", "annotate", "doodle", "freehand" -> DRAW
                     "bullets", "bullet", "list", "points", "summary", "briefing" -> BULLET_POINTS
                     "step", "walkthrough", "guide", "checklist" -> STEPS
                     "stat", "stats_grid", "metrics", "metric", "kpi", "comparison", "table" -> STATS
@@ -80,6 +95,338 @@ enum class VisualPreset(
                     else -> null
                 }
         }
+    }
+}
+
+data class DrawShape(
+    val type: String,
+    val points: List<Pair<Float, Float>> = emptyList(),
+    val x1: Float = 0f,
+    val y1: Float = 0f,
+    val x2: Float = 0f,
+    val y2: Float = 0f,
+    val rx: Float = 0.08f,
+    val ry: Float = 0.08f,
+    val cornerRadius: Float = 12f,
+    val curve: Float = 0f,
+    val text: String = "",
+    val label: String = "",
+    val color: String = "theme",
+    val strokeWidth: Float = 4f,
+    val smooth: Boolean = true,
+    val closed: Boolean = false,
+    val fill: Boolean = false,
+    val dashed: Boolean = false,
+    val badge: Boolean = true,
+    val textSizeSp: Float = 16f,
+    val svgPath: String = "",
+    val target: String = "",
+    val fromTarget: String = "",
+    val toTarget: String = ""
+)
+
+data class SvgPathCommand(
+    val cmd: Char,
+    val args: List<Float>
+)
+
+/**
+ * Lightweight pure-Kotlin SVG path tokenizer & Android Path builder supporting
+ * M/m, L/l, H/h, V/v, Q/q, C/c, Z/z commands scaled from 0..1000 (or 0..1) to screen (w, h).
+ */
+object SvgPathHelper {
+
+    private const val MAX_COMMANDS = 512
+    private val TOKEN_REGEX = Regex("[MmLlHhVvQqCcZz]|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?")
+
+    fun tokenizeSvgPath(d: String): List<SvgPathCommand> {
+        val raw = d.trim()
+        if (raw.isEmpty()) return emptyList()
+        val tokens = TOKEN_REGEX.findAll(raw).map { it.value }.toList()
+        if (tokens.isEmpty()) return emptyList()
+
+        val out = mutableListOf<SvgPathCommand>()
+        var idx = 0
+        var activeCmd: Char? = null
+
+        fun argCountFor(c: Char): Int = when (c) {
+            'Z', 'z' -> 0
+            'H', 'h', 'V', 'v' -> 1
+            'M', 'm', 'L', 'l' -> 2
+            'Q', 'q' -> 4
+            'C', 'c' -> 6
+            else -> -1
+        }
+
+        while (idx < tokens.size && out.size < MAX_COMMANDS) {
+            val tok = tokens[idx]
+            if (tok.length == 1 && tok[0].isLetter()) {
+                val cmd = tok[0]
+                idx++
+                val needed = argCountFor(cmd)
+                if (needed < 0) {
+                    activeCmd = null
+                    continue
+                }
+                if (needed == 0) {
+                    out.add(SvgPathCommand(cmd, emptyList()))
+                    activeCmd = null
+                    continue
+                }
+                activeCmd = cmd
+                // Consume first command group + any implicit repeated groups
+                var curCmd = cmd
+                while (idx + needed <= tokens.size && out.size < MAX_COMMANDS) {
+                    val peek = tokens[idx]
+                    if (peek.length == 1 && peek[0].isLetter()) break
+                    val nums = ArrayList<Float>(needed)
+                    var valid = true
+                    for (k in 0 until needed) {
+                        val f = tokens[idx + k].toFloatOrNull()
+                        if (f == null || f.isNaN() || f.isInfinite()) {
+                            valid = false
+                            break
+                        }
+                        nums.add(f)
+                    }
+                    if (!valid) {
+                        idx++
+                        break
+                    }
+                    out.add(SvgPathCommand(curCmd, nums))
+                    idx += needed
+                    // Per SVG spec, extra coordinate pairs after M/m become implicit L/l
+                    curCmd = when (curCmd) {
+                        'M' -> 'L'
+                        'm' -> 'l'
+                        else -> curCmd
+                    }
+                }
+            } else {
+                // Stray number without a leading command
+                idx++
+            }
+        }
+        return out
+    }
+
+    fun buildAndroidPath(
+        d: String,
+        widthPx: Float,
+        heightPx: Float,
+        outPath: Path = Path()
+    ): Path {
+        val commands = tokenizeSvgPath(d)
+        if (commands.isEmpty() || widthPx <= 0f || heightPx <= 0f) return outPath
+
+        var maxAbs = 0f
+        for (c in commands) {
+            for (v in c.args) {
+                val a = abs(v)
+                if (a > maxAbs) maxAbs = a
+            }
+        }
+        val scale = if (maxAbs > 1.0f) 1000f else 1f
+        fun sx(v: Float): Float = (v / scale) * widthPx
+        fun sy(v: Float): Float = (v / scale) * heightPx
+
+        var curX = 0f
+        var curY = 0f
+        var startX = 0f
+        var startY = 0f
+
+        for (c in commands) {
+            val a = c.args
+            when (c.cmd) {
+                'M' -> {
+                    curX = sx(a[0]); curY = sy(a[1])
+                    startX = curX; startY = curY
+                    outPath.moveTo(curX, curY)
+                }
+                'm' -> {
+                    curX += sx(a[0]); curY += sy(a[1])
+                    startX = curX; startY = curY
+                    outPath.moveTo(curX, curY)
+                }
+                'L' -> {
+                    curX = sx(a[0]); curY = sy(a[1])
+                    outPath.lineTo(curX, curY)
+                }
+                'l' -> {
+                    curX += sx(a[0]); curY += sy(a[1])
+                    outPath.lineTo(curX, curY)
+                }
+                'H' -> {
+                    curX = sx(a[0])
+                    outPath.lineTo(curX, curY)
+                }
+                'h' -> {
+                    curX += sx(a[0])
+                    outPath.lineTo(curX, curY)
+                }
+                'V' -> {
+                    curY = sy(a[0])
+                    outPath.lineTo(curX, curY)
+                }
+                'v' -> {
+                    curY += sy(a[0])
+                    outPath.lineTo(curX, curY)
+                }
+                'Q' -> {
+                    val x1 = sx(a[0]); val y1 = sy(a[1])
+                    val x = sx(a[2]); val y = sy(a[3])
+                    outPath.quadTo(x1, y1, x, y)
+                    curX = x; curY = y
+                }
+                'q' -> {
+                    val x1 = curX + sx(a[0]); val y1 = curY + sy(a[1])
+                    val x = curX + sx(a[2]); val y = curY + sy(a[3])
+                    outPath.quadTo(x1, y1, x, y)
+                    curX = x; curY = y
+                }
+                'C' -> {
+                    val x1 = sx(a[0]); val y1 = sy(a[1])
+                    val x2 = sx(a[2]); val y2 = sy(a[3])
+                    val x = sx(a[4]); val y = sy(a[5])
+                    outPath.cubicTo(x1, y1, x2, y2, x, y)
+                    curX = x; curY = y
+                }
+                'c' -> {
+                    val x1 = curX + sx(a[0]); val y1 = curY + sy(a[1])
+                    val x2 = curX + sx(a[2]); val y2 = curY + sy(a[3])
+                    val x = curX + sx(a[4]); val y = curY + sy(a[5])
+                    outPath.cubicTo(x1, y1, x2, y2, x, y)
+                    curX = x; curY = y
+                }
+                'Z', 'z' -> {
+                    outPath.close()
+                    curX = startX
+                    curY = startY
+                }
+            }
+        }
+        return outPath
+    }
+}
+
+/**
+ * Wraps self-made bespoke HTML/CSS/SVG/Canvas markup inside a strict offline-sandboxed
+ * Stark dark-transparent HUD document with zero external network access.
+ */
+object VisualOverlayHtmlBuilder {
+
+    const val STRICT_OFFLINE_CSP =
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:"
+
+    private const val MAX_HTML_CHARS = 256_000
+    private val EXISTING_CSP_META_REGEX =
+        Regex("""<meta\b[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>""", RegexOption.IGNORE_CASE)
+    private val HEAD_OPEN_REGEX = Regex("""<head\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val HTML_OPEN_REGEX = Regex("""<html\b[^>]*>""", RegexOption.IGNORE_CASE)
+
+    fun wrapCustomHtml(rawHtml: String, accentHex: String): String {
+        val cleaned = stripMarkdownFences(rawHtml).take(MAX_HTML_CHARS).trim()
+        val parsedArgb = VisualOverlayColors.parseHexColorArgb(accentHex) ?: 0xFFF0B44C.toInt()
+        val safeAccent = VisualOverlayColors.toHexRgb(parsedArgb)
+        val r = (parsedArgb shr 16) and 0xFF
+        val g = (parsedArgb shr 8) and 0xFF
+        val b = parsedArgb and 0xFF
+
+        val headInjection = """
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+            <meta http-equiv="Content-Security-Policy" content="$STRICT_OFFLINE_CSP">
+            <style>
+            :root {
+              --accent: $safeAccent;
+              --accent-soft: rgba($r, $g, $b, 0.16);
+              --text: #F4F7FB;
+              --muted: #A6B3C6;
+              --border: rgba($r, $g, $b, 0.34);
+              --surface: rgba(14, 18, 26, 0.72);
+            }
+            * { box-sizing: border-box; }
+            html, body {
+              margin: 0;
+              padding: 0;
+              width: 100%;
+              min-height: 100%;
+              background: transparent;
+              color: var(--text);
+              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+              font-size: 13px;
+              line-height: 1.45;
+              -webkit-font-smoothing: antialiased;
+              overflow-x: hidden;
+            }
+            #jarvis-custom-root {
+              width: 100%;
+              padding: 10px 12px 12px 12px;
+            }
+            svg, canvas, img {
+              max-width: 100%;
+              height: auto;
+              display: block;
+            }
+            table {
+              width: 100%;
+              border-collapse: collapse;
+              font-size: 12px;
+            }
+            th, td {
+              padding: 6px 8px;
+              text-align: left;
+              border-bottom: 1px solid var(--border);
+            }
+            th {
+              color: var(--accent);
+              font-weight: 600;
+              letter-spacing: 0.04em;
+              text-transform: uppercase;
+              font-size: 10.5px;
+            }
+            code, pre {
+              font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+              background: rgba(255, 255, 255, 0.06);
+              border: 1px solid rgba(255, 255, 255, 0.08);
+              border-radius: 6px;
+            }
+            code { padding: 1px 5px; font-size: 11.5px; }
+            pre { padding: 8px 10px; overflow-x: auto; font-size: 11.5px; }
+            </style>
+        """.trimIndent()
+
+        val strippedCsp = EXISTING_CSP_META_REGEX.replace(cleaned, "")
+        val headMatch = HEAD_OPEN_REGEX.find(strippedCsp)
+        if (headMatch != null) {
+            val insertAt = headMatch.range.last + 1
+            return strippedCsp.substring(0, insertAt) + "\n" + headInjection + "\n" + strippedCsp.substring(insertAt)
+        }
+        val htmlMatch = HTML_OPEN_REGEX.find(strippedCsp)
+        if (htmlMatch != null) {
+            val insertAt = htmlMatch.range.last + 1
+            return strippedCsp.substring(0, insertAt) + "\n<head>\n$headInjection\n</head>\n" + strippedCsp.substring(insertAt)
+        }
+        return """
+            <!DOCTYPE html>
+            <html>
+            <head>
+            $headInjection
+            </head>
+            <body>
+            <div id="jarvis-custom-root">
+            $strippedCsp
+            </div>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
+    private fun stripMarkdownFences(raw: String): String {
+        val t = raw.trim()
+        if (!t.startsWith("```")) return t
+        val afterOpen = t.substringAfter('\n', t.removePrefix("```"))
+        return afterOpen.substringBeforeLast("```").trim()
     }
 }
 
@@ -106,7 +453,11 @@ data class VisualOverlayItem(
     val accentColor: String,
     val durationSec: Float,
     val createdAtMs: Long,
-    val expiresAtMs: Long
+    val expiresAtMs: Long,
+    val html: String = "",
+    val shapes: List<DrawShape> = emptyList(),
+    val cardWidthDp: Int = 340,
+    val cardHeightDp: Int = 360
 ) {
     val centerX01: Float get() = ((left01 + right01) * 0.5f).coerceIn(0f, 1f)
     val centerY01: Float get() = ((top01 + bottom01) * 0.5f).coerceIn(0f, 1f)
@@ -121,8 +472,54 @@ data class VisualAccentPalette(
 )
 
 object VisualOverlayColors {
-    fun resolvePalette(accentColor: String, theme: HudColorTheme): VisualAccentPalette =
-        when (accentColor.trim().lowercase()) {
+    fun parseHexColorArgb(raw: String?): Int? {
+        val clean = raw?.trim().orEmpty()
+        if (!clean.startsWith("#")) return null
+        val hex = clean.substring(1)
+        return when (hex.length) {
+            3 -> {
+                val r = hex[0].digitToIntOrNull(16) ?: return null
+                val g = hex[1].digitToIntOrNull(16) ?: return null
+                val b = hex[2].digitToIntOrNull(16) ?: return null
+                (0xFF shl 24) or ((r * 17) shl 16) or ((g * 17) shl 8) or (b * 17)
+            }
+            6 -> {
+                val rgb = hex.toIntOrNull(16) ?: return null
+                (0xFF shl 24) or rgb
+            }
+            8 -> {
+                val argb = hex.toLongOrNull(16) ?: return null
+                argb.toInt()
+            }
+            else -> null
+        }
+    }
+
+    fun toHexRgb(argb: Int): String =
+        String.format("#%06X", argb and 0xFFFFFF)
+
+    private fun mixRgb(argb: Int, targetR: Int, targetG: Int, targetB: Int, factor: Float): Int {
+        val a = (argb ushr 24) and 0xFF
+        val r = (argb shr 16) and 0xFF
+        val g = (argb shr 8) and 0xFF
+        val b = argb and 0xFF
+        val nr = (r + (targetR - r) * factor).toInt().coerceIn(0, 255)
+        val ng = (g + (targetG - g) * factor).toInt().coerceIn(0, 255)
+        val nb = (b + (targetB - b) * factor).toInt().coerceIn(0, 255)
+        return (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+    }
+
+    fun resolvePalette(accentColor: String, theme: HudColorTheme): VisualAccentPalette {
+        val hexArgb = parseHexColorArgb(accentColor)
+        if (hexArgb != null) {
+            val opaque = (0xFF shl 24) or (hexArgb and 0xFFFFFF)
+            return VisualAccentPalette(
+                primaryArgb = opaque,
+                secondaryArgb = mixRgb(opaque, 0, 0, 0, 0.30f),
+                highlightArgb = mixRgb(opaque, 255, 255, 255, 0.58f)
+            )
+        }
+        return when (accentColor.trim().lowercase()) {
             "amber", "gold", "orange", "yellow" -> VisualAccentPalette(
                 primaryArgb = 0xFFF0B44C.toInt(),
                 secondaryArgb = 0xFFC87D20.toInt(),
@@ -154,6 +551,7 @@ object VisualOverlayColors {
                 highlightArgb = theme.accentArgb
             )
         }
+    }
 }
 
 /**
@@ -163,6 +561,8 @@ object VisualOverlayColors {
 object VisualOverlayParser {
 
     private const val MAX_ITEMS = 16
+    const val MAX_DRAW_SHAPES = 48
+    const val MAX_DRAW_POINTS = 256
 
     private val VALID_POSITIONS = setOf(
         "top_right", "top_left", "top_center",
@@ -193,7 +593,12 @@ object VisualOverlayParser {
     }
 
     fun normalizeAccentColor(raw: String?): String {
-        val clean = raw?.trim()?.lowercase().orEmpty()
+        val trimmed = raw?.trim().orEmpty()
+        val hexArgb = VisualOverlayColors.parseHexColorArgb(trimmed)
+        if (hexArgb != null) {
+            return VisualOverlayColors.toHexRgb(hexArgb)
+        }
+        val clean = trimmed.lowercase()
         return when {
             clean in VALID_ACCENTS -> clean
             clean in setOf("gold", "orange", "yellow") -> "amber"
@@ -202,6 +607,434 @@ object VisualOverlayParser {
             clean in setOf("crimson", "danger", "alert") -> "red"
             clean in setOf("mono", "silver") -> "white"
             else -> "theme"
+        }
+    }
+
+    /**
+     * Parses a JSON array or wrapper object ({"shapes": [...]}) of over-screen drawing shapes,
+     * stripping markdown fences, capping at 48 shapes and 256 points per stroke, and normalizing
+     * 0..1000 or 0..1 coordinates cleanly into 0f..1f.
+     */
+    fun parseDrawShapes(raw: String): List<DrawShape> {
+        val trimmed = stripCodeFences(raw).trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val jsonArr: JSONArray? = when {
+            trimmed.startsWith("[") -> runCatching { JSONArray(trimmed) }.getOrNull()
+            trimmed.startsWith("{") -> {
+                val obj = runCatching { JSONObject(trimmed) }.getOrNull()
+                if (obj != null) {
+                    obj.optJSONArray("shapes")
+                        ?: obj.optJSONArray("elements")
+                        ?: obj.optJSONArray("strokes")
+                        ?: obj.optJSONArray("drawings")
+                        ?: obj.optJSONArray("items")
+                        ?: JSONArray().put(obj)
+                } else null
+            }
+            else -> {
+                // Attempt to extract embedded [...] array if model prefixed prose
+                val arrMatch = Regex("\\[.*]", RegexOption.DOT_MATCHES_ALL).find(trimmed)
+                arrMatch?.let { m -> runCatching { JSONArray(m.value) }.getOrNull() }
+            }
+        }
+        if (jsonArr == null || jsonArr.length() == 0) return emptyList()
+
+        val out = mutableListOf<DrawShape>()
+        for (i in 0 until jsonArr.length()) {
+            if (out.size >= MAX_DRAW_SHAPES) break
+            val obj = jsonArr.optJSONObject(i) ?: continue
+            parseSingleDrawShape(obj)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun parseSingleDrawShape(obj: JSONObject): DrawShape? {
+        fun firstStr(vararg keys: String): String {
+            for (k in keys) {
+                if (obj.has(k) && !obj.isNull(k)) {
+                    val v = obj.opt(k)
+                    if (v is String || v is Number || v is Boolean) {
+                        val s = v.toString().trim()
+                        if (s.isNotEmpty() && !s.equals("null", ignoreCase = true)) return s
+                    }
+                }
+            }
+            return ""
+        }
+
+        fun optNum(vararg keys: String): Double? {
+            for (k in keys) {
+                if (obj.has(k) && !obj.isNull(k)) {
+                    val v = obj.opt(k) ?: continue
+                    val d = when (v) {
+                        is Number -> v.toDouble()
+                        is String -> v.trim().toDoubleOrNull()
+                        else -> null
+                    } ?: continue
+                    if (!d.isNaN() && !d.isInfinite()) return d
+                }
+            }
+            return null
+        }
+
+        fun optPointPair(key: String): Pair<Double, Double>? {
+            if (!obj.has(key) || obj.isNull(key)) return null
+            val raw = obj.opt(key) ?: return null
+            return when (raw) {
+                is JSONArray -> {
+                    if (raw.length() >= 2) {
+                        val a = raw.optDouble(0, Double.NaN)
+                        val b = raw.optDouble(1, Double.NaN)
+                        if (!a.isNaN() && !b.isNaN()) a to b else null
+                    } else null
+                }
+                is JSONObject -> {
+                    val px = raw.optDouble("x", Double.NaN)
+                    val py = raw.optDouble("y", Double.NaN)
+                    if (!px.isNaN() && !py.isNaN()) px to py else null
+                }
+                else -> null
+            }
+        }
+
+        fun parseBox2d(): FloatArray? {
+            val arr = obj.optJSONArray("box_2d") ?: obj.optJSONArray("box2d") ?: return null
+            if (arr.length() != 4) return null
+            val ymin = arr.optDouble(0, Double.NaN)
+            val xmin = arr.optDouble(1, Double.NaN)
+            val ymax = arr.optDouble(2, Double.NaN)
+            val xmax = arr.optDouble(3, Double.NaN)
+            if (ymin.isNaN() || xmin.isNaN() || ymax.isNaN() || xmax.isNaN()) return null
+            val scale = if (maxOf(abs(ymin), abs(xmin), abs(ymax), abs(xmax)) > 1.0) 1000.0 else 1.0
+            val l = (minOf(xmin, xmax) / scale).toFloat().coerceIn(0f, 1f)
+            val t = (minOf(ymin, ymax) / scale).toFloat().coerceIn(0f, 1f)
+            val r = (maxOf(xmin, xmax) / scale).toFloat().coerceIn(0f, 1f)
+            val b = (maxOf(ymin, ymax) / scale).toFloat().coerceIn(0f, 1f)
+            return floatArrayOf(l, t, r, b)
+        }
+
+        fun parsePointsList(): List<Pair<Float, Float>> {
+            val arr = obj.optJSONArray("points")
+                ?: obj.optJSONArray("pts")
+                ?: obj.optJSONArray("coords")
+                ?: (obj.opt("path") as? JSONArray)
+                ?: return emptyList()
+            val rawPts = mutableListOf<Pair<Double, Double>>()
+            var maxAbs = 0.0
+            for (i in 0 until arr.length()) {
+                if (rawPts.size >= MAX_DRAW_POINTS) break
+                val el = arr.opt(i) ?: continue
+                val pair: Pair<Double, Double>? = when (el) {
+                    is JSONArray -> {
+                        if (el.length() >= 2) {
+                            val px = el.optDouble(0, Double.NaN)
+                            val py = el.optDouble(1, Double.NaN)
+                            if (!px.isNaN() && !py.isNaN()) px to py else null
+                        } else null
+                    }
+                    is JSONObject -> {
+                        val px = el.optDouble("x", Double.NaN)
+                        val py = el.optDouble("y", Double.NaN)
+                        if (!px.isNaN() && !py.isNaN()) px to py else null
+                    }
+                    else -> null
+                }
+                if (pair != null) {
+                    maxAbs = maxOf(maxAbs, abs(pair.first), abs(pair.second))
+                    rawPts.add(pair)
+                }
+            }
+            if (rawPts.isEmpty()) return emptyList()
+            val scale = if (maxAbs > 1.0) 1000.0 else 1.0
+            return rawPts.map { (px, py) ->
+                (px / scale).toFloat().coerceIn(0f, 1f) to (py / scale).toFloat().coerceIn(0f, 1f)
+            }
+        }
+
+        val rawType = firstStr("type", "shape", "kind").lowercase().replace('-', '_').replace(' ', '_')
+        val explicitSvgPath = firstStr("svg_path", "svgPath", "d").ifBlank {
+            (obj.opt("path") as? String)?.trim().orEmpty()
+        }
+        val pts = parsePointsList()
+        val canonicalType = when (rawType) {
+            "freehand", "polyline", "stroke", "pen", "scribble", "curve", "polygon" -> "freehand"
+            "path" -> if (pts.isNotEmpty() || explicitSvgPath.isBlank()) "freehand" else "svg_path"
+            "line", "segment", "underline", "strike", "strikethrough" -> "line"
+            "arrow", "pointer", "vector" -> "arrow"
+            "rect", "box", "rectangle", "frame", "highlight", "square" -> "rect"
+            "circle", "ellipse", "oval", "ring", "dot" -> "circle"
+            "text", "label", "note", "caption", "badge", "callout" -> "text"
+            "svg_path", "svgpath", "svg", "d" -> "svg_path"
+            "" -> when {
+                explicitSvgPath.isNotBlank() -> "svg_path"
+                pts.size >= 2 -> "freehand"
+                firstStr("text").isNotBlank() -> "text"
+                else -> return null
+            }
+            else -> return null
+        }
+
+        val target = firstStr("target")
+        val fromTarget = firstStr("from_target", "fromTarget")
+        val toTarget = firstStr("to_target", "toTarget")
+        val label = firstStr("label", "caption", "title")
+        val color = normalizeAccentColor(firstStr("color", "stroke", "accent_color", "accentColor").ifBlank { "theme" })
+        val strokeWidth = (optNum("stroke_width", "strokeWidth", "width_dp", "thickness") ?: 4.0)
+            .toFloat().coerceIn(1f, 24f)
+        val smooth = obj.optBoolean("smooth", true)
+        val closed = obj.optBoolean("closed", rawType == "polygon")
+        val fill = obj.optBoolean("fill", false)
+        val dashed = obj.optBoolean("dashed", false)
+        val badge = obj.optBoolean("badge", true)
+        val textSizeSp = (optNum("text_size_sp", "textSizeSp", "text_size", "font_size", "size") ?: 16.0)
+            .toFloat().coerceIn(10f, 44f)
+        val cornerRadius = (optNum("corner_radius", "cornerRadius", "radius_dp") ?: 12.0)
+            .toFloat().coerceIn(0f, 64f)
+        val rawCurve = optNum("curve", "bend") ?: 0.0
+        val curve = (if (abs(rawCurve) > 1.5) rawCurve / 1000.0 else rawCurve).toFloat().coerceIn(-0.8f, 0.8f)
+
+        val box = parseBox2d()
+
+        // Collect all present geometric scalars to determine 0..1000 vs 0..1 scale cleanly per shape
+        val x1Raw = optNum("x1", "left")
+        val y1Raw = optNum("y1", "top")
+        val x2Raw = optNum("x2", "right")
+        val y2Raw = optNum("y2", "bottom")
+        val xRaw = optNum("x", "cx")
+        val yRaw = optNum("y", "cy")
+        val wRaw = optNum("width", "w")
+        val hRaw = optNum("height", "h")
+        val rRaw = optNum("r", "radius")
+        val rxRaw = optNum("rx")
+        val ryRaw = optNum("ry")
+        val fromPair = optPointPair("from") ?: optPointPair("start")
+        val toPair = optPointPair("to") ?: optPointPair("end")
+
+        val geomCandidates = listOfNotNull(
+            x1Raw, y1Raw, x2Raw, y2Raw, xRaw, yRaw, wRaw, hRaw, rRaw, rxRaw, ryRaw,
+            fromPair?.first, fromPair?.second, toPair?.first, toPair?.second
+        )
+        val geomScale = if (geomCandidates.any { abs(it) > 1.0 }) 1000.0 else 1.0
+        fun norm(v: Double): Float = (v / geomScale).toFloat().coerceIn(0f, 1f)
+        fun normSize(v: Double): Float = (abs(v) / geomScale).toFloat().coerceIn(0.005f, 1f)
+
+        return when (canonicalType) {
+            "freehand" -> {
+                if (pts.size < 2 && target.isBlank() && fromTarget.isBlank() && toTarget.isBlank()) return null
+                DrawShape(
+                    type = "freehand",
+                    points = pts,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    smooth = smooth,
+                    closed = closed,
+                    fill = fill,
+                    dashed = dashed,
+                    target = target,
+                    fromTarget = fromTarget,
+                    toTarget = toTarget
+                )
+            }
+
+            "line", "arrow" -> {
+                val sx: Float
+                val sy: Float
+                val ex: Float
+                val ey: Float
+                when {
+                    fromPair != null && toPair != null -> {
+                        sx = norm(fromPair.first); sy = norm(fromPair.second)
+                        ex = norm(toPair.first); ey = norm(toPair.second)
+                    }
+                    x1Raw != null && y1Raw != null && x2Raw != null && y2Raw != null -> {
+                        sx = norm(x1Raw); sy = norm(y1Raw)
+                        ex = norm(x2Raw); ey = norm(y2Raw)
+                    }
+                    pts.size >= 2 -> {
+                        sx = pts.first().first; sy = pts.first().second
+                        ex = pts.last().first; ey = pts.last().second
+                    }
+                    fromTarget.isNotBlank() || toTarget.isNotBlank() || target.isNotBlank() -> {
+                        sx = x1Raw?.let(::norm) ?: fromPair?.first?.let(::norm) ?: 0f
+                        sy = y1Raw?.let(::norm) ?: fromPair?.second?.let(::norm) ?: 0f
+                        ex = x2Raw?.let(::norm) ?: toPair?.first?.let(::norm) ?: 0f
+                        ey = y2Raw?.let(::norm) ?: toPair?.second?.let(::norm) ?: 0f
+                    }
+                    else -> return null
+                }
+                DrawShape(
+                    type = canonicalType,
+                    x1 = sx,
+                    y1 = sy,
+                    x2 = ex,
+                    y2 = ey,
+                    curve = if (canonicalType == "arrow") curve else 0f,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    dashed = dashed,
+                    target = target,
+                    fromTarget = fromTarget,
+                    toTarget = toTarget
+                )
+            }
+
+            "rect" -> {
+                val l: Float
+                val t: Float
+                val r: Float
+                val b: Float
+                when {
+                    box != null -> {
+                        l = box[0]; t = box[1]; r = box[2]; b = box[3]
+                    }
+                    x1Raw != null && y1Raw != null && x2Raw != null && y2Raw != null -> {
+                        val a = norm(x1Raw); val c = norm(x2Raw)
+                        val d = norm(y1Raw); val e = norm(y2Raw)
+                        l = minOf(a, c); r = maxOf(a, c)
+                        t = minOf(d, e); b = maxOf(d, e)
+                    }
+                    xRaw != null && yRaw != null && wRaw != null && hRaw != null -> {
+                        val nw = normSize(wRaw)
+                        val nh = normSize(hRaw)
+                        val isCenter = obj.has("cx") || obj.has("cy")
+                        if (isCenter) {
+                            val cx = norm(xRaw); val cy = norm(yRaw)
+                            l = (cx - nw * 0.5f).coerceIn(0f, 1f)
+                            t = (cy - nh * 0.5f).coerceIn(0f, 1f)
+                            r = (cx + nw * 0.5f).coerceIn(0f, 1f)
+                            b = (cy + nh * 0.5f).coerceIn(0f, 1f)
+                        } else {
+                            l = norm(xRaw); t = norm(yRaw)
+                            r = (l + nw).coerceIn(0f, 1f)
+                            b = (t + nh).coerceIn(0f, 1f)
+                        }
+                    }
+                    target.isNotBlank() -> {
+                        l = 0f; t = 0f; r = 0f; b = 0f
+                    }
+                    else -> return null
+                }
+                DrawShape(
+                    type = "rect",
+                    x1 = l,
+                    y1 = t,
+                    x2 = r,
+                    y2 = b,
+                    cornerRadius = cornerRadius,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    fill = fill,
+                    dashed = dashed,
+                    target = target
+                )
+            }
+
+            "circle" -> {
+                val cx: Float
+                val cy: Float
+                val rx: Float
+                val ry: Float
+                when {
+                    box != null -> {
+                        cx = ((box[0] + box[2]) * 0.5f).coerceIn(0f, 1f)
+                        cy = ((box[1] + box[3]) * 0.5f).coerceIn(0f, 1f)
+                        rx = ((box[2] - box[0]) * 0.5f).coerceIn(0.01f, 0.5f)
+                        ry = ((box[3] - box[1]) * 0.5f).coerceIn(0.01f, 0.5f)
+                    }
+                    x1Raw != null && y1Raw != null && x2Raw != null && y2Raw != null &&
+                        rRaw == null && rxRaw == null && ryRaw == null -> {
+                        val l = minOf(norm(x1Raw), norm(x2Raw))
+                        val r = maxOf(norm(x1Raw), norm(x2Raw))
+                        val t = minOf(norm(y1Raw), norm(y2Raw))
+                        val b = maxOf(norm(y1Raw), norm(y2Raw))
+                        cx = (l + r) * 0.5f; cy = (t + b) * 0.5f
+                        rx = ((r - l) * 0.5f).coerceIn(0.01f, 0.5f)
+                        ry = ((b - t) * 0.5f).coerceIn(0.01f, 0.5f)
+                    }
+                    (xRaw != null || x1Raw != null) && (yRaw != null || y1Raw != null) -> {
+                        cx = norm(xRaw ?: x1Raw!!)
+                        cy = norm(yRaw ?: y1Raw!!)
+                        val baseRx = rxRaw?.let(::normSize)
+                            ?: rRaw?.let(::normSize)
+                            ?: wRaw?.let { normSize(it) * 0.5f }
+                            ?: 0.08f
+                        val baseRy = ryRaw?.let(::normSize)
+                            ?: rRaw?.let(::normSize)
+                            ?: hRaw?.let { normSize(it) * 0.5f }
+                            ?: baseRx
+                        rx = baseRx.coerceIn(0.01f, 0.5f)
+                        ry = baseRy.coerceIn(0.01f, 0.5f)
+                    }
+                    target.isNotBlank() -> {
+                        cx = 0f; cy = 0f; rx = 0.08f; ry = 0.08f
+                    }
+                    else -> return null
+                }
+                DrawShape(
+                    type = "circle",
+                    x1 = cx,
+                    y1 = cy,
+                    rx = rx,
+                    ry = ry,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    fill = fill,
+                    dashed = dashed,
+                    target = target
+                )
+            }
+
+            "text" -> {
+                val txt = firstStr("text", "label", "content", "title")
+                if (txt.isBlank()) return null
+                val tx: Float
+                val ty: Float
+                when {
+                    box != null -> {
+                        tx = (box[0] + box[2]) * 0.5f
+                        ty = (box[1] + box[3]) * 0.5f
+                    }
+                    (xRaw != null || x1Raw != null) && (yRaw != null || y1Raw != null) -> {
+                        tx = norm(xRaw ?: x1Raw!!)
+                        ty = norm(yRaw ?: y1Raw!!)
+                    }
+                    else -> {
+                        tx = 0.5f; ty = 0.5f
+                    }
+                }
+                DrawShape(
+                    type = "text",
+                    x1 = tx,
+                    y1 = ty,
+                    text = txt,
+                    label = label,
+                    color = color,
+                    badge = badge,
+                    textSizeSp = textSizeSp,
+                    target = target
+                )
+            }
+
+            "svg_path" -> {
+                if (explicitSvgPath.isBlank()) return null
+                DrawShape(
+                    type = "svg_path",
+                    svgPath = explicitSvgPath,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    fill = fill,
+                    dashed = dashed,
+                    target = target
+                )
+            }
+
+            else -> null
         }
     }
 
@@ -408,6 +1241,13 @@ class JarvisVisualOverlayManager(
     private var cardAttached = false
     private var lastCardPosition: String = ""
 
+    private var customCardView: JarvisCustomWebCardView? = null
+    private var customCardAttached = false
+    private var lastCustomCardPosition: String = ""
+
+    private var drawClearChipView: JarvisDrawClearChipView? = null
+    private var drawClearChipAttached = false
+
     fun isHostAttached(): Boolean = hostContext != null
 
     fun show(item: VisualOverlayItem, replace: Boolean = true): VisualOverlayItem {
@@ -439,7 +1279,9 @@ class JarvisVisualOverlayManager(
             accentColor = VisualOverlayParser.normalizeAccentColor(item.accentColor),
             durationSec = clampedDuration,
             createdAtMs = created,
-            expiresAtMs = expires
+            expiresAtMs = expires,
+            cardWidthDp = item.cardWidthDp.coerceIn(220, 440),
+            cardHeightDp = item.cardHeightDp.coerceIn(140, 640)
         )
 
         synchronized(lock) {
@@ -507,6 +1349,24 @@ class JarvisVisualOverlayManager(
                 _activeOverlays.value = emptyList()
             }
             return count
+        }
+    }
+
+    fun clearDrawOverlays(): Int {
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val after = before.filterNot { item ->
+                val isDraw = item.preset == VisualPreset.DRAW
+                if (isDraw) {
+                    expiryJobs.remove(item.id)?.cancel()
+                }
+                isDraw
+            }
+            val removed = before.size - after.size
+            if (removed > 0) {
+                _activeOverlays.value = after
+            }
+            return removed
         }
     }
 
@@ -589,9 +1449,27 @@ class JarvisVisualOverlayManager(
             detachAnnotationWindow()
         }
 
-        // 2. Floating HUD card window (renders topmost card cleanly with stack count if >1)
+        // 2. Floating HUD card window (native Stark card OR sandboxed WebView for preset=CUSTOM)
         val topCard = cards.lastOrNull()
-        if (topCard != null) {
+        if (topCard != null && topCard.preset == VisualPreset.CUSTOM && topCard.html.isNotBlank()) {
+            detachCardWindow()
+            val customView = ensureCustomCardAttached(ctx, wm, topCard.position)
+            if (customView != null) {
+                if (customCardAttached && lastCustomCardPosition != topCard.position) {
+                    lastCustomCardPosition = topCard.position
+                    runCatching {
+                        wm.updateViewLayout(customView, buildCardLayoutParams(ctx, wm, topCard.position, "JarvisCustomHudCard"))
+                    }
+                }
+                customView.updateCard(
+                    item = topCard,
+                    stackIndex = cards.size,
+                    stackTotal = cards.size,
+                    theme = theme
+                )
+            }
+        } else if (topCard != null) {
+            detachCustomCardWindow()
             val view = ensureCardAttached(ctx, wm, topCard.position)
             if (view != null) {
                 if (cardAttached && lastCardPosition != topCard.position) {
@@ -609,6 +1487,16 @@ class JarvisVisualOverlayManager(
             }
         } else {
             detachCardWindow()
+            detachCustomCardWindow()
+        }
+
+        // 3. Compact top-right "Clear ×" chip when ONLY DRAW overlays are active (no HUD card visible)
+        val drawOverlays = annotations.filter { it.preset == VisualPreset.DRAW }
+        if (topCard == null && drawOverlays.isNotEmpty()) {
+            val chip = ensureDrawClearChipAttached(ctx, wm)
+            chip?.updateStyle(drawOverlays.last().accentColor, theme)
+        } else {
+            detachDrawClearChipWindow()
         }
     }
 
@@ -664,13 +1552,79 @@ class JarvisVisualOverlayManager(
         lastCardPosition = ""
     }
 
+    private fun ensureCustomCardAttached(
+        ctx: Context,
+        wm: WindowManager,
+        position: String
+    ): JarvisCustomWebCardView? {
+        val existing = customCardView
+        if (existing != null && customCardAttached) return existing
+        val view = existing ?: JarvisCustomWebCardView(
+            context = ctx,
+            clock = clock,
+            onDismissRequested = { id -> dismiss(id) }
+        ).also { customCardView = it }
+        val params = buildCardLayoutParams(ctx, wm, position, "JarvisCustomHudCard")
+        return runCatching {
+            wm.addView(view, params)
+            customCardAttached = true
+            lastCustomCardPosition = position
+            view
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to attach Custom HUD WebView overlay window: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun detachCustomCardWindow() {
+        val view = customCardView ?: return
+        view.stopAnimation()
+        if (customCardAttached) {
+            runCatching { windowManager?.removeViewImmediate(view) }
+            customCardAttached = false
+        }
+        lastCustomCardPosition = ""
+    }
+
+    private fun ensureDrawClearChipAttached(
+        ctx: Context,
+        wm: WindowManager
+    ): JarvisDrawClearChipView? {
+        val existing = drawClearChipView
+        if (existing != null && drawClearChipAttached) return existing
+        val view = existing ?: JarvisDrawClearChipView(
+            context = ctx,
+            onClearRequested = { clearDrawOverlays() }
+        ).also { drawClearChipView = it }
+        val params = buildCardLayoutParams(ctx, wm, "top_right", "JarvisDrawClearChip")
+        return runCatching {
+            wm.addView(view, params)
+            drawClearChipAttached = true
+            view
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to attach Draw Clear chip window: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun detachDrawClearChipWindow() {
+        val view = drawClearChipView ?: return
+        if (drawClearChipAttached) {
+            runCatching { windowManager?.removeViewImmediate(view) }
+            drawClearChipAttached = false
+        }
+    }
+
     private fun detachHostInternal() {
         renderJob?.cancel()
         renderJob = null
         detachAnnotationWindow()
         detachCardWindow()
+        detachCustomCardWindow()
+        detachDrawClearChipWindow()
+        customCardView?.destroyWebView()
         annotationView = null
         cardView = null
+        customCardView = null
+        drawClearChipView = null
         windowManager = null
         hostContext = null
     }
@@ -697,7 +1651,8 @@ class JarvisVisualOverlayManager(
     private fun buildCardLayoutParams(
         ctx: Context,
         wm: WindowManager,
-        position: String
+        position: String,
+        windowTitle: String = "JarvisVisualHudCard"
     ): WindowManager.LayoutParams {
         val density = ctx.resources.displayMetrics.density
         val topInset = resolveTopSafeInsetPx(ctx, wm, density)
@@ -733,7 +1688,7 @@ class JarvisVisualOverlayManager(
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
-            title = "JarvisVisualHudCard"
+            title = windowTitle
         }
     }
 
@@ -798,6 +1753,23 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
     private val arrowPath = Path()
     private val arrowHeadPath = Path()
     private val clipPath = Path()
+    private val drawShapePath = Path()
+    private val partialShapePath = Path()
+    private val pathMeasure = PathMeasure()
+    private val tipPos = FloatArray(2)
+    private val tipTan = FloatArray(2)
+    private val drawBoundsRect = RectF()
+    private val drawTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        textSize = 16f * density
+        color = Color.rgb(245, 247, 250)
+    }
+    private val drawTextHaloPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        color = Color.argb(200, 6, 8, 12)
+    }
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -884,6 +1856,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         if (w <= 0f || h <= 0f || annotations.isEmpty()) return
 
         val nowUptime = SystemClock.uptimeMillis()
+        val nowWall = System.currentTimeMillis()
         for (item in annotations) {
             val enteredSec = ((nowUptime - (itemEntranceUptime[item.id] ?: nowUptime)) / 1000f).coerceAtLeast(0f)
             val enterT = easeOutCubic((enteredSec / 0.28f).coerceIn(0f, 1f))
@@ -892,8 +1865,342 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 VisualPreset.HIGHLIGHT -> drawHighlight(canvas, w, h, item, palette, enterT)
                 VisualPreset.CIRCLE -> drawCircle(canvas, w, h, item, palette, enterT, enteredSec)
                 VisualPreset.CALLOUT -> drawCallout(canvas, w, h, item, palette, enterT)
+                VisualPreset.DRAW -> {
+                    val drawElapsedMs = if (item.createdAtMs > 0L && nowWall >= item.createdAtMs) {
+                        nowWall - item.createdAtMs
+                    } else {
+                        (enteredSec * 1000f).toLong()
+                    }
+                    val revealT = easeOutCubic((drawElapsedMs / 550f).coerceIn(0f, 1f))
+                    drawVectorShapes(canvas, w, h, item, palette, revealT)
+                }
                 else -> Unit
             }
+        }
+    }
+
+    private fun drawVectorShapes(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        item: VisualOverlayItem,
+        basePalette: VisualAccentPalette,
+        revealT: Float
+    ) {
+        if (item.shapes.isEmpty()) return
+        val pulse = 0.5f + 0.5f * sin(elapsedSec * 4.5f)
+        val fadeT = (revealT * 2.2f).coerceIn(0f, 1f)
+
+        for (shape in item.shapes) {
+            val shapePalette = if (shape.color.isBlank() || shape.color.equals("theme", ignoreCase = true)) {
+                basePalette
+            } else {
+                VisualOverlayColors.resolvePalette(shape.color, theme)
+            }
+            val strokePx = shape.strokeWidth.coerceIn(1f, 24f) * density
+            val dashEffect = if (shape.dashed) {
+                DashPathEffect(floatArrayOf(strokePx * 3.0f, strokePx * 2.2f), 0f)
+            } else {
+                null
+            }
+
+            when (shape.type) {
+                "freehand" -> {
+                    val pts = shape.points
+                    if (pts.size < 2) continue
+                    drawShapePath.reset()
+                    val x0 = pts[0].first * w
+                    val y0 = pts[0].second * h
+                    drawShapePath.moveTo(x0, y0)
+                    if (shape.smooth && pts.size >= 3) {
+                        for (i in 1 until pts.size - 1) {
+                            val cx = pts[i].first * w
+                            val cy = pts[i].second * h
+                            val mx = (cx + pts[i + 1].first * w) * 0.5f
+                            val my = (cy + pts[i + 1].second * h) * 0.5f
+                            drawShapePath.quadTo(cx, cy, mx, my)
+                        }
+                        drawShapePath.lineTo(pts.last().first * w, pts.last().second * h)
+                    } else {
+                        for (i in 1 until pts.size) {
+                            drawShapePath.lineTo(pts[i].first * w, pts[i].second * h)
+                        }
+                    }
+                    if (shape.closed) drawShapePath.close()
+
+                    if (shape.fill) {
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (38 * revealT).toInt())
+                        canvas.drawPath(drawShapePath, fillPaint)
+                    }
+                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+
+                    if (shape.label.isNotBlank()) {
+                        drawShapePath.computeBounds(drawBoundsRect, true)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                    }
+                }
+
+                "line" -> {
+                    val sx = shape.x1 * w
+                    val sy = shape.y1 * h
+                    val ex = shape.x2 * w
+                    val ey = shape.y2 * h
+                    drawShapePath.reset()
+                    drawShapePath.moveTo(sx, sy)
+                    drawShapePath.lineTo(ex, ey)
+                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+
+                    if (shape.label.isNotBlank()) {
+                        val mx = (sx + ex) * 0.5f
+                        val my = (sy + ey) * 0.5f
+                        drawBoundsRect.set(mx - 4f, my - 4f, mx + 4f, my + 4f)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                    }
+                }
+
+                "arrow" -> {
+                    val sx = shape.x1 * w
+                    val sy = shape.y1 * h
+                    val ex = shape.x2 * w
+                    val ey = shape.y2 * h
+                    val dx = ex - sx
+                    val dy = ey - sy
+                    val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+                    val mx = (sx + ex) * 0.5f
+                    val my = (sy + ey) * 0.5f
+                    val ctrlX = mx + (-dy / dist) * (shape.curve * dist)
+                    val ctrlY = my + (dx / dist) * (shape.curve * dist)
+
+                    drawShapePath.reset()
+                    drawShapePath.moveTo(sx, sy)
+                    if (abs(shape.curve) > 0.001f) {
+                        drawShapePath.quadTo(ctrlX, ctrlY, ex, ey)
+                    } else {
+                        drawShapePath.lineTo(ex, ey)
+                    }
+                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+
+                    // Crisp filled arrowhead riding the animated laser tip
+                    if (revealT > 0.12f) {
+                        pathMeasure.setPath(drawShapePath, false)
+                        val len = pathMeasure.length
+                        if (len > 2f && pathMeasure.getPosTan((len * revealT).coerceIn(0f, len), tipPos, tipTan)) {
+                            val tipX = tipPos[0]
+                            val tipY = tipPos[1]
+                            val angle = atan2(tipTan[1].toDouble(), tipTan[0].toDouble())
+                            val headLen = max(13f * density, strokePx * 3.4f)
+                            val headSpread = 0.46
+                            val ax1 = tipX - headLen * cos(angle - headSpread).toFloat()
+                            val ay1 = tipY - headLen * sin(angle - headSpread).toFloat()
+                            val ax2 = tipX - headLen * cos(angle + headSpread).toFloat()
+                            val ay2 = tipY - headLen * sin(angle + headSpread).toFloat()
+
+                            arrowHeadPath.reset()
+                            arrowHeadPath.moveTo(tipX, tipY)
+                            arrowHeadPath.lineTo(ax1, ay1)
+                            arrowHeadPath.lineTo(ax2, ay2)
+                            arrowHeadPath.close()
+
+                            glowPaint.pathEffect = null
+                            glowPaint.strokeWidth = strokePx * 1.8f
+                            glowPaint.color = withAlpha(shapePalette.primaryArgb, ((70 + 22 * pulse) * fadeT).toInt())
+                            canvas.drawPath(arrowHeadPath, glowPaint)
+
+                            fillPaint.color = withAlpha(shapePalette.primaryArgb, (245 * fadeT).toInt())
+                            canvas.drawPath(arrowHeadPath, fillPaint)
+                            fillPaint.color = withAlpha(shapePalette.highlightArgb, (180 * fadeT).toInt())
+                            canvas.drawPath(arrowHeadPath, fillPaint)
+                        }
+                    }
+
+                    if (shape.label.isNotBlank()) {
+                        val lx = if (abs(shape.curve) > 0.001f) (mx + ctrlX) * 0.5f else mx
+                        val ly = if (abs(shape.curve) > 0.001f) (my + ctrlY) * 0.5f else my
+                        drawBoundsRect.set(lx - 4f, ly - 4f, lx + 4f, ly + 4f)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                    }
+                }
+
+                "rect" -> {
+                    val left = min(shape.x1, shape.x2) * w
+                    val right = max(shape.x1, shape.x2) * w
+                    val top = min(shape.y1, shape.y2) * h
+                    val bottom = max(shape.y1, shape.y2) * h
+                    if (right - left < 2f || bottom - top < 2f) continue
+                    boxRect.set(left, top, right, bottom)
+                    val cr = min(shape.cornerRadius * density, min(boxRect.width(), boxRect.height()) * 0.45f)
+
+                    drawShapePath.reset()
+                    drawShapePath.addRoundRect(boxRect, cr, cr, Path.Direction.CW)
+                    if (shape.fill) {
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (38 * revealT).toInt())
+                        canvas.drawRoundRect(boxRect, cr, cr, fillPaint)
+                    }
+                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+
+                    if (shape.label.isNotBlank()) {
+                        drawFloatingLabelChip(canvas, w, h, boxRect, shape.label, "", shapePalette, fadeT)
+                    }
+                }
+
+                "circle" -> {
+                    val cx = shape.x1 * w
+                    val cy = shape.y1 * h
+                    val rx = (shape.rx * w).coerceAtLeast(8f * density)
+                    val ry = (shape.ry * h).coerceAtLeast(8f * density)
+                    ovalRect.set(cx - rx, cy - ry, cx + rx, cy + ry)
+
+                    drawShapePath.reset()
+                    drawShapePath.addOval(ovalRect, Path.Direction.CW)
+                    if (shape.fill) {
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (34 * revealT).toInt())
+                        canvas.drawOval(ovalRect, fillPaint)
+                    }
+                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+
+                    if (shape.label.isNotBlank()) {
+                        drawFloatingLabelChip(canvas, w, h, ovalRect, shape.label, "", shapePalette, fadeT)
+                    }
+                }
+
+                "svg_path" -> {
+                    if (shape.svgPath.isBlank()) continue
+                    drawShapePath.reset()
+                    SvgPathHelper.buildAndroidPath(shape.svgPath, w, h, drawShapePath)
+                    if (shape.fill) {
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (38 * revealT).toInt())
+                        canvas.drawPath(drawShapePath, fillPaint)
+                    }
+                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+
+                    if (shape.label.isNotBlank()) {
+                        drawShapePath.computeBounds(drawBoundsRect, true)
+                        if (!drawBoundsRect.isEmpty) {
+                            drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                        }
+                    }
+                }
+
+                "text" -> {
+                    val txt = shape.text.ifBlank { shape.label }.trim()
+                    if (txt.isEmpty()) continue
+                    drawVectorTextBadge(canvas, w, h, shape, txt, shapePalette, fadeT)
+                }
+            }
+        }
+    }
+
+    private fun strokeLaserPath(
+        canvas: Canvas,
+        sourcePath: Path,
+        strokePx: Float,
+        palette: VisualAccentPalette,
+        revealT: Float,
+        pulse: Float,
+        dashEffect: DashPathEffect?
+    ) {
+        val targetPath = if (revealT >= 0.999f) {
+            sourcePath
+        } else {
+            partialShapePath.reset()
+            pathMeasure.setPath(sourcePath, false)
+            while (true) {
+                val len = pathMeasure.length
+                if (len > 0f) {
+                    pathMeasure.getSegment(0f, len * revealT, partialShapePath, true)
+                }
+                if (!pathMeasure.nextContour()) break
+            }
+            partialShapePath
+        }
+
+        // 1. Soft neon glow outer halo
+        glowPaint.pathEffect = dashEffect
+        glowPaint.strokeWidth = strokePx * 2.7f
+        glowPaint.color = withAlpha(palette.primaryArgb, ((58 + 24 * pulse) * revealT.coerceAtLeast(0.35f)).toInt())
+        canvas.drawPath(targetPath, glowPaint)
+
+        // 2. Primary vivid stroke
+        strokePaint.pathEffect = dashEffect
+        strokePaint.strokeWidth = strokePx
+        strokePaint.color = withAlpha(palette.primaryArgb, 244)
+        canvas.drawPath(targetPath, strokePaint)
+
+        // 3. Hot laser core
+        if (strokePx >= 2.2f * density) {
+            strokePaint.strokeWidth = strokePx * 0.40f
+            strokePaint.color = withAlpha(palette.highlightArgb, 185)
+            canvas.drawPath(targetPath, strokePaint)
+        }
+
+        glowPaint.pathEffect = null
+        strokePaint.pathEffect = null
+    }
+
+    private fun drawVectorTextBadge(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        shape: DrawShape,
+        text: String,
+        palette: VisualAccentPalette,
+        alphaT: Float
+    ) {
+        val scaledSp = shape.textSizeSp.coerceIn(10f, 44f)
+        drawTextPaint.textSize = scaledSp * density
+        val maxTextW = (screenW - 44f * density).coerceAtLeast(80f * density)
+        val ellipsized = TextUtils.ellipsize(text, drawTextPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+        val textW = drawTextPaint.measureText(ellipsized)
+        val fm = drawTextPaint.fontMetrics
+        val textH = fm.descent - fm.ascent
+
+        val cx = shape.x1 * screenW
+        val cy = shape.y1 * screenH
+
+        if (shape.badge) {
+            val padH = 12f * density
+            val padV = 6f * density
+            val dotReserve = 12f * density
+            val pillW = (textW + padH * 2f + dotReserve).coerceAtMost(screenW - 20f * density)
+            val pillH = max(28f * density, textH + padV * 2f)
+            val left = (cx - pillW * 0.5f).coerceIn(10f * density, (screenW - pillW - 10f * density).coerceAtLeast(10f * density))
+            val top = (cy - pillH * 0.5f).coerceIn(28f * density, (screenH - pillH - 20f * density).coerceAtLeast(28f * density))
+            chipRect.set(left, top, left + pillW, top + pillH)
+            val radius = pillH * 0.5f
+
+            fillPaint.color = Color.argb((84 * alphaT).toInt(), 0, 0, 0)
+            canvas.drawRoundRect(
+                chipRect.left - 1.5f * density,
+                chipRect.top + 2f * density,
+                chipRect.right + 1.5f * density,
+                chipRect.bottom + 4f * density,
+                radius,
+                radius,
+                fillPaint
+            )
+            chipBgPaint.color = withAlpha(0xFF080A0E.toInt(), (224 * alphaT).toInt())
+            canvas.drawRoundRect(chipRect, radius, radius, chipBgPaint)
+            chipBorderPaint.color = withAlpha(palette.primaryArgb, (195 * alphaT).toInt())
+            canvas.drawRoundRect(chipRect, radius, radius, chipBorderPaint)
+
+            fillPaint.color = withAlpha(palette.highlightArgb, (245 * alphaT).toInt())
+            canvas.drawCircle(chipRect.left + padH + 2f * density, chipRect.centerY(), 3.2f * density, fillPaint)
+
+            drawTextPaint.color = Color.argb((250 * alphaT).toInt(), 246, 248, 252)
+            val baseline = chipRect.centerY() - (fm.descent + fm.ascent) * 0.5f
+            canvas.drawText(ellipsized, chipRect.left + padH + dotReserve, baseline, drawTextPaint)
+        } else {
+            val drawX = (cx - textW * 0.5f).coerceIn(12f * density, (screenW - textW - 12f * density).coerceAtLeast(12f * density))
+            val baseline = (cy - (fm.descent + fm.ascent) * 0.5f)
+                .coerceIn(36f * density, screenH - 24f * density)
+
+            drawTextHaloPaint.textSize = drawTextPaint.textSize
+            drawTextHaloPaint.strokeWidth = 4.5f * density
+            drawTextHaloPaint.color = Color.argb((210 * alphaT).toInt(), 6, 8, 12)
+            canvas.drawText(ellipsized, drawX, baseline, drawTextHaloPaint)
+
+            drawTextPaint.color = withAlpha(palette.highlightArgb, (250 * alphaT).toInt())
+            canvas.drawText(ellipsized, drawX, baseline, drawTextPaint)
         }
     }
 
@@ -1977,6 +3284,8 @@ class JarvisVisualCardView(
     }
 
     private fun presetDisplayLabel(preset: VisualPreset): String = when (preset) {
+        VisualPreset.CUSTOM -> "CUSTOM HUD"
+        VisualPreset.DRAW -> "DRAW"
         VisualPreset.TIMELINE -> "TIMELINE"
         VisualPreset.BULLET_POINTS -> "BRIEFING"
         VisualPreset.STEPS -> "STEPS"
@@ -2016,5 +3325,450 @@ class JarvisVisualCardView(
     private fun easeOutCubic(t: Float): Float {
         val inv = 1f - t.coerceIn(0f, 1f)
         return 1f - inv * inv * inv
+    }
+}
+
+/**
+ * Floating Stark glass container hosting a strictly offline, transparent sandboxed Android WebView
+ * for self-made bespoke HTML/CSS/SVG/Canvas visualisations (`preset == VisualPreset.CUSTOM`).
+ * Touches outside this card pass 100% through to the underlying app.
+ */
+class JarvisCustomWebCardView(
+    context: Context,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val onDismissRequested: (String) -> Unit
+) : FrameLayout(context) {
+
+    private val density = resources.displayMetrics.density
+    private var currentItem: VisualOverlayItem? = null
+    private var lastLoadedKey: String = ""
+
+    private val cardContainer: LinearLayout
+    private val cardBgDrawable: GradientDrawable
+    private val dotView: View
+    private val badgeTextView: TextView
+    private val titleTextView: TextView
+    private val subtitleTextView: TextView
+    private val closeButton: TextView
+    private val dividerView: View
+    private val webView: WebView
+    private val countdownBar: CountdownBarView
+
+    private var countdownAnimator: ValueAnimator? = null
+
+    init {
+        val outerPad = (6f * density).toInt()
+        setPadding(outerPad, outerPad, outerPad, outerPad)
+
+        cardBgDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 16f * density
+            setColor(0xDB080A0E.toInt())
+            setStroke((1.25f * density).toInt().coerceAtLeast(1), 0x96F0B44C.toInt())
+        }
+
+        cardContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBgDrawable
+            elevation = 8f * density
+            clipToOutline = true
+        }
+
+        // 1. Stark Header Bar (glowing dot + CUSTOM HUD badge + title/subtitle + 1-tap × dismiss)
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                (14f * density).toInt(),
+                (11f * density).toInt(),
+                (10f * density).toInt(),
+                (9f * density).toInt()
+            )
+        }
+
+        val headerTextCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val tagRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        dotView = View(context).apply {
+            val sz = (7f * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                marginEnd = (6f * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFFFFF3D6.toInt())
+            }
+        }
+        badgeTextView = TextView(context).apply {
+            text = "CUSTOM HUD"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.14f
+            setTextColor(0xE6F0B44C.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        tagRow.addView(dotView)
+        tagRow.addView(badgeTextView)
+        headerTextCol.addView(tagRow)
+
+        titleTextView = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.rgb(245, 247, 250))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, (2f * density).toInt(), 0, 0)
+        }
+        headerTextCol.addView(titleTextView)
+
+        subtitleTextView = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            setTextColor(Color.rgb(168, 178, 194))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            setPadding(0, (2f * density).toInt(), 0, 0)
+        }
+        headerTextCol.addView(subtitleTextView)
+
+        val closeBtnSize = (30f * density).toInt()
+        closeButton = TextView(context).apply {
+            text = "×"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.rgb(236, 240, 246))
+            contentDescription = "Dismiss visual overlay"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(44, 255, 255, 255))
+            }
+            layoutParams = LinearLayout.LayoutParams(closeBtnSize, closeBtnSize).apply {
+                marginStart = (8f * density).toInt()
+                gravity = Gravity.TOP
+            }
+            setOnClickListener {
+                currentItem?.id?.let { onDismissRequested(it) }
+            }
+        }
+
+        headerRow.addView(headerTextCol)
+        headerRow.addView(closeButton)
+        cardContainer.addView(headerRow)
+
+        // Divider hairline
+        dividerView = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (1f * density).toInt().coerceAtLeast(1)
+            ).apply {
+                marginStart = (14f * density).toInt()
+                marginEnd = (14f * density).toInt()
+            }
+            setBackgroundColor(0x55F0B44C)
+        }
+        cardContainer.addView(dividerView)
+
+        // 2. Strictly sandboxed, offline transparent WebView
+        webView = WebView(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isHorizontalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = true
+            settings.apply {
+                javaScriptEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                domStorageEnabled = false
+                blockNetworkLoads = true
+                loadsImagesAutomatically = true
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
+                cacheMode = WebSettings.LOAD_NO_CACHE
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean = true
+
+                @Suppress("DEPRECATION")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+            }
+        }
+        cardContainer.addView(
+            webView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (300f * density).toInt()
+            )
+        )
+
+        // 3. Subtle bottom auto-dismiss progress bar
+        countdownBar = CountdownBarView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (8f * density).toInt()
+            )
+        }
+        cardContainer.addView(countdownBar)
+
+        addView(
+            cardContainer,
+            LayoutParams(
+                (340f * density).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    fun updateCard(
+        item: VisualOverlayItem,
+        stackIndex: Int,
+        stackTotal: Int,
+        theme: HudColorTheme
+    ) {
+        currentItem = item
+        val palette = VisualOverlayColors.resolvePalette(item.accentColor, theme)
+        val accentHex = VisualOverlayColors.toHexRgb(palette.primaryArgb)
+
+        // Update Stark styling
+        cardBgDrawable.setStroke(
+            (1.25f * density).toInt().coerceAtLeast(1),
+            Color.argb(155, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
+        )
+        (dotView.background as? GradientDrawable)?.setColor(palette.highlightArgb)
+        badgeTextView.setTextColor(
+            Color.argb(232, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
+        )
+        badgeTextView.text = if (stackTotal > 1) "CUSTOM HUD  ·  $stackIndex/$stackTotal" else "CUSTOM HUD"
+        dividerView.setBackgroundColor(
+            Color.argb(95, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
+        )
+
+        titleTextView.text = item.title.trim().ifBlank { "Holographic Visual" }
+        val cleanSub = item.subtitle.trim()
+        if (cleanSub.isNotEmpty()) {
+            subtitleTextView.text = cleanSub
+            subtitleTextView.visibility = View.VISIBLE
+        } else {
+            subtitleTextView.visibility = View.GONE
+        }
+
+        // Size container & WebView cleanly within viewport bounds
+        val dm = resources.displayMetrics
+        val maxW = (dm.widthPixels * 0.90f).toInt().coerceAtLeast((240f * density).toInt())
+        val maxBodyH = (dm.heightPixels * 0.56f).toInt().coerceAtLeast((160f * density).toInt())
+        val desiredW = (item.cardWidthDp.coerceIn(220, 440) * density).toInt().coerceAtMost(maxW)
+        val desiredBodyH = (item.cardHeightDp.coerceIn(140, 640) * density).toInt().coerceAtMost(maxBodyH)
+
+        val containerLp = cardContainer.layoutParams
+        if (containerLp.width != desiredW) {
+            containerLp.width = desiredW
+            cardContainer.layoutParams = containerLp
+        }
+        val webLp = webView.layoutParams
+        if (webLp.height != desiredBodyH) {
+            webLp.height = desiredBodyH
+            webView.layoutParams = webLp
+        }
+
+        // Reload WebView HTML only when content or resolved accent changes
+        val loadKey = "${item.id}|$accentHex|${item.html.hashCode()}"
+        if (lastLoadedKey != loadKey) {
+            lastLoadedKey = loadKey
+            val doc = VisualOverlayHtmlBuilder.wrapCustomHtml(item.html, accentHex)
+            webView.loadDataWithBaseURL(null, doc, "text/html", "UTF-8", null)
+        }
+
+        // Update auto-dismiss countdown progress bar
+        countdownBar.setAccentColor(palette.primaryArgb)
+        if (item.durationSec > 0f && item.expiresAtMs > item.createdAtMs) {
+            countdownBar.visibility = View.VISIBLE
+            startCountdownAnimation()
+        } else {
+            countdownBar.visibility = View.GONE
+            stopAnimation()
+        }
+        requestLayout()
+    }
+
+    private fun startCountdownAnimation() {
+        updateCountdownFraction()
+        if (countdownAnimator?.isRunning == true) return
+        countdownAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1_000L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener { updateCountdownFraction() }
+            start()
+        }
+    }
+
+    private fun updateCountdownFraction() {
+        val item = currentItem ?: return
+        if (item.durationSec <= 0f || item.expiresAtMs <= item.createdAtMs) {
+            countdownBar.setFraction(0f)
+            return
+        }
+        val totalMs = (item.expiresAtMs - item.createdAtMs).toFloat().coerceAtLeast(1f)
+        val remMs = (item.expiresAtMs - clock()).toFloat().coerceIn(0f, totalMs)
+        countdownBar.setFraction((remMs / totalMs).coerceIn(0f, 1f))
+    }
+
+    fun stopAnimation() {
+        countdownAnimator?.cancel()
+        countdownAnimator = null
+    }
+
+    fun destroyWebView() {
+        stopAnimation()
+        runCatching {
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        stopAnimation()
+        super.onDetachedFromWindow()
+    }
+
+    private class CountdownBarView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private var fraction = 1f
+        private var accentArgb = 0xFFF0B44C.toInt()
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(32, 255, 255, 255)
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val barRect = RectF()
+
+        fun setAccentColor(argb: Int) {
+            accentArgb = argb
+            invalidate()
+        }
+
+        fun setFraction(f: Float) {
+            fraction = f.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val padX = 14f * density
+            val trackW = (width - padX * 2f).coerceAtLeast(1f)
+            val barH = 2.4f * density
+            val top = (height - barH) * 0.5f
+            barRect.set(padX, top, padX + trackW, top + barH)
+            canvas.drawRoundRect(barRect, barH, barH, trackPaint)
+
+            barRect.set(padX, top, padX + trackW * fraction, top + barH)
+            fillPaint.color = Color.argb(
+                210,
+                Color.red(accentArgb),
+                Color.green(accentArgb),
+                Color.blue(accentArgb)
+            )
+            canvas.drawRoundRect(barRect, barH, barH, fillPaint)
+        }
+    }
+}
+
+/**
+ * Compact non-blocking top-right floating "Clear ×" chip shown when ONLY over-screen `DRAW`
+ * annotations are active (no HUD card visible) so the user can erase drawings in 1 tap while
+ * the entire drawing stays 100% click-through.
+ */
+class JarvisDrawClearChipView(
+    context: Context,
+    private val onClearRequested: () -> Unit
+) : FrameLayout(context) {
+
+    private val density = resources.displayMetrics.density
+    private val pillBg: GradientDrawable
+    private val dotView: View
+
+    init {
+        val pad = (4f * density).toInt()
+        setPadding(pad, pad, pad, pad)
+
+        pillBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 18f * density
+            setColor(0xDB080A0E.toInt())
+            setStroke((1.2f * density).toInt().coerceAtLeast(1), 0xB8F0B44C.toInt())
+        }
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg
+            elevation = 6f * density
+            setPadding(
+                (11f * density).toInt(),
+                (6f * density).toInt(),
+                (12f * density).toInt(),
+                (6f * density).toInt()
+            )
+            setOnClickListener { onClearRequested() }
+        }
+
+        dotView = View(context).apply {
+            val sz = (6.5f * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                marginEnd = (7f * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFFFFF3D6.toInt())
+            }
+        }
+
+        val label = TextView(context).apply {
+            text = "Clear ×"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.rgb(245, 247, 250))
+            contentDescription = "Clear screen drawing"
+        }
+
+        row.addView(dotView)
+        row.addView(label)
+        addView(
+            row,
+            LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    fun updateStyle(accentColor: String, theme: HudColorTheme) {
+        val palette = VisualOverlayColors.resolvePalette(accentColor, theme)
+        pillBg.setStroke(
+            (1.2f * density).toInt().coerceAtLeast(1),
+            Color.argb(
+                190,
+                Color.red(palette.primaryArgb),
+                Color.green(palette.primaryArgb),
+                Color.blue(palette.primaryArgb)
+            )
+        )
+        (dotView.background as? GradientDrawable)?.setColor(palette.highlightArgb)
     }
 }
