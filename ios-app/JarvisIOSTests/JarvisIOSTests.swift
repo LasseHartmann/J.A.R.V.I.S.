@@ -3361,7 +3361,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(gammaSummary.requestCount, 3)
         XCTAssertEqual(gammaSummary.models.first?.model, "gemini-4-hydrogen")
 
-        let mergedIntoB = storeB.mergeSyncSnapshot(snapA, selfDeviceId: "dev_win")
+        let mergedIntoB = storeB.mergeSyncSnapshot(storeA.exportSyncSnapshot(), selfDeviceId: "dev_win")
         XCTAssertGreaterThan(mergedIntoB, 0)
         let mergedIntoA = storeA.mergeSyncSnapshot(storeB.exportSyncSnapshot(), selfDeviceId: "dev_ipad")
         XCTAssertGreaterThan(mergedIntoA, 0)
