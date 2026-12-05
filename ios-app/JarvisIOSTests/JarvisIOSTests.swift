@@ -3741,7 +3741,8 @@ final class JarvisIOSTests: XCTestCase {
             }
             _ = await canvasStore.applyOperations([op])
         }
-        var current = try XCTUnwrap(await canvasStore.session)
+        let sessionAfter24 = await canvasStore.session
+        var current = try XCTUnwrap(sessionAfter24)
         XCTAssertTrue(current.canUndo)
         XCTAssertFalse(current.canRedo)
         XCTAssertEqual(current.undoCount, ImageCanvasEngine.maxUndoSteps)
@@ -3749,14 +3750,16 @@ final class JarvisIOSTests: XCTestCase {
         // Undo & Redo roundtrip
         let didUndo = await canvasStore.undo()
         XCTAssertTrue(didUndo)
-        current = try XCTUnwrap(await canvasStore.session)
+        let sessionAfterUndo = await canvasStore.session
+        current = try XCTUnwrap(sessionAfterUndo)
         XCTAssertEqual(current.undoCount, 19)
         XCTAssertEqual(current.redoCount, 1)
         XCTAssertTrue(current.canRedo)
 
         let didRedo = await canvasStore.redo()
         XCTAssertTrue(didRedo)
-        current = try XCTUnwrap(await canvasStore.session)
+        let sessionAfterRedo = await canvasStore.session
+        current = try XCTUnwrap(sessionAfterRedo)
         XCTAssertEqual(current.undoCount, 20)
         XCTAssertEqual(current.redoCount, 0)
 
@@ -3767,27 +3770,32 @@ final class JarvisIOSTests: XCTestCase {
             brush: .neon,
             strokeWidth: 4.0
         )
-        current = try XCTUnwrap(await canvasStore.session)
+        let sessionAfterStroke = await canvasStore.session
+        current = try XCTUnwrap(sessionAfterStroke)
         XCTAssertEqual(current.undoCount, 20)
 
         // Rotate changes dimensions, then reset restores exact 200x120 original
         _ = await canvasStore.applyOperations([["op": "rotate", "degrees": 90] as [String: Any]])
-        current = try XCTUnwrap(await canvasStore.session)
+        let sessionAfterRotate = await canvasStore.session
+        current = try XCTUnwrap(sessionAfterRotate)
         XCTAssertEqual(current.imagePixelWidth, 120)
         XCTAssertEqual(current.imagePixelHeight, 200)
 
         let didReset = await canvasStore.reset()
         XCTAssertTrue(didReset)
-        current = try XCTUnwrap(await canvasStore.session)
+        let sessionAfterReset = await canvasStore.session
+        current = try XCTUnwrap(sessionAfterReset)
         XCTAssertEqual(current.imagePixelWidth, 200)
         XCTAssertEqual(current.imagePixelHeight, 120)
         XCTAssertFalse(current.canUndo)
         XCTAssertFalse(current.canRedo)
 
         await canvasStore.toggleMinimized()
-        XCTAssertEqual(await canvasStore.session?.isMinimized, true)
+        let minimizedFlag = await canvasStore.session?.isMinimized
+        XCTAssertEqual(minimizedFlag, true)
         await canvasStore.close()
-        XCTAssertNil(await canvasStore.session)
+        let sessionAfterClose1 = await canvasStore.session
+        XCTAssertNil(sessionAfterClose1)
 
         // 4. End-to-end execution of CaptureImageWindowTool, EditImageWindowTool & ControlImageWindowTool
         let suite = "com.jarvis.tests.v590img.\(UUID().uuidString)"
@@ -3831,7 +3839,8 @@ final class JarvisIOSTests: XCTestCase {
         let capOut = await captureTool.execute(args: captureArgs, ctx: ctx)
         XCTAssertTrue(capOut.success)
         XCTAssertTrue(capOut.message.contains("Half Crop"))
-        let openAfterCapture = try XCTUnwrap(await canvasStore.session)
+        let sessionAfterCapture = await canvasStore.session
+        let openAfterCapture = try XCTUnwrap(sessionAfterCapture)
         XCTAssertEqual(openAfterCapture.imagePixelWidth, 100)
         XCTAssertEqual(openAfterCapture.imagePixelHeight, 120)
 
@@ -3842,7 +3851,8 @@ final class JarvisIOSTests: XCTestCase {
         let editOut = await editTool.execute(args: editArgs, ctx: ctx)
         XCTAssertTrue(editOut.success)
         XCTAssertTrue(editOut.message.contains("grayscale"))
-        XCTAssertEqual(await canvasStore.session?.undoCount, 1)
+        let undoCountAfterEdit = await canvasStore.session?.undoCount
+        XCTAssertEqual(undoCountAfterEdit, 1)
 
         let moveOut = await controlTool.execute(args: ["action": "move", "position": "bottom_right"], ctx: ctx)
         XCTAssertTrue(moveOut.success)
@@ -3854,19 +3864,23 @@ final class JarvisIOSTests: XCTestCase {
 
         let undoOut = await controlTool.execute(args: ["action": "undo"], ctx: ctx)
         XCTAssertTrue(undoOut.success)
-        XCTAssertEqual(await canvasStore.session?.undoCount, 0)
-        XCTAssertEqual(await canvasStore.session?.redoCount, 1)
+        let undoCountAfterToolUndo = await canvasStore.session?.undoCount
+        let redoCountAfterToolUndo = await canvasStore.session?.redoCount
+        XCTAssertEqual(undoCountAfterToolUndo, 0)
+        XCTAssertEqual(redoCountAfterToolUndo, 1)
 
         let redoOut = await controlTool.execute(args: ["action": "redo"], ctx: ctx)
         XCTAssertTrue(redoOut.success)
-        XCTAssertEqual(await canvasStore.session?.undoCount, 1)
+        let undoCountAfterToolRedo = await canvasStore.session?.undoCount
+        XCTAssertEqual(undoCountAfterToolRedo, 1)
 
         let resetOut = await controlTool.execute(args: ["action": "reset"], ctx: ctx)
         XCTAssertTrue(resetOut.success)
 
         let closeOut = await controlTool.execute(args: ["action": "close"], ctx: ctx)
         XCTAssertTrue(closeOut.success)
-        XCTAssertNil(await canvasStore.session)
+        let sessionAfterClose2 = await canvasStore.session
+        XCTAssertNil(sessionAfterClose2)
 
         // 5. Default tool registration, Live curation <= 32, Persona doctrine & v5.9.0 semver
         let overlayStore = await VisualOverlayStore()
