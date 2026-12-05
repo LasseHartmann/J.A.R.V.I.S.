@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.6.0"
-    assert is_newer_version("5.7.0", "5.6.0") is True
-    assert is_newer_version("5.10.0", "5.6.0") is True
-    assert is_newer_version("5.6.0", "5.6.0") is False
-    assert is_newer_version("5.5.0", "5.6.0") is False
+    assert __version__ == "5.6.1"
+    assert is_newer_version("5.7.0", "5.6.1") is True
+    assert is_newer_version("5.10.0", "5.6.1") is True
+    assert is_newer_version("5.6.1", "5.6.1") is False
+    assert is_newer_version("5.6.0", "5.6.1") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.6.0"
-        assert body["build"] == 34
+        assert body["version"] == "5.6.1"
+        assert body["build"] == 35
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -4302,7 +4302,7 @@ async def test_v560_marker_scene_projection_and_auto_model_router(
         assert res_quick.data["grounded_via_vision"] is True
         assert artist_calls[-1][0] == "gemini-4-hydrogen" and artist_calls[-1][1] == "LOW" and artist_calls[-1][2] == 1
 
-        # 4b) Complex sketch via draw_on_screen(prompt=...) -> routes to gemini-4-neon (MEDIUM)
+        # 4b) Complex sketch via draw_on_screen(prompt=...) -> routes to gemini-4-neon (LOW thinking for fast crisp JSON)
         res_sketch = await draw_tool.execute(
             {
                 "prompt": "Sketch the water cycle with rising evaporation arrows from the sea, swirls in the clouds, rain over land, and runoff",
@@ -4315,7 +4315,7 @@ async def test_v560_marker_scene_projection_and_auto_model_router(
         assert res_sketch.success is True and res_sketch.data is not None
         assert res_sketch.data["model_used"] == "gemini-4-neon"
         assert "gemini-4-neon" in res_sketch.output
-        assert artist_calls[-1][0] == "gemini-4-neon" and artist_calls[-1][1] == "MEDIUM"
+        assert artist_calls[-1][0] == "gemini-4-neon" and artist_calls[-1][1] == "LOW"
 
         # 4c) Scene-aware fullscreen projection onto sea & clouds photo -> auto-detects mode='fullscreen' + inspect_screen=True + gemini-4-neon!
         events.clear()
@@ -4455,6 +4455,369 @@ async def test_v560_marker_scene_projection_and_auto_model_router(
         )
         assert ans_turn == "Proof complete, Sir."
         assert seen_overrides[-1] == ("gemini-4-carbon", "MEDIUM")
+
+
+@pytest.mark.asyncio
+async def test_v561_history_sanitization_token_budgets_truncation_recovery_and_specialist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive v5.6.1 field-hardening tests covering:
+    1) _sanitize_gemini_contents() & _trim_history_cleanly() preventing HTTP 400 turn-order errors
+       (leading model/functionCall, orphaned functionResponse, unanswered functionCall, consecutive users)
+       + step-0 exception cleanup in orchestrator.
+    2) _effective_max_output_tokens() raising Gemini 4 thinking-inclusive budgets + MAX_TOKENS 1-shot retries
+       in complete_streaming(), analyze_images(), and deep_think() (and raising RuntimeError if deep_think stays empty).
+    3) parse_draw_shapes() recovering complete shapes from truncated JSON arrays + expanded _COMPLEX_DRAW_RE routing.
+    4) DrawOnScreenTool passing response_mime_type='application/json' & max_output_tokens=8192 (and LOW thinking on neon),
+       ProjectOnScreenTool passing max_output_tokens=12288 & response_mime_type='application/json',
+       and DeepThinkSpecialistTool returning ok=False on empty specialist output."""
+    import httpx
+    from jarvis_win.agent.gemini_client import (
+        GeminiClient,
+        LlmMessage,
+        ToolCall,
+        _effective_max_output_tokens,
+        _sanitize_gemini_contents,
+    )
+    from jarvis_win.agent.model_router import route_model_for_task
+    from jarvis_win.agent.orchestrator import _trim_history_cleanly
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.ecosystem import DeepThinkSpecialistTool
+    from jarvis_win.tools.visual_overlay import (
+        VisualOverlayManager,
+        parse_draw_shapes,
+        visual_overlay_tools,
+    )
+
+    # --- 1) _sanitize_gemini_contents() & _trim_history_cleanly() ---
+    poisoned_contents = [
+        {"role": "model", "parts": [{"functionCall": {"name": "stale_tool", "args": {}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "stale_tool", "response": {"result": "old"}}}]},
+        {"role": "model", "parts": [{"text": "Stale answer"}]},
+        {"role": "user", "parts": [{"text": "First real question"}]},
+        {"role": "model", "parts": [{"thought": True, "text": "thinking..."}, {"functionCall": {"name": "abandoned", "args": {}}}]},
+        {"role": "user", "parts": [{"text": "Follow-up after interrupted tool"}]},
+        {"role": "model", "parts": [{"text": "Plain reply"}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "orphan", "response": {"result": "bad"}}}]},
+        {"role": "user", "parts": [{"text": "Final user prompt"}]},
+    ]
+    sanitized = _sanitize_gemini_contents(poisoned_contents)
+    assert sanitized[0]["role"] == "user"
+    assert "functionResponse" not in sanitized[0]["parts"][0]
+    # Unanswered thought+functionCall model turn was dropped, so two consecutive plain user turns merged cleanly
+    assert [p.get("text") for p in sanitized[0]["parts"]] == [
+        "First real question",
+        "Follow-up after interrupted tool",
+    ]
+    assert sanitized[1] == {"role": "model", "parts": [{"text": "Plain reply"}]}
+    # Orphaned functionResponse after plain model reply was dropped; Final user prompt preserved
+    assert sanitized[2] == {"role": "user", "parts": [{"text": "Final user prompt"}]}
+    assert len(sanitized) == 3
+
+    # Valid functionCall -> functionResponse pair is preserved untouched
+    valid_loop = [
+        {"role": "user", "parts": [{"text": "Check status"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "pc_get_telemetry", "args": {}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "pc_get_telemetry", "response": {"result": "OK"}}}]},
+        {"role": "model", "parts": [{"text": "All nominal."}]},
+    ]
+    assert _sanitize_gemini_contents(valid_loop) == valid_loop
+
+    # Unanswered model turn that ALSO had non-thought text strips only the functionCall
+    mixed_dangling = [
+        {"role": "user", "parts": [{"text": "Do X"}]},
+        {"role": "model", "parts": [{"text": "Working on it"}, {"functionCall": {"name": "x", "args": {}}}]},
+        {"role": "user", "parts": [{"text": "Never mind"}]},
+    ]
+    sanitized_mixed = _sanitize_gemini_contents(mixed_dangling)
+    assert sanitized_mixed == [
+        {"role": "user", "parts": [{"text": "Do X"}]},
+        {"role": "model", "parts": [{"text": "Working on it"}]},
+        {"role": "user", "parts": [{"text": "Never mind"}]},
+    ]
+
+    # _trim_history_cleanly never slices onto assistant/tool and strips leading non-user even when len <= max_len
+    short_dirty = [
+        LlmMessage(role="assistant", content="orphan"),
+        LlmMessage(role="tool", tool_name="t", content="res"),
+        LlmMessage(role="user", content="hello"),
+    ]
+    trimmed_short = _trim_history_cleanly(short_dirty, max_len=16)
+    assert [m.role for m in trimmed_short] == ["user"] and trimmed_short[0].content == "hello"
+
+    long_msgs = [
+        LlmMessage(role="user", content="u0"),
+        LlmMessage(role="assistant", content="", tool_calls=[ToolCall(id="1", name="a", arguments={})]),
+        LlmMessage(role="tool", tool_name="a", content="r1"),
+        LlmMessage(role="assistant", content="a1"),
+        LlmMessage(role="user", content="u1"),
+        LlmMessage(role="assistant", content="", tool_calls=[ToolCall(id="2", name="b", arguments={})]),
+        LlmMessage(role="tool", tool_name="b", content="r2"),
+        LlmMessage(role="assistant", content="a2"),
+        LlmMessage(role="user", content="u2"),
+    ]
+    trimmed_long = _trim_history_cleanly(long_msgs, max_len=6)
+    assert trimmed_long[0].role == "user" and trimmed_long[0].content == "u1"
+    assert trimmed_long[-1].content == "u2"
+
+    # Orchestrator step-0 failure removes dangling user_msg from self._history
+    store = SettingsStore(tmp_path / "v561_settings.json")
+    store.update({"gemini_api_key": "fake-v561-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v561.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app):
+        orch = app.state.runtime.orchestrator
+        orch._history.clear()
+
+        class _BoomClient:
+            async def complete_streaming(self, _sys, _msgs, _tools, on_delta=None):
+                raise RuntimeError("Simulated HTTP 400")
+
+        monkeypatch.setattr(orch, "build_llm_client", lambda **_kw: _BoomClient())
+        with pytest.raises(RuntimeError, match="Simulated HTTP 400"):
+            await orch._execute_turn(user_text="Explain photosynthesis in detail", audio_wav=None, speak=False)
+        assert orch._history == []
+
+    # --- 2) _effective_max_output_tokens() & MAX_TOKENS 1-shot retries ---
+    assert _effective_max_output_tokens("gemini-4-neon", "MEDIUM", 2048) == 8192
+    assert _effective_max_output_tokens("gemini-4-neon", "LOW", 2048) == 8192
+    assert _effective_max_output_tokens("gemini-4-carbon", "MEDIUM", 2048) == 8192
+    assert _effective_max_output_tokens("gemini-4-carbon", "MEDIUM", 8192) == 12288
+    assert _effective_max_output_tokens("gemini-4-hydrogen", "LOW", 2048) == 4096
+    assert _effective_max_output_tokens("gemini-3.8-flash-lite", "MINIMAL", 900) == 2048
+    assert _effective_max_output_tokens("gemini-3.8-flash-lite", "MINIMAL", 3000) == 3000
+
+    c_neon = GeminiClient("fake-key", model="gemini-4-neon")
+    neon_body = c_neon.build_request_body("sys", [LlmMessage(role="user", content="Hi")], [])
+    assert neon_body["generationConfig"]["maxOutputTokens"] >= 8192
+
+    # Mock httpx.AsyncClient for analyze_images() MAX_TOKENS retry + responseMimeType & deep_think() retry/RuntimeError
+    posted_payloads: list[dict] = []
+    mock_responses: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict, status_code: int = 200) -> None:
+            self._payload = payload
+            self.status_code = status_code
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, json: dict | None = None, **kwargs):
+            posted_payloads.append(copy.deepcopy(json or {}))
+            return _FakeResp(mock_responses.pop(0))
+
+        def stream(self, method: str, url: str, json: dict | None = None, **kwargs):
+            posted_payloads.append(copy.deepcopy(json or {}))
+            sse_lines = mock_responses.pop(0)["sse"]
+
+            class _StreamCtx:
+                status_code = 200
+
+                async def __aenter__(self_inner):
+                    return self_inner
+
+                async def __aexit__(self_inner, *args):
+                    return False
+
+                async def aiter_lines(self_inner):
+                    for ln in sse_lines:
+                        yield ln
+
+            return _StreamCtx()
+
+    import copy
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    # 2a) analyze_images retries once on empty MAX_TOKENS with thinkingLevel=LOW & maxOutputTokens >= 12288
+    posted_payloads.clear()
+    mock_responses[:] = [
+        {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"thought": True, "text": "hmm"}]}}]},
+        {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"shapes":[]}'}]}}]},
+    ]
+    vis_out = await c_neon.analyze_images(
+        [("Monitor 1", b"\xff\xd8jpg")],
+        "Draw shapes",
+        max_output_tokens=8192,
+        response_mime_type="application/json",
+    )
+    assert vis_out == '{"shapes":[]}'
+    assert len(posted_payloads) == 2
+    assert posted_payloads[0]["generationConfig"]["responseMimeType"] == "application/json"
+    assert posted_payloads[0]["generationConfig"]["maxOutputTokens"] == 8192
+    assert posted_payloads[1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert posted_payloads[1]["generationConfig"]["maxOutputTokens"] >= 12288
+
+    # 2b) deep_think bumps carbon to 12288, retries once with LOW & 16384 on empty output, and raises RuntimeError if still empty
+    c_carbon = GeminiClient("fake-key", model="gemini-4-carbon")
+    posted_payloads.clear()
+    mock_responses[:] = [
+        {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"thought": True, "text": "thinking"}]}}]},
+        {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "Solved answer: 42"}]}}]},
+    ]
+    dt_out = await c_carbon.deep_think("Solve worksheet")
+    assert dt_out == "Solved answer: 42"
+    assert posted_payloads[0]["generationConfig"]["maxOutputTokens"] == 12288
+    assert posted_payloads[1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert posted_payloads[1]["generationConfig"]["maxOutputTokens"] == 16384
+
+    posted_payloads.clear()
+    mock_responses[:] = [
+        {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"thought": True, "text": "t1"}]}}]},
+        {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"thought": True, "text": "t2"}]}}]},
+    ]
+    with pytest.raises(RuntimeError, match="token budget exhausted"):
+        await c_carbon.deep_think("Exhaust budget")
+
+    # 2c) complete_streaming retries once on empty MAX_TOKENS with LOW & 12288
+    posted_payloads.clear()
+    mock_responses[:] = [
+        {
+            "sse": [
+                'data: {"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"..."}]}}]}'
+            ]
+        },
+        {
+            "sse": [
+                'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Recovered reply, Sir."}]}}]}'
+            ]
+        },
+    ]
+    stream_resp = await c_neon.complete_streaming("sys", [LlmMessage(role="user", content="Think")], [])
+    assert stream_resp.text == "Recovered reply, Sir."
+    assert len(posted_payloads) == 2
+    assert posted_payloads[1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert posted_payloads[1]["generationConfig"]["maxOutputTokens"] == 12288
+
+    # --- 3) Truncated JSON recovery in parse_draw_shapes() & expanded _COMPLEX_DRAW_RE ---
+    truncated_payload = (
+        '{"monitor_number":2,"title":"Worksheet","shapes":['
+        '{"type":"text","x":320,"y":240,"text":"f(x) = {1, 2}","badge":false,"color":"#1D4ED8"},'
+        '{"type":"circle","x":500,"y":400,"radius":55,"color":"red"},'
+        '{"type":"freehand","points":[[100,200],[150,220],[200,'
+    )
+    recovered = parse_draw_shapes(truncated_payload, default_brush="pen")
+    assert len(recovered) == 2
+    assert recovered[0]["type"] == "text"
+    assert recovered[0]["text"] == "f(x) = {1, 2}"
+    assert recovered[0]["badge"] is False
+    assert recovered[0]["color"] == "#1D4ED8"
+    assert recovered[1]["type"] == "circle" and recovered[1]["x"] == 500.0
+
+    # Expanded _COMPLEX_DRAW_RE routes objects/worksheets to gemini-4-neon while keeping simple marks on hydrogen
+    assert route_model_for_task("Draw a hat on the person", store.current, task_kind="draw").model == "gemini-4-neon"
+    assert route_model_for_task("Fülle das Arbeitsblatt aus", store.current, task_kind="draw").model == "gemini-4-neon"
+    assert route_model_for_task("Write answers on the worksheet", store.current, task_kind="draw").model == "gemini-4-neon"
+    assert route_model_for_task("Circle the save button", store.current, task_kind="draw").model == "gemini-4-hydrogen"
+    assert route_model_for_task("Underline the title", store.current, task_kind="draw").model == "gemini-4-hydrogen"
+
+    # --- 4) DrawOnScreenTool / ProjectOnScreenTool JSON MIME + token budgets & DeepThinkSpecialistTool empty guard ---
+    manager = VisualOverlayManager()
+    draw_tool, project_tool, _ = visual_overlay_tools(manager)
+    captured_calls: list[dict] = []
+
+    class _RecordingArtistClient:
+        def __init__(self, model_name: str | None = None, thinking: str | None = None) -> None:
+            self.model_name = model_name
+            self.thinking = thinking
+
+        async def analyze_images(
+            self,
+            images,
+            prompt,
+            system_instruction="",
+            max_output_tokens=2048,
+            response_mime_type=None,
+        ):
+            captured_calls.append(
+                {
+                    "model": self.model_name,
+                    "thinking": self.thinking,
+                    "max_output_tokens": max_output_tokens,
+                    "response_mime_type": response_mime_type,
+                    "prompt": prompt,
+                }
+            )
+            if "Screen Marker Drawing Request" in prompt:
+                return '{"monitor_number":1,"title":"Hat","shapes":[{"type":"freehand","points":[[420,200],[500,150],[580,200]],"color":"red"}]}'
+            return '{"monitor_number":1,"title":"Card","html":"<div>Projected</div>"}'
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _RecordingArtistClient(m, t),
+        phone_hub=None,
+    )
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Worksheet.pdf")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [("Monitor 1 (Primary, 1920x1080)", b"\xff\xd8ws")],
+    )
+    monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 1)
+
+    try:
+        r_draw = await draw_tool.execute({"prompt": "Draw a red hat on the person", "brush": "marker", "duration_sec": 0}, ctx)
+        assert r_draw.success is True
+        assert captured_calls[-1]["model"] == "gemini-4-neon"
+        assert captured_calls[-1]["thinking"] == "LOW"
+        assert captured_calls[-1]["max_output_tokens"] == 8192
+        assert captured_calls[-1]["response_mime_type"] == "application/json"
+        assert "SINGLE-LINE COMPACT MINIFIED JSON" in captured_calls[-1]["prompt"]
+
+        r_proj = await project_tool.execute({"prompt": "Build an interactive circuit diagram", "mode": "card", "duration_sec": 0}, ctx)
+        assert r_proj.success is True
+        assert captured_calls[-1]["max_output_tokens"] == 12288
+        assert captured_calls[-1]["response_mime_type"] == "application/json"
+    finally:
+        manager.stop()
+
+    # DeepThinkSpecialistTool returns ok=False (success=False) when specialist returns empty or raises RuntimeError
+    dt_tool = DeepThinkSpecialistTool()
+    assert "READ-ONLY" in dt_tool.spec.description
+    assert "draw_on_screen" in dt_tool.spec.description
+
+    class _EmptyDtClient:
+        model = "gemini-4-neon"
+        thinking_level = "MEDIUM"
+
+        async def deep_think(self, task: str, images=None):
+            return ""
+
+    monkeypatch.setattr(dt_tool, "build_strong_client", lambda *_a, **_kw: _EmptyDtClient())
+    dt_empty = await dt_tool.execute({"task": "Solve worksheet"}, ctx)
+    assert dt_empty.success is False
+
+    class _RaisingDtClient:
+        model = "gemini-4-carbon"
+        thinking_level = "MEDIUM"
+
+        async def deep_think(self, task: str, images=None):
+            raise RuntimeError("Gemini Deep Think returned an empty response (token budget exhausted).")
+
+    monkeypatch.setattr(dt_tool, "build_strong_client", lambda *_a, **_kw: _RaisingDtClient())
+    dt_err = await dt_tool.execute({"task": "Prove theorem"}, ctx)
+    assert dt_err.success is False and "token budget exhausted" in dt_err.output
+
+    # Persona Operating Doctrine includes Action Integrity & Worksheets/Forms rules
+    sys_prompt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [])
+    assert "Action Integrity" in sys_prompt
+    assert "Worksheets, Homework & Forms on Screen" in sys_prompt
+    db.close()
 
 
 

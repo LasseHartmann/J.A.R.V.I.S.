@@ -537,6 +537,83 @@ enum VisualOverlayParser {
             }
         }
 
+        // Resilient truncated-JSON recovery: extract every complete balanced `{...}` shape object
+        // so partially truncated model outputs still render all completed strokes cleanly.
+        let recoveredObjects = recoverPartialJsonObjects(from: stripped)
+        if !recoveredObjects.isEmpty {
+            return parseDrawShapeArray(recoveredObjects, defaultBrush: defaultBrush)
+        }
+
+        return []
+    }
+
+    /// Scans a partially truncated JSON array or `{"shapes":[...]}` payload and extracts every
+    /// complete, balanced top-level `{...}` JSON dictionary (respecting quoted strings & escapes).
+    static func recoverPartialJsonObjects(from raw: String) -> [[String: Any]] {
+        func scanBalancedObjects(in slice: Substring) -> [[String: Any]] {
+            var results: [[String: Any]] = []
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var objStart: Substring.Index? = nil
+
+            var idx = slice.startIndex
+            while idx < slice.endIndex {
+                let ch = slice[idx]
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        inString = false
+                    }
+                } else {
+                    if ch == "\"" {
+                        inString = true
+                    } else if ch == "{" {
+                        if depth == 0 {
+                            objStart = idx
+                        }
+                        depth += 1
+                    } else if ch == "}" {
+                        if depth > 0 {
+                            depth -= 1
+                            if depth == 0, let start = objStart {
+                                let objStr = String(slice[start...idx])
+                                if let data = objStr.data(using: .utf8),
+                                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                                    results.append(dict)
+                                }
+                                objStart = nil
+                                if results.count >= maxDrawShapes {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                idx = slice.index(after: idx)
+            }
+            return results
+        }
+
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let primary = scanBalancedObjects(in: trimmed[...])
+        if !primary.isEmpty {
+            return primary
+        }
+
+        // If an outer wrapper object like `{"shapes":[{...},{...},{"type":...` was truncated before closing,
+        // start scanning right after the opening `[` to recover all completed inner shape objects.
+        if let bracketIdx = trimmed.firstIndex(of: "[") {
+            let afterBracket = trimmed.index(after: bracketIdx)
+            if afterBracket < trimmed.endIndex {
+                return scanBalancedObjects(in: trimmed[afterBracket...])
+            }
+        }
         return []
     }
 
@@ -1762,11 +1839,19 @@ struct DrawOnScreenTool: JarvisTool {
                 taskKind: .draw,
                 requestedComplexity: complexity
             )
+            let normComplexity = complexity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerModel = route.model.lowercased()
+            let artistThinking: ThinkingLevel
+            if lowerModel.contains("neon") || (lowerModel.contains("carbon") && normComplexity != "frontier") {
+                artistThinking = .low
+            } else {
+                artistThinking = route.thinkingLevel
+            }
             let artistClient = GeminiClient(
                 provider: .gemini,
                 apiKey: apiKey,
                 model: route.model,
-                thinkingLevel: route.thinkingLevel
+                thinkingLevel: artistThinking
             )
             let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
             let sceneContext = sharedJpeg != nil
@@ -1781,7 +1866,8 @@ struct DrawOnScreenTool: JarvisTool {
             Default accent: \(accentColor)
             \(sceneContext)
 
-            Return ONLY a raw JSON array of 1 to 28 shape objects (no markdown fences, no commentary).
+            Output ONLY compact single-line minified JSON (NO indentation, NO newlines, NO markdown fences, NO commentary): a JSON array of 1 to 24 shape objects.
+            Keep every smooth freehand curve concise with at most 14 [x,y] points (the renderer applies smooth Catmull-Rom curves automatically).
             Supported shape types in 0..1000 normalized coordinates:
             - {"type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|#RRGGBB","stroke_width":5,"smooth":true,"closed":false,"delay_ms":0,"label":""}
             - {"type":"arrow","x1":200,"y1":300,"x2":500,"y2":450,"curve":0.2,"brush":"\(brush.rawValue)","color":"amber","stroke_width":5,"delay_ms":150,"label":"short label"}
@@ -1791,16 +1877,18 @@ struct DrawOnScreenTool: JarvisTool {
             - {"type":"text","x":500,"y":120,"text":"Concise Label","badge":true,"text_size":15,"color":"white","delay_ms":300}
             - {"type":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","brush":"\(brush.rawValue)","color":"cyan","stroke_width":5,"delay_ms":200}
 
+            For filling static worksheets or writing answers directly onto blanks/lines, use "type":"text" with "badge":false, "brush":"pen", crisp contrasting ink color (e.g. "#1D4ED8" or "#DC2626" on bright paper, "cyan"/"yellow" on dark screens), and exact blank coordinates.
             Use staggered delay_ms (0, 140, 280, 420...) so strokes draw naturally one after another like a human hand with a real \(brush.rawValue).
             """
-            let artistSystem = "You are J.A.R.V.I.S. Vision Scene Marker Artist. Output strictly a raw JSON array of drawing shape objects with zero prose or code fences."
+            let artistSystem = "You are J.A.R.V.I.S. Vision Scene Marker Artist. Output strictly a single-line minified JSON array of 1-24 drawing shape objects (<=14 points per freehand curve) with zero whitespace formatting, zero prose, and zero code fences."
 
             do {
                 let rawJson = try await artistClient.generateDeepResponse(
                     prompt: artistPrompt,
                     imageJpeg: sharedJpeg,
                     systemInstruction: artistSystem,
-                    maxOutputTokens: 2400
+                    maxOutputTokens: 8192,
+                    responseMimeType: "application/json"
                 )
                 let generated = VisualOverlayParser.parseDrawShapes(raw: rawJson, defaultBrush: brush)
                 guard !generated.isEmpty else {
@@ -1995,7 +2083,7 @@ struct ProjectOnScreenTool: JarvisTool {
                     prompt: projPrompt,
                     imageJpeg: sharedJpeg,
                     systemInstruction: projSystem,
-                    maxOutputTokens: 3600
+                    maxOutputTokens: 12288
                 )
                 let cleaned = VisualOverlayParser.stripCodeFences(rawMarkup).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty, cleaned.contains("<"), cleaned.contains(">") else {

@@ -114,8 +114,8 @@ final class GeminiClient: @unchecked Sendable {
     /// Shared HTTP/2 connection-pooled session reused across turns to avoid repeated TLS handshakes.
     static let sharedSession: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 45
-        cfg.timeoutIntervalForResource = 120
+        cfg.timeoutIntervalForRequest = 90
+        cfg.timeoutIntervalForResource = 150
         cfg.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: cfg)
     }()
@@ -166,7 +166,7 @@ final class GeminiClient: @unchecked Sendable {
         var payload: [String: Any] = [
             "systemInstruction": ["parts": [["text": systemPrompt]]],
             "contents": contents,
-            "generationConfig": buildGenerationConfig(temperature: 0.35, maxOutputTokens: 900)
+            "generationConfig": buildGenerationConfig(temperature: 0.35, maxOutputTokens: 2048)
         ]
         if !tools.isEmpty {
             payload["tools"] = [["functionDeclarations": tools.map { $0.toGeminiDeclaration() }]]
@@ -187,19 +187,50 @@ final class GeminiClient: @unchecked Sendable {
         return requested
     }
 
+    /// Ensures thinking models (`gemini-4-hydrogen`/`neon`/`carbon`) always receive enough `maxOutputTokens`
+    /// headroom for both internal reasoning tokens and the visible answer/tool-call payload.
+    static func effectiveMaxOutputTokens(model: String, thinkingLevel: ThinkingLevel, requested: Int) -> Int {
+        let effLevel = effectiveThinkingLevel(model: model, requested: thinkingLevel)
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if effLevel == .medium || lower.contains("neon") || lower.contains("carbon") {
+            return max(requested, (lower.contains("carbon") && requested >= 8192) ? 12288 : 8192)
+        }
+        if effLevel == .low || lower.contains("hydrogen") {
+            return max(requested, 4096)
+        }
+        return max(requested, 2048)
+    }
+
     private func buildGenerationConfig(
         temperature: Double,
         maxOutputTokens: Int,
-        thinkingLevelOverride: ThinkingLevel? = nil
+        thinkingLevelOverride: ThinkingLevel? = nil,
+        responseMimeType: String? = nil,
+        enforceThinkingFloor: Bool = true
     ) -> [String: Any] {
+        let lower = model.lowercased()
+        let resolvedLevel = Self.effectiveThinkingLevel(model: lower, requested: thinkingLevelOverride ?? thinkingLevel)
+        let effectiveTokens: Int
+        if enforceThinkingFloor {
+            effectiveTokens = Self.effectiveMaxOutputTokens(
+                model: lower,
+                thinkingLevel: resolvedLevel,
+                requested: maxOutputTokens
+            )
+        } else if resolvedLevel != .minimal {
+            effectiveTokens = max(maxOutputTokens, 512)
+        } else {
+            effectiveTokens = max(maxOutputTokens, 256)
+        }
         var genConfig: [String: Any] = [
             "temperature": temperature,
-            "maxOutputTokens": maxOutputTokens
+            "maxOutputTokens": effectiveTokens
         ]
-        let lower = model.lowercased()
+        if let mime = responseMimeType, !mime.isEmpty {
+            genConfig["responseMimeType"] = mime
+        }
         if lower.hasPrefix("gemini-4") || lower.hasPrefix("gemini-3") {
-            let level = Self.effectiveThinkingLevel(model: lower, requested: thinkingLevelOverride ?? thinkingLevel)
-            genConfig["thinkingConfig"] = ["thinkingLevel": level.rawValue]
+            genConfig["thinkingConfig"] = ["thinkingLevel": resolvedLevel.rawValue]
         }
         return genConfig
     }
@@ -257,6 +288,7 @@ final class GeminiClient: @unchecked Sendable {
             var calls: [ToolCallItem] = []
             var rawParts: [[String: Any]] = []
             var blockReason = ""
+            var finishReason = ""
 
             for try await line in bytes.lines {
                 guard line.hasPrefix("data:") else { continue }
@@ -273,6 +305,9 @@ final class GeminiClient: @unchecked Sendable {
                         blockReason = br
                     }
                     continue
+                }
+                if let fr = first["finishReason"] as? String, !fr.isEmpty {
+                    finishReason = fr
                 }
                 guard let content = first["content"] as? [String: Any],
                       let parts = content["parts"] as? [[String: Any]] else {
@@ -303,6 +338,19 @@ final class GeminiClient: @unchecked Sendable {
             }
 
             let trimmedText = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if attempt == 0,
+               trimmedText.isEmpty,
+               calls.isEmpty,
+               finishReason == "MAX_TOKENS" {
+                var genCfg = (payload["generationConfig"] as? [String: Any]) ?? [:]
+                genCfg["maxOutputTokens"] = 12288
+                let lower = model.lowercased()
+                if lower.hasPrefix("gemini-4") || lower.hasPrefix("gemini-3") {
+                    genCfg["thinkingConfig"] = ["thinkingLevel": ThinkingLevel.low.rawValue]
+                }
+                payload["generationConfig"] = genCfg
+                continue
+            }
             if trimmedText.isEmpty && calls.isEmpty && !blockReason.isEmpty {
                 return LlmTurnResponse(
                     text: "Request blocked by Gemini safety filter (\(blockReason)).",
@@ -371,7 +419,82 @@ final class GeminiClient: @unchecked Sendable {
                 }
             }
         }
-        return out
+        return Self.sanitizeGeminiContents(out)
+    }
+
+    /// Enforces Gemini's strict multi-turn ordering invariants so truncated histories or aborted tool steps
+    /// never trigger HTTP 400 ("Please ensure that function call turn comes immediately after a user turn...").
+    static func sanitizeGeminiContents(_ rawContents: [[String: Any]]) -> [[String: Any]] {
+        func roleOf(_ entry: [String: Any]) -> String {
+            (entry["role"] as? String) ?? ""
+        }
+        func partsOf(_ entry: [String: Any]) -> [[String: Any]] {
+            (entry["parts"] as? [[String: Any]]) ?? []
+        }
+        func hasFunctionCall(_ entry: [String: Any]) -> Bool {
+            partsOf(entry).contains { (part: [String: Any]) -> Bool in
+                part["functionCall"] != nil
+            }
+        }
+        func hasFunctionResponse(_ entry: [String: Any]) -> Bool {
+            partsOf(entry).contains { (part: [String: Any]) -> Bool in
+                part["functionResponse"] != nil
+            }
+        }
+        func isPlainUser(_ entry: [String: Any]) -> Bool {
+            roleOf(entry) == "user" && !hasFunctionResponse(entry)
+        }
+
+        // 1. Drop leading entries until index 0 is a plain user turn (never model or functionResponse).
+        var startIdx = 0
+        while startIdx < rawContents.count && !isPlainUser(rawContents[startIdx]) {
+            startIdx += 1
+        }
+        guard startIdx < rawContents.count else { return [] }
+
+        // 2. Enforce strict functionCall / functionResponse adjacency across remaining entries.
+        var cleaned: [[String: Any]] = []
+        cleaned.reserveCapacity(rawContents.count - startIdx)
+
+        for idx in startIdx..<rawContents.count {
+            let entry = rawContents[idx]
+            let role = roleOf(entry)
+
+            if role == "user" && hasFunctionResponse(entry) {
+                if let prev = cleaned.last, roleOf(prev) == "model", hasFunctionCall(prev) {
+                    cleaned.append(entry)
+                }
+                continue
+            }
+
+            if role == "user" {
+                if let prev = cleaned.last, roleOf(prev) == "model", hasFunctionCall(prev) {
+                    cleaned.removeLast()
+                }
+                cleaned.append(entry)
+                continue
+            }
+
+            if role == "model" {
+                if let prev = cleaned.last, roleOf(prev) == "model", hasFunctionCall(prev) {
+                    cleaned.removeLast()
+                }
+                if hasFunctionCall(entry) {
+                    guard let prev = cleaned.last, roleOf(prev) == "user" else {
+                        continue
+                    }
+                }
+                cleaned.append(entry)
+                continue
+            }
+
+            cleaned.append(entry)
+        }
+
+        while let first = cleaned.first, !isPlainUser(first) {
+            cleaned.removeFirst()
+        }
+        return cleaned
     }
 
     private func completeOpenAi(
@@ -462,7 +585,8 @@ final class GeminiClient: @unchecked Sendable {
         prompt: String,
         imageJpeg: Data? = nil,
         systemInstruction: String? = nil,
-        maxOutputTokens: Int = 1800
+        maxOutputTokens: Int = 8192,
+        responseMimeType: String? = nil
     ) async throws -> String {
         guard !apiKey.isEmpty else {
             throw NSError(domain: "JarvisLLM", code: 401, userInfo: [NSLocalizedDescriptionKey: "Gemini API key is required for Deep Think Specialist."])
@@ -479,27 +603,45 @@ final class GeminiClient: @unchecked Sendable {
         }
         parts.append(["text": prompt])
 
-        var payload: [String: Any] = [
-            "contents": [["role": "user", "parts": parts]],
-            "generationConfig": buildGenerationConfig(temperature: 0.3, maxOutputTokens: maxOutputTokens)
-        ]
-        if let sys = systemInstruction, !sys.isEmpty {
-            payload["systemInstruction"] = ["parts": [["text": sys]]]
+        for attempt in 0..<2 {
+            let attemptThinking: ThinkingLevel? = (attempt == 0) ? nil : .low
+            let attemptMaxTokens: Int = (attempt == 0) ? maxOutputTokens : max(maxOutputTokens, 16384)
+            var payload: [String: Any] = [
+                "contents": [["role": "user", "parts": parts]],
+                "generationConfig": buildGenerationConfig(
+                    temperature: 0.3,
+                    maxOutputTokens: attemptMaxTokens,
+                    thinkingLevelOverride: attemptThinking,
+                    responseMimeType: responseMimeType
+                )
+            ]
+            if let sys = systemInstruction, !sys.isEmpty {
+                payload["systemInstruction"] = ["parts": [["text": sys]]]
+            }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+            let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let errBody = String(data: data, encoding: .utf8) ?? ""
+                throw NSError(domain: "JarvisLLM", code: http.statusCode, userInfo: [
+                    NSLocalizedDescriptionKey: "Gemini Specialist HTTP \(http.statusCode): \(String(errBody.prefix(240)))"
+                ])
+            }
+            if let text = Self.extractFirstText(from: data) {
+                return text
+            }
+            if attempt == 0 {
+                continue
+            }
         }
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-        let (data, response) = try await session.data(for: req)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let errBody = String(data: data, encoding: .utf8) ?? ""
-            throw NSError(domain: "JarvisLLM", code: http.statusCode, userInfo: [
-                NSLocalizedDescriptionKey: "Gemini Specialist HTTP \(http.statusCode): \(String(errBody.prefix(240)))"
-            ])
-        }
-        return Self.extractFirstText(from: data) ?? "Deep Think Specialist produced no response."
+        throw NSError(domain: "JarvisLLM", code: 500, userInfo: [
+            NSLocalizedDescriptionKey: "Gemini Deep Think returned an empty response (token budget exhausted)."
+        ])
     }
 
     func analyzeImage(jpegData: Data, prompt: String, systemInstruction: String? = nil) async throws -> String {
@@ -518,7 +660,7 @@ final class GeminiClient: @unchecked Sendable {
                     ["text": prompt]
                 ]
             ]],
-            "generationConfig": buildGenerationConfig(temperature: 0.25, maxOutputTokens: 700)
+            "generationConfig": buildGenerationConfig(temperature: 0.25, maxOutputTokens: 2048)
         ]
         if let sys = systemInstruction {
             payload["systemInstruction"] = ["parts": [["text": sys]]]
@@ -577,7 +719,12 @@ final class GeminiClient: @unchecked Sendable {
                     ["text": prompt]
                 ]
             ]],
-            "generationConfig": buildGenerationConfig(temperature: 0.0, maxOutputTokens: 256, thinkingLevelOverride: .minimal)
+            "generationConfig": buildGenerationConfig(
+                temperature: 0.0,
+                maxOutputTokens: 256,
+                thinkingLevelOverride: .minimal,
+                enforceThinkingFloor: false
+            )
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -604,7 +751,12 @@ final class GeminiClient: @unchecked Sendable {
                     ["text": "The user is answering a yes/no security confirmation in English or German. Reply with ONLY one word: APPROVE, REJECT, or UNCLEAR."]
                 ]
             ]],
-            "generationConfig": buildGenerationConfig(temperature: 0.0, maxOutputTokens: 16, thinkingLevelOverride: .minimal)
+            "generationConfig": buildGenerationConfig(
+                temperature: 0.0,
+                maxOutputTokens: 16,
+                thinkingLevelOverride: .minimal,
+                enforceThinkingFloor: false
+            )
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

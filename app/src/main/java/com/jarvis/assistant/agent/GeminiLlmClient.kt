@@ -109,7 +109,24 @@ class GeminiLlmClient(
                         onTextDelta(delta)
                     }
                 }
-                acc.toResponse()
+                val built = acc.toResponse()
+                if (attempt == 0 &&
+                    built.text.isBlank() &&
+                    built.toolCalls.isEmpty() &&
+                    acc.finishReason.equals("MAX_TOKENS", ignoreCase = true)
+                ) {
+                    Log.w(TAG, "LLM stream exhausted MAX_TOKENS with empty output (model=$cleanModel); retrying once with LOW thinking and 12288 tokens")
+                    val genCfg = payload.optJSONObject("generationConfig")
+                        ?: JSONObject().also { payload.put("generationConfig", it) }
+                    genCfg.put("maxOutputTokens", 12288)
+                    val lower = cleanModel.lowercase()
+                    if (lower.startsWith("gemini-4") || lower.startsWith("gemini-3")) {
+                        genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", ThinkingLevel.LOW.apiValue))
+                    }
+                    shouldRetry = true
+                    return@use null
+                }
+                built
             }
             if (!shouldRetry && result != null) return@withContext result
         }
@@ -128,12 +145,13 @@ class GeminiLlmClient(
         val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent?key=${apiKey.trim()}"
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
 
+        val lower = cleanModel.lowercase()
+        val resolvedThinking = resolveThinkingLevel(lower)
         val genConfig = JSONObject()
             .put("temperature", 0.25)
-            .put("maxOutputTokens", 768)
-        val lower = cleanModel.lowercase()
+            .put("maxOutputTokens", effectiveMaxOutputTokens(lower, resolvedThinking, 2048))
         if (lower.startsWith("gemini-4") || lower.startsWith("gemini-3")) {
-            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolveThinkingLevel(lower)))
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolvedThinking))
         }
 
         val parts = JSONArray()
@@ -175,8 +193,9 @@ class GeminiLlmClient(
         task: String,
         imagesJpeg: List<Pair<String, ByteArray>> = emptyList(),
         systemInstruction: String = "You are J.A.R.V.I.S. Tier 2 Deep Reasoning Specialist. Think carefully and return a clear, accurate, concise answer (plain text, matching the user's language) suitable for J.A.R.V.I.S. to relay or act upon.",
-        maxOutputTokens: Int = 2048,
-        temperature: Double = 0.25
+        maxOutputTokens: Int = 8192,
+        temperature: Double = 0.25,
+        responseMimeType: String? = null
     ): String = withContext(Dispatchers.IO) {
         val cleanModel = model.trim().removePrefix("models/").ifBlank { GeminiModel.NEON.apiId }
         val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent?key=${apiKey.trim()}"
@@ -185,43 +204,83 @@ class GeminiLlmClient(
             imagesJpeg = imagesJpeg,
             systemInstruction = systemInstruction,
             maxOutputTokens = maxOutputTokens,
-            temperature = temperature
+            temperature = temperature,
+            responseMimeType = responseMimeType
         )
 
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        for (attempt in 0..1) {
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-        httpClient.newCall(req).execute().use { resp ->
-            val bodyStr = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
-                throw IOException("Gemini Deep Think error (${resp.code}): $errMsg")
+            val text = httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
+                    throw IOException("Gemini Deep Think error (${resp.code}): $errMsg")
+                }
+                val root = runCatching { JSONObject(bodyStr) }.getOrNull()
+                val candidates = root?.optJSONArray("candidates")
+                val hasCandidates = candidates != null && candidates.length() > 0
+                val finishReason = candidates?.optJSONObject(0)?.optString("finishReason", "").orEmpty()
+                val parsed = parseResponseBody(bodyStr)
+                val blockReason = root?.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+                if (!hasCandidates && blockReason.isNotBlank()) {
+                    return@use parsed.text
+                }
+                val nonThoughtText = if (hasCandidates) parsed.text.trim() else ""
+                if (nonThoughtText.isNotBlank()) {
+                    return@use nonThoughtText
+                }
+                Log.w(
+                    TAG,
+                    "Gemini Deep Think attempt=${attempt + 1} returned empty non-thought text (model=$cleanModel, finishReason=$finishReason)"
+                )
+                null
             }
-            parseResponseBody(bodyStr).text.ifBlank { "No specialist analysis returned." }
+
+            if (text != null) {
+                return@withContext text
+            }
+
+            if (attempt == 0) {
+                val genCfg = payload.optJSONObject("generationConfig")
+                    ?: JSONObject().also { payload.put("generationConfig", it) }
+                genCfg.put("maxOutputTokens", 16384)
+                val lower = cleanModel.lowercase()
+                if (lower.startsWith("gemini-4") || lower.startsWith("gemini-3")) {
+                    genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", ThinkingLevel.LOW.apiValue))
+                }
+            }
         }
+        throw IOException("Gemini Deep Think returned an empty response (token budget exhausted).")
     }
 
     internal fun buildDeepThinkRequestBody(
         task: String,
         imagesJpeg: List<Pair<String, ByteArray>> = emptyList(),
         systemInstruction: String,
-        maxOutputTokens: Int = 2048,
-        temperature: Double = 0.25
+        maxOutputTokens: Int = 8192,
+        temperature: Double = 0.25,
+        responseMimeType: String? = null
     ): JSONObject {
         val cleanModel = model.trim().removePrefix("models/").lowercase().ifBlank { GeminiModel.NEON.apiId }
+        val rawLevel = thinkingLevel?.trim()?.takeIf { it.isNotBlank() }?.let { ThinkingLevel.fromStored(it).apiValue }
+            ?: ThinkingLevel.MEDIUM.apiValue
+        val level = if (rawLevel == ThinkingLevel.MINIMAL.apiValue && !supportsMinimalThinking(cleanModel)) {
+            ThinkingLevel.LOW.apiValue
+        } else {
+            rawLevel
+        }
+        val effectiveTokens = effectiveMaxOutputTokens(cleanModel, level, maxOutputTokens).coerceIn(256, 16384)
         val genConfig = JSONObject()
             .put("temperature", temperature)
-            .put("maxOutputTokens", maxOutputTokens.coerceIn(256, 16384))
+            .put("maxOutputTokens", effectiveTokens)
+        if (!responseMimeType.isNullOrBlank()) {
+            genConfig.put("responseMimeType", responseMimeType.trim())
+        }
         if (cleanModel.startsWith("gemini-4") || cleanModel.startsWith("gemini-3")) {
-            val rawLevel = thinkingLevel?.trim()?.takeIf { it.isNotBlank() }?.let { ThinkingLevel.fromStored(it).apiValue }
-                ?: ThinkingLevel.MEDIUM.apiValue
-            val level = if (rawLevel == ThinkingLevel.MINIMAL.apiValue && !supportsMinimalThinking(cleanModel)) {
-                ThinkingLevel.LOW.apiValue
-            } else {
-                rawLevel
-            }
             genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", level))
         }
 
@@ -247,6 +306,21 @@ class GeminiLlmClient(
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put("generationConfig", genConfig)
+    }
+
+    internal fun effectiveMaxOutputTokens(cleanModel: String, resolvedThinking: String, requested: Int): Int {
+        val lower = cleanModel.trim().removePrefix("models/").lowercase()
+        val floor = when {
+            resolvedThinking.equals("MEDIUM", ignoreCase = true) ||
+                lower.contains("neon") ||
+                lower.contains("carbon") -> {
+                if (requested >= 8192 && lower.contains("carbon")) 12288 else 8192
+            }
+            resolvedThinking.equals("LOW", ignoreCase = true) ||
+                lower.contains("hydrogen") -> 4096
+            else -> 2048
+        }
+        return maxOf(floor, requested).coerceIn(256, 16384)
     }
 
     internal fun resolveThinkingLevel(cleanModel: String): String {
@@ -342,6 +416,7 @@ class GeminiLlmClient(
         val toolCalls = mutableListOf<ToolCall>()
         val rawParts = JSONArray()
         var blockReason: String = ""
+        var finishReason: String = ""
 
         fun toResponse(): LlmResponse {
             val text = spokenText.toString().trim()
@@ -364,7 +439,10 @@ class GeminiLlmClient(
             if (br.isNotBlank()) acc.blockReason = br
             return ""
         }
-        val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts") ?: return ""
+        val cand0 = candidates.getJSONObject(0)
+        val fr = cand0.optString("finishReason", "").trim()
+        if (fr.isNotBlank()) acc.finishReason = fr
+        val parts = cand0.optJSONObject("content")?.optJSONArray("parts") ?: return ""
         val deltaBuilder = StringBuilder()
 
         for (i in 0 until parts.length()) {
@@ -405,7 +483,7 @@ class GeminiLlmClient(
         messages: List<LlmMessage>,
         tools: List<ToolSpec>
     ): JSONObject {
-        val contents = JSONArray()
+        val rawTurns = mutableListOf<JSONObject>()
         for (msg in messages) {
             when (msg) {
                 is LlmMessage.User -> {
@@ -425,7 +503,7 @@ class GeminiLlmClient(
                     if (msg.content.isNotBlank() || userParts.length() == 0) {
                         userParts.put(JSONObject().put("text", msg.content))
                     }
-                    contents.put(
+                    rawTurns.add(
                         JSONObject()
                             .put("role", "user")
                             .put("parts", userParts)
@@ -456,7 +534,7 @@ class GeminiLlmClient(
                         }
                     }
                     if (parts.length() > 0) {
-                        contents.put(JSONObject().put("role", "model").put("parts", parts))
+                        rawTurns.add(JSONObject().put("role", "model").put("parts", parts))
                     }
                 }
 
@@ -467,7 +545,7 @@ class GeminiLlmClient(
                     val part = JSONObject().put("functionResponse", fnResp)
 
                     // Group consecutive functionResponse parts into one user turn as required by Gemini API
-                    val lastTurn = if (contents.length() > 0) contents.getJSONObject(contents.length() - 1) else null
+                    val lastTurn = rawTurns.lastOrNull()
                     val lastParts = lastTurn?.optJSONArray("parts")
                     val canAppend = lastTurn?.optString("role") == "user" &&
                         lastParts != null &&
@@ -477,7 +555,7 @@ class GeminiLlmClient(
                     if (canAppend) {
                         lastParts!!.put(part)
                     } else {
-                        contents.put(
+                        rawTurns.add(
                             JSONObject()
                                 .put("role", "user")
                                 .put("parts", JSONArray().put(part))
@@ -487,12 +565,15 @@ class GeminiLlmClient(
             }
         }
 
+        val contents = sanitizeGeminiContents(rawTurns)
+
+        val cleanModel = model.trim().removePrefix("models/").lowercase()
+        val resolvedThinking = resolveThinkingLevel(cleanModel)
         val genConfig = JSONObject()
             .put("temperature", 0.35)
-            .put("maxOutputTokens", 1024)
-        val cleanModel = model.trim().removePrefix("models/").lowercase()
+            .put("maxOutputTokens", effectiveMaxOutputTokens(cleanModel, resolvedThinking, 2048))
         if (cleanModel.startsWith("gemini-4") || cleanModel.startsWith("gemini-3")) {
-            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolveThinkingLevel(cleanModel)))
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolvedThinking))
         }
 
         val root = JSONObject().apply {
@@ -597,6 +678,116 @@ class GeminiLlmClient(
         return out
     }
 
+    private fun isFunctionResponseTurn(turn: JSONObject): Boolean {
+        if (turn.optString("role") != "user") return false
+        val parts = turn.optJSONArray("parts") ?: return false
+        for (i in 0 until parts.length()) {
+            if (parts.optJSONObject(i)?.has("functionResponse") == true) return true
+        }
+        return false
+    }
+
+    private fun isPlainUserTurn(turn: JSONObject): Boolean =
+        turn.optString("role") == "user" && !isFunctionResponseTurn(turn)
+
+    private fun isModelFunctionCallTurn(turn: JSONObject): Boolean {
+        if (turn.optString("role") != "model") return false
+        val parts = turn.optJSONArray("parts") ?: return false
+        for (i in 0 until parts.length()) {
+            if (parts.optJSONObject(i)?.has("functionCall") == true) return true
+        }
+        return false
+    }
+
+    private fun stripFunctionCallParts(modelTurn: JSONObject): JSONObject? {
+        val parts = modelTurn.optJSONArray("parts") ?: return null
+        val kept = JSONArray()
+        for (i in 0 until parts.length()) {
+            val p = parts.optJSONObject(i) ?: continue
+            if (p.has("functionCall")) continue
+            if (p.optBoolean("thought", false)) continue
+            if (p.optString("text", "").isNotBlank()) {
+                kept.put(JSONObject(p.toString()))
+            }
+        }
+        return if (kept.length() > 0) {
+            JSONObject().put("role", "model").put("parts", kept)
+        } else {
+            null
+        }
+    }
+
+    private fun sanitizeGeminiContents(rawTurns: List<JSONObject>): JSONArray {
+        val firstPlainUserIdx = rawTurns.indexOfFirst { isPlainUserTurn(it) }
+        if (firstPlainUserIdx < 0) return JSONArray()
+
+        val sanitized = mutableListOf<JSONObject>()
+        for (i in firstPlainUserIdx until rawTurns.size) {
+            val turn = rawTurns[i]
+            when {
+                isFunctionResponseTurn(turn) -> {
+                    val prev = sanitized.lastOrNull()
+                    if (prev != null && isModelFunctionCallTurn(prev)) {
+                        sanitized.add(turn)
+                    } else if (prev != null && isFunctionResponseTurn(prev)) {
+                        val prevParts = prev.optJSONArray("parts")
+                        val curParts = turn.optJSONArray("parts")
+                        if (prevParts != null && curParts != null) {
+                            for (k in 0 until curParts.length()) {
+                                prevParts.put(curParts.get(k))
+                            }
+                        }
+                    }
+                    // Otherwise drop orphaned functionResponse without preceding model functionCall
+                }
+
+                isPlainUserTurn(turn) -> {
+                    val prev = sanitized.lastOrNull()
+                    if (prev != null && isModelFunctionCallTurn(prev)) {
+                        sanitized.removeAt(sanitized.lastIndex)
+                        stripFunctionCallParts(prev)?.let { sanitized.add(it) }
+                    }
+                    sanitized.add(turn)
+                }
+
+                isModelFunctionCallTurn(turn) -> {
+                    val prev = sanitized.lastOrNull()
+                    if (prev != null && isModelFunctionCallTurn(prev)) {
+                        sanitized.removeAt(sanitized.lastIndex)
+                        stripFunctionCallParts(prev)?.let { sanitized.add(it) }
+                    }
+                    val currentPrev = sanitized.lastOrNull()
+                    if (currentPrev != null && currentPrev.optString("role") == "user") {
+                        sanitized.add(turn)
+                    } else if (currentPrev != null && currentPrev.optString("role") == "model") {
+                        val prevParts = currentPrev.optJSONArray("parts")
+                        val curParts = turn.optJSONArray("parts")
+                        if (prevParts != null && curParts != null) {
+                            for (k in 0 until curParts.length()) {
+                                prevParts.put(curParts.get(k))
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    val prev = sanitized.lastOrNull()
+                    if (prev != null && isModelFunctionCallTurn(prev)) {
+                        sanitized.removeAt(sanitized.lastIndex)
+                        stripFunctionCallParts(prev)?.let { sanitized.add(it) }
+                    }
+                    sanitized.add(turn)
+                }
+            }
+        }
+        while (sanitized.isNotEmpty() && !isPlainUserTurn(sanitized.first())) {
+            sanitized.removeAt(0)
+        }
+        val out = JSONArray()
+        sanitized.forEach { out.put(it) }
+        return out
+    }
+
     private fun extractErrorMessage(body: String): String = runCatching {
         JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
     }.getOrDefault(body.take(200))
@@ -621,7 +812,7 @@ class GeminiLlmClient(
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .build()
     }

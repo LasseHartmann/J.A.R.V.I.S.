@@ -57,10 +57,31 @@ def should_escalate_to_strong_model(text: str, settings: JarvisWinSettings) -> b
     )
 
 
+_LOCAL_HISTORY_MAX_MSGS = 16
 _REMOTE_SESSION_TTL_SEC = 300.0
-_REMOTE_SESSION_MAX_MSGS = 12
+_REMOTE_SESSION_MAX_MSGS = 16
 _PARKED_CONFIRM_TTL_SEC = 60.0
 _REMOTE_CONTROL_TTL_SEC = 600.0
+
+
+def _trim_history_cleanly(messages: list[LlmMessage], max_len: int = 16) -> list[LlmMessage]:
+    """
+    Trims message history to at most `max_len` items while ALWAYS starting on a `role == "user"`
+    message (never slicing onto a leading `assistant` or `tool` turn), keeping at least the trailing
+    `user` message when present.
+    """
+    if not messages:
+        return []
+    cap = max(1, int(max_len))
+    start = max(0, len(messages) - cap)
+    while start < len(messages) and messages[start].role != "user":
+        start += 1
+    if start < len(messages):
+        return list(messages[start:])
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].role == "user":
+            return [messages[idx]]
+    return []
 
 _REMOTE_EXIT_PHRASES: tuple[str, ...] = (
     "stop controlling",
@@ -1233,13 +1254,11 @@ class JarvisOrchestrator:
             else:
                 turn_history = []
             turn_history.append(user_msg)
-            if len(turn_history) > _REMOTE_SESSION_MAX_MSGS:
-                turn_history = turn_history[-_REMOTE_SESSION_MAX_MSGS:]
+            turn_history = _trim_history_cleanly(turn_history, max_len=_REMOTE_SESSION_MAX_MSGS)
         else:
             self._history.append(user_msg)
-            # Keep conversation window compact (drop heavy audio_wav bytes from prior turns)
-            if len(self._history) > 12:
-                self._history = self._history[-12:]
+            # Keep conversation window compact on clean user boundaries (max 16 messages)
+            self._history = _trim_history_cleanly(self._history, max_len=_LOCAL_HISTORY_MAX_MSGS)
             turn_history = self._history
 
         route: ModelRouteDecision | None = None
@@ -1318,6 +1337,7 @@ class JarvisOrchestrator:
         executed_traces: list[str] = []
         max_steps = 14
         parked_confirm_reply: str | None = None
+        appended_assistant_reply = False
         try:
             for step in range(max_steps):
                 if self._capture_cancel.is_set():
@@ -1356,7 +1376,13 @@ class JarvisOrchestrator:
                         if speech_session is not None:
                             speech_session.enqueue_nowait(sent)
 
-                resp = await llm_client.complete_streaming(system_prompt, turn_history, tool_specs, _on_delta)
+                try:
+                    resp = await llm_client.complete_streaming(system_prompt, turn_history, tool_specs, _on_delta)
+                except Exception:
+                    if step == 0 and not appended_assistant_reply and not is_remote_directive:
+                        if self._history and self._history[-1] is user_msg:
+                            self._history.pop()
+                    raise
 
                 rem_tag = tag_filter.flush()
                 if tag_filter.detected_lang and lang_mode == "BILINGUAL_EN_DE":
@@ -1406,6 +1432,7 @@ class JarvisOrchestrator:
                         raw_gemini_parts=resp.raw_gemini_parts,
                     )
                 )
+                appended_assistant_reply = True
 
                 if not resp.tool_calls:
                     final_reply = clean_resp_text.strip()
@@ -1481,7 +1508,7 @@ class JarvisOrchestrator:
             if is_remote_directive:
                 self._remote_sessions[origin_key] = (
                     time.monotonic(),
-                    turn_history[-_REMOTE_SESSION_MAX_MSGS:],
+                    _trim_history_cleanly(turn_history, max_len=_REMOTE_SESSION_MAX_MSGS),
                 )
 
             if speech_session is not None:

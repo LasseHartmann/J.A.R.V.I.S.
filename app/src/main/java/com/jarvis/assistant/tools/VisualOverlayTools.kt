@@ -17,6 +17,7 @@ import com.jarvis.assistant.assist.VisualOverlayItem
 import com.jarvis.assistant.assist.VisualOverlayKind
 import com.jarvis.assistant.assist.VisualOverlayParser
 import com.jarvis.assistant.services.JarvisAccessibilityService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -584,9 +585,9 @@ class DrawOnScreenTool(
 
         val artistSystem = """
             You are J.A.R.V.I.S. Vision Screen Marker Artist.
-            Output ONLY a valid JSON array of drawing shape objects (NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            Output ONLY a single-line minified compact JSON array of 1 to 24 drawing shape objects (NO indentation, NO newlines, NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
             Supported shape types:
-            - {"type":"freehand","points":[[x,y],...],"smooth":true,"closed":false,"brush":"marker|highlighter|pen|neon","color":"...","stroke_width":7,"delay_ms":0}
+            - {"type":"freehand","points":[[x,y],...],"smooth":true,"closed":false,"brush":"marker|highlighter|pen|neon","color":"...","stroke_width":7,"delay_ms":0} (keep <= 14 points per smooth freehand curve)
             - {"type":"arrow","x1":...,"y1":...,"x2":...,"y2":...,"curve":0.18,"label":"optional","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
             - {"type":"line","x1":...,"y1":...,"x2":...,"y2":...,"dashed":false,"brush":"...","color":"...","stroke_width":6,"delay_ms":120}
             - {"type":"rect","box_2d":[ymin,xmin,ymax,xmax],"corner_radius":12,"fill":false,"brush":"...","color":"...","delay_ms":120}
@@ -595,6 +596,7 @@ class DrawOnScreenTool(
             - {"type":"svg_path","svg_path":"M ... Q ... C ...","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
             Colors: 'yellow', 'pink', 'cyan', 'emerald', 'amber', 'red', 'white', or '#RRGGBB'.
             Brushes: 'marker' (bold felt-tip), 'highlighter' (wide translucent chisel-tip, stroke_width 24-30), 'pen' (fine precision ink), 'neon' (glowing Stark laser).
+            Worksheets & forms: when writing solved answers onto a white worksheet, quiz, or form, use {"type":"text","badge":false,"brush":"pen","color":"#1D4ED8"} (or "#0F172A") aligned directly over each blank line or answer field.
         """.trimIndent()
 
         val artistPrompt = buildString {
@@ -602,26 +604,43 @@ class DrawOnScreenTool(
             appendLine("Preferred default brush: ${defaultBrush.wireName}")
             if (accentColor != "theme") appendLine("Preferred accent color: $accentColor")
             if (screenJpeg != null) {
-                appendLine("Inspect the attached live smartphone screenshot carefully and align every stroke, arrow, circle, highlight, and label directly to the exact real objects, photos, text lines, or UI controls visible on screen.")
+                appendLine("Inspect the attached live smartphone screenshot carefully and align every stroke, arrow, circle, highlight, and written answer directly to the exact real objects, photos, blanks, text lines, or UI controls visible on screen.")
             }
-            appendLine("Use staggered 'delay_ms' values (e.g. 0, 140, 280, 420...) so strokes animate smoothly in logical order like a hand drawing with a marker. Return strictly valid JSON array ONLY.")
+            appendLine("Use staggered 'delay_ms' values (e.g. 0, 140, 280, 420...) so strokes animate smoothly in logical order like a hand drawing with a marker. Output ONLY a single-line minified compact JSON array (1-24 shapes, <= 14 points per smooth freehand curve, no indentation, no newlines, no markdown fences).")
         }
 
-        val rawResponse = if (visionGeneratorOverride != null) {
-            visionGeneratorOverride.invoke(decision, screenJpeg, artistPrompt, artistSystem)
-        } else {
-            val client = GeminiLlmClient(
-                apiKey = settings.geminiApiKey,
-                model = decision.model,
-                thinkingLevel = decision.thinkingLevel
-            )
-            val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
-            client.deepThink(
-                task = artistPrompt,
-                imagesJpeg = imgs,
-                systemInstruction = artistSystem,
-                maxOutputTokens = 4096,
-                temperature = 0.25
+        val artistThinking = when {
+            decision.model.contains("neon", ignoreCase = true) -> ThinkingLevel.LOW.apiValue
+            decision.model.contains("carbon", ignoreCase = true) && !complexity.equals("frontier", ignoreCase = true) ->
+                ThinkingLevel.LOW.apiValue
+            else -> decision.thinkingLevel
+        }
+
+        val rawResponse = try {
+            if (visionGeneratorOverride != null) {
+                visionGeneratorOverride.invoke(decision, screenJpeg, artistPrompt, artistSystem)
+            } else {
+                val client = GeminiLlmClient(
+                    apiKey = settings.geminiApiKey,
+                    model = decision.model,
+                    thinkingLevel = artistThinking
+                )
+                val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
+                client.deepThink(
+                    task = artistPrompt,
+                    imagesJpeg = imgs,
+                    systemInstruction = artistSystem,
+                    maxOutputTokens = 8192,
+                    temperature = 0.25,
+                    responseMimeType = "application/json"
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            return ToolExecutionOutput(
+                false,
+                "Vision Screen Marker Artist (${decision.model}) failed: ${err.message ?: "unknown error"}"
             )
         }
 
@@ -657,7 +676,7 @@ class DrawOnScreenTool(
             .put("shape_count", shown.shapes.size)
             .put("model_used", decision.model)
             .put("tier", decision.tier.name.lowercase())
-            .put("thinking_level", decision.thinkingLevel)
+            .put("thinking_level", artistThinking)
             .put("route_reason", decision.reason)
             .put("inspected_screen", screenJpeg != null)
             .put("active_count", visualOverlayManager.activeOverlays.value.size)
@@ -904,21 +923,30 @@ class ProjectOnScreenTool(
             appendLine("Return ONLY the self-contained HTML/SVG markup with zero external links.")
         }
 
-        val rawResponse = if (visionGeneratorOverride != null) {
-            visionGeneratorOverride.invoke(decision, screenJpeg, projectionPrompt, projectionSystem)
-        } else {
-            val client = GeminiLlmClient(
-                apiKey = settings.geminiApiKey,
-                model = decision.model,
-                thinkingLevel = decision.thinkingLevel
-            )
-            val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
-            client.deepThink(
-                task = projectionPrompt,
-                imagesJpeg = imgs,
-                systemInstruction = projectionSystem,
-                maxOutputTokens = 8192,
-                temperature = 0.3
+        val rawResponse = try {
+            if (visionGeneratorOverride != null) {
+                visionGeneratorOverride.invoke(decision, screenJpeg, projectionPrompt, projectionSystem)
+            } else {
+                val client = GeminiLlmClient(
+                    apiKey = settings.geminiApiKey,
+                    model = decision.model,
+                    thinkingLevel = decision.thinkingLevel
+                )
+                val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
+                client.deepThink(
+                    task = projectionPrompt,
+                    imagesJpeg = imgs,
+                    systemInstruction = projectionSystem,
+                    maxOutputTokens = 12288,
+                    temperature = 0.3
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            return ToolExecutionOutput(
+                false,
+                "Vision Scene Projection (${decision.model}) failed: ${err.message ?: "unknown error"}"
             )
         }
 

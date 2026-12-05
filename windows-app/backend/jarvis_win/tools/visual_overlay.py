@@ -537,6 +537,63 @@ def _normalize_single_shape(
     return None
 
 
+def _extract_partial_shapes_from_truncated_json(raw: str) -> list[dict[str, Any]]:
+    """
+    Recovers every complete top-level `{...}` shape dict from a truncated JSON `"shapes":[...]`
+    or `[...]` payload while respecting JSON string literals and escapes.
+    """
+    text = _CODE_FENCE_RE.sub("", str(raw or "")).strip()
+    if not text:
+        return []
+
+    m_shapes = re.search(r'"shapes"\s*:\s*\[', text)
+    if m_shapes:
+        scan_start = m_shapes.end()
+    else:
+        arr_idx = text.find("[")
+        scan_start = (arr_idx + 1) if arr_idx != -1 else 0
+
+    recovered: list[dict[str, Any]] = []
+    in_str = False
+    escape = False
+    depth = 0
+    obj_start = -1
+
+    for i in range(scan_start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                obj_start = i
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and obj_start != -1:
+                    frag = text[obj_start : i + 1]
+                    try:
+                        obj = json.loads(frag)
+                        if isinstance(obj, dict):
+                            recovered.append(obj)
+                    except Exception:
+                        pass
+                    obj_start = -1
+        elif ch == "]" and depth == 0:
+            break
+
+    return recovered
+
+
 def parse_draw_shapes(shapes_json: Any, default_brush: str = "marker") -> list[dict[str, Any]]:
     """
     Tolerantly parses `shapes_json` into up to 48 normalized 0..1000 screen drawing primitives.
@@ -583,7 +640,9 @@ def parse_draw_shapes(shapes_json: Any, default_brush: str = "marker") -> list[d
             inner = parsed.get("shapes")
             raw_list = inner if isinstance(inner, list) else [parsed]
         else:
-            return []
+            raw_list = _extract_partial_shapes_from_truncated_json(cleaned)
+            if not raw_list:
+                return []
 
     normalized: list[dict[str, Any]] = []
     for raw_shape in (raw_list or [])[:MAX_DRAW_SHAPES]:
@@ -935,8 +994,20 @@ async def _invoke_vision_artist(
     prompt: str,
     system_instruction: str,
     max_output_tokens: int = 4096,
+    response_mime_type: str | None = None,
 ) -> str:
-    """Invokes analyze_images with generous token limit while staying compatible with 3-arg test mocks."""
+    """Invokes analyze_images with generous token limit & optional JSON MIME mode while staying compatible with 3/4-arg test mocks."""
+    if response_mime_type is not None:
+        try:
+            return await client.analyze_images(
+                images=images,
+                prompt=prompt,
+                system_instruction=system_instruction,
+                max_output_tokens=max_output_tokens,
+                response_mime_type=response_mime_type,
+            )
+        except TypeError:
+            pass
     try:
         return await client.analyze_images(
             images=images,
@@ -1084,7 +1155,8 @@ async def _ground_draw_shapes_with_vision(
         captures,
         vision_prompt,
         "You are a pixel-accurate multi-target desktop UI locator. Return strictly valid JSON only.",
-        max_output_tokens=1024,
+        max_output_tokens=2048,
+        response_mime_type="application/json",
     )
     parsed = _parse_json_object(raw_resp)
     if parsed is None:
@@ -1231,26 +1303,25 @@ def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screen
         f"Screen Marker Drawing Request: {user_prompt}\n\n"
         f"{scene_guidance}"
         f"Preferred default brush: '{default_brush}'.\n"
-        "Return ONLY a single strictly valid JSON object with NO markdown fences matching this schema:\n"
-        "{\n"
-        '  "monitor_number": 1,\n'
-        '  "title": "Short 2-4 word label",\n'
-        '  "shapes": [\n'
-        '    {"type": "freehand", "brush": "marker", "points": [[x,y], ...], "color": "cyan", "stroke_width": 7, "smooth": true, "delay_ms": 0},\n'
-        '    {"type": "arrow", "brush": "marker", "from": [x1,y1], "to": [x2,y2], "curve": 0.25, "color": "amber", "label": "Step", "delay_ms": 140},\n'
-        '    {"type": "line", "brush": "highlighter", "from": [x1,y1], "to": [x2,y2], "color": "yellow", "stroke_width": 26, "delay_ms": 260},\n'
-        '    {"type": "circle", "brush": "marker", "x": 500, "y": 400, "rx": 90, "ry": 60, "color": "red", "delay_ms": 380},\n'
-        '    {"type": "rect", "brush": "pen", "x": 120, "y": 200, "width": 240, "height": 90, "color": "emerald", "delay_ms": 500},\n'
-        '    {"type": "text", "x": 500, "y": 120, "text": "Concise Label", "size": 18, "badge": true, "color": "white", "delay_ms": 620},\n'
-        '    {"type": "svg_path", "brush": "neon", "d": "M 200 700 Q 350 500 500 650", "color": "cyan", "delay_ms": 740}\n'
-        "  ]\n"
-        "}\n"
+        "Return a SINGLE-LINE COMPACT MINIFIED JSON object (no indentation, no newlines, no markdown fences), "
+        "1 to 24 shapes, at most 14 points per smooth freehand curve, matching this schema:\n"
+        '{"monitor_number":1,"title":"Short label","shapes":['
+        '{"type":"freehand","brush":"marker","points":[[x,y],...],"color":"cyan","stroke_width":7,"smooth":true,"delay_ms":0},'
+        '{"type":"arrow","brush":"marker","from":[x1,y1],"to":[x2,y2],"curve":0.25,"color":"amber","label":"Step","delay_ms":140},'
+        '{"type":"line","brush":"highlighter","from":[x1,y1],"to":[x2,y2],"color":"yellow","stroke_width":26,"delay_ms":260},'
+        '{"type":"circle","brush":"marker","x":500,"y":400,"rx":90,"ry":60,"color":"red","delay_ms":380},'
+        '{"type":"rect","brush":"pen","x":120,"y":200,"width":240,"height":90,"color":"emerald","delay_ms":500},'
+        '{"type":"text","x":500,"y":120,"text":"Concise Label","size":18,"badge":true,"color":"white","delay_ms":620},'
+        '{"type":"svg_path","brush":"neon","d":"M 200 700 Q 350 500 500 650","color":"cyan","delay_ms":740}'
+        "]}\n"
         "Rules:\n"
+        "- Return ONE SINGLE-LINE minified JSON object ONLY (zero pretty-printing, zero extra prose, zero markdown fences).\n"
+        "- Use 1 to 24 shapes total and at most 14 points per smooth freehand curve.\n"
         "- All coordinates MUST be normalized 0..1000 (x: left->right, y: top->bottom).\n"
         "- Choose natural brushes: 'marker' (bold hand-drawn strokes/arrows), 'highlighter' (wide translucent wash over text/lines, great with 'yellow'/'pink'/'cyan'), 'pen' (crisp fine ink), 'neon' (Stark laser glow).\n"
         "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white (or #RRGGBB hex).\n"
         "- Use ascending delay_ms (e.g. +110ms per stroke) so strokes draw sequentially like a real hand.\n"
-        "- Keep text labels concise and readable; use badge=true so labels stand out over bright photos or light UIs."
+        "- Keep text labels concise and readable: when filling in or writing answers/text onto a white worksheet, PDF, or form, use \"type\":\"text\" with \"badge\":false and crisp dark/blue ink (\"#1D4ED8\" or \"#0F172A\") aligned right on each blank line; use \"badge\":true over busy or dark photos/UIs."
     )
 
 
@@ -1465,22 +1536,27 @@ class DrawOnScreenTool(JarvisTool):
                 requested_complexity=complexity,
             )
             model_used = route.model
+            artist_thinking = route.thinking_level
+            low_model = route.model.lower()
+            if "neon" in low_model or ("carbon" in low_model and complexity != "frontier"):
+                artist_thinking = "LOW"
             log.info(
                 "draw_on_screen Vision Marker Artist [%s] -> %s (%s): %s",
                 route.tier,
                 route.model,
-                route.thinking_level,
+                artist_thinking,
                 route.reason,
             )
 
             artist_prompt = _build_marker_artist_prompt(prompt, brush, has_screenshots=bool(captures))
-            client = _build_routed_gemini_client(ctx, route.model, route.thinking_level)
+            client = _build_routed_gemini_client(ctx, route.model, artist_thinking)
             raw_resp = await _invoke_vision_artist(
                 client,
                 captures,
                 artist_prompt,
-                "You are J.A.R.V.I.S. Spatial Screen Marker Artist. Return strictly valid JSON only.",
-                max_output_tokens=4096,
+                "You are J.A.R.V.I.S. Spatial Screen Marker Artist. Return strictly valid single-line minified JSON only.",
+                max_output_tokens=8192,
+                response_mime_type="application/json",
             )
 
             parsed = _parse_json_object(raw_resp)
@@ -1492,6 +1568,10 @@ class DrawOnScreenTool(JarvisTool):
             else:
                 candidate_shapes = parse_draw_shapes(raw_resp, default_brush=brush)
                 parsed_mon = None
+                if candidate_shapes and isinstance(raw_resp, str):
+                    m_mon = re.search(r'"monitor_number"\s*:\s*(\d+)', raw_resp)
+                    if m_mon:
+                        parsed_mon = int(m_mon.group(1))
 
             final_shapes = [sh for sh in candidate_shapes if _shape_has_renderable_coords(sh)]
             if not final_shapes:
@@ -1739,7 +1819,8 @@ class ProjectOnScreenTool(JarvisTool):
                 captures,
                 artist_prompt,
                 "You are J.A.R.V.I.S. Holographic Visual & Scene Projection Artist. Return strictly valid JSON with transparent SVG/HTML.",
-                max_output_tokens=4096,
+                max_output_tokens=12288,
+                response_mime_type="application/json",
             )
 
             extracted_html, extracted_title, parsed_mon = _extract_projection_payload(

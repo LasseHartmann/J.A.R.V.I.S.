@@ -2549,4 +2549,202 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("Gemini 4 Carbon"))
         XCTAssertFalse(personaPrompt.contains("show_visual_overlay"))
     }
+
+    // MARK: - v5.6.1 Token Headroom, History Sanitizer & Truncated-JSON Recovery Tests
+
+    func testV561HistorySanitizerAndTrimHistoryCleanly() throws {
+        // 1. JarvisOrchestrator.trimHistoryCleanly slices to maxCount and advances past leading .assistant/.tool
+        let rawTurns: [LlmTurnMessage] = [
+            LlmTurnMessage(role: .user, content: "u0"),
+            LlmTurnMessage(role: .assistant, content: "", toolCalls: [ToolCallItem(id: "c0", name: "get_weather", argumentsJson: "{}")]),
+            LlmTurnMessage(role: .tool, content: "sunny", toolName: "get_weather", toolCallId: "c0"),
+            LlmTurnMessage(role: .assistant, content: "It is sunny."),
+            LlmTurnMessage(role: .user, content: "u1"),
+            LlmTurnMessage(role: .assistant, content: "a1")
+        ]
+        let trimmed4 = JarvisOrchestrator.trimHistoryCleanly(rawTurns, maxCount: 4)
+        // Suffix(4) starts at .tool -> must advance past .tool and .assistant to "u1"
+        XCTAssertEqual(trimmed4.count, 2)
+        XCTAssertEqual(trimmed4.first?.role, .user)
+        XCTAssertEqual(trimmed4.first?.content, "u1")
+
+        let onlyNonUser: [LlmTurnMessage] = [
+            LlmTurnMessage(role: .assistant, content: "a0"),
+            LlmTurnMessage(role: .tool, content: "t0", toolName: "ping", toolCallId: "c1")
+        ]
+        XCTAssertTrue(JarvisOrchestrator.trimHistoryCleanly(onlyNonUser, maxCount: 16).isEmpty)
+
+        // 2. GeminiClient.sanitizeGeminiContents drops leading model/functionResponse, orphan functionResponse,
+        //    and dangling model functionCall turns followed by a plain user turn
+        let fcArgs: [String: Any] = [:]
+        let fcInner: [String: Any] = ["name": "draw_on_screen", "args": fcArgs]
+        let fcPart: [String: Any] = ["functionCall": fcInner]
+        let modelFc: [String: Any] = [
+            "role": "model",
+            "parts": [fcPart]
+        ]
+        let frResp: [String: Any] = ["result": "ok"]
+        let frInner: [String: Any] = ["name": "draw_on_screen", "response": frResp]
+        let frPart: [String: Any] = ["functionResponse": frInner]
+        let userFr: [String: Any] = [
+            "role": "user",
+            "parts": [frPart]
+        ]
+        let modelTextParts: [[String: Any]] = [["text": "Done."]]
+        let modelText: [String: Any] = [
+            "role": "model",
+            "parts": modelTextParts
+        ]
+        let userPlain1Parts: [[String: Any]] = [["text": "First real question"]]
+        let userPlain1: [String: Any] = [
+            "role": "user",
+            "parts": userPlain1Parts
+        ]
+        let userPlain2Parts: [[String: Any]] = [["text": "Second question after aborted tool"]]
+        let userPlain2: [String: Any] = [
+            "role": "user",
+            "parts": userPlain2Parts
+        ]
+
+        // Leading model(fc) + user(fr) + model(text) stripped; dangling model(fc) before userPlain2 stripped;
+        // trailing orphan user(fr) without preceding model(fc) stripped.
+        let malformed: [[String: Any]] = [
+            modelFc,
+            userFr,
+            modelText,
+            userPlain1,
+            modelFc,
+            userPlain2,
+            userFr
+        ]
+        let sanitized = GeminiClient.sanitizeGeminiContents(malformed)
+        XCTAssertEqual(sanitized.count, 2)
+        XCTAssertEqual(sanitized[0]["role"] as? String, "user")
+        let p0 = try XCTUnwrap(sanitized[0]["parts"] as? [[String: Any]])
+        XCTAssertEqual(p0.first?["text"] as? String, "First real question")
+        XCTAssertEqual(sanitized[1]["role"] as? String, "user")
+        let p1 = try XCTUnwrap(sanitized[1]["parts"] as? [[String: Any]])
+        XCTAssertEqual(p1.first?["text"] as? String, "Second question after aborted tool")
+
+        // Valid user -> model(fc) -> user(fr) -> model(text) sequence must be preserved verbatim
+        let validSeq: [[String: Any]] = [userPlain1, modelFc, userFr, modelText]
+        let sanitizedValid = GeminiClient.sanitizeGeminiContents(validSeq)
+        XCTAssertEqual(sanitizedValid.count, 4)
+        XCTAssertEqual(sanitizedValid[1]["role"] as? String, "model")
+        XCTAssertEqual(sanitizedValid[2]["role"] as? String, "user")
+
+        // End-to-end buildGeminiRequestPayload strips leading tool/assistant messages automatically
+        let client = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue, thinkingLevel: .low)
+        let brokenMsgs: [LlmTurnMessage] = [
+            LlmTurnMessage(role: .tool, content: "stale tool", toolName: "get_weather", toolCallId: "old"),
+            LlmTurnMessage(role: .assistant, content: "stale reply"),
+            LlmTurnMessage(role: .user, content: "Fresh question")
+        ]
+        let payload = client.buildGeminiRequestPayload(systemPrompt: "Sys", messages: brokenMsgs, tools: [])
+        let contents = try XCTUnwrap(payload["contents"] as? [[String: Any]])
+        XCTAssertEqual(contents.count, 1)
+        XCTAssertEqual(contents[0]["role"] as? String, "user")
+    }
+
+    func testV561EffectiveMaxOutputTokensAndPayloadFloor() throws {
+        // Shared URLSession timeouts raised to 90s / 150s
+        XCTAssertEqual(GeminiClient.sharedSession.configuration.timeoutIntervalForRequest, 90, accuracy: 0.1)
+        XCTAssertEqual(GeminiClient.sharedSession.configuration.timeoutIntervalForResource, 150, accuracy: 0.1)
+
+        // effectiveMaxOutputTokens floors by model & thinking level
+        XCTAssertEqual(
+            GeminiClient.effectiveMaxOutputTokens(model: GeminiModel.neon.rawValue, thinkingLevel: .medium, requested: 2048),
+            8192
+        )
+        XCTAssertEqual(
+            GeminiClient.effectiveMaxOutputTokens(model: GeminiModel.neon.rawValue, thinkingLevel: .low, requested: 1024),
+            8192
+        )
+        XCTAssertEqual(
+            GeminiClient.effectiveMaxOutputTokens(model: GeminiModel.carbon.rawValue, thinkingLevel: .medium, requested: 2048),
+            8192
+        )
+        XCTAssertEqual(
+            GeminiClient.effectiveMaxOutputTokens(model: GeminiModel.carbon.rawValue, thinkingLevel: .medium, requested: 8192),
+            12288
+        )
+        XCTAssertEqual(
+            GeminiClient.effectiveMaxOutputTokens(model: GeminiModel.hydrogen.rawValue, thinkingLevel: .low, requested: 2048),
+            4096
+        )
+        XCTAssertEqual(
+            GeminiClient.effectiveMaxOutputTokens(model: GeminiModel.flashLite35.rawValue, thinkingLevel: .minimal, requested: 900),
+            2048
+        )
+
+        // buildGeminiRequestPayload lifts maxOutputTokens >= 8192 for Neon & Carbon, >= 4096 for Hydrogen
+        let neonClient = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.neon.rawValue, thinkingLevel: .medium)
+        let neonGen = try XCTUnwrap(neonClient.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        let neonTokens = try XCTUnwrap(neonGen["maxOutputTokens"] as? Int)
+        XCTAssertGreaterThanOrEqual(neonTokens, 8192)
+
+        let carbonClient = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.carbon.rawValue, thinkingLevel: .medium)
+        let carbonGen = try XCTUnwrap(carbonClient.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        let carbonTokens = try XCTUnwrap(carbonGen["maxOutputTokens"] as? Int)
+        XCTAssertGreaterThanOrEqual(carbonTokens, 8192)
+
+        let hydrogenClient = GeminiClient(provider: .gemini, apiKey: "test-key", model: GeminiModel.hydrogen.rawValue, thinkingLevel: .low)
+        let hydrogenGen = try XCTUnwrap(hydrogenClient.buildGeminiRequestPayload(systemPrompt: "Sys", messages: [], tools: [])["generationConfig"] as? [String: Any])
+        let hydrogenTokens = try XCTUnwrap(hydrogenGen["maxOutputTokens"] as? Int)
+        XCTAssertGreaterThanOrEqual(hydrogenTokens, 4096)
+    }
+
+    func testV561TruncatedJsonShapeRecoveryRouterAndReadOnlyDoctrine() {
+        // 1. Truncated JSON array recovers every complete balanced shape object cleanly
+        let truncatedArray = """
+        [{"type":"circle","cx":500,"cy":260,"rx":90,"ry":40,"color":"amber","brush":"marker","delay_ms":0},{"type":"freehand","points":[[420,250],[460,150],[540,150],[580,250]],"color":"yellow","brush":"marker","delay_ms":140},{"type":"text","x":500,"y":420,"text":"Answer: {42}","badge":false,"brush":"pen","color":"#1D4ED8"},{"type":"arrow","x1":200,"y1":300,"x2":
+        """
+        let recovered = VisualOverlayParser.parseDrawShapes(raw: truncatedArray, defaultBrush: .marker)
+        XCTAssertEqual(recovered.count, 3)
+        XCTAssertEqual(recovered[0].type, "circle")
+        XCTAssertEqual(recovered[1].type, "freehand")
+        XCTAssertEqual(recovered[1].points.count, 4)
+        XCTAssertEqual(recovered[2].type, "text")
+        XCTAssertEqual(recovered[2].text, "Answer: {42}")
+        XCTAssertFalse(recovered[2].badge)
+        XCTAssertEqual(recovered[2].brush, .pen)
+
+        // 2. Truncated `{"shapes":[...]}` wrapper also recovers completed shapes
+        let truncatedWrapper = """
+        {"shapes":[{"type":"rect","x1":100,"y1":100,"x2":300,"y2":200,"color":"cyan"},{"type":"line","x1":100,"y1":300,"x2":600,"y2":300,"color":"emerald"},{"type":"freehand","points":[[10,20],[30,
+        """
+        let recoveredWrapped = VisualOverlayParser.parseDrawShapes(raw: truncatedWrapper, defaultBrush: .pen)
+        XCTAssertEqual(recoveredWrapped.count, 2)
+        XCTAssertEqual(recoveredWrapped[0].type, "rect")
+        XCTAssertEqual(recoveredWrapped[1].type, "line")
+
+        // 3. Expanded ModelRouter draw keywords route object sketching & worksheet filling to DEEP (Neon),
+        //    without false-triggering on "that" or "interface"
+        var settings = JarvisSettings()
+        settings.provider = .gemini
+        settings.geminiModel = GeminiModel.hydrogen.rawValue
+        settings.autoEscalateStrongModel = true
+        settings.strongModel = GeminiModel.neon.rawValue
+
+        XCTAssertEqual(ModelRouter.route(text: "Draw a top hat on the person", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Zeichne einen Hut auf das Gesicht", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Fill in this worksheet with answers", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Arbeitsblatt ausfüllen mit Antwort", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Draw a hat", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Circle that export button", settings: settings, taskKind: .draw).tier, .fast)
+        XCTAssertEqual(ModelRouter.route(text: "Circle the interface icon", settings: settings, taskKind: .draw).tier, .fast)
+
+        // 4. DeepThinkSpecialistTool explicitly declares READ-ONLY & JarvisPersona includes Action Integrity rule
+        let deepTool = DeepThinkSpecialistTool()
+        XCTAssertTrue(deepTool.spec.description.contains("READ-ONLY"))
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: false
+        )
+        XCTAssertTrue(prompt.contains("Action Integrity & Worksheets on Screen"))
+        XCTAssertTrue(prompt.contains("READ-ONLY"))
+    }
 }

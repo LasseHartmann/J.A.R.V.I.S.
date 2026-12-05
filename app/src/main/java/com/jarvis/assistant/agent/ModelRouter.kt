@@ -111,7 +111,10 @@ object ModelRouter {
             "food chain", "nahrungskette", "photosynthesis", "photosynthese",
             "cycle", "kreislauf", "hologram", "hologramm", "visualize", "visualisiere",
             "explain", "erkläre", "erklaere", "labeled", "beschriftet", "detailed", "detailliert",
-            "animate", "animiere", "stages", "phasen"
+            "animate", "animiere", "stages", "phasen",
+            // Creative sketching onto photos & filling worksheets (EN + DE)
+            "hat", "hut", "top hat", "worksheet", "arbeitsblatt", "fill", "ausfüllen", "ausfuellen",
+            "answer", "antwort", "people", "person", "face", "gesicht", "character", "figure"
         )
     )
 

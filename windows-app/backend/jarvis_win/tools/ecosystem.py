@@ -703,9 +703,11 @@ class DeepThinkSpecialistTool(JarvisTool):
     spec = ToolSpec(
         name="deep_think_specialist",
         description=(
-            "Multi-tier deep-reasoning specialist with automatic model switching between Gemini 4 Neon (MEDIUM) "
-            "and Gemini 4 Carbon (MEDIUM). Invoke for difficult questions, complex coding, debugging, system "
-            "architecture, math/proofs, physics/science, multi-step planning, or detailed visual analysis."
+            "READ-ONLY deep reasoning & visual analysis specialist (cannot click, type, fill forms, or draw on screen). "
+            "Auto-switches between Gemini 4 Neon (MEDIUM) and Gemini 4 Carbon (MEDIUM). Use to solve difficult questions, "
+            "coding, math/science, or to READ & SOLVE all questions on a visible worksheet/form (include_screen=true) — "
+            "then YOU must immediately fill editable fields using pc_locate_and_click/pc_type_text OR write answers onto "
+            "static PDF/image worksheets via draw_on_screen."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
@@ -797,9 +799,17 @@ class DeepThinkSpecialistTool(JarvisTool):
             route.reason,
         )
         strong_client = self.build_strong_client(ctx, task=task, complexity=complexity)
-        ans = await strong_client.deep_think(task=task, images=images or None)
+        try:
+            ans = await strong_client.deep_think(task=task, images=images or None)
+        except RuntimeError as exc:
+            return ToolResult.fail(str(exc))
+        clean_ans = str(ans or "").strip()
+        if not clean_ans or clean_ans == "No specialist analysis returned.":
+            return ToolResult.fail(
+                f"Gemini Deep Think ({strong_client.model}) returned an empty response (token budget exhausted)."
+            )
         return ToolResult.ok(
-            ans,
+            clean_ans,
             data={
                 "model": strong_client.model,
                 "model_tag": f"[Model: {strong_client.model}]",

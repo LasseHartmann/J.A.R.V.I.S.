@@ -628,7 +628,7 @@ struct DismissReminderTool: JarvisTool {
 struct DeepThinkSpecialistTool: JarvisTool {
     let spec = ToolSpec(
         name: "deep_think_specialist",
-        description: "Escalates complex coding, debugging, math, formal proofs, multi-step planning, or detailed camera/shared image visual analysis via automatic multi-tier routing to Gemini 4 Neon (DEEP) or Gemini 4 Carbon (FRONTIER).",
+        description: "READ-ONLY deep reasoning specialist: escalates complex coding, debugging, math, formal proofs, multi-step planning, or detailed camera/shared image visual analysis via automatic multi-tier routing to Gemini 4 Neon (DEEP) or Gemini 4 Carbon (FRONTIER). IMPORTANT: This tool is strictly READ-ONLY — it CANNOT tap, type, fill forms, or draw on screen. For worksheets or forms on screen, use it ONLY to read and solve the questions, then write the solved answers onto static images/worksheets via draw_on_screen or execute concrete actions via the appropriate tools.",
         riskLevel: .safe,
         params: [
             ToolParamSpec("task", "string", "Detailed problem, code snippet, debugging question, proof, or analysis task.", required: true),
@@ -665,7 +665,7 @@ struct DeepThinkSpecialistTool: JarvisTool {
 
         let complexity = ((args["complexity"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
         let includeCamera = Self.boolArg(args, "include_camera")
-        let includeShared = Self.boolArg(args, "include_shared_image")
+        let includeShared = Self.boolArg(args, "include_shared_image") || Self.boolArg(args, "include_screen")
         let lens = ((args["lens"] as? String) ?? "back").lowercased()
 
         var imageData: Data? = nil
@@ -699,7 +699,11 @@ struct DeepThinkSpecialistTool: JarvisTool {
                 imageJpeg: imageData,
                 systemInstruction: "You are J.A.R.V.I.S. Deep Think Specialist running on \(tierName). Reason thoroughly and provide a clear, accurate, concise plain-text answer in the exact language of the task."
             )
-            return .ok(answer)
+            let trimmedAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedAnswer.isEmpty else {
+                return .fail("Deep Think Specialist returned an empty response.")
+            }
+            return .ok(trimmedAnswer)
         } catch {
             return .fail("Deep Think Specialist error: \(error.localizedDescription)")
         }

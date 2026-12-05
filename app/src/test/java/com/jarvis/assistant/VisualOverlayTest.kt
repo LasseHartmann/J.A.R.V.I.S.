@@ -2,6 +2,7 @@ package com.jarvis.assistant
 
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.AuditLogEntry
+import com.jarvis.assistant.agent.GeminiLlmClient
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.agent.JarvisMemory
@@ -15,6 +16,7 @@ import com.jarvis.assistant.agent.LlmResponse
 import com.jarvis.assistant.agent.ModelRouter
 import com.jarvis.assistant.agent.ModelTier
 import com.jarvis.assistant.agent.RiskLevel
+import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.agent.ToolCall
@@ -50,6 +52,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 
 class VisualOverlayTest {
 
@@ -637,5 +640,238 @@ class VisualOverlayTest {
         assertTrue(prompt.contains("Gemini 4 Neon"))
         assertTrue(prompt.contains("Gemini 4 Carbon"))
         assertFalse(prompt.contains("show_visual_overlay"))
+    }
+
+    @Test
+    fun geminiRequestSanitizesTurnSequenceAndAppliesThinkingAwareTokenBudgets() {
+        val neonClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.NEON.apiId)
+        val carbonClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.CARBON.apiId)
+        val hydrogenClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.HYDROGEN.apiId)
+        val flashLiteClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.FLASH_LITE_35.apiId)
+
+        // 1. Token budget floors prevent thinking starvation on Neon / Carbon / Hydrogen / Flash-Lite
+        val neonBody = neonClient.buildRequestBody(
+            systemPrompt = "You are JARVIS",
+            messages = listOf(
+                // Malformed leading turns: Assistant + orphaned ToolOutput BEFORE first plain User
+                LlmMessage.Assistant("Stale previous reply"),
+                LlmMessage.ToolOutput("orphan_0", "draw_on_screen", "stale output"),
+                LlmMessage.User("Draw a hat on the person"),
+                // Dangling model functionCall immediately followed by a plain user turn
+                LlmMessage.Assistant(
+                    content = "",
+                    toolCalls = listOf(ToolCall("dangling_1", "draw_on_screen", JSONObject().put("prompt", "hat")))
+                ),
+                LlmMessage.User("Try again with a top hat"),
+                // Orphaned ToolOutput after a plain user turn (no preceding model functionCall)
+                LlmMessage.ToolOutput("orphan_1", "draw_on_screen", "orphaned result"),
+                // Valid tool-call / tool-output pair
+                LlmMessage.Assistant(
+                    content = "",
+                    toolCalls = listOf(ToolCall("ok_1", "draw_on_screen", JSONObject().put("prompt", "top hat")))
+                ),
+                LlmMessage.ToolOutput("ok_1", "draw_on_screen", "Drew 5 strokes")
+            ),
+            tools = emptyList()
+        )
+
+        val neonMaxTokens = neonBody.getJSONObject("generationConfig").getInt("maxOutputTokens")
+        assertTrue("Expected neon maxOutputTokens >= 8192, got $neonMaxTokens", neonMaxTokens >= 8192)
+
+        val carbonBody = carbonClient.buildRequestBody("sys", listOf(LlmMessage.User("Prove theorem")), emptyList())
+        val carbonMaxTokens = carbonBody.getJSONObject("generationConfig").getInt("maxOutputTokens")
+        assertTrue("Expected carbon maxOutputTokens >= 8192, got $carbonMaxTokens", carbonMaxTokens >= 8192)
+        assertEquals(12288, carbonClient.effectiveMaxOutputTokens("gemini-4-carbon", "MEDIUM", 8192))
+
+        val hydrogenBody = hydrogenClient.buildRequestBody("sys", listOf(LlmMessage.User("Hi")), emptyList())
+        assertTrue(hydrogenBody.getJSONObject("generationConfig").getInt("maxOutputTokens") >= 4096)
+
+        val flashLiteBody = flashLiteClient.buildRequestBody("sys", listOf(LlmMessage.User("Hi")), emptyList())
+        assertTrue(flashLiteBody.getJSONObject("generationConfig").getInt("maxOutputTokens") >= 2048)
+
+        // 2. Sanitized contents must start with plain user turn, have no dangling functionCall, and no orphaned functionResponse
+        val contents = neonBody.getJSONArray("contents")
+        assertEquals(4, contents.length())
+        assertEquals("user", contents.getJSONObject(0).getString("role"))
+        assertEquals("Draw a hat on the person", contents.getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text"))
+        assertEquals("user", contents.getJSONObject(1).getString("role"))
+        assertEquals("Try again with a top hat", contents.getJSONObject(1).getJSONArray("parts").getJSONObject(0).getString("text"))
+        assertEquals("model", contents.getJSONObject(2).getString("role"))
+        assertTrue(contents.getJSONObject(2).getJSONArray("parts").getJSONObject(0).has("functionCall"))
+        assertEquals("user", contents.getJSONObject(3).getString("role"))
+        assertTrue(contents.getJSONObject(3).getJSONArray("parts").getJSONObject(0).has("functionResponse"))
+
+        // 3. StreamAccumulator tracks finishReason from SSE chunk (even when content has no spoken text)
+        val acc = GeminiLlmClient.StreamAccumulator()
+        neonClient.consumeSseChunk(
+            """{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"thinking..."}]},"finishReason":"MAX_TOKENS"}]}""",
+            acc
+        )
+        assertEquals("MAX_TOKENS", acc.finishReason)
+        assertEquals("", acc.toResponse().text)
+    }
+
+    @Test
+    fun geminiDeepThinkRequestSupportsResponseMimeTypeAndHighTokenBudget() {
+        val neonClient = GeminiLlmClient(
+            apiKey = "k",
+            model = GeminiModel.NEON.apiId,
+            thinkingLevel = ThinkingLevel.LOW.apiValue
+        )
+        val body = neonClient.buildDeepThinkRequestBody(
+            task = "Return compact JSON shapes",
+            imagesJpeg = listOf("Live screen" to byteArrayOf(1, 2, 3)),
+            systemInstruction = "Marker artist",
+            maxOutputTokens = 8192,
+            temperature = 0.25,
+            responseMimeType = "application/json"
+        )
+        val genCfg = body.getJSONObject("generationConfig")
+        assertEquals("application/json", genCfg.getString("responseMimeType"))
+        assertTrue("Expected deepThink maxOutputTokens >= 8192", genCfg.getInt("maxOutputTokens") >= 8192)
+        assertEquals("LOW", genCfg.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+
+        val carbonClient = GeminiLlmClient(apiKey = "k", model = GeminiModel.CARBON.apiId)
+        val carbonDeep = carbonClient.buildDeepThinkRequestBody(
+            task = "Project hologram",
+            systemInstruction = "Architect"
+        )
+        assertEquals(12288, carbonDeep.getJSONObject("generationConfig").getInt("maxOutputTokens"))
+        assertFalse(carbonDeep.getJSONObject("generationConfig").has("responseMimeType"))
+    }
+
+    @Test
+    fun parseDrawShapesRecoversCompleteShapesFromTruncatedJsonArray() {
+        // Model output truncated mid-array on MAX_TOKENS
+        val truncatedArray = """
+            [
+              {"type":"freehand","points":[[340,260],[420,245],[560,245],[640,260]],"smooth":true,"brush":"marker","color":"#0F172A","stroke_width":8,"delay_ms":0},
+              {"type":"rect","box_2d":[150,390,255,590],"corner_radius":8,"fill":true,"brush":"marker","color":"#0F172A","delay_ms":140},
+              {"type":"text","text":"Top {Hat} \"Test\"","x":490,"y":120,"badge":false,"color":"#1D4ED8","delay_ms":280},
+              {"type":"freehand","points":[[395,220],[460,218],[520,218],[58
+        """.trimIndent()
+
+        val recovered = VisualOverlayParser.parseDrawShapes(truncatedArray, defaultBrush = DrawBrush.MARKER)
+        assertEquals("Should recover all 3 complete shapes before truncation", 3, recovered.size)
+        assertEquals("freehand", recovered[0].type)
+        assertEquals(4, recovered[0].points.size)
+        assertEquals("rect", recovered[1].type)
+        assertEquals("text", recovered[2].type)
+        assertEquals("Top {Hat} \"Test\"", recovered[2].text)
+        assertFalse(recovered[2].badge)
+        assertEquals("#1D4ED8", recovered[2].color)
+
+        // Also recovers from a truncated {"shapes":[...]} wrapper object with fenced markdown
+        val truncatedWrapper = """
+            ```json
+            {"shapes":[{"type":"circle","x":500,"y":320,"rx":90,"ry":90,"color":"amber"},{"type":"line","x1":200,"y1":500,"x2":800,"y2":500,"color":"cyan"},{"type":"arrow","x1":100,"y1":
+        """.trimIndent()
+        val recoveredWrapper = VisualOverlayParser.parseDrawShapes(truncatedWrapper)
+        assertEquals(2, recoveredWrapper.size)
+        assertEquals("circle", recoveredWrapper[0].type)
+        assertEquals("line", recoveredWrapper[1].type)
+
+        // ModelRouter creative photo sketching & worksheet prompts route to Neon while quick marks stay Hydrogen
+        val flashLiteSettings = JarvisSettings(
+            provider = AiProvider.GEMINI,
+            geminiApiKey = "test-key",
+            geminiModel = GeminiModel.FLASH_LITE_35.apiId,
+            strongModel = GeminiModel.NEON.apiId
+        )
+        assertEquals(
+            GeminiModel.NEON.apiId,
+            ModelRouter.route("Draw a top hat on the person in the photo", flashLiteSettings, TaskKind.DRAW).model
+        )
+        assertEquals(
+            GeminiModel.NEON.apiId,
+            ModelRouter.route("Arbeitsblatt ausfüllen mit den Antworten", flashLiteSettings, TaskKind.DRAW).model
+        )
+        assertEquals(
+            GeminiModel.HYDROGEN.apiId,
+            ModelRouter.route("Circle the Send button", flashLiteSettings, TaskKind.DRAW).model
+        )
+    }
+
+    @Test
+    fun orchestratorNeverFakesDoneWhenLastToolFailedAndModelReturnsBlankText() = runTest {
+        val store = object : JarvisStore {
+            override fun getMemoriesSnapshot(): List<JarvisMemory> = emptyList()
+            override fun upsertMemory(key: String, content: String, category: String) = Unit
+            override fun deleteMemoryByKey(key: String): Boolean = false
+            override fun getProtocolsSnapshot(): List<JarvisProtocol> = emptyList()
+            override fun logAudit(toolName: String, argumentsJson: String, riskLevel: RiskLevel, approved: Boolean, success: Boolean, summary: String) = Unit
+        }
+        val failingExecutor = object : ToolExecutor {
+            override fun allSpecs(): List<ToolSpec> = listOf(
+                ToolSpec("draw_on_screen", "Draw over screen", defaultRisk = RiskLevel.SAFE)
+            )
+            override fun findSpec(name: String): ToolSpec? = allSpecs().firstOrNull { it.name == name }
+            override suspend fun execute(call: ToolCall): ToolResult = ToolResult(
+                call.id,
+                call.name,
+                false,
+                "Vision Screen Marker Artist (gemini-4-neon) did not return valid drawing shapes"
+            )
+        }
+
+        // Turn 1 emits failing tool call; Turn 2 returns blank text (simulating MAX_TOKENS starvation)
+        fun makeStarvedLlm(): LlmClient {
+            var turn = 0
+            return object : LlmClient {
+                override suspend fun complete(systemPrompt: String, messages: List<LlmMessage>, tools: List<ToolSpec>): LlmResponse {
+                    turn++
+                    return if (turn == 1) {
+                        LlmResponse("", listOf(ToolCall("t_fail", "draw_on_screen", JSONObject().put("prompt", "Draw a hat"))))
+                    } else {
+                        LlmResponse("   ")
+                    }
+                }
+            }
+        }
+
+        val settings = JarvisSettings(
+            provider = AiProvider.GEMINI,
+            geminiApiKey = "test-key",
+            geminiModel = GeminiModel.HYDROGEN.apiId,
+            localReflexFirst = false,
+            userTitle = "Sir"
+        )
+
+        val enOrchestrator = JarvisOrchestrator(
+            toolExecutor = failingExecutor,
+            store = store,
+            settingsProvider = { settings },
+            telemetrySummaryProvider = { "Battery 90%" },
+            llmClientFactory = { makeStarvedLlm() }
+        )
+        val enOutcome = enOrchestrator.processUserInput("Draw a top hat on this photo", emptyList())
+        assertFalse("Must NOT fake 'Done, Sir.' when last tool failed", enOutcome.reply.equals("Done, Sir.", ignoreCase = true))
+        assertTrue("Expected honest failure prefix in English reply, got: ${enOutcome.reply}", enOutcome.reply.contains("couldn't complete", ignoreCase = true))
+        assertTrue("Expected tool error detail in reply, got: ${enOutcome.reply}", enOutcome.reply.contains("did not return valid drawing shapes"))
+        assertEquals(SpokenLanguage.ENGLISH, enOutcome.replyLanguage)
+
+        val deOrchestrator = JarvisOrchestrator(
+            toolExecutor = failingExecutor,
+            store = store,
+            settingsProvider = { settings },
+            telemetrySummaryProvider = { "Battery 90%" },
+            llmClientFactory = { makeStarvedLlm() }
+        )
+        val deOutcome = deOrchestrator.processUserInput("Zeichne einen Hut auf das Gesicht", emptyList())
+        assertFalse("Must NOT fake 'Erledigt, Sir.' when last tool failed", deOutcome.reply.equals("Erledigt, Sir.", ignoreCase = true))
+        assertTrue("Expected honest German failure reply, got: ${deOutcome.reply}", deOutcome.reply.contains("nicht abschließen", ignoreCase = true))
+        assertEquals(SpokenLanguage.GERMAN, deOutcome.replyLanguage)
+
+        // Vision overlay tools also convert thrown IOException into clean failed ToolExecutionOutput
+        val manager = JarvisVisualOverlayManager(settingsStore = null)
+        val failingDrawTool = DrawOnScreenTool(
+            visualOverlayManager = manager,
+            settingsProvider = { settings },
+            screenCaptureOverride = { byteArrayOf(1, 2, 3) to "ok" },
+            visionGeneratorOverride = { _, _, _, _ -> throw IOException("token budget exhausted") }
+        )
+        val drawOut = failingDrawTool.execute(JSONObject().put("prompt", "Draw a hat"))
+        assertFalse(drawOut.success)
+        assertTrue(drawOut.message.contains("token budget exhausted"))
     }
 }

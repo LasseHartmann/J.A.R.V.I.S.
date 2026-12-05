@@ -404,13 +404,19 @@ class JarvisOrchestrator(
                 if (response.toolCalls.isEmpty()) {
                     val parsed = JarvisLanguageDetector.parseLanguageTag(response.text)
                     val taggedLang = parsed.language ?: tagFilter.detectedTag
-                    val defaultDone = if (lockedLang == SpokenLanguage.GERMAN) "Erledigt, ${settings.userTitle}." else "Done, ${settings.userTitle}."
-                    val finalReply = parsed.text.trim().ifBlank { defaultDone }
+                    val cleanText = parsed.text.trim()
+                    val finalReply = cleanText.ifBlank {
+                        buildBlankResponseFallback(lockedLang, settings.userTitle, traces)
+                    }
                     val replyLang = when (settings.languageMode) {
                         JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
                         JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
                         JarvisLanguageMode.BILINGUAL_EN_DE -> {
-                            taggedLang ?: JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = lockedLang)
+                            taggedLang ?: if (cleanText.isBlank()) {
+                                lockedLang
+                            } else {
+                                JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = lockedLang)
+                            }
                         }
                     }
                     transition(JarvisState.IDLE, "Standby")
@@ -685,19 +691,21 @@ class JarvisOrchestrator(
                 }
 
                 if (response.toolCalls.isEmpty()) {
-                    val defaultDone = if (userLang == SpokenLanguage.GERMAN) {
-                        "Erledigt, ${settings.userTitle}."
-                    } else {
-                        "Done, ${settings.userTitle}."
-                    }
                     val parsed = JarvisLanguageDetector.parseLanguageTag(response.text)
                     val taggedLang = parsed.language ?: tagFilter.detectedTag
-                    val finalReply = parsed.text.trim().ifBlank { defaultDone }
+                    val cleanText = parsed.text.trim()
+                    val finalReply = cleanText.ifBlank {
+                        buildBlankResponseFallback(userLang, settings.userTitle, traces)
+                    }
                     val replyLang = when (settings.languageMode) {
                         JarvisLanguageMode.ENGLISH_ONLY -> SpokenLanguage.ENGLISH
                         JarvisLanguageMode.GERMAN_ONLY -> SpokenLanguage.GERMAN
                         JarvisLanguageMode.BILINGUAL_EN_DE -> {
-                            taggedLang ?: JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = userLang)
+                            taggedLang ?: if (cleanText.isBlank()) {
+                                userLang
+                            } else {
+                                JarvisLanguageDetector.detectReplyLanguage(finalReply, fallback = userLang)
+                            }
                         }
                     }
                     if (isRemoteDirective) {
@@ -876,6 +884,27 @@ class JarvisOrchestrator(
         return result to trace
     }
 
+    private fun buildBlankResponseFallback(
+        lang: SpokenLanguage,
+        userTitle: String,
+        traces: List<ToolExecutionTrace>
+    ): String {
+        val lastTrace = traces.lastOrNull()
+        if (lastTrace != null && !lastTrace.success) {
+            val detail = lastTrace.output.trim().take(140).ifBlank { "tool '${lastTrace.toolName}' failed" }
+            return if (lang == SpokenLanguage.GERMAN) {
+                "Ich konnte das nicht abschließen, $userTitle: $detail"
+            } else {
+                "I couldn't complete that, $userTitle: $detail"
+            }
+        }
+        return if (lang == SpokenLanguage.GERMAN) {
+            "Erledigt, $userTitle."
+        } else {
+            "Done, $userTitle."
+        }
+    }
+
     private fun loadRemoteSessionMessages(sessionKey: String): List<LlmMessage> {
         val now = clock()
         synchronized(remoteSessionLock) {
@@ -892,7 +921,11 @@ class JarvisOrchestrator(
                 remoteSessions.remove(sessionKey)
                 return emptyList()
             }
-            return existing.second.toList()
+            val list = existing.second
+            while (list.isNotEmpty() && list.first() !is LlmMessage.User) {
+                list.removeAt(0)
+            }
+            return list.toList()
         }
     }
 
@@ -909,6 +942,9 @@ class JarvisOrchestrator(
             if (userText.isNotBlank()) list.add(LlmMessage.User(userText))
             if (assistantReply.isNotBlank()) list.add(LlmMessage.Assistant(assistantReply))
             while (list.size > REMOTE_SESSION_MAX_MESSAGES) {
+                list.removeAt(0)
+            }
+            while (list.isNotEmpty() && list.first() !is LlmMessage.User) {
                 list.removeAt(0)
             }
             remoteSessions[sessionKey] = now to list

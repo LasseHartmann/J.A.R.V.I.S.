@@ -15,6 +15,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
@@ -720,16 +721,82 @@ object VisualOverlayParser {
                 arrMatch?.let { m -> runCatching { JSONArray(m.value) }.getOrNull() }
             }
         }
-        if (jsonArr == null || jsonArr.length() == 0) return emptyList()
+        val shapeObjects: List<JSONObject> = if (jsonArr != null && jsonArr.length() > 0) {
+            buildList(jsonArr.length()) {
+                for (i in 0 until jsonArr.length()) {
+                    jsonArr.optJSONObject(i)?.let { add(it) }
+                }
+            }
+        } else {
+            recoverPartialJsonShapeObjects(trimmed)
+        }
+        if (shapeObjects.isEmpty()) return emptyList()
 
         val out = mutableListOf<DrawShape>()
-        for (i in 0 until jsonArr.length()) {
+        for (obj in shapeObjects) {
             if (out.size >= MAX_DRAW_SHAPES) break
-            val obj = jsonArr.optJSONObject(i) ?: continue
             val autoDelay = (out.size * DEFAULT_STAGGER_DELAY_MS).coerceAtMost(MAX_AUTO_STAGGER_MS)
             parseSingleDrawShape(obj, defaultBrush, autoDelay)?.let { out.add(it) }
         }
         return out
+    }
+
+    /**
+     * Resilient recovery for truncated JSON shape arrays/objects (e.g. cut off mid-array
+     * on MAX_TOKENS): scans balanced `{...}` object substrings outside JSON string literals
+     * and parses every complete shape object produced before truncation.
+     */
+    internal fun recoverPartialJsonShapeObjects(raw: String): List<JSONObject> {
+        val trimmed = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val wrapperMatch = Regex(""""(?:shapes|elements|strokes|drawings|items)"\s*:\s*\[""").find(trimmed)
+        val firstBracket = trimmed.indexOf('[')
+        val firstBrace = trimmed.indexOf('{')
+        val scanStart = when {
+            wrapperMatch != null -> wrapperMatch.range.last + 1
+            firstBracket >= 0 && (firstBrace < 0 || firstBracket < firstBrace) -> firstBracket + 1
+            else -> 0
+        }
+
+        val recovered = mutableListOf<JSONObject>()
+        var inString = false
+        var escaped = false
+        var depth = 0
+        var objStart = -1
+
+        for (idx in scanStart until trimmed.length) {
+            val c = trimmed[idx]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                '{' -> {
+                    if (depth == 0) objStart = idx
+                    depth++
+                }
+                '}' -> {
+                    if (depth > 0) {
+                        depth--
+                        if (depth == 0 && objStart >= 0) {
+                            val slice = trimmed.substring(objStart, idx + 1)
+                            runCatching { JSONObject(slice) }.getOrNull()?.let { recovered.add(it) }
+                            objStart = -1
+                            if (recovered.size >= MAX_DRAW_SHAPES) break
+                        }
+                    }
+                }
+            }
+        }
+        return recovered
     }
 
     private fun parseSingleDrawShape(
@@ -1397,7 +1464,13 @@ class JarvisVisualOverlayManager(
         val topFullscreen = fullscreenProjections.lastOrNull()
         if (topFullscreen != null) {
             val view = ensureFullscreenProjectionAttached(ctx, wm)
-            view?.updateProjection(topFullscreen, theme)
+            if (view != null) {
+                Log.i(
+                    TAG,
+                    "Showing JarvisFullscreenProjectionView id=${topFullscreen.id} htmlLen=${topFullscreen.html.length} model=${topFullscreen.modelUsed}"
+                )
+                view.updateProjection(topFullscreen, theme)
+            }
         } else {
             detachFullscreenProjectionWindow()
         }
@@ -1405,7 +1478,14 @@ class JarvisVisualOverlayManager(
         // 2. Full-screen 100% click-through marker/highlighter/pen/neon canvas (layers cleanly over projections)
         if (drawItems.isNotEmpty()) {
             val view = ensureAnnotationAttached(ctx, wm)
-            view?.updateAnnotations(drawItems, theme)
+            if (view != null) {
+                val totalShapes = drawItems.sumOf { it.shapes.size }
+                Log.i(
+                    TAG,
+                    "Showing JarvisAnnotationCanvasView layers=${drawItems.size} totalShapes=$totalShapes latestId=${drawItems.last().id}"
+                )
+                view.updateAnnotations(drawItems, theme)
+            }
         } else {
             detachAnnotationWindow()
         }
@@ -1473,6 +1553,7 @@ class JarvisVisualOverlayManager(
         return runCatching {
             wm.addView(view, params)
             annotationAttached = true
+            Log.i(TAG, "Attached JarvisAnnotationCanvasView window")
             view
         }.onFailure { err ->
             Log.w(TAG, "Unable to attach marker canvas overlay window: ${err.message}")
@@ -1499,6 +1580,7 @@ class JarvisVisualOverlayManager(
         return runCatching {
             wm.addView(view, params)
             fullscreenProjectionAttached = true
+            Log.i(TAG, "Attached JarvisFullscreenProjectionView window")
             view
         }.onFailure { err ->
             Log.w(TAG, "Unable to attach fullscreen projection WebView window: ${err.message}")
@@ -1707,6 +1789,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
 
     private var animator: ValueAnimator? = null
     private var animStartUptimeMs: Long = SystemClock.uptimeMillis()
+    private var lastAnimatorTickUptimeMs: Long = 0L
     private var elapsedSec: Float = 0f
     private val itemEntranceUptime = mutableMapOf<String, Long>()
 
@@ -1793,15 +1876,31 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    private fun isSystemAnimationEnabled(): Boolean {
+        val animatorsOn = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+        if (!animatorsOn) return false
+        val scale = runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }.getOrDefault(1f)
+        return scale > 0f
+    }
+
     private fun startAnimation() {
+        if (!isSystemAnimationEnabled()) {
+            stopAnimation()
+            return
+        }
         if (animator?.isRunning == true) return
         animStartUptimeMs = SystemClock.uptimeMillis()
+        lastAnimatorTickUptimeMs = animStartUptimeMs
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 4_000L
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener {
-                elapsedSec = (SystemClock.uptimeMillis() - animStartUptimeMs) / 1000f
+                val now = SystemClock.uptimeMillis()
+                lastAnimatorTickUptimeMs = now
+                elapsedSec = (now - animStartUptimeMs) / 1000f
                 invalidate()
             }
             start()
@@ -1814,12 +1913,19 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         if (w <= 0f || h <= 0f || annotations.isEmpty()) return
 
         val nowUptime = SystemClock.uptimeMillis()
+        val animateReveal = isSystemAnimationEnabled()
+        var needsNextFrame = false
         for (item in annotations) {
             if (item.kind != VisualOverlayKind.DRAW || item.shapes.isEmpty()) continue
             val itemStartUptime = itemEntranceUptime[item.id] ?: nowUptime
             val drawElapsedMs = (nowUptime - itemStartUptime).coerceAtLeast(0L)
             val palette = VisualOverlayColors.resolvePalette(item.accentColor, theme)
-            drawVectorShapes(canvas, w, h, item, palette, drawElapsedMs)
+            if (drawVectorShapes(canvas, w, h, item, palette, drawElapsedMs, animateReveal)) {
+                needsNextFrame = true
+            }
+        }
+        if (needsNextFrame && (animator?.isRunning != true || nowUptime - lastAnimatorTickUptimeMs > 40L)) {
+            postInvalidateOnAnimation()
         }
     }
 
@@ -1829,15 +1935,29 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         h: Float,
         item: VisualOverlayItem,
         basePalette: VisualAccentPalette,
-        drawElapsedMs: Long
-    ) {
+        drawElapsedMs: Long,
+        animateReveal: Boolean
+    ): Boolean {
         val pulse = 0.5f + 0.5f * sin(elapsedSec * 4.5f)
+        var stillRevealing = false
 
         for (shape in item.shapes) {
-            if (drawElapsedMs < shape.delayMs) continue
-            val shapeElapsedMs = (drawElapsedMs - shape.delayMs).coerceAtLeast(0L)
-            val revealT = easeOutCubic((shapeElapsedMs / STROKE_REVEAL_DURATION_MS).coerceIn(0f, 1f))
-            val fadeT = (revealT * 2.2f).coerceIn(0f, 1f)
+            val revealT: Float
+            val fadeT: Float
+            if (!animateReveal) {
+                revealT = 1f
+                fadeT = 1f
+            } else {
+                if (drawElapsedMs < shape.delayMs) {
+                    stillRevealing = true
+                    continue
+                }
+                val shapeElapsedMs = (drawElapsedMs - shape.delayMs).coerceAtLeast(0L)
+                val rawT = (shapeElapsedMs / STROKE_REVEAL_DURATION_MS).coerceIn(0f, 1f)
+                if (rawT < 1f) stillRevealing = true
+                revealT = easeOutCubic(rawT)
+                fadeT = (revealT * 2.2f).coerceIn(0f, 1f)
+            }
 
             val shapePalette = if (shape.color.isBlank() || shape.color.equals("theme", ignoreCase = true)) {
                 basePalette
@@ -2035,6 +2155,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 }
             }
         }
+        return stillRevealing
     }
 
     private fun strokeBrushPath(
@@ -2272,12 +2393,23 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             val baseline = (cy - (fm.descent + fm.ascent) * 0.5f)
                 .coerceIn(36f * density, screenH - 24f * density)
 
+            val pR = Color.red(palette.primaryArgb)
+            val pG = Color.green(palette.primaryArgb)
+            val pB = Color.blue(palette.primaryArgb)
+            val luma = (0.299f * pR + 0.587f * pG + 0.114f * pB) / 255f
+            val isDarkInk = luma < 0.48f
+
             drawTextHaloPaint.textSize = drawTextPaint.textSize
-            drawTextHaloPaint.strokeWidth = 4.5f * density
-            drawTextHaloPaint.color = Color.argb((215 * alphaT).toInt(), 6, 8, 12)
+            drawTextHaloPaint.strokeWidth = if (isDarkInk) 3.2f * density else 4.5f * density
+            drawTextHaloPaint.color = if (isDarkInk) {
+                Color.argb((220 * alphaT).toInt(), 255, 255, 255)
+            } else {
+                Color.argb((215 * alphaT).toInt(), 6, 8, 12)
+            }
             canvas.drawText(ellipsized, drawX, baseline, drawTextHaloPaint)
 
-            drawTextPaint.color = withAlpha(palette.highlightArgb, (250 * alphaT).toInt())
+            val fillInkArgb = if (isDarkInk) palette.primaryArgb else palette.highlightArgb
+            drawTextPaint.color = withAlpha(fillInkArgb, (250 * alphaT).toInt())
             canvas.drawText(ellipsized, drawX, baseline, drawTextPaint)
         }
     }

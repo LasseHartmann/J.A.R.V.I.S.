@@ -108,7 +108,10 @@ _COMPLEX_DRAW_RE = re.compile(
     r"architecture|architektur|infographic|blueprint|mind\s*map|solar\s+system|sonnensystem|"
     r"ecosystem|evaporation|condensation|precipitation|runoff|verdunstung|niederschlag|"
     r"swirls|multi[\s-]part|step[\s-]by[\s-]step|schritt[\s-]f[uü]r[\s-]schritt|detailed|detailliert|"
-    r"graph|chart|plot|timeline|layers|map|karte|scene|szene"
+    r"graph|chart|plot|timeline|layers|map|karte|scene|szene|"
+    r"hat|hats|hut|h[uü]te|worksheet|worksheets|arbeitsblatt|arbeitsbl[aä]tter|"
+    r"fill(?:\s+(?:in|out))?|ausf[uü]llen|ausf[uü]lle|answer|answers|antwort|antworten|"
+    r"people|person|personen|face|faces|gesicht|gesichter|object|objects|character|characters|figure|figures"
     r")\b",
     re.IGNORECASE,
 )

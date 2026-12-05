@@ -1857,6 +1857,18 @@ final class JarvisOrchestrator: ObservableObject {
         return true
     }
 
+    /// Slices rolling turn history to at most `maxCount` messages and advances past any leading
+    /// `.assistant` or `.tool` turns so index `0` is ALWAYS a `.user` message.
+    nonisolated static func trimHistoryCleanly(_ msgs: [LlmTurnMessage], maxCount: Int = 16) -> [LlmTurnMessage] {
+        guard maxCount > 0, !msgs.isEmpty else { return [] }
+        var start = max(0, msgs.count - maxCount)
+        while start < msgs.count && msgs[start].role != .user {
+            start += 1
+        }
+        guard start < msgs.count else { return [] }
+        return Array(msgs[start...])
+    }
+
     private func buildGeminiClient(
         modelOverride: String? = nil,
         thinkingLevelOverride: ThinkingLevel? = nil
@@ -1963,13 +1975,10 @@ final class JarvisOrchestrator: ObservableObject {
             }
             var sessionMsgs = remoteSessions[remoteOriginKey]?.messages ?? []
             sessionMsgs.append(userMsg)
-            if sessionMsgs.count > Self.remoteSessionMaxMessages {
-                sessionMsgs.removeFirst(sessionMsgs.count - Self.remoteSessionMaxMessages)
-            }
-            turnMessages = sessionMsgs
+            turnMessages = Self.trimHistoryCleanly(sessionMsgs, maxCount: Self.remoteSessionMaxMessages)
         } else {
             history.append(userMsg)
-            if history.count > 12 { history.removeFirst(history.count - 12) }
+            history = Self.trimHistoryCleanly(history, maxCount: 16)
             turnMessages = history
         }
 
@@ -2069,10 +2078,15 @@ final class JarvisOrchestrator: ObservableObject {
         var executedTraces: [String] = []
 
         let maxSteps = 14
+        var appendedAssistantThisTurn = false
         do {
             for stepNumber in 1...maxSteps {
                 if cancelRequested {
                     speechBridge.cancel()
+                    if !isRemoteDirective && !appendedAssistantThisTurn,
+                       let last = history.last, last.role == .user {
+                        history.removeLast()
+                    }
                     return "Cancelled."
                 }
                 let resp = try await llm.completeStreaming(
@@ -2101,6 +2115,7 @@ final class JarvisOrchestrator: ObservableObject {
                     toolCalls: resp.toolCalls,
                     rawGeminiParts: resp.rawGeminiParts
                 ))
+                appendedAssistantThisTurn = true
 
                 if resp.toolCalls.isEmpty {
                     rawFinalReply = resp.text
@@ -2146,7 +2161,7 @@ final class JarvisOrchestrator: ObservableObject {
                             turnMessages.append(LlmTurnMessage(role: .tool, content: parkedPrompt, toolName: tc.name, toolCallId: tc.id))
                             remoteSessions[remoteOriginKey] = RemoteSessionEntry(
                                 updatedAt: Date(),
-                                messages: Array(turnMessages.suffix(Self.remoteSessionMaxMessages))
+                                messages: Self.trimHistoryCleanly(turnMessages, maxCount: Self.remoteSessionMaxMessages)
                             )
                             speechBridge.cancel()
                             return parkedPrompt
@@ -2182,17 +2197,20 @@ final class JarvisOrchestrator: ObservableObject {
             if isRemoteDirective {
                 remoteSessions[remoteOriginKey] = RemoteSessionEntry(
                     updatedAt: Date(),
-                    messages: Array(turnMessages.suffix(Self.remoteSessionMaxMessages))
+                    messages: Self.trimHistoryCleanly(turnMessages, maxCount: Self.remoteSessionMaxMessages)
                 )
             } else {
-                history = turnMessages
-                if history.count > 12 { history.removeFirst(history.count - 12) }
+                history = Self.trimHistoryCleanly(turnMessages, maxCount: 16)
             }
             if finalReply.isEmpty && !executedTraces.isEmpty {
                 finalReply = "Completed steps: " + executedTraces.suffix(3).joined(separator: "; ")
             }
         } catch {
             speechBridge.cancel()
+            if !isRemoteDirective && !appendedAssistantThisTurn,
+               let last = history.last, last.role == .user {
+                history.removeLast()
+            }
             if !cancelRequested {
                 encounteredError = true
                 finalReply = "Error: \(error.localizedDescription)"

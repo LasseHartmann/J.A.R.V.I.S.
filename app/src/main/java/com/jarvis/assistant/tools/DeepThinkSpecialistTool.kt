@@ -8,6 +8,7 @@ import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.device.CameraPeekHelper
 import com.jarvis.assistant.services.JarvisAccessibilityService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
@@ -25,7 +26,7 @@ class DeepThinkSpecialistTool(
 
     override val spec = ToolSpec(
         name = "deep_think_specialist",
-        description = "Escalate a complex reasoning, coding, debugging, math/science, formal proof, multi-step planning, or detailed visual analysis task to the multi-tier specialist core. Automatically routes via ModelRouter to Gemini 4 Neon (DEEP) or Gemini 4 Carbon (FRONTIER) with MEDIUM thinking. Optionally attaches the current phone screen and/or rear camera photo.",
+        description = "READ-ONLY reasoning & visual analysis specialist (cannot tap, type, fill forms, or draw on screen). Escalate a complex reasoning, coding, debugging, math/science, formal proof, multi-step planning, or detailed visual analysis task to the multi-tier specialist core via ModelRouter (Gemini 4 Neon DEEP or Gemini 4 Carbon FRONTIER, MEDIUM thinking). Optionally attaches the current phone screen and/or rear camera photo. For worksheets or forms on screen, use this tool ONLY to read and solve the questions, then fill editable fields via locate_and_tap/type_text or write answers onto static PDF/image worksheets via draw_on_screen.",
         params = listOf(
             ToolParam(
                 name = "task",
@@ -120,10 +121,25 @@ class DeepThinkSpecialistTool(
             model = routeDecision.model,
             thinkingLevel = routeDecision.thinkingLevel
         )
-        val answer = client.deepThink(
-            task = promptWithNotes,
-            imagesJpeg = images
-        )
+        val answer = try {
+            client.deepThink(
+                task = promptWithNotes,
+                imagesJpeg = images
+            ).trim()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            return ToolExecutionOutput(
+                false,
+                "Deep Think Specialist (${routeDecision.model}) failed: ${err.message ?: "unknown error"}"
+            )
+        }
+        if (answer.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Deep Think Specialist (${routeDecision.model}) returned an empty response."
+            )
+        }
 
         return ToolExecutionOutput(
             success = true,

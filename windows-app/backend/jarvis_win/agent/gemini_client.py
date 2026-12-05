@@ -46,6 +46,113 @@ def resolve_thinking_level(model: str, thinking_level: str | None = None) -> str
     return "LOW"
 
 
+def _effective_max_output_tokens(model: str, thinking_level: str, requested: int) -> int:
+    """
+    Computes a safe maxOutputTokens ceiling that accounts for Gemini 4 internal thinking tokens,
+    which count against maxOutputTokens.
+    """
+    req = max(256, int(requested))
+    low_model = (model or "").strip().lower()
+    lvl = (thinking_level or "").strip().upper()
+    if lvl == "MEDIUM" or "neon" in low_model or "carbon" in low_model:
+        if req >= 8192 and "carbon" in low_model:
+            return max(12288, req)
+        return max(8192, req)
+    if lvl == "LOW" or "hydrogen" in low_model:
+        return max(4096, req)
+    return max(2048, req)
+
+
+def _has_function_response(entry: dict[str, Any]) -> bool:
+    if entry.get("role") != "user":
+        return False
+    parts = entry.get("parts") or []
+    return any(isinstance(p, dict) and "functionResponse" in p for p in parts)
+
+
+def _has_function_call(entry: dict[str, Any]) -> bool:
+    if entry.get("role") != "model":
+        return False
+    parts = entry.get("parts") or []
+    return any(isinstance(p, dict) and "functionCall" in p for p in parts)
+
+
+def _strip_dangling_function_calls(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Strips unanswered functionCall parts from a model turn; drops the turn if no non-thought parts remain."""
+    parts = [dict(p) for p in (entry.get("parts") or []) if isinstance(p, dict) and "functionCall" not in p]
+    has_non_thought = any(
+        (bool(p.get("text")) and not bool(p.get("thought", False)))
+        or "inlineData" in p
+        or "fileData" in p
+        for p in parts
+    )
+    if not has_non_thought:
+        return None
+    return {"role": "model", "parts": parts}
+
+
+def _sanitize_gemini_contents(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Sanitizes Gemini `contents` turns to prevent HTTP 400 turn-order violations
+    (leading model/functionCall turns, orphaned functionResponse turns, unanswered functionCalls
+    followed by plain user turns, and consecutive plain user turns).
+    """
+    if not contents:
+        return []
+
+    # 1. Drop leading entries until contents[0] is a plain user turn without functionResponse
+    start_idx = 0
+    while start_idx < len(contents):
+        ent = contents[start_idx]
+        if ent.get("role") == "user" and not _has_function_response(ent) and (ent.get("parts") or []):
+            break
+        start_idx += 1
+    if start_idx >= len(contents):
+        return []
+
+    # 2. Walk remaining entries enforcing valid functionCall / functionResponse / role pairing
+    kept: list[dict[str, Any]] = []
+    for raw_ent in contents[start_idx:]:
+        role = raw_ent.get("role")
+        parts = [dict(p) for p in (raw_ent.get("parts") or []) if isinstance(p, dict)]
+        if not parts:
+            continue
+        ent = {"role": role, "parts": parts}
+
+        if _has_function_response(ent):
+            if kept and _has_function_call(kept[-1]):
+                kept.append(ent)
+            elif kept and _has_function_response(kept[-1]):
+                kept[-1]["parts"].extend(parts)
+            continue
+
+        # Next entry is NOT a functionResponse user turn -> clean any dangling functionCall on previous model turn
+        if kept and _has_function_call(kept[-1]):
+            cleaned_prev = _strip_dangling_function_calls(kept[-1])
+            if cleaned_prev is None:
+                kept.pop()
+            else:
+                kept[-1] = cleaned_prev
+
+        if role == "user":
+            if kept and kept[-1].get("role") == "user" and not _has_function_response(kept[-1]):
+                kept[-1]["parts"].extend(parts)
+            else:
+                kept.append(ent)
+        elif role == "model":
+            if kept and kept[-1].get("role") == "model":
+                if _has_function_call(ent):
+                    cleaned_cur = _strip_dangling_function_calls(ent)
+                    if cleaned_cur is not None:
+                        kept[-1]["parts"].extend(cleaned_cur["parts"])
+                else:
+                    kept[-1]["parts"].extend(parts)
+            elif kept and kept[-1].get("role") == "user":
+                kept.append(ent)
+
+    return kept
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -150,7 +257,12 @@ class GeminiClient:
                 else:
                     contents.append({"role": "user", "parts": [part]})
 
-        gen_config: dict[str, Any] = {"temperature": 0.35, "maxOutputTokens": 1024}
+        contents = _sanitize_gemini_contents(contents)
+
+        gen_config: dict[str, Any] = {
+            "temperature": 0.35,
+            "maxOutputTokens": _effective_max_output_tokens(self.model, self.thinking_level, 2048),
+        }
         lower = self.model.lower()
         if lower.startswith(("gemini-4", "gemini-3")):
             gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
@@ -189,9 +301,15 @@ class GeminiClient:
         tool_calls: list[ToolCall] = []
         raw_parts: list[dict[str, Any]] = []
         block_reason = ""
+        finish_reason = ""
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
             for attempt in range(2):
+                spoken_parts = []
+                tool_calls = []
+                raw_parts = []
+                block_reason = ""
+                finish_reason = ""
                 async with client.stream(
                     "POST", url, json=payload, headers={"Accept": "text/event-stream"}
                 ) as resp:
@@ -231,6 +349,9 @@ class GeminiClient:
                             if br:
                                 block_reason = br
                             continue
+                        fr = cands[0].get("finishReason")
+                        if fr:
+                            finish_reason = str(fr).upper()
                         parts = (cands[0].get("content") or {}).get("parts") or []
                         delta_text: list[str] = []
                         for part in parts:
@@ -253,6 +374,25 @@ class GeminiClient:
                                 )
                         if delta_text and not tool_calls and on_text_delta is not None:
                             on_text_delta("".join(delta_text))
+
+                    full_text_attempt = "".join(spoken_parts).strip()
+                    if (
+                        attempt == 0
+                        and not full_text_attempt
+                        and not tool_calls
+                        and finish_reason == "MAX_TOKENS"
+                        and isinstance(payload.get("generationConfig"), dict)
+                    ):
+                        payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                        payload["generationConfig"]["maxOutputTokens"] = max(
+                            12288, int(payload["generationConfig"].get("maxOutputTokens") or 0)
+                        )
+                        log.warning(
+                            "Retrying %s complete_streaming with thinkingLevel=LOW & maxOutputTokens=%d after empty MAX_TOKENS",
+                            self.model,
+                            payload["generationConfig"]["maxOutputTokens"],
+                        )
+                        continue
                     break
 
         full_text = "".join(spoken_parts).strip()
@@ -281,12 +421,16 @@ class GeminiClient:
         system_instruction: str = (
             "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the provided desktop screenshots."
         ),
-        max_output_tokens: int = 900,
+        max_output_tokens: int = 2048,
+        response_mime_type: str | None = None,
     ) -> str:
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
-        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": max(256, int(max_output_tokens))}
+        eff_max = _effective_max_output_tokens(self.model, self.thinking_level, max_output_tokens)
+        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": eff_max}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
             gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+        if response_mime_type:
+            gen_config["responseMimeType"] = response_mime_type
 
         parts: list[dict[str, Any]] = []
         for label, jpeg_bytes in images:
@@ -307,13 +451,32 @@ class GeminiClient:
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_config,
         }
-        is_heavy = max_output_tokens > 1500 or "neon" in self.model.lower() or "carbon" in self.model.lower()
+        is_heavy = eff_max > 1500 or "neon" in self.model.lower() or "carbon" in self.model.lower()
         timeout_sec = 90.0 if is_heavy else 45.0
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
-            resp = await client.post(url, json=body)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini Vision error ({resp.status_code}): {_extract_error(resp.text)}")
-            return _parse_text_response(resp.json()) or "No visual details returned."
+            for attempt in range(2):
+                resp = await client.post(url, json=body)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Gemini Vision error ({resp.status_code}): {_extract_error(resp.text)}")
+                data = resp.json()
+                text = _parse_text_response(data)
+                if text:
+                    return text
+                cands = data.get("candidates") or []
+                finish_reason = str((cands[0].get("finishReason") if cands else "") or "").upper()
+                if attempt == 0 and (finish_reason == "MAX_TOKENS" or "thinkingConfig" in gen_config):
+                    if "thinkingConfig" in gen_config:
+                        gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                    gen_config["maxOutputTokens"] = max(12288, int(gen_config.get("maxOutputTokens") or 0))
+                    log.warning(
+                        "Retrying %s analyze_images with thinkingLevel=LOW & maxOutputTokens=%d (finishReason=%s)",
+                        self.model,
+                        gen_config["maxOutputTokens"],
+                        finish_reason or "EMPTY",
+                    )
+                    continue
+                break
+            return "No visual details returned."
 
     async def grounded_web_search(self, query: str) -> str:
         """Uses Gemini's built-in {'google_search': {}} grounding (kept separate from functionDeclarations)."""
@@ -356,10 +519,12 @@ class GeminiClient:
             "You are J.A.R.V.I.S. Tier 2 Deep Think Specialist. Provide a thorough, accurate, well-structured "
             "engineering or analytical answer in the exact same language as the task."
         ),
+        max_output_tokens: int = 8192,
     ) -> str:
         """Invokes the configured strong model (default gemini-4-neon, thinkingLevel=MEDIUM) for complex tasks."""
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
-        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": 2048}
+        eff_max = _effective_max_output_tokens(self.model, self.thinking_level, max_output_tokens)
+        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": eff_max}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
             gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
@@ -383,10 +548,25 @@ class GeminiClient:
             "generationConfig": gen_config,
         }
         async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
-            resp = await client.post(url, json=body)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini Deep Think error ({resp.status_code}): {_extract_error(resp.text)}")
-            return _parse_text_response(resp.json()) or "No specialist analysis returned."
+            for attempt in range(2):
+                resp = await client.post(url, json=body)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Gemini Deep Think error ({resp.status_code}): {_extract_error(resp.text)}")
+                data = resp.json()
+                text = _parse_text_response(data)
+                if text:
+                    return text
+                if attempt == 0:
+                    if "thinkingConfig" in gen_config:
+                        gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                    gen_config["maxOutputTokens"] = max(16384, int(gen_config.get("maxOutputTokens") or 0))
+                    log.warning(
+                        "Retrying %s deep_think with thinkingLevel=LOW & maxOutputTokens=%d after empty response",
+                        self.model,
+                        gen_config["maxOutputTokens"],
+                    )
+                    continue
+            raise RuntimeError("Gemini Deep Think returned an empty response (token budget exhausted).")
 
     async def classify_voice_confirmation(self, wav_bytes: bytes) -> str:
         """Quickly classifies a short spoken confirmation reply into APPROVE / REJECT / UNKNOWN."""
