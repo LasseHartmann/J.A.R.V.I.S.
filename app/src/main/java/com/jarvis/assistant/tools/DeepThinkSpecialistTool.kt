@@ -2,19 +2,20 @@ package com.jarvis.assistant.tools
 
 import android.content.Context
 import com.jarvis.assistant.agent.GeminiLlmClient
-import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.ModelRouter
 import com.jarvis.assistant.agent.RiskLevel
-import com.jarvis.assistant.agent.ThinkingLevel
+import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.device.CameraPeekHelper
 import com.jarvis.assistant.services.JarvisAccessibilityService
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 /**
- * Tier 2 Deep Reasoning Specialist Tool.
- * Escalates complex coding, debugging, architectural planning, math/logic, or detailed
- * visual analysis tasks to Gemini 4 Neon (thinkingLevel = MEDIUM).
+ * Multi-Tier Deep & Frontier Reasoning Specialist Tool (v5.6.0).
+ * Automatically routes complex coding, debugging, architectural planning, math/science, or detailed
+ * visual analysis tasks via [ModelRouter] to Gemini 4 Neon (DEEP, MEDIUM thinking) or upgrades
+ * formal proofs, advanced math/physics, and deep security/system design to Gemini 4 Carbon (FRONTIER).
  */
 class DeepThinkSpecialistTool(
     private val context: Context?,
@@ -24,12 +25,12 @@ class DeepThinkSpecialistTool(
 
     override val spec = ToolSpec(
         name = "deep_think_specialist",
-        description = "Escalate a complex reasoning, coding, debugging, multi-step planning, math/logic, or detailed visual analysis task to the Tier 2 specialist model (Gemini 4 Neon with MEDIUM thinking). Optionally attaches a screenshot of the current phone screen and/or a rear camera photo.",
+        description = "Escalate a complex reasoning, coding, debugging, math/science, formal proof, multi-step planning, or detailed visual analysis task to the multi-tier specialist core. Automatically routes via ModelRouter to Gemini 4 Neon (DEEP) or Gemini 4 Carbon (FRONTIER) with MEDIUM thinking. Optionally attaches the current phone screen and/or rear camera photo.",
         params = listOf(
             ToolParam(
                 name = "task",
                 type = "string",
-                description = "Full description of the complex reasoning, coding, debugging, planning, or visual analysis task.",
+                description = "Full description of the complex reasoning, coding, debugging, proof, planning, or visual analysis task.",
                 required = true
             ),
             ToolParam(
@@ -43,6 +44,13 @@ class DeepThinkSpecialistTool(
                 type = "boolean",
                 description = "Optional. Set true to capture and attach a rear camera photo for deep real-world visual analysis.",
                 required = false
+            ),
+            ToolParam(
+                name = "complexity",
+                type = "string",
+                description = "Optional tier override: 'auto' (default, automatically chooses Gemini 4 Neon or upgrades to Gemini 4 Carbon for proofs/frontier math/system design), 'deep' (Gemini 4 Neon), or 'frontier' (Gemini 4 Carbon).",
+                required = false,
+                enumValues = listOf("auto", "deep", "frontier")
             )
         ),
         defaultRisk = RiskLevel.SAFE
@@ -61,6 +69,7 @@ class DeepThinkSpecialistTool(
 
         val includeScreen = args.optBoolean("include_screen", false)
         val includeCamera = args.optBoolean("include_camera", false)
+        val complexity = args.optString("complexity", "auto").trim().ifBlank { "auto" }
 
         val images = mutableListOf<Pair<String, ByteArray>>()
         val notes = mutableListOf<String>()
@@ -94,7 +103,12 @@ class DeepThinkSpecialistTool(
             }
         }
 
-        val strongModel = settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId }
+        val routeDecision = ModelRouter.route(
+            text = task,
+            settings = settings,
+            taskKind = TaskKind.DEEP_THINK,
+            requestedComplexity = complexity
+        )
         val promptWithNotes = if (notes.isEmpty()) {
             task
         } else {
@@ -103,8 +117,8 @@ class DeepThinkSpecialistTool(
 
         val client = GeminiLlmClient(
             apiKey = settings.geminiApiKey,
-            model = strongModel,
-            thinkingLevel = ThinkingLevel.MEDIUM.apiValue
+            model = routeDecision.model,
+            thinkingLevel = routeDecision.thinkingLevel
         )
         val answer = client.deepThink(
             task = promptWithNotes,
@@ -115,8 +129,10 @@ class DeepThinkSpecialistTool(
             success = true,
             message = answer,
             data = JSONObject()
-                .put("model", strongModel)
-                .put("thinking_level", ThinkingLevel.MEDIUM.apiValue)
+                .put("model", routeDecision.model)
+                .put("tier", routeDecision.tier.name.lowercase())
+                .put("thinking_level", routeDecision.thinkingLevel)
+                .put("route_reason", routeDecision.reason)
                 .put("attached_images", images.size)
         )
     }

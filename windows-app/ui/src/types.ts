@@ -246,16 +246,11 @@ export interface PairingQrPayload {
   expires_in_sec: number;
 }
 
-export type VisualPreset =
-  | "custom"
-  | "draw"
-  | "timeline"
-  | "bullet_points"
-  | "highlight"
-  | "circle"
-  | "callout"
-  | "steps"
-  | "stats";
+export type VisualOverlayKind = "draw" | "project";
+
+export type VisualProjectMode = "fullscreen" | "card";
+
+export type DrawBrush = "marker" | "highlighter" | "pen" | "neon";
 
 export type VisualPosition =
   | "top_right"
@@ -265,7 +260,15 @@ export type VisualPosition =
   | "bottom_left"
   | "center";
 
-export type VisualAccentColor = "theme" | "amber" | "cyan" | "emerald" | "red" | "white";
+export type VisualAccentColor =
+  | "theme"
+  | "amber"
+  | "cyan"
+  | "emerald"
+  | "red"
+  | "yellow"
+  | "pink"
+  | "white";
 
 export type DrawShapeType =
   | "freehand"
@@ -278,6 +281,8 @@ export type DrawShapeType =
 
 export interface DrawShape {
   type: DrawShapeType;
+  brush?: DrawBrush;
+  delay_ms?: number;
   color?: string;
   stroke_width?: number;
   fill?: boolean;
@@ -307,40 +312,24 @@ export interface DrawShape {
   to_target?: string;
 }
 
-export interface VisualOverlayItemData {
-  time?: string;
-  title?: string;
-  detail?: string;
-  status?: "done" | "active" | "pending" | string;
-  done?: boolean;
-  active?: boolean;
-  label?: string;
-  value?: string;
-  note?: string;
-}
-
 export interface VisualOverlayEntry {
   id: string;
-  preset: VisualPreset;
-  title: string;
-  subtitle: string;
-  items: VisualOverlayItemData[];
+  kind: VisualOverlayKind;
+  mode?: VisualProjectMode | null;
+  title?: string;
+  subtitle?: string;
   html?: string;
   shapes?: DrawShape[];
+  model_used?: string;
   card_width?: number | null;
   card_height?: number | null;
   interactive?: boolean;
-  box_2d: [number, number, number, number] | null;
-  x: number | null;
-  y: number | null;
-  width: number | null;
-  height: number | null;
-  monitor_index: number;
-  position: VisualPosition;
-  accent_color: VisualAccentColor;
-  created_at_ms: number;
-  expires_at_ms: number | null;
-  duration_sec: number;
+  monitor_index?: number;
+  position?: VisualPosition;
+  accent_color?: VisualAccentColor | string;
+  created_at_ms?: number;
+  expires_at_ms?: number | null;
+  duration_sec?: number;
 }
 
 declare global {

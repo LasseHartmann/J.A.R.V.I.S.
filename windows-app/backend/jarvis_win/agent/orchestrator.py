@@ -35,6 +35,7 @@ from ..tools.registry import ToolRegistry
 from ..tools.windows_uia import set_abort_event
 from .gemini_client import GeminiClient, LlmMessage, OpenAICompatibleClient
 from .local_reflex import execute_local_reflex, match_local_reflex
+from .model_router import ModelRouteDecision, ModelTier, route_model_for_task
 from .persona import (
     LanguageTagStreamFilter,
     build_system_prompt,
@@ -45,40 +46,15 @@ from .persona import (
 
 log = logging.getLogger("jarvis.orchestrator")
 
-_COMPLEXITY_KEYWORDS_RE = re.compile(
-    r"\b(?:"
-    r"debug|debugging|refactor|refactoring|stack\s*trace|traceback|exception|architecture|"
-    r"algorithm|optimize|benchmark|implement|code\s+review|unit\s+test|bug\s*fix|root\s+cause|"
-    r"memory\s+leak|deadlock|concurrency|sql\s+query|regex|write\s+(?:a\s+)?(?:python\s+|typescript\s+|powershell\s+)?(?:script|code|function|class)|"
-    r"step[\s-]by[\s-]step|detailed\s+plan|multi[\s-]step|compare\s+and\s+contrast|pros\s+and\s+cons|"
-    r"trade[\s-]?offs|analyze\s+in\s+detail|deep\s+dive|explain\s+in\s+detail|"
-    r"schritt[\s-]für[\s-]schritt|schritt[\s-]fuer[\s-]schritt|detailliert|architektur|debuggen|"
-    r"refaktor|fehlermeldung|analysiere\s+ausführlich|analysiere\s+ausfuehrlich|"
-    r"vergleiche\s+ausführlich|vor-\s*und\s+nachteile|code\s+schreiben|skript\s+schreiben|"
-    r"plan\s+erstellen|mehrstufig"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
 def should_escalate_to_strong_model(text: str, settings: JarvisWinSettings) -> bool:
     """
-    Lightweight Tier 2 pre-flight router: returns True when auto_escalate_strong_model is enabled
-    and a typed prompt clearly requests complex coding, debugging, or multi-step planning.
+    Backward-compatible pre-flight escalation check delegating to model_router.route_model_for_task().
+    Returns True when the chat turn auto-routes to DEEP (gemini-4-neon) or FRONTIER (gemini-4-carbon).
     """
-    if not settings.auto_escalate_strong_model:
-        return False
-    if (settings.provider or "GEMINI").upper() != "GEMINI":
-        return False
-    cur_model = (settings.gemini_model or "").lower()
-    if "neon" in cur_model or "carbon" in cur_model:
-        return False
-    clean = (text or "").strip()
-    if not clean:
-        return False
-    if len(clean) > 220:
-        return True
-    return bool(_COMPLEXITY_KEYWORDS_RE.search(clean))
+    return route_model_for_task(text, settings, task_kind="chat").tier in (
+        ModelTier.DEEP.value,
+        ModelTier.FRONTIER.value,
+    )
 
 
 _REMOTE_SESSION_TTL_SEC = 300.0
@@ -202,6 +178,8 @@ class JarvisOrchestrator:
     ) -> GeminiClient:
         s = self._settings_store.current
         model = (model_override or s.gemini_model).strip() or "gemini-4-hydrogen"
+        if "argon" in model.lower():
+            model = "gemini-4-neon" if model_override else "gemini-4-hydrogen"
         thinking = thinking_level_override if model_override else (thinking_level_override or s.thinking_level)
         return GeminiClient(api_key=s.gemini_api_key, model=model, thinking_level=thinking)
 
@@ -210,6 +188,8 @@ class JarvisOrchestrator:
         escalate: bool = False,
         require_gemini: bool = False,
         remote_directive: bool = False,
+        model_override: str | None = None,
+        thinking_level_override: str | None = None,
     ) -> GeminiClient | OpenAICompatibleClient:
         s = self._settings_store.current
         if not require_gemini and (s.provider or "GEMINI").upper() == "OPENAI_COMPATIBLE":
@@ -218,8 +198,18 @@ class JarvisOrchestrator:
                 model=s.open_ai_model,
                 base_url=s.open_ai_base_url,
             )
+        if model_override:
+            clean_override = model_override.strip()
+            if "argon" in clean_override.lower():
+                clean_override = "gemini-4-neon"
+            return self.build_gemini_client(
+                model_override=clean_override,
+                thinking_level_override=thinking_level_override,
+            )
         if escalate:
             strong = (s.strong_model or "gemini-4-neon").strip() or "gemini-4-neon"
+            if "argon" in strong.lower():
+                strong = "gemini-4-neon"
             return self.build_gemini_client(model_override=strong, thinking_level_override="MEDIUM")
         # Inbound cross-device directives need full Gemini 4 reasoning & multi-step UI tool-calling;
         # automatically upgrade off Flash-Lite + MINIMAL to Gemini 4 Hydrogen (LOW).
@@ -1252,19 +1242,43 @@ class JarvisOrchestrator:
                 self._history = self._history[-12:]
             turn_history = self._history
 
-        escalate = (audio_wav is None) and should_escalate_to_strong_model(effective_text, s)
-        if escalate:
+        route: ModelRouteDecision | None = None
+        if audio_wav is None:
+            route = route_model_for_task(effective_text, s, task_kind="chat")
+        escalate = bool(route is not None and route.tier != ModelTier.FAST.value)
+        model_override = route.model if escalate and route is not None else None
+        thinking_override = route.thinking_level if escalate and route is not None else None
+        if escalate and route is not None:
             log.info(
-                "Auto-escalating complex turn to %s (thinkingLevel=MEDIUM)",
-                s.strong_model or "gemini-4-neon",
+                "Auto-routing turn [%s] -> %s (%s): %s",
+                route.tier,
+                route.model,
+                route.thinking_level,
+                route.reason,
             )
         elif is_remote_directive and "flash-lite" in (s.gemini_model or "").lower():
             log.info("Upgrading remote mesh directive from %s to gemini-4-hydrogen (LOW)", s.gemini_model)
-        llm_client = self.build_llm_client(
-            escalate=escalate,
-            require_gemini=(audio_wav is not None),
-            remote_directive=is_remote_directive,
-        )
+        if escalate and model_override:
+            try:
+                llm_client = self.build_llm_client(
+                    escalate=escalate,
+                    require_gemini=(audio_wav is not None),
+                    remote_directive=is_remote_directive,
+                    model_override=model_override,
+                    thinking_level_override=thinking_override,
+                )
+            except TypeError:
+                llm_client = self.build_llm_client(
+                    escalate=escalate,
+                    require_gemini=(audio_wav is not None),
+                    remote_directive=is_remote_directive,
+                )
+        else:
+            llm_client = self.build_llm_client(
+                escalate=escalate,
+                require_gemini=(audio_wav is not None),
+                remote_directive=is_remote_directive,
+            )
         memories = self._db.list_memories()
         protocols = self._db.list_protocols()
         mesh_devices = self._phone_hub.list_mesh_devices_with_status() if self._phone_hub else []

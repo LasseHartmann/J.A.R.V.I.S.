@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Pencil, X } from "lucide-react";
+import { Pencil, Sparkles, X } from "lucide-react";
 import { resolveFinish, StarkFinish } from "../theme/starkTheme";
 import {
+  DrawBrush,
   DrawShape,
   VisualAccentColor,
   VisualOverlayEntry,
@@ -15,8 +16,6 @@ interface ResolvedAccent {
   bright: string;
 }
 
-const SCREEN_ANNOTATION_SET = new Set(["draw", "highlight", "circle", "callout"]);
-const BOX_ANNOTATION_SET = new Set(["highlight", "circle", "callout"]);
 const ALL_POSITIONS: VisualPosition[] = [
   "top_right",
   "top_left",
@@ -25,6 +24,17 @@ const ALL_POSITIONS: VisualPosition[] = [
   "bottom_left",
   "center",
 ];
+
+const BRUSH_DEFAULT_WIDTHS: Record<DrawBrush, number> = {
+  highlighter: 26,
+  marker: 7,
+  neon: 5,
+  pen: 3,
+};
+
+function clamp(val: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, val));
+}
 
 function hexToRgbString(hex: string): string {
   const clean = (hex || "").trim().replace(/^#/, "");
@@ -89,6 +99,20 @@ function resolveAccentPalette(
         soft: "rgba(248, 113, 113, 0.16)",
         bright: "#FEE2E2",
       };
+    case "yellow":
+      return {
+        primary: "#FDE047",
+        rgb: "253, 224, 71",
+        soft: "rgba(253, 224, 71, 0.18)",
+        bright: "#FEF9C3",
+      };
+    case "pink":
+      return {
+        primary: "#F472B6",
+        rgb: "244, 114, 182",
+        soft: "rgba(244, 114, 182, 0.16)",
+        bright: "#FCE7F3",
+      };
     case "white":
       return {
         primary: "#F4F4F5",
@@ -120,44 +144,31 @@ function resolveShapePalette(
   return resolveAccentPalette(clean, themeFinish);
 }
 
-function presetBadgeLabel(preset: string): string {
-  switch (preset) {
-    case "custom":
-      return "CUSTOM HUD";
-    case "draw":
-      return "SCREEN DRAW";
-    case "timeline":
-      return "TIMELINE";
-    case "bullet_points":
-      return "BRIEFING";
-    case "steps":
-      return "SEQUENCE";
-    case "stats":
-      return "METRICS";
-    case "highlight":
-      return "TARGET LOCK";
-    case "circle":
-      return "FOCUS RING";
-    case "callout":
-      return "CALLOUT";
+function resolveBrush(raw: string | undefined): DrawBrush {
+  switch ((raw || "").trim().toLowerCase()) {
+    case "highlighter":
+      return "highlighter";
+    case "pen":
+      return "pen";
+    case "neon":
+      return "neon";
     default:
-      return "HUD";
+      return "marker";
   }
 }
 
-function clamp(val: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, val));
+function formatModelBadge(modelUsed?: string): string {
+  const clean = (modelUsed || "").trim().toLowerCase();
+  if (!clean) return "";
+  if (clean.includes("carbon")) return "CARBON";
+  if (clean.includes("neon")) return "NEON";
+  if (clean.includes("hydrogen")) return "HYDROGEN";
+  if (clean.includes("flash-lite")) return "FLASH-LITE";
+  const parts = clean.split(/[-_/]/).filter(Boolean);
+  return (parts[parts.length - 1] || clean).toUpperCase().slice(0, 12);
 }
 
-export function wrapCustomHtml(rawHtml: string, accentHex: string): string {
-  const safeAccent = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(
-    (accentHex || "").trim()
-  )
-    ? accentHex.trim()
-    : "#F0B44C";
-  const accentRgb = hexToRgbString(safeAccent);
-
-  // If the AI produced a full HTML document, lift any inline <style> blocks and extract <body>
+function extractDocumentParts(rawHtml: string): { extraHeadStyles: string; bodyContent: string } {
   let extraHeadStyles = "";
   let bodyContent = rawHtml || "";
   if (/<html[\s>]/i.test(bodyContent) || /<body[\s>]/i.test(bodyContent)) {
@@ -173,6 +184,65 @@ export function wrapCustomHtml(rawHtml: string, accentHex: string): string {
       bodyContent = bodyMatch[1];
     }
   }
+  return { extraHeadStyles, bodyContent };
+}
+
+export function wrapFullscreenProjectionHtml(rawHtml: string, accentHex: string): string {
+  const safeAccent = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(
+    (accentHex || "").trim()
+  )
+    ? accentHex.trim()
+    : "#F0B44C";
+  const accentRgb = hexToRgbString(safeAccent);
+  const { extraHeadStyles, bodyContent } = extractDocumentParts(rawHtml);
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;" />
+<style>
+  :root {
+    --accent: ${safeAccent};
+    --accent-rgb: ${accentRgb};
+    --accent-soft: rgba(${accentRgb}, 0.16);
+    --text: #f8fafc;
+    --muted: #cbd5e1;
+    --border: rgba(255, 255, 255, 0.14);
+  }
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    overflow: hidden !important;
+    background: transparent !important;
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    pointer-events: none !important;
+    user-select: none;
+  }
+</style>
+${extraHeadStyles}
+</head>
+<body>
+${bodyContent}
+</body>
+</html>`;
+}
+
+export function wrapCardHtml(rawHtml: string, accentHex: string): string {
+  const safeAccent = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(
+    (accentHex || "").trim()
+  )
+    ? accentHex.trim()
+    : "#F0B44C";
+  const accentRgb = hexToRgbString(safeAccent);
+  const { extraHeadStyles, bodyContent } = extractDocumentParts(rawHtml);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -194,7 +264,7 @@ export function wrapCustomHtml(rawHtml: string, accentHex: string): string {
   }
   html, body {
     margin: 0;
-    padding: 2px 4px 6px 2px;
+    padding: 4px 6px 8px 4px;
     width: 100%;
     min-height: 100%;
     background: transparent;
@@ -290,7 +360,6 @@ function buildSmoothFreehandPath(
     return closed ? `${segs.join(" ")} Z` : segs.join(" ");
   }
 
-  // Smooth quadratic Bezier midpoint spline (Catmull-like silky stroke)
   const parts: string[] = [`M ${pts[0][0]} ${pts[0][1]}`];
   for (let i = 1; i < pts.length - 1; i++) {
     const [cx, cy] = pts[i];
@@ -333,7 +402,6 @@ function computeArrowGeometry(
   const ctrlX = clamp(mx - dy * bend * 0.45, -80, 1080);
   const ctrlY = clamp(my + dx * bend * 0.45, -80, 1080);
 
-  // Compute arrowhead in native pixel space so it never stretches on ultrawide displays
   const safeVw = Math.max(320, vw);
   const safeVh = Math.max(240, vh);
   const endPxX = (x2 / 1000) * safeVw;
@@ -347,15 +415,15 @@ function computeArrowGeometry(
   const tanY = Math.abs(bend) > 0.001 ? endPxY - ctrlPxY : endPxY - startPxY;
   const ang = Math.atan2(tanY, tanX);
 
-  const headLenPx = clamp(13 + strokeWidth * 1.5, 13, 28);
+  const headLenPx = clamp(14 + strokeWidth * 1.4, 14, 34);
   const spread = 0.43;
 
   const w1PxX = endPxX - headLenPx * Math.cos(ang - spread);
   const w1PxY = endPxY - headLenPx * Math.sin(ang - spread);
   const w2PxX = endPxX - headLenPx * Math.cos(ang + spread);
   const w2PxY = endPxY - headLenPx * Math.sin(ang + spread);
-  const shaftEndPxX = endPxX - headLenPx * 0.65 * Math.cos(ang);
-  const shaftEndPxY = endPxY - headLenPx * 0.65 * Math.sin(ang);
+  const shaftEndPxX = endPxX - headLenPx * 0.62 * Math.cos(ang);
+  const shaftEndPxY = endPxY - headLenPx * 0.62 * Math.sin(ang);
 
   const toNormX = (px: number) => (px / safeVw) * 1000;
   const toNormY = (py: number) => (py / safeVh) * 1000;
@@ -371,7 +439,6 @@ function computeArrowGeometry(
     w1PxY
   ).toFixed(2)} ${toNormX(w2PxX).toFixed(2)},${toNormY(w2PxY).toFixed(2)}`;
 
-  // Bezier midpoint at t = 0.5
   const midX = 0.25 * x1 + 0.5 * ctrlX + 0.25 * x2;
   const midY = 0.25 * y1 + 0.5 * ctrlY + 0.25 * y2;
 
@@ -399,7 +466,6 @@ function resolveCircleRadiiNorm(
     };
   }
 
-  // Keep true circles visually round regardless of monitor aspect ratio (16:9, 21:9, 32:9)
   const radNorm = clamp(shape.radius ?? shape.rx ?? shape.ry ?? 45, 4, 500);
   const safeVw = Math.max(320, vw);
   const safeVh = Math.max(240, vh);
@@ -422,40 +488,60 @@ function extractFirstSvgPathAnchor(d: string): [number, number] {
   return [500, 120];
 }
 
-function computePixelBox(
-  entry: VisualOverlayEntry,
-  vw: number,
-  vh: number
-): { left: number; top: number; width: number; height: number; cx: number; cy: number } {
-  if (entry.box_2d && entry.box_2d.length === 4) {
-    const [ymin, xmin, ymax, xmax] = entry.box_2d;
-    const left = (clamp(xmin, 0, 1000) / 1000) * vw;
-    const top = (clamp(ymin, 0, 1000) / 1000) * vh;
-    const right = (clamp(xmax, 0, 1000) / 1000) * vw;
-    const bottom = (clamp(ymax, 0, 1000) / 1000) * vh;
-    const width = Math.max(24, right - left);
-    const height = Math.max(20, bottom - top);
-    return {
-      left,
-      top,
-      width,
-      height,
-      cx: left + width / 2,
-      cy: top + height / 2,
-    };
+interface BrushRenderProps {
+  linecap: "round" | "square";
+  linejoin: "round" | "bevel";
+  strokeOpacity: number;
+  filter: string | undefined;
+  groupClassName: string;
+  coreSheenWidth: number | null;
+  coreSheenOpacity: number;
+}
+
+function getBrushRenderProps(brush: DrawBrush, sw: number): BrushRenderProps {
+  switch (brush) {
+    case "highlighter":
+      return {
+        linecap: "square",
+        linejoin: "bevel",
+        strokeOpacity: 0.36,
+        filter: undefined,
+        groupClassName: "visual-brush-highlighter",
+        coreSheenWidth: null,
+        coreSheenOpacity: 0,
+      };
+    case "pen":
+      return {
+        linecap: "round",
+        linejoin: "round",
+        strokeOpacity: 0.96,
+        filter: "url(#jarvis-pen-shadow)",
+        groupClassName: "visual-brush-pen",
+        coreSheenWidth: null,
+        coreSheenOpacity: 0,
+      };
+    case "neon":
+      return {
+        linecap: "round",
+        linejoin: "round",
+        strokeOpacity: 0.96,
+        filter: "url(#jarvis-neon-glow)",
+        groupClassName: "visual-brush-neon",
+        coreSheenWidth: Math.max(1.4, sw * 0.38),
+        coreSheenOpacity: 0.82,
+      };
+    default:
+      // Real marker: bold smooth rounded ink with subtle double-stroke sheen + organic glow
+      return {
+        linecap: "round",
+        linejoin: "round",
+        strokeOpacity: 0.9,
+        filter: "url(#jarvis-marker-glow)",
+        groupClassName: "visual-brush-marker",
+        coreSheenWidth: Math.max(1.5, sw * 0.32),
+        coreSheenOpacity: 0.28,
+      };
   }
-  const cx = (clamp(entry.x ?? 500, 0, 1000) / 1000) * vw;
-  const cy = (clamp(entry.y ?? 500, 0, 1000) / 1000) * vh;
-  const width = Math.max(28, (clamp(entry.width ?? 160, 16, 1000) / 1000) * vw);
-  const height = Math.max(24, (clamp(entry.height ?? 90, 16, 1000) / 1000) * vh);
-  return {
-    left: cx - width / 2,
-    top: cy - height / 2,
-    width,
-    height,
-    cx,
-    cy,
-  };
 }
 
 interface DrawHtmlOverlayItem {
@@ -466,6 +552,7 @@ interface DrawHtmlOverlayItem {
   text: string;
   size: number;
   badge: boolean;
+  delayMs: number;
   palette: ResolvedAccent;
 }
 
@@ -559,25 +646,25 @@ export const VisualStageView: React.FC = () => {
     };
   }, []);
 
-  // Reset hover lock whenever all visuals clear so mouse events never remain captured
   useEffect(() => {
     if (items.length === 0 && hoveredInteractive) {
       setHoveredInteractive(false);
     }
   }, [items.length, hoveredInteractive]);
 
-  // Select target display index (prefer latest screen annotation/drawing's monitor_index, else latest item)
+  // Select target display index (prefer latest fullscreen projection or draw monitor_index, else latest item)
   const targetMonitorIndex = useMemo(() => {
     if (items.length === 0) return 0;
     for (let i = items.length - 1; i >= 0; i--) {
-      if (SCREEN_ANNOTATION_SET.has(items[i].preset) && items[i].monitor_index >= 1) {
-        return items[i].monitor_index;
+      const it = items[i];
+      const idx = it.monitor_index ?? 0;
+      if ((it.kind === "draw" || it.mode === "fullscreen") && idx >= 1) {
+        return idx;
       }
     }
     for (let i = items.length - 1; i >= 0; i--) {
-      if (items[i].monitor_index >= 1) {
-        return items[i].monitor_index;
-      }
+      const idx = items[i].monitor_index ?? 0;
+      if (idx >= 1) return idx;
     }
     return 0;
   }, [items]);
@@ -591,37 +678,36 @@ export const VisualStageView: React.FC = () => {
     });
   }, [items.length, targetMonitorIndex, hoveredInteractive]);
 
-  const dismissOverlay = useCallback((overlayId: string) => {
+  const dismissOverlay = useCallback((overlayId?: string) => {
     setHoveredInteractive(false);
     const ws = wsRef.current;
+    const payload = overlayId
+      ? { type: "dismiss_visual", overlay_id: overlayId }
+      : { type: "dismiss_visual" };
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "dismiss_visual", overlay_id: overlayId }));
+      ws.send(JSON.stringify(payload));
     } else {
       const base = window.jarvisDesktop?.backendBaseUrl || "http://127.0.0.1:8765";
       void fetch(`${base}/ui/visuals/dismiss`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ overlay_id: overlayId }),
+        body: JSON.stringify(overlayId ? { overlay_id: overlayId } : {}),
       }).catch(() => {});
     }
-    setItems((prev) => prev.filter((item) => item.id !== overlayId));
+    if (overlayId) {
+      setItems((prev) => prev.filter((item) => item.id !== overlayId));
+    } else {
+      setItems([]);
+    }
   }, []);
 
-  const drawEntries = useMemo(
-    () => items.filter((it) => it.preset === "draw"),
+  const fullscreenProjections = useMemo(
+    () => items.filter((it) => it.kind === "project" && it.mode === "fullscreen" && Boolean(it.html)),
     [items]
   );
 
-  const dismissAllDrawings = useCallback(() => {
-    setHoveredInteractive(false);
-    const ids = drawEntries.map((d) => d.id);
-    for (const id of ids) {
-      dismissOverlay(id);
-    }
-  }, [drawEntries, dismissOverlay]);
-
-  const annotations = useMemo(
-    () => items.filter((it) => BOX_ANNOTATION_SET.has(it.preset)),
+  const drawEntries = useMemo(
+    () => items.filter((it) => it.kind === "draw"),
     [items]
   );
 
@@ -635,20 +721,34 @@ export const VisualStageView: React.FC = () => {
       center: [],
     };
     for (const it of items) {
-      if (!SCREEN_ANNOTATION_SET.has(it.preset)) {
-        const pos: VisualPosition = ALL_POSITIONS.includes(it.position)
-          ? it.position
-          : "top_right";
+      if (it.kind === "project" && it.mode !== "fullscreen" && it.html) {
+        const pos: VisualPosition =
+          it.position && ALL_POSITIONS.includes(it.position) ? it.position : "top_right";
         grouped[pos].push(it);
       }
     }
     return grouped;
   }, [items]);
 
+  const clearCanvasOverlays = useCallback(() => {
+    setHoveredInteractive(false);
+    const canvasIds = [
+      ...drawEntries.map((d) => d.id),
+      ...fullscreenProjections.map((p) => p.id),
+    ];
+    if (canvasIds.length === items.length) {
+      dismissOverlay();
+      return;
+    }
+    for (const id of canvasIds) {
+      dismissOverlay(id);
+    }
+  }, [drawEntries, fullscreenProjections, items.length, dismissOverlay]);
+
   const vw = viewport.w;
   const vh = viewport.h;
 
-  // Collect crisp native-DPI HTML text & label chips for active draw overlays
+  // Collect native-DPI crisp HTML floating text & shape label chips for draw overlays
   const drawHtmlItems = useMemo<DrawHtmlOverlayItem[]>(() => {
     const out: DrawHtmlOverlayItem[] = [];
     for (const entry of drawEntries) {
@@ -657,6 +757,7 @@ export const VisualStageView: React.FC = () => {
       shapes.forEach((shape, idx) => {
         const pal = resolveShapePalette(shape.color, entryPal, themeFinish);
         const key = `${entry.id}-txt-${idx}`;
+        const delayMs = clamp(shape.delay_ms ?? idx * 110, 0, 10000);
 
         if (shape.type === "text" && shape.text && shape.x != null && shape.y != null) {
           out.push({
@@ -667,6 +768,7 @@ export const VisualStageView: React.FC = () => {
             text: shape.text,
             size: clamp(shape.size ?? 18, 10, 64),
             badge: shape.badge !== false,
+            delayMs,
             palette: pal,
           });
           return;
@@ -690,6 +792,7 @@ export const VisualStageView: React.FC = () => {
             text: shape.label,
             size: 12.5,
             badge: true,
+            delayMs,
             palette: pal,
           });
         } else if (shape.type === "line" && shape.from && shape.to) {
@@ -701,14 +804,17 @@ export const VisualStageView: React.FC = () => {
             text: shape.label,
             size: 12.5,
             badge: true,
+            delayMs,
             palette: pal,
           });
         } else if (shape.type === "arrow" && shape.from && shape.to) {
+          const brush = resolveBrush(shape.brush);
+          const sw = clamp(shape.stroke_width ?? BRUSH_DEFAULT_WIDTHS[brush], 1, 48);
           const geom = computeArrowGeometry(
             shape.from,
             shape.to,
             shape.curve ?? 0,
-            shape.stroke_width ?? 3,
+            sw,
             vw,
             vh
           );
@@ -720,6 +826,7 @@ export const VisualStageView: React.FC = () => {
             text: shape.label,
             size: 12.5,
             badge: true,
+            delayMs,
             palette: pal,
           });
         } else if (
@@ -738,6 +845,7 @@ export const VisualStageView: React.FC = () => {
             text: shape.label,
             size: 12.5,
             badge: true,
+            delayMs,
             palette: pal,
           });
         } else if (shape.type === "circle" && shape.x != null && shape.y != null) {
@@ -751,6 +859,7 @@ export const VisualStageView: React.FC = () => {
             text: shape.label,
             size: 12.5,
             badge: true,
+            delayMs,
             palette: pal,
           });
         } else if (shape.type === "svg_path" && shape.d) {
@@ -763,6 +872,7 @@ export const VisualStageView: React.FC = () => {
             text: shape.label,
             size: 12.5,
             badge: true,
+            delayMs,
             palette: pal,
           });
         }
@@ -775,16 +885,40 @@ export const VisualStageView: React.FC = () => {
     return <div className="visual-stage-root" />;
   }
 
-  const latestDrawTitle =
-    drawEntries.length > 0 ? drawEntries[drawEntries.length - 1].title || "Drawing" : "Drawing";
-  const latestDrawPalette =
-    drawEntries.length > 0
-      ? resolveAccentPalette(drawEntries[drawEntries.length - 1].accent_color, themeFinish)
-      : resolveAccentPalette("theme", themeFinish);
+  const hasCanvasOverlay = drawEntries.length > 0 || fullscreenProjections.length > 0;
+  const latestCanvasEntry =
+    fullscreenProjections.length > 0 && drawEntries.length === 0
+      ? fullscreenProjections[fullscreenProjections.length - 1]
+      : drawEntries.length > 0 && fullscreenProjections.length === 0
+      ? drawEntries[drawEntries.length - 1]
+      : [...drawEntries, ...fullscreenProjections].sort(
+          (a, b) => (a.created_at_ms ?? 0) - (b.created_at_ms ?? 0)
+        )[drawEntries.length + fullscreenProjections.length - 1];
+
+  const isLatestProjection = latestCanvasEntry?.kind === "project";
+  const clearPillLabel =
+    latestCanvasEntry?.title || (isLatestProjection ? "Projection" : "Marker");
+  const clearPillModel = formatModelBadge(latestCanvasEntry?.model_used);
+  const clearPillPalette = resolveAccentPalette(latestCanvasEntry?.accent_color, themeFinish);
 
   return (
     <div className="visual-stage-root">
-      {/* Full-viewport 100% click-through animated SVG vector drawing canvas (preset="draw") */}
+      {/* Layer 1: Full-Screen 100% Transparent, Click-Through Holographic Scene Projections */}
+      {fullscreenProjections.map((entry) => {
+        const pal = resolveAccentPalette(entry.accent_color, themeFinish);
+        const srcDoc = wrapFullscreenProjectionHtml(entry.html || "", pal.primary);
+        return (
+          <iframe
+            key={entry.id}
+            sandbox="allow-scripts"
+            title={entry.title || "J.A.R.V.I.S. Holographic Projection"}
+            srcDoc={srcDoc}
+            className="visual-fullscreen-projection-iframe"
+          />
+        );
+      })}
+
+      {/* Layer 2: Real Marker / Highlighter / Pen / Neon Click-Through Screen Drawing Canvas */}
       {drawEntries.length > 0 && (
         <svg
           className="visual-svg-layer visual-draw-svg-layer"
@@ -793,8 +927,14 @@ export const VisualStageView: React.FC = () => {
           aria-hidden="true"
         >
           <defs>
-            <filter id="jarvis-draw-glow" x="-25%" y="-25%" width="150%" height="150%">
-              <feGaussianBlur stdDeviation="3.2" result="blur" />
+            <filter id="jarvis-marker-glow" x="-20%" y="-20%" width="140%" height="140%">
+              <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" floodColor="#000000" floodOpacity="0.45" />
+            </filter>
+            <filter id="jarvis-pen-shadow" x="-15%" y="-15%" width="130%" height="130%">
+              <feDropShadow dx="0" dy="1" stdDeviation="1.1" floodColor="#000000" floodOpacity="0.55" />
+            </filter>
+            <filter id="jarvis-neon-glow" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="3.8" result="blur" />
               <feMerge>
                 <feMergeNode in="blur" />
                 <feMergeNode in="SourceGraphic" />
@@ -810,13 +950,25 @@ export const VisualStageView: React.FC = () => {
               <g key={entry.id} className="visual-svg-group">
                 {shapes.map((shape, idx) => {
                   const pal = resolveShapePalette(shape.color, entryPal, themeFinish);
-                  const sw = clamp(shape.stroke_width ?? (shape.type === "freehand" ? 4 : 3), 1, 18);
+                  const brush = resolveBrush(shape.brush);
+                  const sw = clamp(
+                    shape.stroke_width ?? BRUSH_DEFAULT_WIDTHS[brush],
+                    1,
+                    48
+                  );
+                  const bp = getBrushRenderProps(brush, sw);
                   const dashed = Boolean(shape.dashed);
-                  const fillColor = shape.fill ? `rgba(${pal.rgb}, 0.14)` : "none";
+                  const fillColor = shape.fill
+                    ? `rgba(${pal.rgb}, ${brush === "highlighter" ? 0.24 : 0.14})`
+                    : "none";
                   const animClass = dashed ? "visual-draw-fade" : "visual-draw-stroke";
                   const dashAttr = dashed ? "10 7" : undefined;
+                  const delayMs = clamp(shape.delay_ms ?? idx * 110, 0, 10000);
                   const delayStyle = {
-                    animationDelay: `${Math.min(idx * 55, 650)}ms`,
+                    animationDelay: `${delayMs}ms`,
+                  } as React.CSSProperties;
+                  const headDelayStyle = {
+                    animationDelay: `${delayMs + 280}ms`,
                   } as React.CSSProperties;
                   const key = `${entry.id}-sh-${idx}`;
 
@@ -827,42 +979,81 @@ export const VisualStageView: React.FC = () => {
                       Boolean(shape.closed)
                     );
                     return (
-                      <path
-                        key={key}
-                        d={pathD}
-                        fill={fillColor}
-                        stroke={pal.primary}
-                        strokeWidth={sw}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeDasharray={dashAttr}
-                        pathLength={dashed ? undefined : 1}
-                        vectorEffect="non-scaling-stroke"
-                        filter="url(#jarvis-draw-glow)"
-                        className={animClass}
-                        style={delayStyle}
-                      />
+                      <g key={key} className={bp.groupClassName}>
+                        <path
+                          d={pathD}
+                          fill={fillColor}
+                          stroke={pal.primary}
+                          strokeWidth={sw}
+                          strokeOpacity={bp.strokeOpacity}
+                          strokeLinecap={bp.linecap}
+                          strokeLinejoin={bp.linejoin}
+                          strokeDasharray={dashAttr}
+                          pathLength={dashed ? undefined : 1}
+                          vectorEffect="non-scaling-stroke"
+                          filter={bp.filter}
+                          className={animClass}
+                          style={delayStyle}
+                        />
+                        {bp.coreSheenWidth !== null && !dashed && (
+                          <path
+                            d={pathD}
+                            fill="none"
+                            stroke={pal.bright}
+                            strokeWidth={bp.coreSheenWidth}
+                            strokeOpacity={bp.coreSheenOpacity}
+                            strokeLinecap={bp.linecap}
+                            strokeLinejoin={bp.linejoin}
+                            pathLength={1}
+                            vectorEffect="non-scaling-stroke"
+                            className={animClass}
+                            style={delayStyle}
+                          />
+                        )}
+                      </g>
                     );
                   }
 
                   if (shape.type === "line" && shape.from && shape.to) {
+                    const x1 = clamp(shape.from[0], 0, 1000);
+                    const y1 = clamp(shape.from[1], 0, 1000);
+                    const x2 = clamp(shape.to[0], 0, 1000);
+                    const y2 = clamp(shape.to[1], 0, 1000);
                     return (
-                      <line
-                        key={key}
-                        x1={clamp(shape.from[0], 0, 1000)}
-                        y1={clamp(shape.from[1], 0, 1000)}
-                        x2={clamp(shape.to[0], 0, 1000)}
-                        y2={clamp(shape.to[1], 0, 1000)}
-                        stroke={pal.primary}
-                        strokeWidth={sw}
-                        strokeLinecap="round"
-                        strokeDasharray={dashAttr}
-                        pathLength={dashed ? undefined : 1}
-                        vectorEffect="non-scaling-stroke"
-                        filter="url(#jarvis-draw-glow)"
-                        className={animClass}
-                        style={delayStyle}
-                      />
+                      <g key={key} className={bp.groupClassName}>
+                        <line
+                          x1={x1}
+                          y1={y1}
+                          x2={x2}
+                          y2={y2}
+                          stroke={pal.primary}
+                          strokeWidth={sw}
+                          strokeOpacity={bp.strokeOpacity}
+                          strokeLinecap={bp.linecap}
+                          strokeDasharray={dashAttr}
+                          pathLength={dashed ? undefined : 1}
+                          vectorEffect="non-scaling-stroke"
+                          filter={bp.filter}
+                          className={animClass}
+                          style={delayStyle}
+                        />
+                        {bp.coreSheenWidth !== null && !dashed && (
+                          <line
+                            x1={x1}
+                            y1={y1}
+                            x2={x2}
+                            y2={y2}
+                            stroke={pal.bright}
+                            strokeWidth={bp.coreSheenWidth}
+                            strokeOpacity={bp.coreSheenOpacity}
+                            strokeLinecap={bp.linecap}
+                            pathLength={1}
+                            vectorEffect="non-scaling-stroke"
+                            className={animClass}
+                            style={delayStyle}
+                          />
+                        )}
+                      </g>
                     );
                   }
 
@@ -876,29 +1067,45 @@ export const VisualStageView: React.FC = () => {
                       vh
                     );
                     return (
-                      <g key={key}>
+                      <g key={key} className={bp.groupClassName}>
                         <path
                           d={geom.pathD}
                           fill="none"
                           stroke={pal.primary}
                           strokeWidth={sw}
-                          strokeLinecap="round"
+                          strokeOpacity={bp.strokeOpacity}
+                          strokeLinecap={bp.linecap}
                           strokeDasharray={dashAttr}
                           pathLength={dashed ? undefined : 1}
                           vectorEffect="non-scaling-stroke"
-                          filter="url(#jarvis-draw-glow)"
+                          filter={bp.filter}
                           className={animClass}
                           style={delayStyle}
                         />
+                        {bp.coreSheenWidth !== null && !dashed && (
+                          <path
+                            d={geom.pathD}
+                            fill="none"
+                            stroke={pal.bright}
+                            strokeWidth={bp.coreSheenWidth}
+                            strokeOpacity={bp.coreSheenOpacity}
+                            strokeLinecap={bp.linecap}
+                            pathLength={1}
+                            vectorEffect="non-scaling-stroke"
+                            className={animClass}
+                            style={delayStyle}
+                          />
+                        )}
                         <polygon
                           points={geom.headPoints}
-                          fill={pal.bright === "#FFFFFF" ? pal.primary : pal.bright}
+                          fill={brush === "neon" ? pal.bright : pal.primary}
+                          fillOpacity={bp.strokeOpacity}
                           stroke={pal.primary}
                           strokeWidth={1}
                           vectorEffect="non-scaling-stroke"
-                          filter="url(#jarvis-draw-glow)"
+                          filter={bp.filter}
                           className="visual-draw-arrowhead"
-                          style={delayStyle}
+                          style={headDelayStyle}
                         />
                       </g>
                     );
@@ -914,67 +1121,128 @@ export const VisualStageView: React.FC = () => {
                     const crPx = clamp(shape.corner_radius ?? 12, 0, 100);
                     const rxNorm = (crPx / Math.max(320, vw)) * 1000;
                     const ryNorm = (crPx / Math.max(240, vh)) * 1000;
+                    const rx = clamp(shape.x, 0, 1000);
+                    const ry = clamp(shape.y, 0, 1000);
+                    const rw = clamp(shape.width, 4, 1000);
+                    const rh = clamp(shape.height, 4, 1000);
                     return (
-                      <rect
-                        key={key}
-                        x={clamp(shape.x, 0, 1000)}
-                        y={clamp(shape.y, 0, 1000)}
-                        width={clamp(shape.width, 4, 1000)}
-                        height={clamp(shape.height, 4, 1000)}
-                        rx={rxNorm}
-                        ry={ryNorm}
-                        fill={fillColor}
-                        stroke={pal.primary}
-                        strokeWidth={sw}
-                        strokeDasharray={dashAttr}
-                        pathLength={dashed ? undefined : 1}
-                        vectorEffect="non-scaling-stroke"
-                        filter="url(#jarvis-draw-glow)"
-                        className={animClass}
-                        style={delayStyle}
-                      />
+                      <g key={key} className={bp.groupClassName}>
+                        <rect
+                          x={rx}
+                          y={ry}
+                          width={rw}
+                          height={rh}
+                          rx={rxNorm}
+                          ry={ryNorm}
+                          fill={fillColor}
+                          stroke={pal.primary}
+                          strokeWidth={sw}
+                          strokeOpacity={bp.strokeOpacity}
+                          strokeDasharray={dashAttr}
+                          pathLength={dashed ? undefined : 1}
+                          vectorEffect="non-scaling-stroke"
+                          filter={bp.filter}
+                          className={animClass}
+                          style={delayStyle}
+                        />
+                        {bp.coreSheenWidth !== null && !dashed && (
+                          <rect
+                            x={rx}
+                            y={ry}
+                            width={rw}
+                            height={rh}
+                            rx={rxNorm}
+                            ry={ryNorm}
+                            fill="none"
+                            stroke={pal.bright}
+                            strokeWidth={bp.coreSheenWidth}
+                            strokeOpacity={bp.coreSheenOpacity}
+                            pathLength={1}
+                            vectorEffect="non-scaling-stroke"
+                            className={animClass}
+                            style={delayStyle}
+                          />
+                        )}
+                      </g>
                     );
                   }
 
                   if (shape.type === "circle" && shape.x != null && shape.y != null) {
                     const { rx, ry } = resolveCircleRadiiNorm(shape, vw, vh);
+                    const cx = clamp(shape.x, 0, 1000);
+                    const cy = clamp(shape.y, 0, 1000);
                     return (
-                      <ellipse
-                        key={key}
-                        cx={clamp(shape.x, 0, 1000)}
-                        cy={clamp(shape.y, 0, 1000)}
-                        rx={rx}
-                        ry={ry}
-                        fill={fillColor}
-                        stroke={pal.primary}
-                        strokeWidth={sw}
-                        strokeDasharray={dashAttr}
-                        pathLength={dashed ? undefined : 1}
-                        vectorEffect="non-scaling-stroke"
-                        filter="url(#jarvis-draw-glow)"
-                        className={animClass}
-                        style={delayStyle}
-                      />
+                      <g key={key} className={bp.groupClassName}>
+                        <ellipse
+                          cx={cx}
+                          cy={cy}
+                          rx={rx}
+                          ry={ry}
+                          fill={fillColor}
+                          stroke={pal.primary}
+                          strokeWidth={sw}
+                          strokeOpacity={bp.strokeOpacity}
+                          strokeDasharray={dashAttr}
+                          pathLength={dashed ? undefined : 1}
+                          vectorEffect="non-scaling-stroke"
+                          filter={bp.filter}
+                          className={animClass}
+                          style={delayStyle}
+                        />
+                        {bp.coreSheenWidth !== null && !dashed && (
+                          <ellipse
+                            cx={cx}
+                            cy={cy}
+                            rx={rx}
+                            ry={ry}
+                            fill="none"
+                            stroke={pal.bright}
+                            strokeWidth={bp.coreSheenWidth}
+                            strokeOpacity={bp.coreSheenOpacity}
+                            pathLength={1}
+                            vectorEffect="non-scaling-stroke"
+                            className={animClass}
+                            style={delayStyle}
+                          />
+                        )}
+                      </g>
                     );
                   }
 
                   if (shape.type === "svg_path" && shape.d) {
                     return (
-                      <path
-                        key={key}
-                        d={shape.d}
-                        fill={fillColor}
-                        stroke={pal.primary}
-                        strokeWidth={sw}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeDasharray={dashAttr}
-                        pathLength={dashed ? undefined : 1}
-                        vectorEffect="non-scaling-stroke"
-                        filter="url(#jarvis-draw-glow)"
-                        className={animClass}
-                        style={delayStyle}
-                      />
+                      <g key={key} className={bp.groupClassName}>
+                        <path
+                          d={shape.d}
+                          fill={fillColor}
+                          stroke={pal.primary}
+                          strokeWidth={sw}
+                          strokeOpacity={bp.strokeOpacity}
+                          strokeLinecap={bp.linecap}
+                          strokeLinejoin={bp.linejoin}
+                          strokeDasharray={dashAttr}
+                          pathLength={dashed ? undefined : 1}
+                          vectorEffect="non-scaling-stroke"
+                          filter={bp.filter}
+                          className={animClass}
+                          style={delayStyle}
+                        />
+                        {bp.coreSheenWidth !== null && !dashed && (
+                          <path
+                            d={shape.d}
+                            fill="none"
+                            stroke={pal.bright}
+                            strokeWidth={bp.coreSheenWidth}
+                            strokeOpacity={bp.coreSheenOpacity}
+                            strokeLinecap={bp.linecap}
+                            strokeLinejoin={bp.linejoin}
+                            pathLength={1}
+                            vectorEffect="non-scaling-stroke"
+                            className={animClass}
+                            style={delayStyle}
+                          />
+                        )}
+                      </g>
                     );
                   }
 
@@ -994,6 +1262,7 @@ export const VisualStageView: React.FC = () => {
           left: `${leftPx}px`,
           top: `${topPx}px`,
           fontSize: `${item.size}px`,
+          animationDelay: `${item.delayMs}ms`,
           "--v-accent": item.palette.primary,
           "--v-accent-rgb": item.palette.rgb,
           "--v-accent-soft": item.palette.soft,
@@ -1022,290 +1291,45 @@ export const VisualStageView: React.FC = () => {
         );
       })}
 
-      {/* Sleek hover-interactive corner 'Drawing · Clear ×' pill when drawing is active and top-right is free */}
-      {drawEntries.length > 0 && cardsByPosition.top_right.length === 0 && (
+      {/* Layer 3: Compact Top-Right Hover-Interactive 'Clear ×' Pill for Draw / Fullscreen Projection */}
+      {hasCanvasOverlay && cardsByPosition.top_right.length === 0 && (
         <button
           type="button"
           className="visual-draw-clear-pill"
-          aria-label="Clear screen drawings"
+          aria-label="Clear screen drawings and projections"
           style={
             {
-              "--v-accent": latestDrawPalette.primary,
-              "--v-accent-rgb": latestDrawPalette.rgb,
-              "--v-accent-soft": latestDrawPalette.soft,
+              "--v-accent": clearPillPalette.primary,
+              "--v-accent-rgb": clearPillPalette.rgb,
+              "--v-accent-soft": clearPillPalette.soft,
             } as React.CSSProperties
           }
           onMouseEnter={() => setHoveredInteractive(true)}
           onMouseLeave={() => setHoveredInteractive(false)}
-          onClick={dismissAllDrawings}
+          onClick={clearCanvasOverlays}
         >
-          <Pencil size={12} />
-          <span className="visual-draw-clear-title">{latestDrawTitle}</span>
+          {isLatestProjection ? <Sparkles size={12} /> : <Pencil size={12} />}
+          <span className="visual-draw-clear-title">{clearPillLabel}</span>
+          {clearPillModel && <span className="visual-model-badge">{clearPillModel}</span>}
           <span className="visual-draw-clear-sep">·</span>
           <span>Clear</span>
           <X size={13} />
         </button>
       )}
 
-      {/* Full-viewport 100% click-through SVG annotation layer (highlight, circle, callout) */}
-      {annotations.length > 0 && (
-        <svg
-          className="visual-svg-layer"
-          viewBox={`0 0 ${vw} ${vh}`}
-          width={vw}
-          height={vh}
-          aria-hidden="true"
-        >
-          <defs>
-            <filter id="jarvis-visual-glow" x="-30%" y="-30%" width="160%" height="160%">
-              <feGaussianBlur stdDeviation="4" result="blur" />
-              <feMerge>
-                <feMergeNode in="blur" />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
-          </defs>
-
-          {annotations.map((entry) => {
-            const pal = resolveAccentPalette(entry.accent_color, themeFinish);
-            const box = computePixelBox(entry, vw, vh);
-
-            if (entry.preset === "highlight") {
-              const pad = 6;
-              const x = clamp(box.left - pad, 4, vw - 16);
-              const y = clamp(box.top - pad, 4, vh - 16);
-              const w = Math.min(vw - x - 4, box.width + pad * 2);
-              const h = Math.min(vh - y - 4, box.height + pad * 2);
-              const arm = clamp(Math.min(w, h) * 0.24, 12, 26);
-
-              return (
-                <g key={entry.id} className="visual-svg-group">
-                  <rect
-                    x={x}
-                    y={y}
-                    width={w}
-                    height={h}
-                    rx={10}
-                    ry={10}
-                    fill={`rgba(${pal.rgb}, 0.11)`}
-                    stroke={pal.primary}
-                    strokeWidth={2}
-                    filter="url(#jarvis-visual-glow)"
-                    className="visual-pulse-rect"
-                  />
-                  {/* Iron Man L-shaped corner reticles */}
-                  <g
-                    stroke={pal.bright}
-                    strokeWidth={2.8}
-                    strokeLinecap="round"
-                    fill="none"
-                    filter="url(#jarvis-visual-glow)"
-                  >
-                    <path d={`M ${x - 4} ${y + arm} L ${x - 4} ${y - 4} L ${x + arm} ${y - 4}`} />
-                    <path
-                      d={`M ${x + w - arm} ${y - 4} L ${x + w + 4} ${y - 4} L ${x + w + 4} ${y + arm}`}
-                    />
-                    <path
-                      d={`M ${x - 4} ${y + h - arm} L ${x - 4} ${y + h + 4} L ${x + arm} ${y + h + 4}`}
-                    />
-                    <path
-                      d={`M ${x + w - arm} ${y + h + 4} L ${x + w + 4} ${y + h + 4} L ${x + w + 4} ${y + h - arm}`}
-                    />
-                  </g>
-                </g>
-              );
-            }
-
-            if (entry.preset === "circle") {
-              const rx = Math.max(24, box.width * 0.62);
-              const ry = Math.max(22, box.height * 0.68);
-              const outerRx = rx + 11;
-              const outerRy = ry + 11;
-              const perimeter =
-                Math.PI * (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)));
-
-              return (
-                <g key={entry.id} className="visual-svg-group">
-                  {/* Outer animated dashed targeting ring */}
-                  <ellipse
-                    cx={box.cx}
-                    cy={box.cy}
-                    rx={outerRx}
-                    ry={outerRy}
-                    fill="none"
-                    stroke={`rgba(${pal.rgb}, 0.58)`}
-                    strokeWidth={1.5}
-                    strokeDasharray="8 7"
-                    className="visual-dash-orbit"
-                  />
-                  {/* Main glowing stroke-drawn ellipse */}
-                  <ellipse
-                    cx={box.cx}
-                    cy={box.cy}
-                    rx={rx}
-                    ry={ry}
-                    fill={`rgba(${pal.rgb}, 0.08)`}
-                    stroke={pal.primary}
-                    strokeWidth={2.8}
-                    filter="url(#jarvis-visual-glow)"
-                    strokeDasharray={perimeter}
-                    style={
-                      {
-                        "--ring-len": `${Math.ceil(perimeter)}`,
-                      } as React.CSSProperties
-                    }
-                    className="visual-circle-draw"
-                  />
-                  {/* 4 cardinal reticle ticks */}
-                  <g stroke={pal.bright} strokeWidth={2} strokeLinecap="round">
-                    <line x1={box.cx} y1={box.cy - outerRy - 7} x2={box.cx} y2={box.cy - outerRy + 2} />
-                    <line x1={box.cx} y1={box.cy + outerRy - 2} x2={box.cx} y2={box.cy + outerRy + 7} />
-                    <line x1={box.cx - outerRx - 7} y1={box.cy} x2={box.cx - outerRx + 2} y2={box.cy} />
-                    <line x1={box.cx + outerRx - 2} y1={box.cy} x2={box.cx + outerRx + 7} y2={box.cy} />
-                  </g>
-                </g>
-              );
-            }
-
-            // Callout: glowing curved pointer line + arrowhead to (box.cx, box.cy)
-            const placeLeft = box.cx > vw * 0.62;
-            const placeBelow = box.cy < vh * 0.24;
-            const dx = placeLeft ? -115 : 115;
-            const dy = placeBelow ? 78 : -78;
-            const sx = clamp(box.cx + dx, 48, vw - 48);
-            const sy = clamp(box.cy + dy, 48, vh - 48);
-            const ctrlX = sx;
-            const ctrlY = box.cy + dy * 0.22;
-
-            // Arrowhead oriented along end tangent (ctrl -> target)
-            const ang = Math.atan2(box.cy - ctrlY, box.cx - ctrlX);
-            const tipX = box.cx - Math.cos(ang) * 9;
-            const tipY = box.cy - Math.sin(ang) * 9;
-            const headLen = 13;
-            const spread = 0.44;
-            const ax1 = tipX - headLen * Math.cos(ang - spread);
-            const ay1 = tipY - headLen * Math.sin(ang - spread);
-            const ax2 = tipX - headLen * Math.cos(ang + spread);
-            const ay2 = tipY - headLen * Math.sin(ang + spread);
-
-            return (
-              <g key={entry.id} className="visual-svg-group">
-                <circle
-                  cx={box.cx}
-                  cy={box.cy}
-                  r={14}
-                  fill={`rgba(${pal.rgb}, 0.16)`}
-                  stroke={pal.primary}
-                  strokeWidth={1.6}
-                  className="visual-pulse-rect"
-                />
-                <circle
-                  cx={box.cx}
-                  cy={box.cy}
-                  r={4.5}
-                  fill={pal.bright}
-                  filter="url(#jarvis-visual-glow)"
-                />
-                <path
-                  d={`M ${sx} ${sy} Q ${ctrlX} ${ctrlY} ${tipX} ${tipY}`}
-                  fill="none"
-                  stroke={pal.primary}
-                  strokeWidth={2.4}
-                  strokeLinecap="round"
-                  filter="url(#jarvis-visual-glow)"
-                />
-                <polygon
-                  points={`${tipX},${tipY} ${ax1},${ay1} ${ax2},${ay2}`}
-                  fill={pal.bright}
-                  filter="url(#jarvis-visual-glow)"
-                />
-              </g>
-            );
-          })}
-        </svg>
-      )}
-
-      {/* Floating Stark label badges for screen annotations */}
-      {annotations.map((entry) => {
-        if (!entry.title && !entry.subtitle) return null;
-        const pal = resolveAccentPalette(entry.accent_color, themeFinish);
-        const box = computePixelBox(entry, vw, vh);
-
-        let leftPx = box.cx;
-        let topPx = box.top - 14;
-        let transform = "translate(-50%, -100%)";
-
-        if (entry.preset === "callout") {
-          const placeLeft = box.cx > vw * 0.62;
-          const placeBelow = box.cy < vh * 0.24;
-          leftPx = clamp(box.cx + (placeLeft ? -115 : 115), 140, vw - 140);
-          topPx = clamp(box.cy + (placeBelow ? 84 : -84), 56, vh - 72);
-          transform = placeBelow ? "translate(-50%, 0%)" : "translate(-50%, -100%)";
-        } else if (entry.preset === "circle") {
-          const ry = Math.max(22, box.height * 0.68) + 18;
-          const nearTop = box.cy - ry < 74;
-          leftPx = clamp(box.cx, 140, vw - 140);
-          topPx = nearTop
-            ? clamp(box.cy + ry + 10, 24, vh - 76)
-            : clamp(box.cy - ry - 8, 56, vh - 56);
-          transform = nearTop ? "translate(-50%, 0%)" : "translate(-50%, -100%)";
-        } else {
-          // highlight
-          const nearTop = box.top < 74;
-          leftPx = clamp(box.cx, 140, vw - 140);
-          topPx = nearTop
-            ? clamp(box.top + box.height + 16, 24, vh - 76)
-            : clamp(box.top - 14, 56, vh - 56);
-          transform = nearTop ? "translate(-50%, 0%)" : "translate(-50%, -100%)";
-        }
-
-        return (
-          <div
-            key={`badge-${entry.id}`}
-            className="visual-annotation-badge"
-            style={
-              {
-                left: `${leftPx}px`,
-                top: `${topPx}px`,
-                transform,
-                "--v-accent": pal.primary,
-                "--v-accent-rgb": pal.rgb,
-                "--v-accent-soft": pal.soft,
-              } as React.CSSProperties
-            }
-          >
-            <span className="visual-badge-dot" />
-            <div className="visual-badge-copy">
-              {entry.title && <div className="visual-badge-title">{entry.title}</div>}
-              {entry.subtitle && <div className="visual-badge-sub">{entry.subtitle}</div>}
-            </div>
-            <button
-              type="button"
-              className="visual-close-btn visual-close-btn-sm"
-              aria-label="Dismiss visual overlay"
-              onMouseEnter={() => setHoveredInteractive(true)}
-              onMouseLeave={() => setHoveredInteractive(false)}
-              onClick={() => dismissOverlay(entry.id)}
-            >
-              <X size={12} />
-            </button>
-          </div>
-        );
-      })}
-
-      {/* Anchored HUD Cards (custom, timeline, bullet_points, steps, stats) */}
+      {/* Layer 4: Floating Self-Made Custom Projection Cards (mode === "card") */}
       {ALL_POSITIONS.map((pos) => {
         const stack = cardsByPosition[pos];
         if (!stack || stack.length === 0) return null;
         return (
           <div key={pos} className={`visual-anchor-stack visual-pos-${pos}`}>
             {stack.map((entry) => (
-              <VisualHudCard
+              <VisualProjectCard
                 key={entry.id}
                 entry={entry}
                 themeFinish={themeFinish}
                 onDismiss={dismissOverlay}
-                onHoverClose={setHoveredInteractive}
+                onHoverInteractive={setHoveredInteractive}
               />
             ))}
           </div>
@@ -1315,79 +1339,63 @@ export const VisualStageView: React.FC = () => {
   );
 };
 
-interface VisualHudCardProps {
+interface VisualProjectCardProps {
   entry: VisualOverlayEntry;
   themeFinish: StarkFinish;
   onDismiss: (id: string) => void;
-  onHoverClose: (interactive: boolean) => void;
+  onHoverInteractive: (interactive: boolean) => void;
 }
 
-const VisualHudCard: React.FC<VisualHudCardProps> = ({
+const VisualProjectCard: React.FC<VisualProjectCardProps> = ({
   entry,
   themeFinish,
   onDismiss,
-  onHoverClose,
+  onHoverInteractive,
 }) => {
   const pal = resolveAccentPalette(entry.accent_color, themeFinish);
-  const isCustom = entry.preset === "custom";
-  const isInteractiveCard = isCustom && entry.interactive !== false;
-  const customWidth = isCustom ? clamp(entry.card_width ?? 440, 260, 920) : undefined;
-  const customHeight = isCustom ? clamp(entry.card_height ?? 380, 140, 720) : 380;
+  const isInteractiveCard = entry.interactive !== false;
+  const cardWidth = clamp(entry.card_width ?? 480, 260, 960);
+  const cardHeight = clamp(entry.card_height ?? 400, 140, 760);
+  const modelBadge = formatModelBadge(entry.model_used);
 
-  const customSrcDoc = useMemo(() => {
-    if (!isCustom || !entry.html) return "";
-    return wrapCustomHtml(entry.html, pal.primary);
-  }, [isCustom, entry.html, pal.primary]);
+  const cardSrcDoc = useMemo(() => {
+    if (!entry.html) return "";
+    return wrapCardHtml(entry.html, pal.primary);
+  }, [entry.html, pal.primary]);
 
-  // Remaining auto-dismiss duration for countdown bar
   const remainingSec = useMemo(() => {
-    if (!entry.duration_sec || entry.duration_sec <= 0) return 0;
+    const dur = entry.duration_sec ?? 0;
+    if (!dur || dur <= 0) return 0;
     if (entry.expires_at_ms) {
       const rem = (entry.expires_at_ms - Date.now()) / 1000;
-      return Math.max(0.2, Math.min(entry.duration_sec, rem));
+      return Math.max(0.2, Math.min(dur, rem));
     }
-    return entry.duration_sec;
+    return dur;
   }, [entry.duration_sec, entry.expires_at_ms]);
-
-  const completedSteps = useMemo(() => {
-    if (entry.preset !== "steps") return 0;
-    return entry.items.filter((it) => Boolean(it.done)).length;
-  }, [entry.preset, entry.items]);
-
-  const activeStepIdx = useMemo(() => {
-    if (entry.preset !== "steps") return -1;
-    return entry.items.findIndex((it) => Boolean(it.active) && !it.done);
-  }, [entry.preset, entry.items]);
 
   return (
     <div
-      className={`visual-hud-card${isCustom ? " visual-hud-card-custom" : ""}${
+      className={`visual-hud-card visual-hud-card-custom${
         isInteractiveCard ? " visual-hud-card-interactive" : ""
       }`}
       style={
         {
-          ...(customWidth ? { width: `${customWidth}px` } : {}),
+          width: `${cardWidth}px`,
           "--v-accent": pal.primary,
           "--v-accent-rgb": pal.rgb,
           "--v-accent-soft": pal.soft,
           "--v-accent-bright": pal.bright,
         } as React.CSSProperties
       }
-      onMouseEnter={isInteractiveCard ? () => onHoverClose(true) : undefined}
-      onMouseLeave={isInteractiveCard ? () => onHoverClose(false) : undefined}
+      onMouseEnter={isInteractiveCard ? () => onHoverInteractive(true) : undefined}
+      onMouseLeave={isInteractiveCard ? () => onHoverInteractive(false) : undefined}
     >
       <div className="visual-card-header">
         <div className="visual-card-heading">
           <div className="visual-card-kicker">
             <span className="visual-badge-dot" />
-            <span>J.A.R.V.I.S. · {presetBadgeLabel(entry.preset)}</span>
-            {entry.preset === "steps" && entry.items.length > 0 && (
-              <span className="visual-steps-progress">
-                {activeStepIdx >= 0
-                  ? `STEP ${activeStepIdx + 1}/${entry.items.length}`
-                  : `${completedSteps}/${entry.items.length} DONE`}
-              </span>
-            )}
+            <span>J.A.R.V.I.S. · PROJECTION</span>
+            {modelBadge && <span className="visual-model-badge">{modelBadge}</span>}
           </div>
           {entry.title && <div className="visual-card-title">{entry.title}</div>}
           {entry.subtitle && <div className="visual-card-subtitle">{entry.subtitle}</div>}
@@ -1395,109 +1403,29 @@ const VisualHudCard: React.FC<VisualHudCardProps> = ({
         <button
           type="button"
           className="visual-close-btn"
-          aria-label="Dismiss visual card"
-          onMouseEnter={!isInteractiveCard ? () => onHoverClose(true) : undefined}
-          onMouseLeave={!isInteractiveCard ? () => onHoverClose(false) : undefined}
+          aria-label="Dismiss visual projection"
+          onMouseEnter={!isInteractiveCard ? () => onHoverInteractive(true) : undefined}
+          onMouseLeave={!isInteractiveCard ? () => onHoverInteractive(false) : undefined}
           onClick={() => onDismiss(entry.id)}
         >
           <X size={14} />
         </button>
       </div>
 
-      {isCustom && customSrcDoc && (
+      {cardSrcDoc && (
         <div className="visual-custom-frame-wrap">
           <iframe
             sandbox="allow-scripts"
-            title={entry.title || "J.A.R.V.I.S. Custom Visualisation"}
-            srcDoc={customSrcDoc}
+            title={entry.title || "J.A.R.V.I.S. Visual Projection"}
+            srcDoc={cardSrcDoc}
             className="visual-custom-iframe"
             style={{
               width: "100%",
-              height: `${customHeight}px`,
+              height: `${cardHeight}px`,
               border: "none",
               background: "transparent",
             }}
           />
-        </div>
-      )}
-
-      {entry.preset === "timeline" && entry.items.length > 0 && (
-        <div className="visual-timeline">
-          {entry.items.map((item, idx) => {
-            const st = (item.status || "pending").toLowerCase();
-            const isDone = st === "done" || Boolean(item.done);
-            const isActive = !isDone && (st === "active" || Boolean(item.active));
-            return (
-              <div
-                key={idx}
-                className={`visual-tl-row ${isDone ? "done" : isActive ? "active" : "pending"}`}
-              >
-                <div className="visual-tl-rail">
-                  <span className="visual-tl-dot" />
-                  {idx < entry.items.length - 1 && <span className="visual-tl-line" />}
-                </div>
-                <div className="visual-tl-content">
-                  <div className="visual-tl-top">
-                    {item.time && <span className="visual-tl-time">{item.time}</span>}
-                    <span className="visual-tl-title">{item.title || item.label || ""}</span>
-                  </div>
-                  {item.detail && <div className="visual-tl-detail">{item.detail}</div>}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {entry.preset === "bullet_points" && entry.items.length > 0 && (
-        <div className="visual-bullets">
-          {entry.items.map((item, idx) => (
-            <div key={idx} className="visual-bullet-row">
-              <span className="visual-bullet-marker" />
-              <div className="visual-bullet-body">
-                <div className="visual-bullet-title">{item.title || item.label || ""}</div>
-                {item.detail && <div className="visual-bullet-detail">{item.detail}</div>}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {entry.preset === "steps" && entry.items.length > 0 && (
-        <div className="visual-steps">
-          {entry.items.map((item, idx) => {
-            const isDone = Boolean(item.done);
-            const isActive = !isDone && Boolean(item.active);
-            const num = String(idx + 1).padStart(2, "0");
-            return (
-              <div
-                key={idx}
-                className={`visual-step-row ${isDone ? "done" : isActive ? "active" : ""}`}
-              >
-                <span className="visual-step-num">
-                  {isDone ? <Check size={12} strokeWidth={3} /> : num}
-                </span>
-                <div className="visual-step-body">
-                  <div className="visual-step-title">{item.title || item.label || ""}</div>
-                  {item.detail && <div className="visual-step-detail">{item.detail}</div>}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {entry.preset === "stats" && entry.items.length > 0 && (
-        <div className="visual-stats-grid">
-          {entry.items.map((item, idx) => (
-            <div key={idx} className="visual-stat-tile">
-              <div className="visual-stat-label">{item.label || item.title || "Metric"}</div>
-              <div className="visual-stat-value">{item.value || "—"}</div>
-              {(item.note || item.detail) && (
-                <div className="visual-stat-note">{item.note || item.detail}</div>
-              )}
-            </div>
-          ))}
         </div>
       )}
 

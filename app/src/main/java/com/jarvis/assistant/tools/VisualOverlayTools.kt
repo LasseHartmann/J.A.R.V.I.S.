@@ -3,13 +3,19 @@ package com.jarvis.assistant.tools
 import com.jarvis.assistant.agent.GeminiLlmClient
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.ModelRouteDecision
+import com.jarvis.assistant.agent.ModelRouter
 import com.jarvis.assistant.agent.RiskLevel
+import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.agent.ThinkingLevel
+import com.jarvis.assistant.assist.DrawBrush
 import com.jarvis.assistant.assist.DrawShape
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
+import com.jarvis.assistant.assist.ProjectionMode
+import com.jarvis.assistant.assist.VisualOverlayHtmlBuilder
 import com.jarvis.assistant.assist.VisualOverlayItem
+import com.jarvis.assistant.assist.VisualOverlayKind
 import com.jarvis.assistant.assist.VisualOverlayParser
-import com.jarvis.assistant.assist.VisualPreset
 import com.jarvis.assistant.services.JarvisAccessibilityService
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -61,11 +67,7 @@ object DrawTargetGrounder {
         raw: String,
         requestedTargets: List<String>
     ): Map<String, NormalizedTargetBox> {
-        val cleaned = raw.trim().let { t ->
-            if (t.startsWith("```")) {
-                t.substringAfter('\n', t.removePrefix("```")).substringBeforeLast("```").trim()
-            } else t
-        }
+        val cleaned = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
         val match = Regex("\\{.*\\}", RegexOption.DOT_MATCHES_ALL).find(cleaned) ?: return emptyMap()
         val root = runCatching { JSONObject(match.value) }.getOrNull() ?: return emptyMap()
 
@@ -104,7 +106,6 @@ object DrawTargetGrounder {
             if (direct != null) {
                 resolved[req] = direct
             } else {
-                // Soft fallback if model slightly trimmed/normalized punctuation in key
                 val fuzzy = rawMap.entries.firstOrNull { (k, _) ->
                     k.contains(lower) || lower.contains(k)
                 }?.value
@@ -190,7 +191,6 @@ object DrawTargetGrounder {
                         ny2 = destBox.centerY01
                         groundedMatches++
                         if (fromBox == null && nx1 == 0f && ny1 == 0f) {
-                            // Auto-place clean offset tail pointing straight at the grounded element
                             nx1 = (if (nx2 >= 0.5f) nx2 - 0.18f else nx2 + 0.18f).coerceIn(0.06f, 0.94f)
                             ny1 = (if (ny2 >= 0.45f) ny2 - 0.14f else ny2 + 0.14f).coerceIn(0.08f, 0.92f)
                         }
@@ -210,7 +210,11 @@ object DrawTargetGrounder {
                         s.copy(x1 = nx1, y1 = ny1, x2 = nx2, y2 = ny2)
                     } else if (targetBox != null) {
                         groundedMatches++
-                        val uy = (targetBox.bottom01 + 0.008f).coerceIn(0.02f, 0.99f)
+                        val uy = if (s.brush == DrawBrush.HIGHLIGHTER) {
+                            targetBox.centerY01
+                        } else {
+                            (targetBox.bottom01 + 0.008f).coerceIn(0.02f, 0.99f)
+                        }
                         s.copy(x1 = targetBox.left01, y1 = uy, x2 = targetBox.right01, y2 = uy)
                     } else s
                 }
@@ -318,9 +322,17 @@ object DrawTargetGrounder {
             return DrawGroundingResult(ok = false, shapes = shapes, errorMessage = capMsg)
         }
 
-        val curModel = settings.geminiModel.lowercase()
-        val visionModel = if (curModel.contains("flash-lite")) GeminiModel.HYDROGEN.apiId else settings.geminiModel
-        val visionThinking = if (curModel.contains("flash-lite")) ThinkingLevel.LOW.apiValue else settings.thinkingLevel
+        val sanitized = ModelRouter.sanitizeModel(settings.geminiModel, GeminiModel.HYDROGEN.apiId)
+        val visionModel = if (sanitized.contains("flash-lite", ignoreCase = true)) {
+            GeminiModel.HYDROGEN.apiId
+        } else {
+            sanitized
+        }
+        val visionThinking = if (visionModel.contains("neon", true) || visionModel.contains("carbon", true)) {
+            ThinkingLevel.MEDIUM.apiValue
+        } else {
+            ThinkingLevel.LOW.apiValue
+        }
         val client = GeminiLlmClient(
             apiKey = settings.geminiApiKey,
             model = visionModel,
@@ -397,124 +409,81 @@ internal fun optVisualDouble(args: JSONObject, key: String): Double? {
     return if (d.isNaN() || d.isInfinite()) null else d
 }
 
-class ShowVisualOverlayTool(
+/**
+ * Tool 1 (v5.6.0): Preset-Free Screen Marker & Vision Scene Marker Artist (`draw_on_screen`).
+ *
+ * Supports BOTH:
+ * - Instant 0ms direct `shapes_json` (freehand, arrow, line, rect, circle, text, svg_path) with optional multi-target Vision grounding
+ * - Vision Scene Marker Artist mode (`prompt` + `inspect_screen=true`): captures live screen (honoring Stark Security Shield),
+ *   auto-routes via [ModelRouter] (`gemini-4-hydrogen` LOW for quick marks, `gemini-4-neon` MEDIUM for complex sketches/diagrams,
+ *   `gemini-4-carbon` MEDIUM for frontier reasoning), generates scene-aligned marker strokes, and renders live 100% click-through.
+ */
+class DrawOnScreenTool(
     private val visualOverlayManager: JarvisVisualOverlayManager,
     private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
-    private val prepareScreenForPilot: suspend () -> Unit = {}
+    private val prepareScreenForPilot: suspend () -> Unit = {},
+    private val screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)? = null,
+    private val visionGeneratorOverride: (suspend (decision: ModelRouteDecision, jpeg: ByteArray?, prompt: String, systemInstruction: String) -> String)? = null
 ) : JarvisTool {
 
     override val spec = ToolSpec(
-        name = "show_visual_overlay",
-        description = "Project an instant, non-blocking Stark holographic visual overlay over any app on screen. Supports self-made bespoke HTML/CSS/SVG/Canvas visualisations ('custom'), direct over-screen vector/freehand drawing ('draw'), floating structured HUD cards ('timeline', 'bullet_points', 'steps', 'stats'), and pass-through over-app screen annotations ('highlight', 'circle', 'callout') with automatic Gemini Vision 'target' grounding or direct 0..1000 x/y coordinates.",
+        name = "draw_on_screen",
+        description = "Draw directly over ANY app on screen with real marker, translucent chisel-tip highlighter, precision pen, or glowing Stark neon brushes (100% click-through, staggered hand-drawn reveal). Pass 'prompt' (with inspect_screen=true) for Vision Scene Marker Artist mode where J.A.R.V.I.S. inspects the live screen and draws scene-aligned circles, underlines, arrows, sketches, or diagrams (automatically routing simple marks to Gemini 4 Hydrogen and complex sketches to Gemini 4 Neon / Carbon), OR pass direct 'shapes_json' for instant 0ms vector drawing with optional target/from_target/to_target Vision grounding.",
         params = listOf(
             ToolParam(
-                name = "preset",
+                name = "prompt",
                 type = "string",
-                description = "Visual preset: 'custom' (self-made HTML/CSS/SVG/Canvas HUD card), 'draw' (100% click-through over-screen vector/freehand drawing), 'timeline', 'bullet_points', 'steps', 'stats' (fast floating HUD cards), or 'highlight', 'circle', 'callout' (over-app screen annotations).",
-                required = true,
-                enumValues = listOf("custom", "draw", "timeline", "bullet_points", "highlight", "circle", "callout", "steps", "stats")
-            ),
-            ToolParam(
-                name = "title",
-                type = "string",
-                description = "Heading for a HUD card or label for a screen annotation.",
-                required = false
-            ),
-            ToolParam(
-                name = "subtitle",
-                type = "string",
-                description = "Optional subtitle or callout explanation text.",
-                required = false
-            ),
-            ToolParam(
-                name = "html",
-                type = "string",
-                description = "For preset='custom': self-contained HTML/CSS/SVG/Canvas/JS visual (zero external URLs/CDN; use CSS variables --accent, --accent-soft, --text, --muted, --border).",
-                required = false
-            ),
-            ToolParam(
-                name = "svg",
-                type = "string",
-                description = "Shorthand for preset='custom': raw <svg>...</svg> markup wrapped automatically in a responsive transparent Stark HUD card.",
+                description = "Natural-language description of what to draw, circle, underline, highlight, or sketch onto the current screen (Vision Scene Marker Artist mode when shapes_json is omitted).",
                 required = false
             ),
             ToolParam(
                 name = "shapes_json",
                 type = "string",
-                description = "For preset='draw': JSON array (or {\"shapes\":[...]}) of vector shapes (freehand, arrow, line, rect, circle, text, svg_path) in 0..1000 normalized screen coordinates or with Vision target/from_target/to_target.",
+                description = "Optional direct JSON array (or {\"shapes\":[...]}) of up to 48 shapes for instant 0ms drawing: 'freehand', 'arrow', 'line', 'rect', 'circle', 'text', 'svg_path' in 0..1000 coordinates or with target/from_target/to_target. Supports per-shape 'brush', 'color', 'stroke_width', 'delay_ms', 'dashed', 'fill', 'label'.",
                 required = false
             ),
             ToolParam(
-                name = "card_width",
-                type = "number",
-                description = "Optional floating card width in dp for preset='custom' (default 340, range 220..440).",
-                required = false
-            ),
-            ToolParam(
-                name = "card_height",
-                type = "number",
-                description = "Optional floating card content height in dp for preset='custom' (default 360, range 140..640).",
-                required = false
-            ),
-            ToolParam(
-                name = "items_json",
+                name = "brush",
                 type = "string",
-                description = "For timeline/bullet_points/steps/stats: JSON array (e.g. [{\"time\":\"09:00\",\"title\":\"Standup\",\"status\":\"done\"}] or [\"Point 1\",\"Point 2\"] or [{\"label\":\"Battery\",\"value\":\"92%\"}]) or newline-separated plain text.",
-                required = false
-            ),
-            ToolParam(
-                name = "target",
-                type = "string",
-                description = "For highlight/circle/callout: natural-language description of the on-screen UI element to locate automatically via Gemini Vision (e.g. 'the Search button', 'the Export icon').",
-                required = false
-            ),
-            ToolParam(
-                name = "x",
-                type = "number",
-                description = "Optional direct horizontal center coordinate (0..1000 or 0.0..1.0) for highlight/circle/callout.",
-                required = false
-            ),
-            ToolParam(
-                name = "y",
-                type = "number",
-                description = "Optional direct vertical center coordinate (0..1000 or 0.0..1.0) for highlight/circle/callout.",
-                required = false
-            ),
-            ToolParam(
-                name = "width",
-                type = "number",
-                description = "Optional bounding box width (0..1000 or 0.0..1.0) when providing direct x/y coordinates.",
-                required = false
-            ),
-            ToolParam(
-                name = "height",
-                type = "number",
-                description = "Optional bounding box height (0..1000 or 0.0..1.0) when providing direct x/y coordinates.",
-                required = false
-            ),
-            ToolParam(
-                name = "position",
-                type = "string",
-                description = "HUD card anchor position on screen: 'top_right' (default), 'top_left', 'top_center', 'bottom_right', 'bottom_left', 'bottom_center', or 'center'.",
+                description = "Default drawing brush: 'marker' (bold felt-tip, default), 'highlighter' (wide semi-transparent chisel-tip keeping underlying text readable), 'pen' (crisp precision ink), or 'neon' (glowing Stark holographic laser).",
                 required = false,
-                enumValues = listOf("top_right", "top_left", "top_center", "bottom_right", "bottom_left", "bottom_center", "center")
+                enumValues = listOf("marker", "highlighter", "pen", "neon")
+            ),
+            ToolParam(
+                name = "inspect_screen",
+                type = "boolean",
+                description = "When true (default for prompt mode), captures the live screen (honoring Stark Security Shield) so strokes align accurately with photos, text, diagrams, or UI elements.",
+                required = false
+            ),
+            ToolParam(
+                name = "complexity",
+                type = "string",
+                description = "Model tier hint for prompt mode: 'auto' (default: Hydrogen for quick marks, Neon for sketches/diagrams, Carbon for frontier), 'simple', 'complex', or 'frontier'.",
+                required = false,
+                enumValues = listOf("auto", "simple", "complex", "frontier")
+            ),
+            ToolParam(
+                name = "title",
+                type = "string",
+                description = "Optional short title describing this drawing layer.",
+                required = false
             ),
             ToolParam(
                 name = "accent_color",
                 type = "string",
-                description = "Hologram accent color: 'theme' (default, follows active Amber/Frost/Mono HUD finish), 'amber', 'cyan', 'emerald', 'red', 'white', or hex '#RRGGBB'.",
+                description = "Default color for shapes without an explicit color: 'theme', 'amber', 'yellow', 'pink', 'cyan', 'emerald', 'red', 'white', or '#RRGGBB'.",
                 required = false
             ),
             ToolParam(
                 name = "duration_sec",
                 type = "number",
-                description = "Auto-dismiss timer in seconds (defaults to 25s for custom/draw, 18s for HUD cards, 10s for screen annotations; 0 stays until dismissed; max 180s).",
+                description = "Auto-dismiss timer in seconds (default 30s; 0 stays until dismissed; range 0..180).",
                 required = false
             ),
             ToolParam(
                 name = "replace",
                 type = "boolean",
-                description = "If true (default), cleanly replaces active overlays. Set false to stack multiple annotations/cards simultaneously.",
+                description = "If false (default), layers this drawing on top of existing marks/projections. Set true to clear previous overlays first.",
                 required = false
             )
         ),
@@ -522,81 +491,23 @@ class ShowVisualOverlayTool(
     )
 
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
-        val rawPreset = args.optString("preset", "").trim()
-        val preset = VisualPreset.fromWire(rawPreset)
-            ?: return ToolExecutionOutput(
-                false,
-                "Invalid preset '$rawPreset'. Use one of: custom, draw, timeline, bullet_points, highlight, circle, callout, steps, stats."
-            )
-
-        var title = args.optString("title", "").trim()
-        val subtitle = args.optString("subtitle", "").trim()
-        val position = VisualOverlayParser.normalizePosition(args.optString("position", "top_right"))
+        val prompt = args.optString("prompt", "").trim()
+        val shapesRaw = extractVisualArgString(args, "shapes_json", "shapes")
+        val defaultBrush = DrawBrush.fromWire(args.optString("brush", ""), DrawBrush.MARKER)
+        val complexity = args.optString("complexity", "auto").trim().ifBlank { "auto" }
+        val title = args.optString("title", "").trim()
         val accentColor = VisualOverlayParser.normalizeAccentColor(args.optString("accent_color", "theme"))
-        val replace = args.optBoolean("replace", true)
-        val durationSec = (optVisualDouble(args, "duration_sec")?.toFloat() ?: preset.defaultDurationSec)
+        val replace = args.optBoolean("replace", false)
+        val durationSec = (optVisualDouble(args, "duration_sec")?.toFloat() ?: DEFAULT_DRAW_DURATION_SEC)
             .coerceIn(JarvisVisualOverlayManager.MIN_DURATION_SEC, JarvisVisualOverlayManager.MAX_DURATION_SEC)
 
-        // 1. Self-made bespoke HTML/CSS/SVG/Canvas card (preset = "custom")
-        if (preset == VisualPreset.CUSTOM) {
-            val rawHtml = args.optString("html", "").trim()
-            val rawSvg = args.optString("svg", "").trim()
-            val resolvedHtml = when {
-                rawHtml.isNotBlank() -> rawHtml
-                rawSvg.isNotBlank() -> "<div style=\"display:flex;align-items:center;justify-content:center;width:100%;\">$rawSvg</div>"
-                else -> return ToolExecutionOutput(
-                    false,
-                    "Preset 'custom' requires non-empty 'html' or 'svg' markup."
-                )
-            }
-            val cardWidthDp = optVisualDouble(args, "card_width")?.toInt()?.coerceIn(220, 440) ?: 340
-            val cardHeightDp = optVisualDouble(args, "card_height")?.toInt()?.coerceIn(140, 640) ?: 360
-
-            val item = VisualOverlayItem(
-                id = "vis_${UUID.randomUUID().toString().take(8)}",
-                preset = VisualPreset.CUSTOM,
-                title = title,
-                subtitle = subtitle,
-                items = emptyList(),
-                left01 = 0f,
-                top01 = 0f,
-                right01 = 1f,
-                bottom01 = 1f,
-                position = position,
-                accentColor = accentColor,
-                durationSec = durationSec,
-                createdAtMs = 0L,
-                expiresAtMs = 0L,
-                html = resolvedHtml,
-                cardWidthDp = cardWidthDp,
-                cardHeightDp = cardHeightDp
-            )
-            val shown = visualOverlayManager.show(item, replace = replace)
-            val hostAttached = visualOverlayManager.isHostAttached()
-            val hostNote = if (hostAttached) "" else {
-                " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to display overlays over other apps.)"
-            }
-            val titleNote = if (shown.title.isNotBlank()) " '${shown.title}'" else ""
-            val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-            val msg = "Projected custom HUD$titleNote (${shown.cardWidthDp}x${shown.cardHeightDp}dp)$ttlNote [overlay_id=${shown.id}].$hostNote"
-            val data = JSONObject()
-                .put("overlay_id", shown.id)
-                .put("preset", shown.preset.wireName)
-                .put("card_width", shown.cardWidthDp)
-                .put("card_height", shown.cardHeightDp)
-                .put("active_count", visualOverlayManager.activeOverlays.value.size)
-                .put("host_attached", hostAttached)
-            return ToolExecutionOutput(true, msg, data)
-        }
-
-        // 2. Direct over-screen vector/freehand drawing (preset = "draw")
-        if (preset == VisualPreset.DRAW) {
-            val shapesRaw = extractVisualArgString(args, "shapes_json", "shapes", "items_json")
-            val parsedShapes = VisualOverlayParser.parseDrawShapes(shapesRaw)
+        // Mode A: Direct shapes_json (instant 0ms draw + optional multi-target Vision grounding)
+        if (shapesRaw.isNotBlank()) {
+            val parsedShapes = VisualOverlayParser.parseDrawShapes(shapesRaw, defaultBrush = defaultBrush)
             if (parsedShapes.isEmpty()) {
                 return ToolExecutionOutput(
                     false,
-                    "Preset 'draw' requires a non-empty 'shapes_json' array of valid drawing shapes."
+                    "Could not parse any valid drawing shapes from 'shapes_json' (supported: freehand, arrow, line, rect, circle, text, svg_path)."
                 )
             }
             val grounded = DrawTargetGrounder.groundShapesOnScreen(
@@ -608,34 +519,29 @@ class ShowVisualOverlayTool(
                 return ToolExecutionOutput(false, grounded.errorMessage)
             }
             val item = VisualOverlayItem(
-                id = "vis_${UUID.randomUUID().toString().take(8)}",
-                preset = VisualPreset.DRAW,
+                id = "draw_${UUID.randomUUID().toString().take(8)}",
+                kind = VisualOverlayKind.DRAW,
                 title = title,
-                subtitle = subtitle,
-                items = emptyList(),
-                left01 = 0f,
-                top01 = 0f,
-                right01 = 1f,
-                bottom01 = 1f,
-                position = position,
+                shapes = grounded.shapes,
+                modelUsed = "",
                 accentColor = accentColor,
-                durationSec = durationSec,
-                createdAtMs = 0L,
-                expiresAtMs = 0L,
-                shapes = grounded.shapes
+                durationSec = durationSec
             )
             val shown = visualOverlayManager.show(item, replace = replace)
             val hostAttached = visualOverlayManager.isHostAttached()
             val hostNote = if (hostAttached) "" else {
-                " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to display overlays over other apps.)"
+                " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to draw over other apps.)"
             }
             val titleNote = if (shown.title.isNotBlank()) " '${shown.title}'" else ""
-            val groundNote = if (grounded.groundedCount > 0) " (${grounded.groundedCount} vision target${if (grounded.groundedCount == 1) "" else "s"} grounded)" else ""
+            val groundNote = if (grounded.groundedCount > 0) {
+                " (${grounded.groundedCount} vision target${if (grounded.groundedCount == 1) "" else "s"} grounded)"
+            } else ""
             val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-            val msg = "Drew ${shown.shapes.size} vector shape${if (shown.shapes.size == 1) "" else "s"} on screen$titleNote$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+            val msg = "Drew ${shown.shapes.size} ${defaultBrush.wireName} shape${if (shown.shapes.size == 1) "" else "s"} on screen$titleNote$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
             val data = JSONObject()
                 .put("overlay_id", shown.id)
-                .put("preset", shown.preset.wireName)
+                .put("kind", shown.kind.wireName)
+                .put("brush", defaultBrush.wireName)
                 .put("shape_count", shown.shapes.size)
                 .put("grounded_targets", grounded.groundedCount)
                 .put("active_count", visualOverlayManager.activeOverlays.value.size)
@@ -643,268 +549,117 @@ class ShowVisualOverlayTool(
             return ToolExecutionOutput(true, msg, data)
         }
 
-        // 3. Fast structured HUD cards & Vision-grounded single-target annotations
-        val itemsRaw = extractVisualArgString(args, "items_json", "items")
-        val entries = VisualOverlayParser.parseItems(itemsRaw, preset)
-        val target = args.optString("target", "").trim()
+        // Mode B: Vision Scene Marker Artist mode via prompt + ModelRouter
+        if (prompt.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Provide either 'shapes_json' (for direct vector strokes) or 'prompt' (for Vision Scene Marker Artist mode) to draw_on_screen."
+            )
+        }
 
-        val xArg = optVisualDouble(args, "x")
-        val yArg = optVisualDouble(args, "y")
-        val wArg = optVisualDouble(args, "width")
-        val hArg = optVisualDouble(args, "height")
+        val settings = settingsProvider()
+        if (visionGeneratorOverride == null && settings.geminiApiKey.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Gemini API key is required for Vision Scene Marker Artist mode (or pass direct 'shapes_json')."
+            )
+        }
 
-        var left01 = 0.35f
-        var top01 = 0.40f
-        var right01 = 0.65f
-        var bottom01 = 0.56f
-        var groundedSummary = ""
-
-        if (preset.isScreenAnnotation) {
-            if (xArg != null && yArg != null) {
-                val cx = normalizeCoord01(xArg).coerceIn(0.02f, 0.98f)
-                val cy = normalizeCoord01(yArg).coerceIn(0.02f, 0.98f)
-                val bw = (wArg?.let { normalizeCoord01(it) }
-                    ?: if (preset == VisualPreset.CALLOUT) 0.10f else 0.22f).coerceIn(0.04f, 0.95f)
-                val bh = (hArg?.let { normalizeCoord01(it) }
-                    ?: if (preset == VisualPreset.CALLOUT) 0.08f else 0.12f).coerceIn(0.03f, 0.90f)
-                left01 = (cx - bw * 0.5f).coerceIn(0.01f, 0.97f)
-                top01 = (cy - bh * 0.5f).coerceIn(0.01f, 0.97f)
-                right01 = (cx + bw * 0.5f).coerceIn((left01 + 0.02f).coerceAtMost(0.99f), 0.99f)
-                bottom01 = (cy + bh * 0.5f).coerceIn((top01 + 0.02f).coerceAtMost(0.99f), 0.99f)
-                if (title.isBlank() && target.isNotBlank()) {
-                    title = target
-                }
-                groundedSummary = " at (${(cx * 1000).toInt()}, ${(cy * 1000).toInt()})"
-            } else if (target.isNotBlank()) {
-                val settings = settingsProvider()
-                if (settings.geminiApiKey.isBlank()) {
-                    return ToolExecutionOutput(
-                        false,
-                        "Gemini API key is required to visually locate '$target' on screen (or pass direct x/y coordinates)."
-                    )
-                }
-                val service = JarvisAccessibilityService.instance
-                    ?: return ToolExecutionOutput(
-                        false,
-                        "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it in Jarvis permissions to visually ground '$target' on screen."
-                    )
-
-                prepareScreenForPilot()
-                delay(120L)
-
-                val (jpeg, capMsg) = service.captureScreenJpeg(maxDimension = 1280, quality = 85)
-                if (jpeg == null || jpeg.isEmpty()) {
-                    return ToolExecutionOutput(false, capMsg)
-                }
-
-                val curModel = settings.geminiModel.lowercase()
-                val visionModel = if (curModel.contains("flash-lite")) GeminiModel.HYDROGEN.apiId else settings.geminiModel
-                val visionThinking = if (curModel.contains("flash-lite")) ThinkingLevel.LOW.apiValue else settings.thinkingLevel
-                val client = GeminiLlmClient(
-                    apiKey = settings.geminiApiKey,
-                    model = visionModel,
-                    thinkingLevel = visionThinking
-                )
-
-                val prompt = """
-                    Locate the exact UI element on this smartphone screenshot to annotate: "$target".
-                    Return ONLY a single compact JSON object with NO markdown fences:
-                    {"found": true, "box_2d": [120, 100, 180, 900], "x_norm": 500, "y_norm": 150, "label": "short name", "is_sensitive": false}
-                    Rules:
-                    - box_2d is [ymin, xmin, ymax, xmax] normalized from 0 to 1000 (tight bounding box around the element).
-                    - x_norm / y_norm are the exact center (0..1000) of box_2d.
-                    - If the element is not visible on screen, return {"found": false, "reason": "why"}.
-                """.trimIndent()
-
-                val raw = client.analyzeImage(
-                    jpegBytes = jpeg,
-                    prompt = prompt,
-                    systemInstruction = "You are a pixel-accurate mobile UI bounding-box locator. Return strictly valid JSON only."
-                )
-
-                val parsed = LocateAndTapTool.parseVisualBox(raw)
-                    ?: return ToolExecutionOutput(
-                        false,
-                        "Could not parse visual bounds for '$target' from Vision response: ${raw.take(140)}"
-                    )
-                if (!parsed.found) {
-                    return ToolExecutionOutput(
-                        false,
-                        "Could not see '$target' on screen (${parsed.reason.ifBlank { "not visible" }})."
-                    )
-                }
-
-                left01 = parsed.left01
-                top01 = parsed.top01
-                right01 = parsed.right01
-                bottom01 = parsed.bottom01
-                if (title.isBlank()) {
-                    title = parsed.label.ifBlank { target }
-                }
-                groundedSummary = " on '${parsed.label.ifBlank { target }}'"
-            } else {
-                return ToolExecutionOutput(
-                    false,
-                    "Preset '${preset.wireName}' requires either 'target' (on-screen element description) or explicit 'x' and 'y' coordinates."
-                )
+        val inspectScreen = args.optBoolean("inspect_screen", true)
+        var screenJpeg: ByteArray? = null
+        if (inspectScreen) {
+            val (jpeg, capMsg) = captureLiveScreen(prepareScreenForPilot, screenCaptureOverride)
+            if (jpeg == null || jpeg.isEmpty()) {
+                return ToolExecutionOutput(false, capMsg)
             }
-        } else if (title.isBlank() && subtitle.isBlank() && entries.isEmpty()) {
-            return ToolExecutionOutput(
-                false,
-                "Provide at least 'title' or 'items_json' for the '${preset.wireName}' visual HUD card."
-            )
+            screenJpeg = jpeg
         }
 
-        val item = VisualOverlayItem(
-            id = "vis_${UUID.randomUUID().toString().take(8)}",
-            preset = preset,
-            title = title,
-            subtitle = subtitle,
-            items = entries,
-            left01 = left01,
-            top01 = top01,
-            right01 = right01,
-            bottom01 = bottom01,
-            position = position,
-            accentColor = accentColor,
-            durationSec = durationSec,
-            createdAtMs = 0L,
-            expiresAtMs = 0L
+        val decision = ModelRouter.route(
+            text = prompt,
+            settings = settings,
+            taskKind = TaskKind.DRAW,
+            requestedComplexity = complexity
         )
-        val shown = visualOverlayManager.show(item, replace = replace)
-        val hostAttached = visualOverlayManager.isHostAttached()
-        val hostNote = if (hostAttached) {
-            ""
+
+        val artistSystem = """
+            You are J.A.R.V.I.S. Vision Screen Marker Artist.
+            Output ONLY a valid JSON array of drawing shape objects (NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            Supported shape types:
+            - {"type":"freehand","points":[[x,y],...],"smooth":true,"closed":false,"brush":"marker|highlighter|pen|neon","color":"...","stroke_width":7,"delay_ms":0}
+            - {"type":"arrow","x1":...,"y1":...,"x2":...,"y2":...,"curve":0.18,"label":"optional","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
+            - {"type":"line","x1":...,"y1":...,"x2":...,"y2":...,"dashed":false,"brush":"...","color":"...","stroke_width":6,"delay_ms":120}
+            - {"type":"rect","box_2d":[ymin,xmin,ymax,xmax],"corner_radius":12,"fill":false,"brush":"...","color":"...","delay_ms":120}
+            - {"type":"circle","x":cx,"y":cy,"rx":rx,"ry":ry,"fill":false,"brush":"...","color":"...","delay_ms":120}
+            - {"type":"text","text":"Short label","x":...,"y":...,"badge":true,"text_size_sp":15,"color":"...","delay_ms":240}
+            - {"type":"svg_path","svg_path":"M ... Q ... C ...","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
+            Colors: 'yellow', 'pink', 'cyan', 'emerald', 'amber', 'red', 'white', or '#RRGGBB'.
+            Brushes: 'marker' (bold felt-tip), 'highlighter' (wide translucent chisel-tip, stroke_width 24-30), 'pen' (fine precision ink), 'neon' (glowing Stark laser).
+        """.trimIndent()
+
+        val artistPrompt = buildString {
+            appendLine("Task: $prompt")
+            appendLine("Preferred default brush: ${defaultBrush.wireName}")
+            if (accentColor != "theme") appendLine("Preferred accent color: $accentColor")
+            if (screenJpeg != null) {
+                appendLine("Inspect the attached live smartphone screenshot carefully and align every stroke, arrow, circle, highlight, and label directly to the exact real objects, photos, text lines, or UI controls visible on screen.")
+            }
+            appendLine("Use staggered 'delay_ms' values (e.g. 0, 140, 280, 420...) so strokes animate smoothly in logical order like a hand drawing with a marker. Return strictly valid JSON array ONLY.")
+        }
+
+        val rawResponse = if (visionGeneratorOverride != null) {
+            visionGeneratorOverride.invoke(decision, screenJpeg, artistPrompt, artistSystem)
         } else {
-            " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to display overlays over other apps.)"
-        }
-        val titleNote = if (shown.title.isNotBlank()) " '${shown.title}'" else ""
-        val countNote = if (!preset.isScreenAnnotation && entries.isNotEmpty()) " (${entries.size} items)" else ""
-        val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-
-        val msg = "Projected ${preset.wireName} HUD$titleNote$groundedSummary$countNote$ttlNote [overlay_id=${shown.id}].$hostNote"
-        val data = JSONObject()
-            .put("overlay_id", shown.id)
-            .put("preset", shown.preset.wireName)
-            .put("active_count", visualOverlayManager.activeOverlays.value.size)
-            .put("host_attached", hostAttached)
-            .put("left01", shown.left01.toDouble())
-            .put("top01", shown.top01.toDouble())
-            .put("right01", shown.right01.toDouble())
-            .put("bottom01", shown.bottom01.toDouble())
-
-        return ToolExecutionOutput(true, msg, data)
-    }
-
-    private fun normalizeCoord01(v: Double): Float =
-        (if (v > 1.0) v / 1000.0 else v).toFloat()
-}
-
-class DrawOnScreenTool(
-    private val visualOverlayManager: JarvisVisualOverlayManager,
-    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
-    private val prepareScreenForPilot: suspend () -> Unit = {}
-) : JarvisTool {
-
-    override val spec = ToolSpec(
-        name = "draw_on_screen",
-        description = "Draw glowing Stark laser freehand strokes, curved arrows, underlines, boxes, circles, SVG paths, and floating text badges directly over ANY app on screen (100% click-through). Supports 0..1000 normalized screen coordinates AND automatic single-pass Gemini Vision grounding via 'target', 'from_target', and 'to_target'. Layers cleanly by default (replace=false) so you can build multi-step sketches.",
-        params = listOf(
-            ToolParam(
-                name = "shapes_json",
-                type = "string",
-                description = "JSON array (or {\"shapes\":[...]}) of up to 48 shapes. Supported types: 'freehand' (points:[[x,y],...], smooth, closed), 'arrow' (x1,y1,x2,y2 or from_target/to_target/target, curve), 'line' (x1,y1,x2,y2 or target to underline), 'rect' (box_2d or x1,y1,x2,y2 or target, corner_radius, fill), 'circle' (x,y,rx,ry/r or box_2d or target, fill), 'text' (text, x,y or target, badge, text_size_sp), 'svg_path' (svg_path/d in 0..1000). Optional per-shape 'color' ('theme','amber','cyan','emerald','red','white','#RRGGBB'), 'stroke_width', 'dashed', 'label'.",
-                required = true
-            ),
-            ToolParam(
-                name = "title",
-                type = "string",
-                description = "Optional short title describing this drawing layer.",
-                required = false
-            ),
-            ToolParam(
-                name = "accent_color",
-                type = "string",
-                description = "Default glow accent color for shapes without an explicit color: 'theme', 'amber', 'cyan', 'emerald', 'red', 'white', or '#RRGGBB'.",
-                required = false
-            ),
-            ToolParam(
-                name = "duration_sec",
-                type = "number",
-                description = "Auto-dismiss timer in seconds (default 25s; 0 stays until dismissed; range 0..180).",
-                required = false
-            ),
-            ToolParam(
-                name = "replace",
-                type = "boolean",
-                description = "If false (default), layers this sketch on top of existing drawings/overlays. Set true to clear previous overlays first.",
-                required = false
+            val client = GeminiLlmClient(
+                apiKey = settings.geminiApiKey,
+                model = decision.model,
+                thinkingLevel = decision.thinkingLevel
             )
-        ),
-        defaultRisk = RiskLevel.SAFE
-    )
+            val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
+            client.deepThink(
+                task = artistPrompt,
+                imagesJpeg = imgs,
+                systemInstruction = artistSystem,
+                maxOutputTokens = 4096,
+                temperature = 0.25
+            )
+        }
 
-    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
-        val shapesRaw = extractVisualArgString(args, "shapes_json", "shapes")
-        val parsedShapes = VisualOverlayParser.parseDrawShapes(shapesRaw)
-        if (parsedShapes.isEmpty()) {
+        val shapes = VisualOverlayParser.parseDrawShapes(rawResponse, defaultBrush = defaultBrush)
+        if (shapes.isEmpty()) {
             return ToolExecutionOutput(
                 false,
-                "Provide a valid non-empty 'shapes_json' array of drawing shapes (freehand, arrow, line, rect, circle, text, svg_path)."
+                "Vision Screen Marker Artist (${decision.model}) did not return valid drawing shapes: ${rawResponse.take(160)}"
             )
-        }
-
-        val title = args.optString("title", "").trim()
-        val accentColor = VisualOverlayParser.normalizeAccentColor(args.optString("accent_color", "theme"))
-        val replace = args.optBoolean("replace", false)
-        val durationSec = (optVisualDouble(args, "duration_sec")?.toFloat() ?: DEFAULT_DRAW_DURATION_SEC)
-            .coerceIn(JarvisVisualOverlayManager.MIN_DURATION_SEC, JarvisVisualOverlayManager.MAX_DURATION_SEC)
-
-        val grounded = DrawTargetGrounder.groundShapesOnScreen(
-            shapes = parsedShapes,
-            settingsProvider = settingsProvider,
-            prepareScreenForPilot = prepareScreenForPilot
-        )
-        if (!grounded.ok) {
-            return ToolExecutionOutput(false, grounded.errorMessage)
         }
 
         val item = VisualOverlayItem(
             id = "draw_${UUID.randomUUID().toString().take(8)}",
-            preset = VisualPreset.DRAW,
-            title = title,
-            subtitle = "",
-            items = emptyList(),
-            left01 = 0f,
-            top01 = 0f,
-            right01 = 1f,
-            bottom01 = 1f,
-            position = "top_right",
+            kind = VisualOverlayKind.DRAW,
+            title = title.ifBlank { prompt.take(42) },
+            shapes = shapes,
+            modelUsed = decision.model,
             accentColor = accentColor,
-            durationSec = durationSec,
-            createdAtMs = 0L,
-            expiresAtMs = 0L,
-            shapes = grounded.shapes
+            durationSec = durationSec
         )
         val shown = visualOverlayManager.show(item, replace = replace)
         val hostAttached = visualOverlayManager.isHostAttached()
-        val hostNote = if (hostAttached) {
-            ""
-        } else {
+        val hostNote = if (hostAttached) "" else {
             " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to draw over other apps.)"
         }
-        val titleNote = if (shown.title.isNotBlank()) " '${shown.title}'" else ""
-        val groundNote = if (grounded.groundedCount > 0) {
-            " (${grounded.groundedCount} vision target${if (grounded.groundedCount == 1) "" else "s"} grounded)"
-        } else ""
         val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-        val msg = "Drew ${shown.shapes.size} shape${if (shown.shapes.size == 1) "" else "s"} over screen$titleNote$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+        val msg = "Drew ${shown.shapes.size} scene-aligned ${defaultBrush.wireName} stroke${if (shown.shapes.size == 1) "" else "s"} via ${decision.model} (${decision.tier.name.lowercase()})$ttlNote [overlay_id=${shown.id}].$hostNote"
 
         val data = JSONObject()
             .put("overlay_id", shown.id)
-            .put("preset", shown.preset.wireName)
+            .put("kind", shown.kind.wireName)
+            .put("brush", defaultBrush.wireName)
             .put("shape_count", shown.shapes.size)
-            .put("grounded_targets", grounded.groundedCount)
+            .put("model_used", decision.model)
+            .put("tier", decision.tier.name.lowercase())
+            .put("thinking_level", decision.thinkingLevel)
+            .put("route_reason", decision.reason)
+            .put("inspected_screen", screenJpeg != null)
             .put("active_count", visualOverlayManager.activeOverlays.value.size)
             .put("host_attached", hostAttached)
 
@@ -912,22 +667,354 @@ class DrawOnScreenTool(
     }
 
     companion object {
-        const val DEFAULT_DRAW_DURATION_SEC = 25f
+        const val DEFAULT_DRAW_DURATION_SEC = 30f
     }
 }
 
+/**
+ * Tool 2 (v5.6.0): Preset-Free Scene-Aware Holographic Projection (`project_on_screen`).
+ *
+ * Supports BOTH:
+ * - Direct `html` / `svg` projection (`mode="fullscreen"` 100% click-through transparent WebView OR `mode="card"` floating Stark glass HUD card)
+ * - Vision Scene Projection mode (`prompt` + `inspect_screen=true`): captures live screen (honoring Stark Security Shield),
+ *   auto-routes via [ModelRouter] to `gemini-4-neon` (MEDIUM) or `gemini-4-carbon` (MEDIUM), generates bespoke transparent
+ *   full-viewport animated SVG/HTML aligned directly onto live photos/objects/apps on screen (e.g. animated water cycle over
+ *   a live photo of the sea and clouds!), and projects 100% click-through!
+ */
+class ProjectOnScreenTool(
+    private val visualOverlayManager: JarvisVisualOverlayManager,
+    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
+    private val prepareScreenForPilot: suspend () -> Unit = {},
+    private val screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)? = null,
+    private val visionGeneratorOverride: (suspend (decision: ModelRouteDecision, jpeg: ByteArray?, prompt: String, systemInstruction: String) -> String)? = null
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "project_on_screen",
+        description = "Project bespoke, preset-free animated SVG/HTML/Canvas holograms directly over ANY Android app. In 'fullscreen' mode (default), projects a 100% click-through transparent full-viewport visual aligned to live photos, videos, maps, or apps on screen (e.g. projecting an animated water cycle directly over a photo of the sea and clouds!). In 'card' mode, projects a sleek floating interactive Stark glass HUD card. Pass 'prompt' (with inspect_screen=true) for Vision Scene Projection powered automatically by Gemini 4 Neon / Carbon via ModelRouter, OR pass direct 'html'/'svg'.",
+        params = listOf(
+            ToolParam(
+                name = "prompt",
+                type = "string",
+                description = "Natural-language description of the animated scene projection or custom interactive HUD visual to craft (Vision Scene Projection mode when html/svg are omitted).",
+                required = false
+            ),
+            ToolParam(
+                name = "html",
+                type = "string",
+                description = "Direct self-contained HTML/CSS/SVG/Canvas/JS markup (zero external URLs/CDN; transparent background for fullscreen mode; CSS variables --accent, --accent-soft, --text, --muted, --border available).",
+                required = false
+            ),
+            ToolParam(
+                name = "svg",
+                type = "string",
+                description = "Direct <svg>...</svg> shorthand automatically wrapped in a responsive transparent viewport (fullscreen) or Stark HUD card.",
+                required = false
+            ),
+            ToolParam(
+                name = "mode",
+                type = "string",
+                description = "Projection surface: 'fullscreen' (default, 100% click-through transparent overlay across the entire screen) or 'card' (compact floating Stark glass HUD card).",
+                required = false,
+                enumValues = listOf("fullscreen", "card")
+            ),
+            ToolParam(
+                name = "inspect_screen",
+                type = "boolean",
+                description = "When true (default for fullscreen prompt mode), captures the live screen (honoring Stark Security Shield) so the projection aligns directly onto objects, photos, or UI visible on screen.",
+                required = false
+            ),
+            ToolParam(
+                name = "complexity",
+                type = "string",
+                description = "Model tier hint for prompt mode: 'auto' (default: Gemini 4 Neon MEDIUM, auto-upgrading frontier scientific/system visualisations to Gemini 4 Carbon MEDIUM), 'simple', 'complex', or 'frontier'.",
+                required = false,
+                enumValues = listOf("auto", "simple", "complex", "frontier")
+            ),
+            ToolParam(
+                name = "title",
+                type = "string",
+                description = "Optional short title for card header or status summary.",
+                required = false
+            ),
+            ToolParam(
+                name = "position",
+                type = "string",
+                description = "Anchor position for mode='card': 'top_right' (default), 'top_left', 'top_center', 'bottom_right', 'bottom_left', 'bottom_center', or 'center'.",
+                required = false,
+                enumValues = listOf("top_right", "top_left", "top_center", "bottom_right", "bottom_left", "bottom_center", "center")
+            ),
+            ToolParam(
+                name = "card_width",
+                type = "number",
+                description = "Optional floating card width in dp for mode='card' (default 340, range 220..440).",
+                required = false
+            ),
+            ToolParam(
+                name = "card_height",
+                type = "number",
+                description = "Optional floating card content height in dp for mode='card' (default 360, range 140..640).",
+                required = false
+            ),
+            ToolParam(
+                name = "accent_color",
+                type = "string",
+                description = "Accent color: 'theme', 'amber', 'yellow', 'pink', 'cyan', 'emerald', 'red', 'white', or '#RRGGBB'.",
+                required = false
+            ),
+            ToolParam(
+                name = "duration_sec",
+                type = "number",
+                description = "Auto-dismiss timer in seconds (default 30s; 0 stays until dismissed; range 0..180).",
+                required = false
+            ),
+            ToolParam(
+                name = "replace",
+                type = "boolean",
+                description = "If true (default), cleanly replaces active overlays. Set false to layer alongside existing drawings or projections.",
+                required = false
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val prompt = args.optString("prompt", "").trim()
+        val rawHtml = args.optString("html", "").trim()
+        val rawSvg = args.optString("svg", "").trim()
+        val mode = ProjectionMode.fromWire(args.optString("mode", "fullscreen"))
+        val complexity = args.optString("complexity", "auto").trim().ifBlank { "auto" }
+        val title = args.optString("title", "").trim()
+        val position = VisualOverlayParser.normalizePosition(args.optString("position", "top_right"))
+        val accentColor = VisualOverlayParser.normalizeAccentColor(args.optString("accent_color", "theme"))
+        val cardWidthDp = optVisualDouble(args, "card_width")?.toInt()?.coerceIn(220, 440) ?: 340
+        val cardHeightDp = optVisualDouble(args, "card_height")?.toInt()?.coerceIn(140, 640) ?: 360
+        val replace = args.optBoolean("replace", true)
+        val durationSec = (optVisualDouble(args, "duration_sec")?.toFloat() ?: DEFAULT_PROJECT_DURATION_SEC)
+            .coerceIn(JarvisVisualOverlayManager.MIN_DURATION_SEC, JarvisVisualOverlayManager.MAX_DURATION_SEC)
+
+        // Mode A: Direct HTML / SVG projection
+        if (rawHtml.isNotBlank() || rawSvg.isNotBlank()) {
+            val resolvedHtml = when {
+                rawHtml.isNotBlank() -> VisualOverlayHtmlBuilder.stripMarkdownFences(rawHtml)
+                mode == ProjectionMode.FULLSCREEN ->
+                    "<div style=\"position:fixed;inset:0;width:100vw;height:100vh;background:transparent;\">$rawSvg</div>"
+                else ->
+                    "<div style=\"display:flex;align-items:center;justify-content:center;width:100%;\">$rawSvg</div>"
+            }
+            val item = VisualOverlayItem(
+                id = "proj_${UUID.randomUUID().toString().take(8)}",
+                kind = VisualOverlayKind.PROJECT,
+                projectionMode = mode,
+                title = title,
+                html = resolvedHtml,
+                modelUsed = "",
+                position = position,
+                accentColor = accentColor,
+                cardWidthDp = cardWidthDp,
+                cardHeightDp = cardHeightDp,
+                durationSec = durationSec
+            )
+            val shown = visualOverlayManager.show(item, replace = replace)
+            val hostAttached = visualOverlayManager.isHostAttached()
+            val hostNote = if (hostAttached) "" else {
+                " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to project overlays over other apps.)"
+            }
+            val titleNote = if (shown.title.isNotBlank()) " '${shown.title}'" else ""
+            val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
+            val modeLabel = if (mode == ProjectionMode.FULLSCREEN) "fullscreen holographic projection" else "HUD card (${shown.cardWidthDp}x${shown.cardHeightDp}dp)"
+            val msg = "Projected $modeLabel$titleNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+            val data = JSONObject()
+                .put("overlay_id", shown.id)
+                .put("kind", shown.kind.wireName)
+                .put("mode", shown.projectionMode.wireName)
+                .put("card_width", shown.cardWidthDp)
+                .put("card_height", shown.cardHeightDp)
+                .put("active_count", visualOverlayManager.activeOverlays.value.size)
+                .put("host_attached", hostAttached)
+            return ToolExecutionOutput(true, msg, data)
+        }
+
+        // Mode B: Vision Scene Projection mode via prompt + ModelRouter
+        if (prompt.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Provide 'prompt' (for Vision Scene Projection) or direct 'html'/'svg' markup to project_on_screen."
+            )
+        }
+
+        val settings = settingsProvider()
+        if (visionGeneratorOverride == null && settings.geminiApiKey.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Gemini API key is required for Vision Scene Projection mode (or pass direct 'html'/'svg')."
+            )
+        }
+
+        val inspectScreen = if (args.has("inspect_screen")) {
+            args.optBoolean("inspect_screen", mode == ProjectionMode.FULLSCREEN)
+        } else {
+            mode == ProjectionMode.FULLSCREEN
+        }
+
+        var screenJpeg: ByteArray? = null
+        if (inspectScreen) {
+            val (jpeg, capMsg) = captureLiveScreen(prepareScreenForPilot, screenCaptureOverride)
+            if (jpeg == null || jpeg.isEmpty()) {
+                return ToolExecutionOutput(false, capMsg)
+            }
+            screenJpeg = jpeg
+        }
+
+        val decision = ModelRouter.route(
+            text = prompt,
+            settings = settings,
+            taskKind = TaskKind.PROJECT,
+            requestedComplexity = complexity
+        )
+
+        val projectionSystem = if (mode == ProjectionMode.FULLSCREEN) {
+            """
+            You are J.A.R.V.I.S. Holographic Scene Projection Architect.
+            Output ONLY raw self-contained HTML/CSS/SVG (NO prose, NO markdown fences, ZERO external URLs/CDNs/fonts).
+            CRITICAL FULLSCREEN TRANSPARENCY RULES:
+            - The projection sits directly on top of the user's live Android screen! NEVER paint an opaque background rectangle covering the screen; keep the root background strictly transparent so the underlying photo, video, map, or app shines right through!
+            - Use a responsive full-viewport `<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" style="width:100vw;height:100vh;background:transparent">` (and/or transparent positioned HTML labels/animations).
+            - Inspect the attached screenshot's exact coordinates (0..1000 x/y) and anchor every animated arrow, flow particle, callout pill, glow path, and scientific label precisely onto the real visual objects in the scene (e.g. rising evaporation waves right off the sea surface into the actual clouds, condensation swirls in the clouds, falling rain drops toward land/mountains, surface runoff back to sea).
+            - Make labels effortlessly readable over any bright or dark background using translucent dark glass pills (`rgba(8,12,18,0.82)`) with crisp accent borders (`var(--accent)`) and vibrant high-contrast text.
+            - Include smooth, tasteful CSS `@keyframes` or SVG `<animate>` / `<animateMotion>` motion so the projection feels alive like Tony Stark's HUD.
+            """.trimIndent()
+        } else {
+            """
+            You are J.A.R.V.I.S. Holographic HUD Card Architect.
+            Output ONLY raw self-contained HTML/CSS/SVG/Canvas/JS fragment (NO prose, NO markdown fences, ZERO external URLs/CDNs/fonts).
+            Use CSS variables `--accent`, `--accent-soft`, `--text`, `--muted`, `--border`, `--surface` on a transparent background so it blends seamlessly inside the dark Stark glass HUD card.
+            Make diagrams, charts, formulas, tables, or interactive controls crisp, compact, legible on mobile screens, and visually impressive.
+            """.trimIndent()
+        }
+
+        val projectionPrompt = buildString {
+            appendLine("Projection goal: $prompt")
+            appendLine("Mode: ${mode.wireName}")
+            if (title.isNotBlank()) appendLine("Title: $title")
+            if (accentColor != "theme") appendLine("Preferred accent color: $accentColor")
+            if (screenJpeg != null) {
+                appendLine("Study the attached live smartphone screenshot carefully and align every graphical element directly to the exact visual regions on screen.")
+            }
+            appendLine("Return ONLY the self-contained HTML/SVG markup with zero external links.")
+        }
+
+        val rawResponse = if (visionGeneratorOverride != null) {
+            visionGeneratorOverride.invoke(decision, screenJpeg, projectionPrompt, projectionSystem)
+        } else {
+            val client = GeminiLlmClient(
+                apiKey = settings.geminiApiKey,
+                model = decision.model,
+                thinkingLevel = decision.thinkingLevel
+            )
+            val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
+            client.deepThink(
+                task = projectionPrompt,
+                imagesJpeg = imgs,
+                systemInstruction = projectionSystem,
+                maxOutputTokens = 8192,
+                temperature = 0.3
+            )
+        }
+
+        val generatedHtml = extractMarkupFromModelOutput(rawResponse)
+        if (generatedHtml.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Vision Scene Projection (${decision.model}) did not return valid HTML/SVG markup."
+            )
+        }
+
+        val item = VisualOverlayItem(
+            id = "proj_${UUID.randomUUID().toString().take(8)}",
+            kind = VisualOverlayKind.PROJECT,
+            projectionMode = mode,
+            title = title.ifBlank { prompt.take(44) },
+            html = generatedHtml,
+            modelUsed = decision.model,
+            position = position,
+            accentColor = accentColor,
+            cardWidthDp = cardWidthDp,
+            cardHeightDp = cardHeightDp,
+            durationSec = durationSec
+        )
+        val shown = visualOverlayManager.show(item, replace = replace)
+        val hostAttached = visualOverlayManager.isHostAttached()
+        val hostNote = if (hostAttached) "" else {
+            " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to project overlays over other apps.)"
+        }
+        val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
+        val msg = "Projected ${mode.wireName} scene hologram via ${decision.model} (${decision.tier.name.lowercase()})$ttlNote [overlay_id=${shown.id}].$hostNote"
+
+        val data = JSONObject()
+            .put("overlay_id", shown.id)
+            .put("kind", shown.kind.wireName)
+            .put("mode", shown.projectionMode.wireName)
+            .put("model_used", decision.model)
+            .put("tier", decision.tier.name.lowercase())
+            .put("thinking_level", decision.thinkingLevel)
+            .put("route_reason", decision.reason)
+            .put("inspected_screen", screenJpeg != null)
+            .put("card_width", shown.cardWidthDp)
+            .put("card_height", shown.cardHeightDp)
+            .put("active_count", visualOverlayManager.activeOverlays.value.size)
+            .put("host_attached", hostAttached)
+
+        return ToolExecutionOutput(true, msg, data)
+    }
+
+    companion object {
+        const val DEFAULT_PROJECT_DURATION_SEC = 30f
+
+        internal fun extractMarkupFromModelOutput(raw: String): String {
+            val stripped = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
+            if (stripped.isEmpty()) return ""
+            // If model wrapped HTML/SVG after brief text, jump to first tag cleanly
+            val firstTag = stripped.indexOf('<')
+            val lastTag = stripped.lastIndexOf('>')
+            return if (firstTag in 0 until lastTag) {
+                stripped.substring(firstTag, lastTag + 1).trim()
+            } else {
+                stripped
+            }
+        }
+    }
+}
+
+internal suspend fun captureLiveScreen(
+    prepareScreenForPilot: suspend () -> Unit,
+    screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)?
+): Pair<ByteArray?, String> {
+    if (screenCaptureOverride != null) {
+        return screenCaptureOverride.invoke()
+    }
+    val service = JarvisAccessibilityService.instance
+        ?: return null to "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it in Jarvis permissions to inspect and draw/project onto the live screen."
+    prepareScreenForPilot()
+    delay(120L)
+    return service.captureScreenJpeg(maxDimension = 1280, quality = 85)
+}
+
+/**
+ * Tool 3: Dismiss a specific active screen drawing / projection or clear everything on screen.
+ */
 class DismissVisualOverlayTool(
     private val visualOverlayManager: JarvisVisualOverlayManager
 ) : JarvisTool {
 
     override val spec = ToolSpec(
         name = "dismiss_visual_overlay",
-        description = "Immediately dismiss a specific active visual overlay or screen drawing by overlay_id, or clear all active visual overlays and screen drawings when overlay_id is omitted.",
+        description = "Immediately erase a specific active screen drawing or holographic projection by overlay_id, or clear all active drawings and projections when overlay_id is omitted.",
         params = listOf(
             ToolParam(
                 name = "overlay_id",
                 type = "string",
-                description = "Optional overlay_id returned by show_visual_overlay or draw_on_screen. Omit or leave empty to clear all active visual overlays and screen drawings.",
+                description = "Optional overlay_id returned by draw_on_screen or project_on_screen. Omit or leave empty to erase all active screen drawings and projections.",
                 required = false
             )
         ),
@@ -939,10 +1026,10 @@ class DismissVisualOverlayTool(
         val removed = visualOverlayManager.dismiss(overlayId)
         val remaining = visualOverlayManager.activeOverlays.value.size
         val msg = when {
-            overlayId != null && removed > 0 -> "Dismissed visual overlay '$overlayId' ($remaining active remaining)."
-            overlayId != null -> "No active visual overlay matched '$overlayId' ($remaining active)."
-            removed > 0 -> "Cleared $removed active visual overlay${if (removed == 1) "" else "s"}."
-            else -> "No active visual overlays to clear."
+            overlayId != null && removed > 0 -> "Erased overlay '$overlayId' ($remaining active remaining)."
+            overlayId != null -> "No active overlay matched '$overlayId' ($remaining active)."
+            removed > 0 -> "Cleared $removed active screen drawing/projection overlay${if (removed == 1) "" else "s"}."
+            else -> "No active screen drawings or projections to clear."
         }
         val data = JSONObject()
             .put("dismissed_count", removed)

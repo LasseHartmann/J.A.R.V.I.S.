@@ -628,11 +628,17 @@ struct DismissReminderTool: JarvisTool {
 struct DeepThinkSpecialistTool: JarvisTool {
     let spec = ToolSpec(
         name: "deep_think_specialist",
-        description: "Escalates complex coding, debugging, math, multi-step planning, or detailed camera/shared image visual analysis to Gemini 4 Neon (MEDIUM thinking).",
+        description: "Escalates complex coding, debugging, math, formal proofs, multi-step planning, or detailed camera/shared image visual analysis via automatic multi-tier routing to Gemini 4 Neon (DEEP) or Gemini 4 Carbon (FRONTIER).",
         riskLevel: .safe,
         params: [
-            ToolParamSpec("task", "string", "Detailed problem, code snippet, debugging question, or analysis task.", required: true),
-            ToolParamSpec("include_camera", "boolean", "If true, captures a live camera frame for detailed Gemini 4 Neon inspection."),
+            ToolParamSpec("task", "string", "Detailed problem, code snippet, debugging question, proof, or analysis task.", required: true),
+            ToolParamSpec(
+                "complexity",
+                "string",
+                "Optional reasoning tier: 'auto' (default, automatically chooses Gemini 4 Neon vs Carbon), 'deep' (Gemini 4 Neon), or 'frontier' (Gemini 4 Carbon).",
+                enumValues: ["auto", "deep", "frontier"]
+            ),
+            ToolParamSpec("include_camera", "boolean", "If true, captures a live camera frame for detailed Gemini 4 inspection."),
             ToolParamSpec("include_shared_image", "boolean", "If true, attaches the currently shared photo or screenshot for deep visual analysis."),
             ToolParamSpec("lens", "string", "Optional camera lens ('back' or 'front') when include_camera is true.", enumValues: ["back", "front"])
         ]
@@ -657,6 +663,7 @@ struct DeepThinkSpecialistTool: JarvisTool {
             return .fail("Gemini API key is required for deep_think_specialist. Add it in Settings -> AI Engine.")
         }
 
+        let complexity = ((args["complexity"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
         let includeCamera = Self.boolArg(args, "include_camera")
         let includeShared = Self.boolArg(args, "include_shared_image")
         let lens = ((args["lens"] as? String) ?? "back").lowercased()
@@ -672,20 +679,25 @@ struct DeepThinkSpecialistTool: JarvisTool {
             }
         }
 
-        let configuredStrong = ctx.settingsProvider().strongModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let model = configuredStrong.isEmpty ? GeminiModel.neon.rawValue : configuredStrong
+        let route = ModelRouter.route(
+            text: task,
+            settings: ctx.settingsProvider(),
+            taskKind: .deepThink,
+            requestedComplexity: complexity.isEmpty ? "auto" : complexity
+        )
         let specialist = GeminiClient(
             provider: .gemini,
             apiKey: apiKey,
-            model: model,
-            thinkingLevel: .medium
+            model: route.model,
+            thinkingLevel: route.thinkingLevel
         )
+        let tierName = route.tier == .frontier ? "Gemini 4 Carbon" : "Gemini 4 Neon"
 
         do {
             let answer = try await specialist.generateDeepResponse(
                 prompt: task,
                 imageJpeg: imageData,
-                systemInstruction: "You are J.A.R.V.I.S. Deep Think Specialist running on Gemini 4 Neon. Reason thoroughly and provide a clear, accurate, concise plain-text answer in the exact language of the task."
+                systemInstruction: "You are J.A.R.V.I.S. Deep Think Specialist running on \(tierName). Reason thoroughly and provide a clear, accurate, concise plain-text answer in the exact language of the task."
             )
             return .ok(answer)
         } catch {

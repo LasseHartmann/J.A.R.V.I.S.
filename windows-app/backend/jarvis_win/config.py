@@ -56,7 +56,6 @@ GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-4-hydrogen",
-    "gemini-4-argon",
     "gemini-4-neon",
     "gemini-4-carbon",
 )

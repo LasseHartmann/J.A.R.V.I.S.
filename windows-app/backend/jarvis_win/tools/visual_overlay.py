@@ -1,20 +1,19 @@
 """
-J.A.R.V.I.S. v5.5.0 — Over-System / Over-App AI Visualisations & Direct Screen Drawing Backend.
+J.A.R.V.I.S. v5.6.0 — Preset-Free Screen Marker & Scene-Aware Holographic Projection Backend.
 
 Provides:
-  - VisualOverlayManager: thread-safe / async-safe overlay state, stacking (max 8),
-    monotonic TTL auto-dismiss timers, and /ws/ui broadcast integration.
-  - Tolerant parse_visual_items() accepting JSON arrays, wrapped objects, or plain
-    newline/bullet-separated text so fast voice/LLM turns never fail on escaping.
-  - Tolerant parse_draw_shapes() normalizing up to 48 vector drawing primitives
-    (freehand, line, arrow, rect, circle, text, svg_path) to 0..1000 screen coords.
-  - ShowVisualOverlayTool (show_visual_overlay) supporting self-made custom HTML/CSS/SVG/Canvas
-    visualisations (preset='custom'), direct screen drawing (preset='draw'), and 7 fast
-    presets with optional Gemini 4 Vision box_2d screen auto-grounding (with Privacy Shield).
-  - DrawOnScreenTool (draw_on_screen) for freehand sketching, curved arrows, highlights,
-    boxes, circles, labels, and SVG paths directly over the desktop, including one-shot
-    multi-target Gemini Vision grounding (target / from_target / to_target).
-  - DismissVisualOverlayTool (dismiss_visual_overlay) to clear one or all overlays.
+  - VisualOverlayManager: thread-safe / async-safe overlay state for ONLY two clean kinds
+    ("draw" and "project"), stacking (max 8), monotonic TTL auto-dismiss timers, and /ws/ui broadcast.
+  - Upgraded parse_draw_shapes(): normalizes up to 48 vector strokes (freehand, line, arrow, rect,
+    circle, text, svg_path) in 0..1000 screen coords with brush styles (marker, highlighter, pen, neon),
+    brush-aware default stroke widths, named colors (including yellow & pink), and staggered delay_ms.
+  - DrawOnScreenTool (draw_on_screen): real screen marker / highlighter / pen / neon canvas supporting
+    both Vision-guided scene sketching via `prompt` + `inspect_screen=true` (auto-routed across
+    gemini-4-hydrogen / gemini-4-neon / gemini-4-carbon with Privacy Shield) AND direct `shapes_json`.
+  - ProjectOnScreenTool (project_on_screen): preset-free animated holographic projection supporting
+    100% transparent click-through full-screen scene projections (`mode="fullscreen"`) aligned over
+    live photos/apps AND floating translucent Stark glass interactive cards (`mode="card"`).
+  - DismissVisualOverlayTool (dismiss_visual_overlay): clears one or all active overlays cleanly.
 """
 
 from __future__ import annotations
@@ -22,15 +21,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import threading
 import time
 import uuid
 from typing import Any, Awaitable, Callable
 
+from ..agent.model_router import route_model_for_task
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
 from .telemetry import get_foreground_window_title
-from .windows_uia import PcLocateAndClickTool
 from .windows_vision import (
     _describe_monitors,
     capture_monitors_jpeg_sync,
@@ -40,24 +40,10 @@ from .windows_vision import (
 
 log = logging.getLogger("jarvis.visual")
 
-VALID_VISUAL_PRESETS: tuple[str, ...] = (
-    "custom",
-    "draw",
-    "timeline",
-    "bullet_points",
-    "highlight",
-    "circle",
-    "callout",
-    "steps",
-    "stats",
-)
-
-SCREEN_ANNOTATION_PRESETS: tuple[str, ...] = (
-    "draw",
-    "highlight",
-    "circle",
-    "callout",
-)
+VALID_OVERLAY_KINDS: tuple[str, ...] = ("draw", "project")
+VALID_BRUSHES: tuple[str, ...] = ("marker", "highlighter", "pen", "neon")
+VALID_PROJECT_MODES: tuple[str, ...] = ("fullscreen", "card")
+VALID_COMPLEXITY_CHOICES: tuple[str, ...] = ("auto", "simple", "complex", "frontier")
 
 VALID_VISUAL_POSITIONS: tuple[str, ...] = (
     "top_right",
@@ -74,17 +60,27 @@ VALID_ACCENT_COLORS: tuple[str, ...] = (
     "cyan",
     "emerald",
     "red",
+    "yellow",
+    "pink",
     "white",
 )
 
+BRUSH_DEFAULT_STROKE_WIDTHS: dict[str, float] = {
+    "highlighter": 26.0,
+    "marker": 7.0,
+    "neon": 5.0,
+    "pen": 3.0,
+}
+
 MAX_STACKED_OVERLAYS = 8
-MAX_PARSED_ITEMS = 16
-MAX_CUSTOM_HTML_BYTES = 65_536
+MAX_CUSTOM_HTML_BYTES = 98_304  # 96 KB
 MAX_DRAW_SHAPES = 48
 MAX_DRAW_POINTS = 256
 MAX_DRAW_TARGETS = 6
-DEFAULT_CUSTOM_CARD_WIDTH = 440
-DEFAULT_CUSTOM_CARD_HEIGHT = 380
+DEFAULT_CARD_WIDTH = 480
+DEFAULT_CARD_HEIGHT = 400
+DEFAULT_DURATION_SEC = 30.0
+DEFAULT_STAGGER_MS = 110
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json|html|svg|xml)?\s*|\s*```\s*$", re.IGNORECASE)
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
@@ -95,13 +91,19 @@ _UNSAFE_CUSTOM_TAGS_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _SVG_PATH_SAFE_RE = re.compile(r"[^MmLlHhVvCcSsQqTtAaZz0-9.,eE+\-\s]")
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•▪▸►]+|\d+[.)])\s+")
-_CHECKBOX_PREFIX_RE = re.compile(r"^\s*\[(x|X|✓|✔|>| )\]\s*")
-_TIMELINE_LINE_RE = re.compile(
-    r"^\s*(\d{1,2}:\d{2}(?:\s*[–-]\s*\d{1,2}:\d{2})?|Q[1-4]\s*\d{2,4}|\d{4}(?:-\d{2}(?:-\d{2})?)?|Day\s+\d+|Step\s+\d+|Phase\s+\d+)\s*(?:[-–—:|]|->)\s*(.+)$",
+_MONITOR_LABEL_RE = re.compile(r"\bMonitor\s+(\d+)\b", re.IGNORECASE)
+_HTML_FRAGMENT_RE = re.compile(r"<\s*(?:svg|div|section|main|article|canvas|style|html|!doctype)\b", re.IGNORECASE)
+_SCENE_PROJECTION_HINT_RE = re.compile(
+    r"\b(?:"
+    r"onto\s+(?:the\s+)?(?:photo|image|picture|screen|window|app|desktop|video|map|sea|clouds|diagram)|"
+    r"on\s+top\s+of|over\s+the\s+(?:photo|image|picture|screen|window|app)|"
+    r"on\s+(?:the\s+)?screen|in\s+the\s+(?:photo|image|picture)|"
+    r"project\s+onto|projiziere\s+auf|auf\s+das\s+(?:bild|foto)|auf\s+dem\s+bildschirm|"
+    r"im\s+(?:bild|foto)|[uü]ber\s+(?:das|dem)\s+(?:bild|foto|bildschirm)|"
+    r"aligned\s+(?:to|with|over)|water\s+cycle|wasserkreislauf|scene\s+projection"
+    r")\b",
     re.IGNORECASE,
 )
-_MONITOR_LABEL_RE = re.compile(r"\bMonitor\s+(\d+)\b", re.IGNORECASE)
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -132,284 +134,30 @@ def _coerce_float(val: Any) -> float | None:
         return None
 
 
-def _normalize_single_item(preset: str, raw: Any) -> dict[str, Any] | None:
-    """Normalizes a single parsed item (dict or string) into a clean preset-tailored dict."""
+def _normalize_brush(raw: Any, fallback: str = "marker") -> str:
+    clean = str(raw or "").strip().lower()
+    if clean in VALID_BRUSHES:
+        return clean
+    fb = str(fallback or "marker").strip().lower()
+    return fb if fb in VALID_BRUSHES else "marker"
+
+
+def _normalize_shape_color(raw: Any, fallback: str = "theme") -> str:
     if raw is None:
-        return None
-
-    if isinstance(raw, dict):
-        if preset == "timeline":
-            time_str = str(
-                raw.get("time")
-                or raw.get("timestamp")
-                or raw.get("when")
-                or raw.get("date")
-                or raw.get("label")
-                or ""
-            ).strip()
-            title_str = str(
-                raw.get("title")
-                or raw.get("name")
-                or raw.get("event")
-                or raw.get("text")
-                or raw.get("value")
-                or ""
-            ).strip()
-            detail_str = str(
-                raw.get("detail")
-                or raw.get("description")
-                or raw.get("subtitle")
-                or raw.get("note")
-                or ""
-            ).strip()
-            raw_status = str(raw.get("status") or raw.get("state") or "").strip().lower()
-            if raw_status in ("done", "complete", "completed", "finished"):
-                status = "done"
-            elif raw_status in ("active", "current", "now", "in_progress", "running"):
-                status = "active"
-            elif raw_status in ("pending", "upcoming", "todo", "next"):
-                status = "pending"
-            elif _coerce_bool(raw.get("done"), False):
-                status = "done"
-            elif _coerce_bool(raw.get("active"), False):
-                status = "active"
-            else:
-                status = "pending"
-            if not time_str and not title_str and not detail_str:
-                return None
-            return {
-                "time": time_str,
-                "title": title_str or detail_str or time_str,
-                "detail": detail_str if title_str else "",
-                "status": status,
-            }
-
-        if preset == "stats":
-            label_str = str(
-                raw.get("label")
-                or raw.get("name")
-                or raw.get("title")
-                or raw.get("metric")
-                or raw.get("key")
-                or ""
-            ).strip()
-            value_val = raw.get("value")
-            if value_val is None:
-                value_val = raw.get("val", raw.get("stat", raw.get("amount", "")))
-            value_str = str(value_val if value_val is not None else "").strip()
-            note_str = str(
-                raw.get("note")
-                or raw.get("delta")
-                or raw.get("detail")
-                or raw.get("subtitle")
-                or raw.get("unit")
-                or ""
-            ).strip()
-            if not label_str and not value_str:
-                return None
-            return {
-                "label": label_str or "Metric",
-                "value": value_str or "—",
-                "note": note_str,
-            }
-
-        if preset == "steps":
-            title_str = str(
-                raw.get("title")
-                or raw.get("step")
-                or raw.get("text")
-                or raw.get("name")
-                or raw.get("label")
-                or ""
-            ).strip()
-            detail_str = str(
-                raw.get("detail")
-                or raw.get("description")
-                or raw.get("subtitle")
-                or raw.get("note")
-                or ""
-            ).strip()
-            raw_status = str(raw.get("status") or "").strip().lower()
-            done = _coerce_bool(raw.get("done"), False) or raw_status in ("done", "complete", "completed")
-            active = _coerce_bool(raw.get("active"), False) or raw_status in ("active", "current", "in_progress")
-            if not title_str and not detail_str:
-                return None
-            return {
-                "title": title_str or detail_str,
-                "detail": detail_str if title_str else "",
-                "done": done,
-                "active": active and not done,
-            }
-
-        # bullet_points & generic fallback
-        title_str = str(
-            raw.get("title")
-            or raw.get("text")
-            or raw.get("point")
-            or raw.get("label")
-            or raw.get("name")
-            or ""
-        ).strip()
-        detail_str = str(
-            raw.get("detail")
-            or raw.get("description")
-            or raw.get("subtitle")
-            or raw.get("note")
-            or raw.get("value")
-            or ""
-        ).strip()
-        if not title_str and not detail_str:
-            return None
-        return {
-            "title": title_str or detail_str,
-            "detail": detail_str if title_str else "",
-        }
-
-    # Plain string / scalar line
-    line = str(raw).strip()
-    if not line:
-        return None
-
-    done_flag = False
-    active_flag = False
-    cb_match = _CHECKBOX_PREFIX_RE.match(line)
-    if cb_match:
-        mark = cb_match.group(1)
-        done_flag = mark in ("x", "X", "✓", "✔")
-        active_flag = mark == ">"
-        line = line[cb_match.end() :].strip()
-
-    line = _BULLET_PREFIX_RE.sub("", line).strip()
-    if not line:
-        return None
-
-    if preset == "timeline":
-        tm = _TIMELINE_LINE_RE.match(line)
-        if tm:
-            t_part = tm.group(1).strip()
-            rest = tm.group(2).strip()
-            title_part, detail_part = _split_title_detail(rest)
-            return {
-                "time": t_part,
-                "title": title_part,
-                "detail": detail_part,
-                "status": "done" if done_flag else ("active" if active_flag else "pending"),
-            }
-        parts = [p.strip() for p in re.split(r"\s*[|—–]\s*|\s+-\s+", line, maxsplit=2) if p.strip()]
-        if len(parts) >= 2:
-            return {
-                "time": parts[0],
-                "title": parts[1],
-                "detail": parts[2] if len(parts) > 2 else "",
-                "status": "done" if done_flag else ("active" if active_flag else "pending"),
-            }
-        return {
-            "time": "",
-            "title": line,
-            "detail": "",
-            "status": "done" if done_flag else ("active" if active_flag else "pending"),
-        }
-
-    if preset == "stats":
-        # Match "CPU: 12% (Nominal)" or "CPU | 12% | Nominal" or "CPU - 12%"
-        if "|" in line:
-            parts = [p.strip() for p in line.split("|")]
-            return {
-                "label": parts[0] or "Metric",
-                "value": parts[1] if len(parts) > 1 else "—",
-                "note": parts[2] if len(parts) > 2 else "",
-            }
-        m_stat = re.match(r"^([^:–—-]+?)\s*[:–—-]\s*(.+)$", line)
-        if m_stat:
-            lbl = m_stat.group(1).strip()
-            val_raw = m_stat.group(2).strip()
-            note = ""
-            m_paren = re.match(r"^(.+?)\s*\(([^()]+)\)\s*$", val_raw)
-            if m_paren:
-                val_raw = m_paren.group(1).strip()
-                note = m_paren.group(2).strip()
-            return {"label": lbl, "value": val_raw, "note": note}
-        return {"label": line, "value": "—", "note": ""}
-
-    if preset == "steps":
-        title_part, detail_part = _split_title_detail(line)
-        return {
-            "title": title_part,
-            "detail": detail_part,
-            "done": done_flag,
-            "active": active_flag and not done_flag,
-        }
-
-    # bullet_points & others
-    title_part, detail_part = _split_title_detail(line)
-    return {"title": title_part, "detail": detail_part}
-
-
-def _split_title_detail(text: str) -> tuple[str, str]:
-    """Splits 'Heading: extra detail' or 'Heading — extra detail' cleanly while preserving plain sentences."""
-    for sep in (" — ", " – ", " | "):
-        if sep in text:
-            head, tail = text.split(sep, 1)
-            if head.strip() and tail.strip():
-                return head.strip(), tail.strip()
-    if ": " in text:
-        head, tail = text.split(": ", 1)
-        if 1 <= len(head.strip()) <= 44 and tail.strip() and not head.strip().lower().startswith(("http", "https")):
-            return head.strip(), tail.strip()
-    return text.strip(), ""
-
-
-def parse_visual_items(preset: str, items_json: Any) -> list[dict[str, Any]]:
-    """
-    Tolerantly parses `items_json` into a normalized list of item dicts.
-    Accepts:
-      - JSON array string (objects or plain strings)
-      - JSON object string containing an 'items' list (or a single item object)
-      - Python list / dict
-      - Plain newline-separated or bullet-prefixed text lines (e.g. '- Point 1\\n- Point 2'
-        or '09:00 - Standup\\n11:00 - Review')
-    """
-    if items_json is None:
-        return []
-    norm_preset = (preset or "bullet_points").strip().lower()
-
-    raw_list: list[Any] | None = None
-    if isinstance(items_json, list):
-        raw_list = items_json
-    elif isinstance(items_json, dict):
-        inner = items_json.get("items")
-        raw_list = inner if isinstance(inner, list) else [items_json]
-    else:
-        text = str(items_json).strip()
-        if not text:
-            return []
-        cleaned = _CODE_FENCE_RE.sub("", text).strip()
-        parsed_json: Any = None
-        if cleaned.startswith(("[", "{")):
-            try:
-                parsed_json = json.loads(cleaned)
-            except Exception:
-                parsed_json = None
-        if isinstance(parsed_json, list):
-            raw_list = parsed_json
-        elif isinstance(parsed_json, dict):
-            inner = parsed_json.get("items")
-            raw_list = inner if isinstance(inner, list) else [parsed_json]
-        else:
-            # Split plain newline-separated / bulleted lines
-            lines = [ln.strip() for ln in cleaned.replace("\r\n", "\n").split("\n") if ln.strip()]
-            raw_list = lines
-
-    normalized: list[dict[str, Any]] = []
-    for entry in (raw_list or [])[:MAX_PARSED_ITEMS]:
-        item = _normalize_single_item(norm_preset, entry)
-        if item is not None:
-            normalized.append(item)
-    return normalized
+        return fallback
+    val = str(raw).strip()
+    if not val:
+        return fallback
+    low = val.lower()
+    if low in VALID_ACCENT_COLORS:
+        return low
+    if _HEX_COLOR_RE.match(val):
+        return val
+    return fallback
 
 
 def _sanitize_custom_html(raw_html: Any) -> str:
-    """Strips markdown fences & unsafe embed tags, and enforces <= 64 KB UTF-8 cap."""
+    """Strips markdown fences & unsafe embed tags, and enforces <= 96 KB UTF-8 cap."""
     if raw_html is None:
         return ""
     text = str(raw_html).strip()
@@ -425,34 +173,27 @@ def _sanitize_custom_html(raw_html: Any) -> str:
     return cleaned
 
 
-def _prepare_custom_html(html: Any, svg: Any) -> str:
-    """Builds custom HTML body markup, cleanly wrapping standalone `svg` shorthand when `html` is empty."""
+def _prepare_projection_html(html: Any, svg: Any, *, fullscreen: bool = False) -> str:
+    """Builds sanitized HTML markup, cleanly wrapping standalone `svg` shorthand when `html` is empty."""
     html_clean = _sanitize_custom_html(html)
     if html_clean:
         return html_clean
     svg_clean = _sanitize_custom_html(svg)
     if not svg_clean:
         return ""
-    wrapped = (
-        '<div class="jarvis-svg-wrap" '
-        'style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;">'
-        f"{svg_clean}</div>"
-    )
+    if fullscreen:
+        wrapped = (
+            '<div class="jarvis-fullscreen-svg-wrap" '
+            'style="position:fixed;inset:0;width:100vw;height:100vh;background:transparent;pointer-events:none;">'
+            f"{svg_clean}</div>"
+        )
+    else:
+        wrapped = (
+            '<div class="jarvis-svg-wrap" '
+            'style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;">'
+            f"{svg_clean}</div>"
+        )
     return _sanitize_custom_html(wrapped)
-
-
-def _normalize_shape_color(raw: Any, fallback: str = "theme") -> str:
-    if raw is None:
-        return fallback
-    val = str(raw).strip()
-    if not val:
-        return fallback
-    low = val.lower()
-    if low in VALID_ACCENT_COLORS:
-        return low
-    if _HEX_COLOR_RE.match(val):
-        return val
-    return fallback
 
 
 def _parse_point(pt: Any) -> list[float] | None:
@@ -483,16 +224,27 @@ def _parse_box_2d(raw: Any) -> list[float] | None:
     return None
 
 
-def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
+def _normalize_single_shape(
+    raw: Any,
+    *,
+    default_brush: str = "marker",
+    stagger_index: int = 0,
+) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     raw_type = str(raw.get("type") or raw.get("kind") or raw.get("shape") or "").strip().lower()
     if not raw_type:
         return None
 
+    inferred_brush: str | None = None
     if raw_type == "path":
         raw_type = "svg_path" if raw.get("d") and not raw.get("points") else "freehand"
-    elif raw_type in ("polyline", "stroke", "pen", "scribble"):
+    elif raw_type in ("polyline", "stroke", "scribble", "marker"):
+        if raw_type == "marker":
+            inferred_brush = "marker"
+        raw_type = "freehand"
+    elif raw_type in ("pen", "highlighter"):
+        inferred_brush = raw_type
         raw_type = "freehand"
     elif raw_type in ("box", "rectangle"):
         raw_type = "rect"
@@ -501,10 +253,16 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
     elif raw_type == "label":
         raw_type = "text"
 
+    brush = _normalize_brush(raw.get("brush") or inferred_brush, fallback=default_brush)
     color = _normalize_shape_color(raw.get("color") or raw.get("stroke") or raw.get("accent_color"), "theme")
+
     sw_in = _coerce_float(raw.get("stroke_width") if raw.get("stroke_width") is not None else raw.get("width_px"))
-    default_sw = 4.0 if raw_type == "freehand" else 3.0
-    stroke_width = round(_clamp(sw_in if sw_in is not None else default_sw, 1.0, 18.0), 2)
+    default_sw = BRUSH_DEFAULT_STROKE_WIDTHS.get(brush, 7.0)
+    stroke_width = round(_clamp(sw_in if sw_in is not None else default_sw, 1.0, 48.0), 2)
+
+    delay_in = _coerce_float(raw.get("delay_ms"))
+    delay_ms = int(round(_clamp(delay_in if delay_in is not None else (stagger_index * DEFAULT_STAGGER_MS), 0.0, 10_000.0)))
+
     fill = _coerce_bool(raw.get("fill"), False)
     dashed = _coerce_bool(raw.get("dashed"), False)
     label = str(raw.get("label") or "").strip()[:120]
@@ -513,7 +271,9 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
     from_target = str(raw.get("from_target") or "").strip()[:160]
     to_target = str(raw.get("to_target") or "").strip()[:160]
 
-    def _attach_anchors(shape: dict[str, Any]) -> dict[str, Any]:
+    def _finalize(shape: dict[str, Any]) -> dict[str, Any]:
+        shape["brush"] = brush
+        shape["delay_ms"] = delay_ms
         if target:
             shape["target"] = target
         if from_target:
@@ -532,7 +292,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
                     pts.append(parsed)
         if len(pts) < 2 and not target:
             return None
-        return _attach_anchors(
+        return _finalize(
             {
                 "type": "freehand",
                 "points": pts,
@@ -580,7 +340,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
         if raw_type == "arrow":
             curve_in = _coerce_float(raw.get("curve"))
             out["curve"] = round(_clamp(curve_in if curve_in is not None else 0.0, -1.0, 1.0), 3)
-        return _attach_anchors(out)
+        return _finalize(out)
 
     if raw_type == "rect":
         box = _parse_box_2d(raw.get("box_2d"))
@@ -591,7 +351,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
             x_r, y_r = xmin, ymin
             w_r = round(max(4.0, xmax - xmin), 2)
             h_r = round(max(4.0, ymax - ymin), 2)
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "rect",
                     "x": x_r,
@@ -622,7 +382,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
                 round(_clamp(y_r + h_r, 0.0, 1000.0), 2),
                 round(_clamp(x_r + w_r, 0.0, 1000.0), 2),
             ]
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "rect",
                     "x": x_r,
@@ -639,7 +399,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
                 }
             )
         if target:
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "rect",
                     "corner_radius": corner_radius,
@@ -661,7 +421,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
             rx_val = round(max(4.0, (xmax - xmin) / 2.0), 2)
             ry_val = round(max(4.0, (ymax - ymin) / 2.0), 2)
             rad_val = round(max(rx_val, ry_val), 2)
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "circle",
                     "x": cx,
@@ -693,7 +453,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
                 rad_val = round(_clamp(rad_in if rad_in is not None else 45.0, 4.0, 500.0), 2)
                 rx_val = rad_val
                 ry_val = rad_val
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "circle",
                     "x": cx,
@@ -709,7 +469,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
                 }
             )
         if target:
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "circle",
                     "color": color,
@@ -734,7 +494,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
         x_in = _coerce_float(raw.get("x"))
         y_in = _coerce_float(raw.get("y"))
         if x_in is not None and y_in is not None:
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "text",
                     "x": round(_clamp(x_in, 0.0, 1000.0), 2),
@@ -746,7 +506,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
                 }
             )
         if target:
-            return _attach_anchors(
+            return _finalize(
                 {
                     "type": "text",
                     "text": text_val,
@@ -762,7 +522,7 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
         d_clean = _SVG_PATH_SAFE_RE.sub("", d_raw).strip()[:4096]
         if not d_clean:
             return None
-        return _attach_anchors(
+        return _finalize(
             {
                 "type": "svg_path",
                 "d": d_clean,
@@ -777,14 +537,16 @@ def _normalize_single_shape(raw: Any) -> dict[str, Any] | None:
     return None
 
 
-def parse_draw_shapes(shapes_json: Any) -> list[dict[str, Any]]:
+def parse_draw_shapes(shapes_json: Any, default_brush: str = "marker") -> list[dict[str, Any]]:
     """
     Tolerantly parses `shapes_json` into up to 48 normalized 0..1000 screen drawing primitives.
     Accepts JSON arrays, `{"shapes": [...]}` wrappers, single shape dicts, Python lists, or markdown-fenced JSON.
+    Attaches `brush`, brush-aware default `stroke_width`, and staggered `delay_ms` to every shape.
     """
     if shapes_json is None:
         return []
 
+    norm_default_brush = _normalize_brush(default_brush, fallback="marker")
     raw_list: list[Any] | None = None
     if isinstance(shapes_json, list):
         raw_list = shapes_json
@@ -800,7 +562,6 @@ def parse_draw_shapes(shapes_json: Any) -> list[dict[str, Any]]:
         try:
             parsed = json.loads(cleaned)
         except Exception:
-            # Attempt substring extraction for fenced or slightly noisy LLM output
             start_arr = cleaned.find("[")
             end_arr = cleaned.rfind("]")
             start_obj = cleaned.find("{")
@@ -826,7 +587,11 @@ def parse_draw_shapes(shapes_json: Any) -> list[dict[str, Any]]:
 
     normalized: list[dict[str, Any]] = []
     for raw_shape in (raw_list or [])[:MAX_DRAW_SHAPES]:
-        norm = _normalize_single_shape(raw_shape)
+        norm = _normalize_single_shape(
+            raw_shape,
+            default_brush=norm_default_brush,
+            stagger_index=len(normalized),
+        )
         if norm is not None:
             normalized.append(norm)
     return normalized
@@ -906,8 +671,31 @@ def _extract_monitor_index_from_label(label: str) -> int:
     return 0
 
 
+def _resolve_captured_monitor_index(
+    parsed_monitor: Any,
+    captures: list[tuple[str, bytes]],
+    raw_monitor: str,
+) -> int:
+    mon_from_loc = 0
+    try:
+        mon_from_loc = int(parsed_monitor or 0)
+    except (TypeError, ValueError):
+        mon_from_loc = 0
+
+    captured_indices = [
+        idx for idx in (_extract_monitor_index_from_label(lbl) for lbl, _ in captures) if idx >= 1
+    ]
+    if len(captured_indices) == 1:
+        return captured_indices[0]
+    if mon_from_loc >= 1:
+        return mon_from_loc
+    if captured_indices:
+        return captured_indices[0]
+    return resolve_monitor_index_sync(raw_monitor)
+
+
 class VisualOverlayManager:
-    """Thread-safe & async-safe store for active over-screen holographic visualisations."""
+    """Thread-safe & async-safe store for active preset-free screen drawings & holographic projections."""
 
     def __init__(
         self,
@@ -984,27 +772,18 @@ class VisualOverlayManager:
             await self._broadcast(snapshot)
 
     def _normalize_spec(self, spec: dict[str, Any]) -> tuple[dict[str, Any], float | None]:
-        preset = str(spec.get("preset") or "bullet_points").strip().lower()
-        if preset not in VALID_VISUAL_PRESETS:
-            preset = "bullet_points"
+        raw_kind = str(spec.get("kind") or "").strip().lower()
+        if raw_kind not in VALID_OVERLAY_KINDS:
+            if spec.get("shapes"):
+                raw_kind = "draw"
+            else:
+                raw_kind = "project"
 
         oid = str(spec.get("id") or f"vis_{uuid.uuid4().hex[:8]}").strip()
         now_ms = int(time.time() * 1000)
 
-        if preset == "draw":
-            default_dur = 25.0
-        elif preset == "custom":
-            default_dur = 25.0
-        elif preset in SCREEN_ANNOTATION_PRESETS:
-            default_dur = 10.0
-        else:
-            default_dur = 18.0
         raw_dur = spec.get("duration_sec")
-        if raw_dur is None:
-            dur_sec = default_dur
-        else:
-            dur_sec = _clamp(float(raw_dur), 0.0, 180.0)
-
+        dur_sec = _clamp(float(raw_dur), 0.0, 180.0) if raw_dur is not None else DEFAULT_DURATION_SEC
         expires_at_ms = int(now_ms + round(dur_sec * 1000)) if dur_sec > 0.0 else None
         expires_mono = (time.monotonic() + dur_sec) if dur_sec > 0.0 else None
 
@@ -1012,85 +791,54 @@ class VisualOverlayManager:
         if pos not in VALID_VISUAL_POSITIONS:
             pos = "top_right"
 
-        accent = str(spec.get("accent_color") or "theme").strip().lower()
-        if accent not in VALID_ACCENT_COLORS:
-            accent = "theme"
-
-        raw_box = spec.get("box_2d")
-        box_2d: list[float] | None = None
-        if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
-            ymin, xmin, ymax, xmax = [_clamp(float(v), 0.0, 1000.0) for v in raw_box]
-            box_2d = [
-                round(min(ymin, ymax), 2),
-                round(min(xmin, xmax), 2),
-                round(max(ymin, ymax), 2),
-                round(max(xmin, xmax), 2),
-            ]
-
-        x_val = _coerce_float(spec.get("x"))
-        y_val = _coerce_float(spec.get("y"))
-        w_val = _coerce_float(spec.get("width"))
-        h_val = _coerce_float(spec.get("height"))
-
-        if box_2d is not None:
-            ymin, xmin, ymax, xmax = box_2d
-            if x_val is None:
-                x_val = (xmin + xmax) / 2.0
-            if y_val is None:
-                y_val = (ymin + ymax) / 2.0
-            if w_val is None:
-                w_val = xmax - xmin
-            if h_val is None:
-                h_val = ymax - ymin
-
-        x_out = round(_clamp(x_val, 0.0, 1000.0), 2) if x_val is not None else None
-        y_out = round(_clamp(y_val, 0.0, 1000.0), 2) if y_val is not None else None
-        w_out = round(_clamp(w_val, 0.0, 1000.0), 2) if w_val is not None else None
-        h_out = round(_clamp(h_val, 0.0, 1000.0), 2) if h_val is not None else None
+        accent = _normalize_shape_color(spec.get("accent_color"), "theme")
 
         try:
             mon_idx = max(0, int(spec.get("monitor_index") or 0))
         except (TypeError, ValueError):
             mon_idx = 0
 
-        items_raw = spec.get("items")
-        items = items_raw if isinstance(items_raw, list) else parse_visual_items(preset, items_raw)
+        mode: str | None = None
+        html_out = ""
+        shapes_out: list[dict[str, Any]] = []
+        card_width: int | None = None
+        card_height: int | None = None
+        interactive_out = False
 
-        html_out = _prepare_custom_html(spec.get("html"), spec.get("svg")) if preset == "custom" else ""
-
-        shapes_raw = spec.get("shapes")
-        if preset == "draw":
-            shapes_out = parse_draw_shapes(shapes_raw) if shapes_raw is not None else []
+        if raw_kind == "project":
+            raw_mode = str(spec.get("mode") or "card").strip().lower()
+            mode = raw_mode if raw_mode in VALID_PROJECT_MODES else "card"
+            html_out = _prepare_projection_html(
+                spec.get("html"),
+                spec.get("svg"),
+                fullscreen=(mode == "fullscreen"),
+            )
+            if mode == "card":
+                cw_in = _coerce_float(spec.get("card_width"))
+                ch_in = _coerce_float(spec.get("card_height"))
+                card_width = int(round(_clamp(cw_in if cw_in is not None else DEFAULT_CARD_WIDTH, 260.0, 960.0)))
+                card_height = int(round(_clamp(ch_in if ch_in is not None else DEFAULT_CARD_HEIGHT, 140.0, 760.0)))
+                interactive_out = _coerce_bool(spec.get("interactive"), default=True)
+            else:
+                interactive_out = False
         else:
-            shapes_out = []
-
-        cw_in = _coerce_float(spec.get("card_width"))
-        ch_in = _coerce_float(spec.get("card_height"))
-        if preset == "custom":
-            card_width: int | None = int(round(_clamp(cw_in if cw_in is not None else DEFAULT_CUSTOM_CARD_WIDTH, 260.0, 920.0)))
-            card_height: int | None = int(round(_clamp(ch_in if ch_in is not None else DEFAULT_CUSTOM_CARD_HEIGHT, 140.0, 720.0)))
-            interactive_out = _coerce_bool(spec.get("interactive"), default=True)
-        else:
-            card_width = int(round(_clamp(cw_in, 260.0, 920.0))) if cw_in is not None else None
-            card_height = int(round(_clamp(ch_in, 140.0, 720.0))) if ch_in is not None else None
-            interactive_out = _coerce_bool(spec.get("interactive"), default=False)
+            default_brush = _normalize_brush(spec.get("brush"), fallback="marker")
+            shapes_raw = spec.get("shapes")
+            shapes_out = parse_draw_shapes(shapes_raw, default_brush=default_brush) if shapes_raw is not None else []
+            interactive_out = False
 
         entry: dict[str, Any] = {
             "id": oid,
-            "preset": preset,
+            "kind": raw_kind,
+            "mode": mode,
             "title": str(spec.get("title") or "").strip(),
             "subtitle": str(spec.get("subtitle") or "").strip(),
-            "items": items,
             "html": html_out,
             "shapes": shapes_out,
+            "model_used": str(spec.get("model_used") or "").strip(),
             "card_width": card_width,
             "card_height": card_height,
             "interactive": interactive_out,
-            "box_2d": box_2d,
-            "x": x_out,
-            "y": y_out,
-            "width": w_out,
-            "height": h_out,
             "monitor_index": mon_idx,
             "position": pos,
             "accent_color": accent,
@@ -1114,7 +862,6 @@ class VisualOverlayManager:
                 self._expires_mono.clear()
             else:
                 self._prune_expired_locked()
-                # Replace same ID if reused
                 self._overlays = [ov for ov in self._overlays if ov["id"] != oid]
                 self._cancel_timer_locked(oid)
                 self._expires_mono.pop(oid, None)
@@ -1171,15 +918,38 @@ class VisualOverlayManager:
             self._expires_mono.clear()
 
 
-def _build_vision_client(ctx: ToolContext) -> Any:
-    """Matches PcLocateAndClickTool's high-precision Vision client selection with safe fallback for 0-arg factories."""
-    cur_model = (ctx.settings_store.current.gemini_model or "").lower()
-    if "flash-lite" in cur_model:
+def _build_routed_gemini_client(ctx: ToolContext, model: str, thinking_level: str) -> Any:
+    """Instantiates an auto-routed Gemini client with safe fallbacks for test factories."""
+    try:
+        return ctx.gemini_factory(model, thinking_level)  # type: ignore[call-arg]
+    except TypeError:
         try:
-            return ctx.gemini_factory("gemini-4-hydrogen", "LOW")  # type: ignore[call-arg]
+            return ctx.gemini_factory(model_override=model, thinking_level_override=thinking_level)  # type: ignore[call-arg]
         except TypeError:
             return ctx.gemini_factory()
-    return ctx.gemini_factory()
+
+
+async def _invoke_vision_artist(
+    client: Any,
+    images: list[tuple[str, bytes]],
+    prompt: str,
+    system_instruction: str,
+    max_output_tokens: int = 4096,
+) -> str:
+    """Invokes analyze_images with generous token limit while staying compatible with 3-arg test mocks."""
+    try:
+        return await client.analyze_images(
+            images=images,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            max_output_tokens=max_output_tokens,
+        )
+    except TypeError:
+        return await client.analyze_images(
+            images=images,
+            prompt=prompt,
+            system_instruction=system_instruction,
+        )
 
 
 def _shape_has_renderable_coords(shape: dict[str, Any]) -> bool:
@@ -1190,7 +960,12 @@ def _shape_has_renderable_coords(shape: dict[str, Any]) -> bool:
     if st in ("line", "arrow"):
         return isinstance(shape.get("from"), list) and isinstance(shape.get("to"), list)
     if st == "rect":
-        return shape.get("x") is not None and shape.get("y") is not None and shape.get("width") is not None and shape.get("height") is not None
+        return (
+            shape.get("x") is not None
+            and shape.get("y") is not None
+            and shape.get("width") is not None
+            and shape.get("height") is not None
+        )
     if st == "circle":
         return shape.get("x") is not None and shape.get("y") is not None
     if st == "text":
@@ -1202,8 +977,6 @@ def _shape_has_renderable_coords(shape: dict[str, Any]) -> bool:
 
 def _freehand_loop_for_box(box: list[float]) -> list[list[float]]:
     """Generates a smooth organic hand-drawn oval loop around a normalized 0..1000 box_2d."""
-    import math
-
     ymin, xmin, ymax, xmax = box
     cx = (xmin + xmax) / 2.0
     cy = (ymin + ymax) / 2.0
@@ -1219,16 +992,38 @@ def _freehand_loop_for_box(box: list[float]) -> list[list[float]]:
     return pts
 
 
+async def _capture_protected_screens(raw_monitor: str, purpose: str) -> tuple[list[tuple[str, bytes]], str | None]:
+    """Captures monitor screenshots with Jarvis Privacy Shield protection."""
+    active_title = await asyncio.to_thread(get_foreground_window_title)
+    if is_window_privacy_protected(active_title):
+        return (
+            [],
+            f"{purpose} blocked by Jarvis Privacy Shield on sensitive window '{active_title}'.",
+        )
+
+    captures = await asyncio.to_thread(capture_monitors_jpeg_sync, raw_monitor or "all", 1600)
+    if not captures:
+        if not await asyncio.to_thread(is_desktop_interactive):
+            return (
+                [],
+                "Cannot capture display because the Windows desktop is locked or J.A.R.V.I.S. "
+                "is running in a non-interactive session.",
+            )
+        return [], f"Could not capture desktop monitors for {purpose.lower()}."
+    return captures, None
+
+
 async def _ground_draw_shapes_with_vision(
     shapes: list[dict[str, Any]],
-    top_target: str,
     raw_monitor: str,
+    complexity: str,
+    prompt_hint: str,
     ctx: ToolContext,
-) -> tuple[list[dict[str, Any]], int, bool, str | None]:
+) -> tuple[list[dict[str, Any]], int, bool, str, str | None]:
     """
-    Grounds any `target`, `from_target`, or `to_target` visual anchors across `shapes` (plus optional `top_target`)
+    Grounds any `target`, `from_target`, or `to_target` visual anchors across `shapes`
     in ONE single multi-target Gemini Vision call with Privacy Shield protection.
-    Returns (grounded_shapes, monitor_index, grounded_via_vision, error_message_or_none).
+    Returns (grounded_shapes, monitor_index, grounded_via_vision, model_used, error_message_or_none).
     """
     unique_targets: list[str] = []
     seen_lower: set[str] = set()
@@ -1246,45 +1041,33 @@ async def _ground_draw_shapes_with_vision(
         _add_target(sh.get("target"))
         _add_target(sh.get("from_target"))
         _add_target(sh.get("to_target"))
-    _add_target(top_target)
 
     if not unique_targets:
         mon_idx = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
         valid = [sh for sh in shapes if _shape_has_renderable_coords(sh)]
-        return valid, mon_idx, False, None
-
-    # Privacy Shield check before capturing monitors
-    active_title = await asyncio.to_thread(get_foreground_window_title)
-    if is_window_privacy_protected(active_title):
-        return (
-            [],
-            0,
-            False,
-            f"Visual screen drawing target grounding blocked by Privacy Shield on sensitive window '{active_title}'.",
-        )
+        return valid, mon_idx, False, "", None
 
     if not ctx.settings_store.current.gemini_api_key.strip():
         return (
             [],
             0,
             False,
+            "",
             "Gemini API key is required to visually ground drawing targets (or pass explicit 0..1000 coordinates).",
         )
 
-    captures = await asyncio.to_thread(capture_monitors_jpeg_sync, raw_monitor or "all", 1600)
-    if not captures:
-        if not await asyncio.to_thread(is_desktop_interactive):
-            return (
-                [],
-                0,
-                False,
-                "Cannot capture display because the Windows desktop is locked or J.A.R.V.I.S. "
-                "is running in a non-interactive session.",
-            )
-        return [], 0, False, "Could not capture desktop monitors for drawing target grounding."
+    captures, cap_err = await _capture_protected_screens(raw_monitor, "Visual screen drawing target grounding")
+    if cap_err:
+        return [], 0, False, "", cap_err
 
+    route = route_model_for_task(
+        prompt_hint or f"mark {', '.join(unique_targets)}",
+        ctx.settings_store.current,
+        task_kind="draw",
+        requested_complexity=complexity,
+    )
     targets_json_str = json.dumps(unique_targets, ensure_ascii=False)
-    prompt = (
+    vision_prompt = (
         f"Locate ALL of the following UI elements or visual targets on the provided monitor screenshot(s): {targets_json_str}.\n"
         "Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly requested.\n"
         "Return ONLY a single compact JSON object with NO markdown fences matching this exact schema:\n"
@@ -1295,11 +1078,13 @@ async def _ground_draw_shapes_with_vision(
         "- box_2d is [ymin, xmin, ymax, xmax] normalized from 0 to 1000 on THAT monitor image (tight bounding box around each target).\n"
         '- If a target is not visible, set {"found": false} for that key.'
     )
-    vision_client = _build_vision_client(ctx)
-    raw_resp = await vision_client.analyze_images(
-        images=captures,
-        prompt=prompt,
-        system_instruction="You are a pixel-accurate multi-target desktop UI locator. Return strictly valid JSON only.",
+    vision_client = _build_routed_gemini_client(ctx, route.model, route.thinking_level)
+    raw_resp = await _invoke_vision_artist(
+        vision_client,
+        captures,
+        vision_prompt,
+        "You are a pixel-accurate multi-target desktop UI locator. Return strictly valid JSON only.",
+        max_output_tokens=1024,
     )
     parsed = _parse_json_object(raw_resp)
     if parsed is None:
@@ -1307,18 +1092,17 @@ async def _ground_draw_shapes_with_vision(
             [],
             0,
             False,
+            route.model,
             f"Could not parse multi-target coordinates from Vision response: {str(raw_resp)[:160]}",
         )
 
     raw_targets = parsed.get("targets")
     if not isinstance(raw_targets, dict):
-        # Tolerate single-target flat fallback response if only 1 target was requested
         if len(unique_targets) == 1 and parsed.get("found") and parsed.get("box_2d"):
             raw_targets = {unique_targets[0]: parsed}
         else:
             raw_targets = {}
 
-    # Build exact + case-insensitive lookup maps of target -> normalized box_2d
     boxes_exact: dict[str, list[float]] = {}
     boxes_lower: dict[str, list[float]] = {}
     for k, v in raw_targets.items():
@@ -1349,26 +1133,13 @@ async def _ground_draw_shapes_with_vision(
         ymin, xmin, ymax, xmax = box
         return [round((xmin + xmax) / 2.0, 2), round((ymin + ymax) / 2.0, 2)]
 
-    # Resolve 1-based spatial monitor index
-    mon_from_loc = 0
-    try:
-        mon_from_loc = int(parsed.get("monitor_number") or 0)
-    except (TypeError, ValueError):
-        mon_from_loc = 0
+    monitor_index = await asyncio.to_thread(
+        _resolve_captured_monitor_index,
+        parsed.get("monitor_number"),
+        captures,
+        raw_monitor,
+    )
 
-    captured_indices = [
-        idx for idx in (_extract_monitor_index_from_label(lbl) for lbl, _ in captures) if idx >= 1
-    ]
-    if len(captured_indices) == 1:
-        monitor_index = captured_indices[0]
-    elif mon_from_loc >= 1:
-        monitor_index = mon_from_loc
-    elif captured_indices:
-        monitor_index = captured_indices[0]
-    else:
-        monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
-
-    top_box = _lookup_box(top_target) if top_target else None
     grounded_shapes: list[dict[str, Any]] = []
     any_grounded = False
 
@@ -1392,9 +1163,6 @@ async def _ground_draw_shapes_with_vision(
                 any_grounded = True
 
         t_box = _lookup_box(t_desc) if t_desc else None
-        if t_box is None and top_box is not None and not _shape_has_renderable_coords(sh):
-            t_box = top_box
-
         if t_box is not None:
             ymin, xmin, ymax, xmax = t_box
             cx = round((xmin + xmax) / 2.0, 2)
@@ -1444,179 +1212,167 @@ async def _ground_draw_shapes_with_vision(
             [],
             monitor_index,
             any_grounded,
+            route.model,
             f"Could not visually locate requested drawing target(s): {', '.join(unique_targets)}.",
         )
-    return grounded_shapes, monitor_index, any_grounded, None
+    return grounded_shapes, monitor_index, any_grounded, route.model, None
 
 
-async def _execute_draw_overlay(
-    manager: VisualOverlayManager,
-    args: dict[str, Any],
-    ctx: ToolContext,
-    *,
-    default_replace: bool = False,
-) -> ToolResult:
-    """Shared execution pipeline for DrawOnScreenTool and ShowVisualOverlayTool(preset='draw')."""
-    shapes = parse_draw_shapes(args.get("shapes_json") if args.get("shapes_json") is not None else args.get("shapes"))
-    if not shapes:
-        return ToolResult.fail(
-            "draw_on_screen requires 'shapes_json' containing at least one valid drawing primitive "
-            "(freehand, arrow, line, rect, circle, text, or svg_path)."
+def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screenshots: bool) -> str:
+    scene_guidance = (
+        "Inspect the provided live monitor screenshot(s) carefully and align EVERY stroke pixel-accurately "
+        "onto the real objects, regions, photo features, or UI elements visible on screen!\n"
+        "- Identify which 1-based [Monitor N ...] holds the target scene and set monitor_number accordingly.\n"
+        "- Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly asked.\n"
+        if has_screenshots
+        else "Compose a clear, well-proportioned visual sketch in the 0..1000 full-screen canvas.\n"
+    )
+    return (
+        f"Screen Marker Drawing Request: {user_prompt}\n\n"
+        f"{scene_guidance}"
+        f"Preferred default brush: '{default_brush}'.\n"
+        "Return ONLY a single strictly valid JSON object with NO markdown fences matching this schema:\n"
+        "{\n"
+        '  "monitor_number": 1,\n'
+        '  "title": "Short 2-4 word label",\n'
+        '  "shapes": [\n'
+        '    {"type": "freehand", "brush": "marker", "points": [[x,y], ...], "color": "cyan", "stroke_width": 7, "smooth": true, "delay_ms": 0},\n'
+        '    {"type": "arrow", "brush": "marker", "from": [x1,y1], "to": [x2,y2], "curve": 0.25, "color": "amber", "label": "Step", "delay_ms": 140},\n'
+        '    {"type": "line", "brush": "highlighter", "from": [x1,y1], "to": [x2,y2], "color": "yellow", "stroke_width": 26, "delay_ms": 260},\n'
+        '    {"type": "circle", "brush": "marker", "x": 500, "y": 400, "rx": 90, "ry": 60, "color": "red", "delay_ms": 380},\n'
+        '    {"type": "rect", "brush": "pen", "x": 120, "y": 200, "width": 240, "height": 90, "color": "emerald", "delay_ms": 500},\n'
+        '    {"type": "text", "x": 500, "y": 120, "text": "Concise Label", "size": 18, "badge": true, "color": "white", "delay_ms": 620},\n'
+        '    {"type": "svg_path", "brush": "neon", "d": "M 200 700 Q 350 500 500 650", "color": "cyan", "delay_ms": 740}\n'
+        "  ]\n"
+        "}\n"
+        "Rules:\n"
+        "- All coordinates MUST be normalized 0..1000 (x: left->right, y: top->bottom).\n"
+        "- Choose natural brushes: 'marker' (bold hand-drawn strokes/arrows), 'highlighter' (wide translucent wash over text/lines, great with 'yellow'/'pink'/'cyan'), 'pen' (crisp fine ink), 'neon' (Stark laser glow).\n"
+        "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white (or #RRGGBB hex).\n"
+        "- Use ascending delay_ms (e.g. +110ms per stroke) so strokes draw sequentially like a real hand.\n"
+        "- Keep text labels concise and readable; use badge=true so labels stand out over bright photos or light UIs."
+    )
+
+
+def _build_projection_artist_prompt(
+    user_prompt: str,
+    mode: str,
+    has_screenshots: bool,
+    accent_color: str,
+) -> str:
+    if mode == "fullscreen":
+        scene_rules = (
+            "Inspect the provided live monitor screenshot(s) closely to find the EXACT normalized 0..1000 positions "
+            "of the real objects/regions on screen (e.g. ocean/sea, clouds, land, code editor lines, chart areas, buttons) "
+            "and align every animated vector, arrow, particle, highlight, and label directly onto those real objects!\n"
+            "- Set monitor_number to the 1-based [Monitor N ...] containing the target scene.\n"
+            if has_screenshots
+            else "- Compose a full-viewport 0..1000 transparent holographic overlay.\n"
+        )
+        return (
+            f"Full-Screen Transparent Holographic Projection Request: {user_prompt}\n\n"
+            f"{scene_rules}"
+            "Return ONLY a single strictly valid JSON object with NO markdown fences:\n"
+            '{"monitor_number": 1, "title": "Short title", "html": "<style>...</style><svg viewBox=\\"0 0 1000 1000\\" preserveAspectRatio=\\"none\\" style=\\"position:fixed;inset:0;width:100vw;height:100vh;background:transparent;\\">...</svg>"}\n'
+            "CRITICAL VISUAL RULES for fullscreen projection:\n"
+            "1. html, body MUST stay 100% transparent (`background: transparent !important; width: 100vw; height: 100vh; overflow: hidden;`). NEVER draw an opaque or dimmed full-screen backdrop covering the live photo/desktop!\n"
+            "2. Use a full-viewport transparent SVG (`viewBox='0 0 1000 1000' preserveAspectRatio='none'`) and/or positioned HTML elements aligned directly to the objects in the screenshot.\n"
+            "3. Animate flows and processes smoothly using pure CSS `@keyframes` (e.g. animated dashed flow paths, rising particles, gently pulsing glows, falling droplets).\n"
+            "4. Put crisp dark translucent pill backdrops (`rgba(8, 12, 20, 0.82)` with thin accent border and bright `#F8FAFC` text) behind every label so text pops clearly over bright skies, clouds, or light themes.\n"
+            f"5. Preferred accent color: {accent_color}. No external URLs, scripts, fonts, or iframes — 100% self-contained inline CSS/SVG/JS."
         )
 
-    title = str(args.get("title") or "").strip()
-    subtitle = str(args.get("subtitle") or "").strip()
-    top_target = str(args.get("target") or "").strip()
-    raw_monitor = str(args.get("monitor") or "").strip()
-    accent_color = str(args.get("accent_color") or "theme").strip().lower()
-    if accent_color not in VALID_ACCENT_COLORS:
-        accent_color = "theme"
-    replace = _coerce_bool(args.get("replace"), default=default_replace)
-
-    dur_in = _coerce_float(args.get("duration_sec"))
-    duration_sec = _clamp(dur_in, 0.0, 180.0) if dur_in is not None else 25.0
-
-    grounded_shapes, monitor_index, grounded_via_vision, err = await _ground_draw_shapes_with_vision(
-        shapes=shapes,
-        top_target=top_target,
-        raw_monitor=raw_monitor,
-        ctx=ctx,
-    )
-    if err:
-        return ToolResult.fail(err)
-
-    entry = await manager.show(
-        {
-            "preset": "draw",
-            "title": title,
-            "subtitle": subtitle,
-            "shapes": grounded_shapes,
-            "monitor_index": monitor_index,
-            "accent_color": accent_color,
-            "duration_sec": duration_sec,
-        },
-        replace=replace,
-    )
-
-    n_shapes = len(entry["shapes"])
-    desc_label = entry["title"] or "Screen Drawing"
-    mon_tag = f" on Monitor {monitor_index}" if monitor_index >= 1 else ""
-    src_tag = " via Vision grounding" if grounded_via_vision else ""
-    dur_note = f" Auto-dismisses in {int(round(duration_sec))}s." if duration_sec > 0 else " Pinned until dismissed."
-
-    return ToolResult.ok(
-        f"Drew '{desc_label}' ({n_shapes} shape{'s' if n_shapes != 1 else ''}){mon_tag}{src_tag} [id={entry['id']}].{dur_note}",
-        data={
-            "overlay": entry,
-            "shape_count": n_shapes,
-            "active_count": len(manager.active_items()),
-            "grounded_via_vision": grounded_via_vision,
-        },
+    return (
+        f"Bespoke Floating Stark HUD Visual Card Request: {user_prompt}\n\n"
+        "Return ONLY a single strictly valid JSON object with NO markdown fences:\n"
+        '{"monitor_number": 1, "title": "Short title", "html": "<style>...</style><div>...</div>"}\n'
+        "CRITICAL VISUAL RULES for card mode:\n"
+        "1. Craft clean, self-contained dark-transparent HTML/CSS/SVG/Canvas/JS markup using CSS variables: "
+        "`var(--accent)`, `var(--accent-soft)`, `var(--text)`, `var(--muted)`, `var(--border)`, `var(--surface)`.\n"
+        "2. Build rich custom visuals tailored to the request: diagrams, interactive widgets (sliders/tabs/calculators), "
+        "charts, comparison tables, flowcharts, math plots, or schematics.\n"
+        f"3. Preferred accent color: {accent_color}. Keep layout responsive inside the card with zero external URLs or CDN links."
     )
 
 
-class ShowVisualOverlayTool(JarvisTool):
+def _extract_projection_payload(raw_resp: str, *, fullscreen: bool) -> tuple[str, str, Any]:
+    """Extracts (html, title, monitor_number) from Vision/Code artist response with raw HTML/SVG fallback."""
+    parsed = _parse_json_object(raw_resp)
+    if parsed is not None:
+        html_part = _prepare_projection_html(parsed.get("html"), parsed.get("svg"), fullscreen=fullscreen)
+        if html_part:
+            return html_part, str(parsed.get("title") or "").strip(), parsed.get("monitor_number")
+
+    cleaned = _CODE_FENCE_RE.sub("", str(raw_resp or "")).strip()
+    if cleaned and _HTML_FRAGMENT_RE.search(cleaned):
+        if cleaned.lower().startswith("<svg"):
+            return _prepare_projection_html(None, cleaned, fullscreen=fullscreen), "", None
+        return _prepare_projection_html(cleaned, None, fullscreen=fullscreen), "", None
+    return "", "", None
+
+
+class DrawOnScreenTool(JarvisTool):
     spec = ToolSpec(
-        name="show_visual_overlay",
+        name="draw_on_screen",
         description=(
-            "Projects a click-through Iron-Man holographic visualisation directly over the Windows desktop and active apps. "
-            "PREFERRED for bespoke visuals: use preset='custom' with self-made 'html' (HTML/CSS/SVG/Canvas/JS) or 'svg' "
-            "shorthand to craft tailored diagrams, charts, graphs, flowcharts, math plots, mind maps, comparison matrices, "
-            "tables, gauges, schematics, or interactive mini-widgets (sliders/tabs/calculators) inside a sleek glass HUD card. "
-            "For direct over-screen drawing (freehand strokes, arrows, boxes, circles, labels), use draw_on_screen or preset='draw' "
-            "with 'shapes_json'. Built-in fast shortcuts: HUD cards ('timeline', 'bullet_points', 'steps', 'stats') and "
-            "over-app screen annotations ('highlight', 'circle', 'callout' with 'target' Vision grounding or 0..1000 x/y coords). "
-            "Set replace=false to layer multiple visualisations together."
+            "Real click-through screen marker, highlighter, pen, and neon drawing canvas over the Windows desktop and apps. "
+            "Pass `prompt` (with `inspect_screen=true`, the default) to let J.A.R.V.I.S. inspect the live screen/photo and draw "
+            "pixel-aligned strokes directly onto real objects or UI — automatically switching between Gemini 4 Hydrogen (quick marks), "
+            "Gemini 4 Neon (complex sketches/diagrams), and Gemini 4 Carbon (frontier visual math/reasoning). "
+            "Or pass `shapes_json` directly for instant vector strokes (freehand, arrow, line, rect, circle, text, svg_path) "
+            "with brush styles ('marker', 'highlighter', 'pen', 'neon') and optional Vision-grounded target/from_target/to_target. "
+            "Defaults to replace=false so consecutive marker strokes layer naturally."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
-                "preset",
+                "prompt",
                 "string",
-                "Visualisation preset: 'custom' (preferred for self-made HTML/SVG visuals), 'draw', 'timeline', 'bullet_points', 'steps', 'stats', 'highlight', 'circle', or 'callout'.",
-                required=True,
-                enum=list(VALID_VISUAL_PRESETS),
-            ),
-            ToolParam("title", "string", "Optional heading or annotation label."),
-            ToolParam("subtitle", "string", "Optional secondary line, summary, or callout explanation."),
-            ToolParam(
-                "html",
-                "string",
-                "Self-made HTML/CSS/SVG/Canvas/JS body markup for preset='custom' (<= 64 KB, sandboxed with Stark dark-glass CSS variables --accent, --text, --muted, --border).",
-            ),
-            ToolParam(
-                "svg",
-                "string",
-                "Shorthand standalone self-made <svg>...</svg> markup for preset='custom' (auto-wrapped cleanly if 'html' is empty).",
+                "Natural-language description of what to draw, mark, highlight, or sketch on screen (runs Vision Scene Marker Artist when shapes_json is omitted).",
             ),
             ToolParam(
                 "shapes_json",
                 "string",
-                "JSON array of vector drawing primitives (freehand, arrow, line, rect, circle, text, svg_path) in 0..1000 coords for preset='draw'.",
+                (
+                    "Optional direct JSON array of vector marker strokes (up to 48) in 0..1000 coordinates: "
+                    'freehand, arrow, line, rect, circle, text, svg_path — each supporting brush, color, stroke_width, delay_ms, '
+                    "and optional target/from_target/to_target."
+                ),
             ),
             ToolParam(
-                "card_width",
-                "integer",
-                "Preferred width in CSS px for preset='custom' cards (default 440, clamped 260..920).",
+                "brush",
+                "string",
+                "Default brush style: 'marker' (bold smooth marker), 'highlighter' (wide translucent wash), 'pen' (fine crisp ink), or 'neon' (Stark laser glow).",
+                enum=list(VALID_BRUSHES),
             ),
             ToolParam(
-                "card_height",
-                "integer",
-                "Preferred content height in CSS px for preset='custom' cards (default 380, clamped 140..720).",
-            ),
-            ToolParam(
-                "interactive",
+                "inspect_screen",
                 "boolean",
-                "If true (default for preset='custom'), hovering inside the card lets the user scroll or interact with buttons/sliders while outside stays 100% click-through.",
+                "Defaults to true when `prompt` is used without `shapes_json` (or when shapes include Vision targets). Captures live monitor(s) with Privacy Shield.",
             ),
             ToolParam(
-                "items_json",
+                "complexity",
                 "string",
-                "Items for timeline/bullet_points/steps/stats: JSON array string OR plain newline-separated lines.",
+                "Model tier hint: 'auto' (default — Hydrogen for quick marks, Neon for complex sketches, Carbon for frontier), 'simple', 'complex', or 'frontier'.",
+                enum=list(VALID_COMPLEXITY_CHOICES),
             ),
-            ToolParam(
-                "target",
-                "string",
-                "Natural-language UI element on screen to visually locate & annotate with highlight, circle, callout, or draw.",
-            ),
-            ToolParam("x", "number", "Optional 0..1000 normalized center X coordinate on target monitor."),
-            ToolParam("y", "number", "Optional 0..1000 normalized center Y coordinate on target monitor."),
-            ToolParam(
-                "width",
-                "number",
-                "Optional 0..1000 normalized width (defaults to 160 for highlight/circle when x/y are given directly).",
-            ),
-            ToolParam(
-                "height",
-                "number",
-                "Optional 0..1000 normalized height (defaults to 90 for highlight/circle when x/y are given directly).",
-            ),
-            ToolParam(
-                "monitor",
-                "string",
-                "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'.",
-            ),
-            ToolParam(
-                "position",
-                "string",
-                "HUD card anchor position on screen (default 'top_right').",
-                enum=list(VALID_VISUAL_POSITIONS),
-            ),
+            ToolParam("title", "string", "Optional short label shown on the compact corner 'Clear ×' pill."),
+            ToolParam("monitor", "string", "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'."),
             ToolParam(
                 "accent_color",
                 "string",
-                "Accent color ('theme' follows active HUD finish, or 'amber', 'cyan', 'emerald', 'red', 'white').",
+                "Default accent color for strokes using 'theme' ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white').",
                 enum=list(VALID_ACCENT_COLORS),
             ),
             ToolParam(
                 "duration_sec",
                 "number",
-                "Auto-dismiss timeout in seconds (default 25 for custom/draw, 18 for HUD cards, 10 for screen annotations; 0 stays until dismissed; max 180).",
+                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 180).",
             ),
             ToolParam(
                 "replace",
                 "boolean",
-                "If true (default), replaces existing visual overlays; set false to stack/layer multiple overlays.",
+                "If false (default), layers new marker strokes onto existing drawings/projections; set true to replace all existing overlays.",
             ),
         ],
     )
@@ -1634,204 +1390,391 @@ class ShowVisualOverlayTool(JarvisTool):
         if manager is None:
             return ToolResult.fail("Visual overlay manager is not initialized.")
 
-        preset = str(args.get("preset") or "").strip().lower()
-        if preset not in VALID_VISUAL_PRESETS:
+        brush = _normalize_brush(args.get("brush"), fallback="marker")
+        complexity = str(args.get("complexity") or "auto").strip().lower()
+        if complexity not in VALID_COMPLEXITY_CHOICES:
+            complexity = "auto"
+
+        prompt = str(args.get("prompt") or "").strip()
+        raw_shapes_arg = args.get("shapes_json") if args.get("shapes_json") is not None else args.get("shapes")
+        direct_shapes = parse_draw_shapes(raw_shapes_arg, default_brush=brush) if raw_shapes_arg is not None else []
+
+        if not direct_shapes and not prompt:
             return ToolResult.fail(
-                f"Unsupported visual preset '{preset}'. Choose one of: {', '.join(VALID_VISUAL_PRESETS)}."
+                "draw_on_screen requires either 'prompt' (for Vision-guided screen sketching) or 'shapes_json' "
+                "containing at least one valid drawing stroke."
             )
 
-        if preset == "draw":
-            return await _execute_draw_overlay(manager, args, ctx, default_replace=True)
+        title = str(args.get("title") or "").strip()
+        raw_monitor = str(args.get("monitor") or "").strip()
+        accent_color = _normalize_shape_color(args.get("accent_color"), "theme")
+        replace = _coerce_bool(args.get("replace"), default=False)
+        dur_in = _coerce_float(args.get("duration_sec"))
+        duration_sec = _clamp(dur_in, 0.0, 180.0) if dur_in is not None else DEFAULT_DURATION_SEC
+
+        grounded_via_vision = False
+        model_used = ""
+        monitor_index = 0
+        final_shapes: list[dict[str, Any]] = []
+
+        if direct_shapes:
+            has_targets = any(
+                bool(sh.get("target") or sh.get("from_target") or sh.get("to_target"))
+                for sh in direct_shapes
+            )
+            inspect_flag = _coerce_bool(args.get("inspect_screen"), default=has_targets)
+            if has_targets and inspect_flag:
+                grounded_shapes, monitor_index, grounded_via_vision, model_used, err = (
+                    await _ground_draw_shapes_with_vision(
+                        shapes=direct_shapes,
+                        raw_monitor=raw_monitor,
+                        complexity=complexity,
+                        prompt_hint=prompt or title,
+                        ctx=ctx,
+                    )
+                )
+                if err:
+                    return ToolResult.fail(err)
+                final_shapes = grounded_shapes
+            else:
+                monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
+                final_shapes = [sh for sh in direct_shapes if _shape_has_renderable_coords(sh)]
+                if not final_shapes:
+                    return ToolResult.fail(
+                        "Provided shapes had no renderable coordinates (enable inspect_screen=true for target grounding)."
+                    )
+        else:
+            # Vision / Creative Scene Marker Artist path driven by `prompt`
+            if not ctx.settings_store.current.gemini_api_key.strip():
+                return ToolResult.fail(
+                    "Gemini API key is required for prompt-driven draw_on_screen (or pass explicit shapes_json)."
+                )
+
+            inspect_screen = _coerce_bool(args.get("inspect_screen"), default=True)
+            captures: list[tuple[str, bytes]] = []
+            if inspect_screen:
+                captures, cap_err = await _capture_protected_screens(raw_monitor, "Screen marker inspection")
+                if cap_err:
+                    return ToolResult.fail(cap_err)
+                grounded_via_vision = True
+
+            route = route_model_for_task(
+                prompt,
+                ctx.settings_store.current,
+                task_kind="draw",
+                requested_complexity=complexity,
+            )
+            model_used = route.model
+            log.info(
+                "draw_on_screen Vision Marker Artist [%s] -> %s (%s): %s",
+                route.tier,
+                route.model,
+                route.thinking_level,
+                route.reason,
+            )
+
+            artist_prompt = _build_marker_artist_prompt(prompt, brush, has_screenshots=bool(captures))
+            client = _build_routed_gemini_client(ctx, route.model, route.thinking_level)
+            raw_resp = await _invoke_vision_artist(
+                client,
+                captures,
+                artist_prompt,
+                "You are J.A.R.V.I.S. Spatial Screen Marker Artist. Return strictly valid JSON only.",
+                max_output_tokens=4096,
+            )
+
+            parsed = _parse_json_object(raw_resp)
+            if parsed is not None and isinstance(parsed.get("shapes"), list):
+                candidate_shapes = parse_draw_shapes(parsed.get("shapes"), default_brush=brush)
+                if not title and parsed.get("title"):
+                    title = str(parsed.get("title")).strip()
+                parsed_mon = parsed.get("monitor_number")
+            else:
+                candidate_shapes = parse_draw_shapes(raw_resp, default_brush=brush)
+                parsed_mon = None
+
+            final_shapes = [sh for sh in candidate_shapes if _shape_has_renderable_coords(sh)]
+            if not final_shapes:
+                return ToolResult.fail(
+                    f"Screen Marker Artist ({model_used}) did not produce valid strokes for '{prompt[:80]}'."
+                )
+
+            if captures:
+                monitor_index = await asyncio.to_thread(
+                    _resolve_captured_monitor_index,
+                    parsed_mon,
+                    captures,
+                    raw_monitor,
+                )
+            else:
+                monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
+
+        entry = await manager.show(
+            {
+                "kind": "draw",
+                "brush": brush,
+                "title": title,
+                "shapes": final_shapes,
+                "model_used": model_used,
+                "monitor_index": monitor_index,
+                "accent_color": accent_color,
+                "duration_sec": duration_sec,
+            },
+            replace=replace,
+        )
+
+        n_shapes = len(entry["shapes"])
+        mon_tag = f" on Monitor {monitor_index}" if monitor_index >= 1 else ""
+        meta_parts = [f"id={entry['id']}"]
+        if model_used:
+            meta_parts.append(f"model={model_used}")
+        meta_str = ", ".join(meta_parts)
+        return ToolResult.ok(
+            f"Drew {n_shapes} {brush} stroke{'s' if n_shapes != 1 else ''} on screen{mon_tag} ({meta_str}).",
+            data={
+                "overlay": entry,
+                "shape_count": n_shapes,
+                "brush": brush,
+                "model_used": model_used,
+                "grounded_via_vision": grounded_via_vision,
+                "active_count": len(manager.active_items()),
+            },
+        )
+
+
+class ProjectOnScreenTool(JarvisTool):
+    spec = ToolSpec(
+        name="project_on_screen",
+        description=(
+            "Preset-free holographic projection over the Windows screen. Two clean modes:\n"
+            "- mode='fullscreen': 100% transparent, click-through full-viewport animated SVG/HTML projection aligned "
+            "directly onto live screen photos, diagrams, or apps (e.g. projecting the water cycle onto a sea & clouds photo). "
+            "Auto-selected whenever inspect_screen=true or the prompt mentions projecting onto an image/screen/photo.\n"
+            "- mode='card': sleek floating translucent Stark glass HUD frame (hover-interactive inside, click-through outside) "
+            "for bespoke self-made diagrams, interactive widgets, charts, tables, flowcharts, and math plots.\n"
+            "Automatically routes prompt generation to Gemini 4 Neon (MEDIUM) by default or Gemini 4 Carbon (MEDIUM) for frontier complexity; "
+            "or pass direct `html` / `svg` for zero extra LLM latency."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "prompt",
+                "string",
+                "Natural-language visual or scene projection goal (runs auto-routed Gemini Vision/Code Artist when html/svg are omitted).",
+            ),
+            ToolParam(
+                "html",
+                "string",
+                "Direct self-made HTML/CSS/SVG/Canvas/JS markup (<= 96 KB, skips extra LLM generation call).",
+            ),
+            ToolParam(
+                "svg",
+                "string",
+                "Shorthand standalone <svg>...</svg> markup (auto-wrapped cleanly when html is empty).",
+            ),
+            ToolParam(
+                "mode",
+                "string",
+                "Projection surface: 'fullscreen' (100% transparent click-through overlay aligned to live screen) or 'card' (floating Stark glass frame).",
+                enum=list(VALID_PROJECT_MODES),
+            ),
+            ToolParam(
+                "inspect_screen",
+                "boolean",
+                "Defaults to true when mode='fullscreen' (or auto-detected scene projection) and `prompt` is provided. Captures live monitor(s) with Privacy Shield.",
+            ),
+            ToolParam(
+                "complexity",
+                "string",
+                "Model tier hint: 'auto' (default — Gemini 4 Neon MEDIUM, upgrading to Gemini 4 Carbon MEDIUM for frontier), 'simple', 'complex', or 'frontier'.",
+                enum=list(VALID_COMPLEXITY_CHOICES),
+            ),
+            ToolParam("title", "string", "Optional short title for the projection card or corner clear pill."),
+            ToolParam("subtitle", "string", "Optional secondary caption for card mode."),
+            ToolParam("monitor", "string", "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'."),
+            ToolParam(
+                "position",
+                "string",
+                "Anchor position for mode='card' (default 'top_right').",
+                enum=list(VALID_VISUAL_POSITIONS),
+            ),
+            ToolParam(
+                "card_width",
+                "integer",
+                "Preferred width in CSS px for mode='card' (default 480, clamped 260..960).",
+            ),
+            ToolParam(
+                "card_height",
+                "integer",
+                "Preferred content height in CSS px for mode='card' (default 400, clamped 140..760).",
+            ),
+            ToolParam(
+                "accent_color",
+                "string",
+                "Accent color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', or #RRGGBB).",
+                enum=list(VALID_ACCENT_COLORS),
+            ),
+            ToolParam(
+                "duration_sec",
+                "number",
+                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 180).",
+            ),
+            ToolParam(
+                "replace",
+                "boolean",
+                "If true (default), replaces existing overlays; set false to layer multiple projections/drawings.",
+            ),
+        ],
+    )
+
+    def __init__(self, manager: VisualOverlayManager | None = None) -> None:
+        self._manager = manager
+
+    def _resolve_manager(self, ctx: ToolContext) -> VisualOverlayManager | None:
+        if self._manager is not None:
+            return self._manager
+        return getattr(ctx.orchestrator, "visual_manager", None)
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        manager = self._resolve_manager(ctx)
+        if manager is None:
+            return ToolResult.fail("Visual overlay manager is not initialized.")
+
+        prompt = str(args.get("prompt") or "").strip()
+        raw_html = args.get("html")
+        raw_svg = args.get("svg")
+        has_direct_markup = bool(_sanitize_custom_html(raw_html) or _sanitize_custom_html(raw_svg))
+
+        if not has_direct_markup and not prompt:
+            return ToolResult.fail(
+                "project_on_screen requires 'prompt' (for scene-aware or bespoke visual generation) or direct 'html'/'svg' markup."
+            )
+
+        explicit_mode = str(args.get("mode") or "").strip().lower()
+        explicit_inspect = args.get("inspect_screen")
+        scene_hint = bool(prompt and _SCENE_PROJECTION_HINT_RE.search(prompt))
+
+        if explicit_mode in VALID_PROJECT_MODES:
+            mode = explicit_mode
+        elif (explicit_inspect is not None and _coerce_bool(explicit_inspect, False)) or scene_hint:
+            mode = "fullscreen"
+        else:
+            mode = "card"
+
+        if explicit_inspect is not None:
+            inspect_screen = _coerce_bool(explicit_inspect, False)
+        else:
+            inspect_screen = bool(prompt and not has_direct_markup and mode == "fullscreen")
+
+        complexity = str(args.get("complexity") or "auto").strip().lower()
+        if complexity not in VALID_COMPLEXITY_CHOICES:
+            complexity = "auto"
 
         title = str(args.get("title") or "").strip()
         subtitle = str(args.get("subtitle") or "").strip()
-        target = str(args.get("target") or "").strip()
         raw_monitor = str(args.get("monitor") or "").strip()
         position = str(args.get("position") or "top_right").strip().lower()
         if position not in VALID_VISUAL_POSITIONS:
             position = "top_right"
-        accent_color = str(args.get("accent_color") or "theme").strip().lower()
-        if accent_color not in VALID_ACCENT_COLORS:
-            accent_color = "theme"
+        accent_color = _normalize_shape_color(args.get("accent_color"), "theme")
         replace = _coerce_bool(args.get("replace"), default=True)
 
-        if preset == "custom":
-            default_dur = 25.0
-        elif preset in SCREEN_ANNOTATION_PRESETS:
-            default_dur = 10.0
-        else:
-            default_dur = 18.0
         dur_in = _coerce_float(args.get("duration_sec"))
-        duration_sec = _clamp(dur_in, 0.0, 180.0) if dur_in is not None else default_dur
+        duration_sec = _clamp(dur_in, 0.0, 180.0) if dur_in is not None else DEFAULT_DURATION_SEC
 
-        items = parse_visual_items(preset, args.get("items_json"))
-        custom_html = ""
+        cw_in = _coerce_float(args.get("card_width"))
+        ch_in = _coerce_float(args.get("card_height"))
         card_width: int | None = None
         card_height: int | None = None
-        interactive_flag = False
+        if mode == "card":
+            card_width = int(round(_clamp(cw_in if cw_in is not None else DEFAULT_CARD_WIDTH, 260.0, 960.0)))
+            card_height = int(round(_clamp(ch_in if ch_in is not None else DEFAULT_CARD_HEIGHT, 140.0, 760.0)))
 
-        box_2d: list[float] | None = None
-        x_val = _coerce_float(args.get("x"))
-        y_val = _coerce_float(args.get("y"))
-        w_val = _coerce_float(args.get("width"))
-        h_val = _coerce_float(args.get("height"))
-        monitor_index = 0
+        model_used = ""
         grounded_via_vision = False
+        monitor_index = 0
+        final_html = ""
 
-        if preset == "custom":
-            custom_html = _prepare_custom_html(args.get("html"), args.get("svg"))
-            if not custom_html:
-                return ToolResult.fail(
-                    "Preset 'custom' requires self-made 'html' or 'svg' markup."
-                )
-            cw_in = _coerce_float(args.get("card_width"))
-            ch_in = _coerce_float(args.get("card_height"))
-            card_width = int(round(_clamp(cw_in if cw_in is not None else DEFAULT_CUSTOM_CARD_WIDTH, 260.0, 920.0)))
-            card_height = int(round(_clamp(ch_in if ch_in is not None else DEFAULT_CUSTOM_CARD_HEIGHT, 140.0, 720.0)))
-            interactive_flag = _coerce_bool(args.get("interactive"), default=True)
+        if has_direct_markup:
+            final_html = _prepare_projection_html(raw_html, raw_svg, fullscreen=(mode == "fullscreen"))
             monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
-        elif preset in SCREEN_ANNOTATION_PRESETS:
-            if x_val is not None and y_val is not None:
-                # Direct coordinate path: zero Vision latency!
-                cx = _clamp(x_val, 0.0, 1000.0)
-                cy = _clamp(y_val, 0.0, 1000.0)
-                default_w = 160.0 if preset in ("highlight", "circle") else 80.0
-                default_h = 90.0 if preset in ("highlight", "circle") else 50.0
-                bw = _clamp(w_val if w_val is not None else default_w, 16.0, 1000.0)
-                bh = _clamp(h_val if h_val is not None else default_h, 16.0, 1000.0)
-                ymin = _clamp(cy - bh / 2.0, 0.0, 1000.0)
-                ymax = _clamp(cy + bh / 2.0, 0.0, 1000.0)
-                xmin = _clamp(cx - bw / 2.0, 0.0, 1000.0)
-                xmax = _clamp(cx + bw / 2.0, 0.0, 1000.0)
-                box_2d = [ymin, xmin, ymax, xmax]
-                x_val, y_val, w_val, h_val = cx, cy, xmax - xmin, ymax - ymin
-                monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
-                if not title and target:
-                    title = target
-            elif target:
-                # Gemini 4 Vision auto-grounding with Privacy Shield
-                active_title = await asyncio.to_thread(get_foreground_window_title)
-                if is_window_privacy_protected(active_title):
-                    return ToolResult.fail(
-                        f"Visual screen annotation blocked by Privacy Shield on sensitive window '{active_title}'."
-                    )
-                if not ctx.settings_store.current.gemini_api_key.strip():
-                    return ToolResult.fail(
-                        "Gemini API key is required to visually locate screen targets (or pass explicit x/y coordinates)."
-                    )
-
-                captures = await asyncio.to_thread(capture_monitors_jpeg_sync, raw_monitor or "all", 1600)
-                if not captures:
-                    if not await asyncio.to_thread(is_desktop_interactive):
-                        return ToolResult.fail(
-                            "Cannot capture display because the Windows desktop is locked or J.A.R.V.I.S. "
-                            "is running in a non-interactive session."
-                        )
-                    return ToolResult.fail("Could not capture desktop monitors for visual annotation.")
-
-                prompt = (
-                    f'Locate the exact UI element or region on the provided monitor screenshot(s) to visually {preset}: "{target}".\n'
-                    "Ignore any J.A.R.V.I.S. overlay/HUD window unless the user explicitly asks to annotate J.A.R.V.I.S.\n"
-                    "Return ONLY a single compact JSON object with NO markdown fences:\n"
-                    '{"found": true, "monitor_number": 1, "box_2d": [300, 420, 345, 580], "x_norm": 500, "y_norm": 322, "label": "short name"}\n'
-                    "Rules:\n"
-                    "- monitor_number is the 1-based Monitor number shown in the [Monitor N ...] label above the image where the element appears.\n"
-                    "- box_2d is [ymin, xmin, ymax, xmax] normalized from 0 to 1000 on THAT monitor image (tight bounding box around the target).\n"
-                    "- x_norm / y_norm are the exact center (0..1000) of box_2d.\n"
-                    '- If the target is not visible on any captured monitor, return {"found": false, "reason": "why"}.'
-                )
-                vision_client = _build_vision_client(ctx)
-                raw_resp = await vision_client.analyze_images(
-                    images=captures,
-                    prompt=prompt,
-                    system_instruction="You are a pixel-accurate desktop UI bounding-box locator. Return strictly valid JSON only.",
-                )
-                loc = PcLocateAndClickTool.parse_visual_location(raw_resp)
-                if loc is None:
-                    return ToolResult.fail(
-                        f"Could not parse visual coordinates from Vision response: {str(raw_resp)[:160]}"
-                    )
-                if not loc.get("found"):
-                    return ToolResult.fail(
-                        f"Could not visually locate '{target}' on screen ({loc.get('reason', 'not visible')})."
-                    )
-
-                raw_box = loc.get("box_2d")
-                if isinstance(raw_box, list) and len(raw_box) == 4:
-                    b0, b1, b2, b3 = [_clamp(float(v), 0.0, 1000.0) for v in raw_box]
-                    ymin, ymax = min(b0, b2), max(b0, b2)
-                    xmin, xmax = min(b1, b3), max(b1, b3)
-                    # Guarantee a visible minimum footprint
-                    if (xmax - xmin) < 20.0:
-                        mid_x = (xmin + xmax) / 2.0
-                        xmin, xmax = _clamp(mid_x - 10.0, 0.0, 1000.0), _clamp(mid_x + 10.0, 0.0, 1000.0)
-                    if (ymax - ymin) < 16.0:
-                        mid_y = (ymin + ymax) / 2.0
-                        ymin, ymax = _clamp(mid_y - 8.0, 0.0, 1000.0), _clamp(mid_y + 8.0, 0.0, 1000.0)
-                    box_2d = [ymin, xmin, ymax, xmax]
-                    x_val = (xmin + xmax) / 2.0
-                    y_val = (ymin + ymax) / 2.0
-                    w_val = xmax - xmin
-                    h_val = ymax - ymin
-                else:
-                    cx = _clamp(float(loc.get("x_norm", 500.0)), 0.0, 1000.0)
-                    cy = _clamp(float(loc.get("y_norm", 500.0)), 0.0, 1000.0)
-                    bw = _clamp(w_val if w_val is not None else 160.0, 16.0, 1000.0)
-                    bh = _clamp(h_val if h_val is not None else 90.0, 16.0, 1000.0)
-                    ymin, ymax = _clamp(cy - bh / 2.0, 0.0, 1000.0), _clamp(cy + bh / 2.0, 0.0, 1000.0)
-                    xmin, xmax = _clamp(cx - bw / 2.0, 0.0, 1000.0), _clamp(cx + bw / 2.0, 0.0, 1000.0)
-                    box_2d = [ymin, xmin, ymax, xmax]
-                    x_val, y_val, w_val, h_val = cx, cy, xmax - xmin, ymax - ymin
-
-                # Resolve exact 1-based spatial monitor index
-                mon_from_loc = 0
-                try:
-                    mon_from_loc = int(loc.get("monitor_number") or 0)
-                except (TypeError, ValueError):
-                    mon_from_loc = 0
-
-                captured_indices = [
-                    idx for idx in (_extract_monitor_index_from_label(lbl) for lbl, _ in captures) if idx >= 1
-                ]
-                if len(captured_indices) == 1:
-                    monitor_index = captured_indices[0]
-                elif mon_from_loc >= 1:
-                    monitor_index = mon_from_loc
-                elif captured_indices:
-                    monitor_index = captured_indices[0]
-                else:
-                    monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
-
-                if not title:
-                    title = str(loc.get("label") or target).strip()
-                grounded_via_vision = True
-            else:
-                return ToolResult.fail(
-                    f"Preset '{preset}' requires either 'target' (for Vision auto-grounding) or both 'x' and 'y' (0..1000)."
-                )
         else:
-            # HUD Card presets: timeline, bullet_points, steps, stats
-            if not title and not subtitle and not items:
+            if not ctx.settings_store.current.gemini_api_key.strip():
                 return ToolResult.fail(
-                    f"Preset '{preset}' requires a 'title', 'subtitle', or 'items_json' content."
+                    "Gemini API key is required for prompt-driven project_on_screen (or pass direct html/svg)."
                 )
-            monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
+
+            captures: list[tuple[str, bytes]] = []
+            if inspect_screen:
+                captures, cap_err = await _capture_protected_screens(raw_monitor, "Scene-aware holographic projection")
+                if cap_err:
+                    return ToolResult.fail(cap_err)
+                grounded_via_vision = True
+
+            route = route_model_for_task(
+                prompt,
+                ctx.settings_store.current,
+                task_kind="project",
+                requested_complexity=complexity,
+            )
+            model_used = route.model
+            log.info(
+                "project_on_screen Holographic Artist [%s, mode=%s] -> %s (%s): %s",
+                route.tier,
+                mode,
+                route.model,
+                route.thinking_level,
+                route.reason,
+            )
+
+            artist_prompt = _build_projection_artist_prompt(
+                prompt,
+                mode=mode,
+                has_screenshots=bool(captures),
+                accent_color=accent_color,
+            )
+            client = _build_routed_gemini_client(ctx, route.model, route.thinking_level)
+            raw_resp = await _invoke_vision_artist(
+                client,
+                captures,
+                artist_prompt,
+                "You are J.A.R.V.I.S. Holographic Visual & Scene Projection Artist. Return strictly valid JSON with transparent SVG/HTML.",
+                max_output_tokens=4096,
+            )
+
+            extracted_html, extracted_title, parsed_mon = _extract_projection_payload(
+                raw_resp,
+                fullscreen=(mode == "fullscreen"),
+            )
+            if not extracted_html:
+                return ToolResult.fail(
+                    f"Holographic Artist ({model_used}) did not produce valid SVG/HTML for '{prompt[:80]}'."
+                )
+            final_html = extracted_html
+            if not title and extracted_title:
+                title = extracted_title
+
+            if captures:
+                monitor_index = await asyncio.to_thread(
+                    _resolve_captured_monitor_index,
+                    parsed_mon,
+                    captures,
+                    raw_monitor,
+                )
+            else:
+                monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
 
         entry = await manager.show(
             {
-                "preset": preset,
+                "kind": "project",
+                "mode": mode,
                 "title": title,
                 "subtitle": subtitle,
-                "items": items,
-                "html": custom_html,
+                "html": final_html,
+                "model_used": model_used,
                 "card_width": card_width,
                 "card_height": card_height,
-                "interactive": interactive_flag,
-                "box_2d": box_2d,
-                "x": x_val,
-                "y": y_val,
-                "width": w_val,
-                "height": h_val,
+                "interactive": (mode == "card"),
                 "monitor_index": monitor_index,
                 "position": position,
                 "accent_color": accent_color,
@@ -1840,113 +1783,38 @@ class ShowVisualOverlayTool(JarvisTool):
             replace=replace,
         )
 
-        desc_label = entry["title"] or preset
-        extra = ""
-        if preset == "custom":
-            extra = f" ({entry['card_width']}x{entry['card_height']}px custom HUD)"
-        elif preset in SCREEN_ANNOTATION_PRESETS and entry["box_2d"] is not None:
-            mon_tag = f" on Monitor {monitor_index}" if monitor_index >= 1 else ""
-            src_tag = " via Vision grounding" if grounded_via_vision else ""
-            extra = f"{mon_tag}{src_tag}"
-        elif items:
-            extra = f" ({len(items)} item{'s' if len(items) != 1 else ''})"
-        dur_note = f" Auto-dismisses in {int(round(duration_sec))}s." if duration_sec > 0 else " Pinned until dismissed."
+        desc_label = entry["title"] or ("Scene Projection" if mode == "fullscreen" else "Visual Card")
+        mon_tag = f" on Monitor {monitor_index}" if monitor_index >= 1 else ""
+        meta_parts = [f"id={entry['id']}", f"mode={mode}"]
+        if model_used:
+            meta_parts.append(f"model={model_used}")
+        meta_str = ", ".join(meta_parts)
 
         return ToolResult.ok(
-            f"Projected {preset} visual overlay '{desc_label}'{extra} [id={entry['id']}].{dur_note}",
+            f"Projected '{desc_label}'{mon_tag} ({meta_str}).",
             data={
                 "overlay": entry,
-                "active_count": len(manager.active_items()),
+                "mode": mode,
+                "model_used": model_used,
                 "grounded_via_vision": grounded_via_vision,
+                "active_count": len(manager.active_items()),
             },
         )
-
-
-class DrawOnScreenTool(JarvisTool):
-    spec = ToolSpec(
-        name="draw_on_screen",
-        description=(
-            "Draws directly over the Windows desktop and active applications on a 100% click-through animated laser vector canvas. "
-            "Supports freehand strokes, curved/straight arrows, lines, rounded boxes, circles/ellipses, floating text/badges, and raw SVG paths "
-            "in normalized 0..1000 screen coordinates. Any shape may also include 'target', 'from_target', or 'to_target' natural-language "
-            "descriptions to auto-ground exact screen coordinates in ONE Gemini Vision call (with Privacy Shield). "
-            "Defaults to replace=false so consecutive strokes and annotations layer naturally until cleared."
-        ),
-        risk_level=RiskLevel.SAFE,
-        params=[
-            ToolParam(
-                "shapes_json",
-                "string",
-                (
-                    "JSON array of vector shapes (up to 48) in 0..1000 screen coordinates: "
-                    '{"type":"freehand","points":[[x,y],...],"smooth":true}, '
-                    '{"type":"arrow","from":[x1,y1],"to":[x2,y2],"curve":0.2,"from_target?":"...","to_target?":"..."}, '
-                    '{"type":"line","from":[x1,y1],"to":[x2,y2]}, '
-                    '{"type":"rect","x":...,"y":...,"width":...,"height":...,"box_2d?":[...],"target?":"..."}, '
-                    '{"type":"circle","x":...,"y":...,"radius":...,"rx?":...,"ry?":...,"target?":"..."}, '
-                    '{"type":"text","x":...,"y":...,"text":"...","size":18,"badge":true,"target?":"..."}, '
-                    '{"type":"svg_path","d":"M ... Q ... L ..."}.'
-                ),
-                required=True,
-            ),
-            ToolParam("title", "string", "Optional short label shown on the tiny corner 'Clear ×' pill."),
-            ToolParam(
-                "target",
-                "string",
-                "Optional top-level screen UI element description to visually anchor shapes that omit explicit coordinates.",
-            ),
-            ToolParam(
-                "monitor",
-                "string",
-                "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'.",
-            ),
-            ToolParam(
-                "accent_color",
-                "string",
-                "Default accent color for shapes using 'theme' ('theme', 'amber', 'cyan', 'emerald', 'red', 'white').",
-                enum=list(VALID_ACCENT_COLORS),
-            ),
-            ToolParam(
-                "duration_sec",
-                "number",
-                "Auto-dismiss timeout in seconds (default 25; 0 stays until dismissed; max 180).",
-            ),
-            ToolParam(
-                "replace",
-                "boolean",
-                "If false (default), layers new strokes onto existing drawings/overlays; set true to replace all existing overlays.",
-            ),
-        ],
-    )
-
-    def __init__(self, manager: VisualOverlayManager | None = None) -> None:
-        self._manager = manager
-
-    def _resolve_manager(self, ctx: ToolContext) -> VisualOverlayManager | None:
-        if self._manager is not None:
-            return self._manager
-        return getattr(ctx.orchestrator, "visual_manager", None)
-
-    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        manager = self._resolve_manager(ctx)
-        if manager is None:
-            return ToolResult.fail("Visual overlay manager is not initialized.")
-        return await _execute_draw_overlay(manager, args, ctx, default_replace=False)
 
 
 class DismissVisualOverlayTool(JarvisTool):
     spec = ToolSpec(
         name="dismiss_visual_overlay",
         description=(
-            "Dismisses active over-screen J.A.R.V.I.S. visual overlays and drawings immediately. "
-            "Pass 'overlay_id' to clear one specific overlay, or leave empty to clear all active visualisations."
+            "Erases active screen marker drawings and clears holographic projections immediately. "
+            "Pass 'overlay_id' to clear one specific overlay, or omit it to erase everything on screen."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
                 "overlay_id",
                 "string",
-                "Optional overlay ID to dismiss; omit or leave empty to clear all active visual overlays.",
+                "Optional overlay ID to dismiss; omit or leave empty to clear all active drawings and projections.",
             ),
         ],
     )
@@ -1988,4 +1856,4 @@ class DismissVisualOverlayTool(JarvisTool):
 
 
 def visual_overlay_tools(manager: VisualOverlayManager) -> list[JarvisTool]:
-    return [ShowVisualOverlayTool(manager), DrawOnScreenTool(manager), DismissVisualOverlayTool(manager)]
+    return [DrawOnScreenTool(manager), ProjectOnScreenTool(manager), DismissVisualOverlayTool(manager)]

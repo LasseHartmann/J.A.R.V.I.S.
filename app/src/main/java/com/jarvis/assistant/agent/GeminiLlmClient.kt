@@ -174,11 +174,19 @@ class GeminiLlmClient(
     suspend fun deepThink(
         task: String,
         imagesJpeg: List<Pair<String, ByteArray>> = emptyList(),
-        systemInstruction: String = "You are J.A.R.V.I.S. Tier 2 Deep Reasoning Specialist. Think carefully and return a clear, accurate, concise answer (plain text, matching the user's language) suitable for J.A.R.V.I.S. to relay or act upon."
+        systemInstruction: String = "You are J.A.R.V.I.S. Tier 2 Deep Reasoning Specialist. Think carefully and return a clear, accurate, concise answer (plain text, matching the user's language) suitable for J.A.R.V.I.S. to relay or act upon.",
+        maxOutputTokens: Int = 2048,
+        temperature: Double = 0.25
     ): String = withContext(Dispatchers.IO) {
         val cleanModel = model.trim().removePrefix("models/").ifBlank { GeminiModel.NEON.apiId }
         val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent?key=${apiKey.trim()}"
-        val payload = buildDeepThinkRequestBody(task, imagesJpeg, systemInstruction)
+        val payload = buildDeepThinkRequestBody(
+            task = task,
+            imagesJpeg = imagesJpeg,
+            systemInstruction = systemInstruction,
+            maxOutputTokens = maxOutputTokens,
+            temperature = temperature
+        )
 
         val req = Request.Builder()
             .url(url)
@@ -198,12 +206,14 @@ class GeminiLlmClient(
     internal fun buildDeepThinkRequestBody(
         task: String,
         imagesJpeg: List<Pair<String, ByteArray>> = emptyList(),
-        systemInstruction: String
+        systemInstruction: String,
+        maxOutputTokens: Int = 2048,
+        temperature: Double = 0.25
     ): JSONObject {
         val cleanModel = model.trim().removePrefix("models/").lowercase().ifBlank { GeminiModel.NEON.apiId }
         val genConfig = JSONObject()
-            .put("temperature", 0.25)
-            .put("maxOutputTokens", 2048)
+            .put("temperature", temperature)
+            .put("maxOutputTokens", maxOutputTokens.coerceIn(256, 16384))
         if (cleanModel.startsWith("gemini-4") || cleanModel.startsWith("gemini-3")) {
             val rawLevel = thinkingLevel?.trim()?.takeIf { it.isNotBlank() }?.let { ThinkingLevel.fromStored(it).apiValue }
                 ?: ThinkingLevel.MEDIUM.apiValue

@@ -217,7 +217,7 @@ struct SettingsSheetView: View {
 
                     if orchestrator.settings.provider == .gemini {
                         Picker("Gemini Model", selection: binding(\.geminiModel)) {
-                            ForEach(GeminiModel.allCases) { m in
+                            ForEach(GeminiModel.allCases.filter { (m: GeminiModel) -> Bool in m != .argon }) { (m: GeminiModel) in
                                 Text(m.displayName).tag(m.rawValue)
                             }
                         }
@@ -228,9 +228,9 @@ struct SettingsSheetView: View {
                             }
                         }
 
-                        Toggle("Auto-Escalate Complex Tasks → Gemini 4 Neon", isOn: binding(\.autoEscalateStrongModel))
+                        Toggle("Auto Model Switching → Neon / Carbon", isOn: binding(\.autoEscalateStrongModel))
                             .tint(accent)
-                        Text("Routes heavy coding, debugging, planning, and deep_think_specialist calls to Gemini 4 Neon (Medium thinking).")
+                        Text("Automatically routes coding, science, scene projections, and frontier proofs to Gemini 4 Neon or Gemini 4 Carbon.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
 
@@ -574,7 +574,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.5.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.6.0"
     }
 
     private var activeVoiceEngineLabel: String {
@@ -1089,11 +1089,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.5.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.6.0"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "33"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "34"
     }
 
     private var platformLabel: String {
@@ -1233,8 +1233,8 @@ struct AboutJarvisSheetView: View {
             if orchestrator.settings.provider == .gemini {
                 diagRow("Thinking Speed", value: orchestrator.settings.thinkingLevel.displayName)
                 diagRow(
-                    "Auto-Escalation",
-                    value: orchestrator.settings.autoEscalateStrongModel ? "Enabled → Gemini 4 Neon" : "Disabled"
+                    "Auto Model Switching",
+                    value: orchestrator.settings.autoEscalateStrongModel ? "Enabled (Neon · Carbon)" : "Disabled"
                 )
             }
             diagRow("Live Voice Mode", value: liveVoiceStatusLabel)

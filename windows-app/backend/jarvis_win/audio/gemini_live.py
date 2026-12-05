@@ -53,7 +53,7 @@ MAX_LIVE_TOOLS = 40
 CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "end_conversation",
     "deep_think_specialist",
-    "show_visual_overlay",
+    "project_on_screen",
     "draw_on_screen",
     "dismiss_visual_overlay",
     "pc_locate_and_click",

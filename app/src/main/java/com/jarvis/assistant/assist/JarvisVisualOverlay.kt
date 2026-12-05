@@ -2,29 +2,24 @@ package com.jarvis.assistant.assist
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.PixelFormat
-import android.graphics.RadialGradient
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
-import android.text.Layout
-import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -48,51 +43,66 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-enum class VisualPreset(
-    val wireName: String,
-    val isScreenAnnotation: Boolean,
-    val defaultDurationSec: Float
-) {
-    CUSTOM("custom", isScreenAnnotation = false, defaultDurationSec = 25f),
-    DRAW("draw", isScreenAnnotation = true, defaultDurationSec = 25f),
-    TIMELINE("timeline", isScreenAnnotation = false, defaultDurationSec = 18f),
-    BULLET_POINTS("bullet_points", isScreenAnnotation = false, defaultDurationSec = 18f),
-    HIGHLIGHT("highlight", isScreenAnnotation = true, defaultDurationSec = 10f),
-    CIRCLE("circle", isScreenAnnotation = true, defaultDurationSec = 10f),
-    CALLOUT("callout", isScreenAnnotation = true, defaultDurationSec = 10f),
-    STEPS("steps", isScreenAnnotation = false, defaultDurationSec = 18f),
-    STATS("stats", isScreenAnnotation = false, defaultDurationSec = 18f);
+enum class VisualOverlayKind(val wireName: String) {
+    DRAW("draw"),
+    PROJECT("project");
 
     companion object {
-        fun fromWire(raw: String?): VisualPreset? {
+        fun fromWire(raw: String?): VisualOverlayKind? {
+            return when (raw?.trim()?.lowercase()) {
+                "draw", "marker", "sketch", "annotate" -> DRAW
+                "project", "projection", "hud", "custom", "html", "svg" -> PROJECT
+                else -> null
+            }
+        }
+    }
+}
+
+enum class ProjectionMode(val wireName: String) {
+    FULLSCREEN("fullscreen"),
+    CARD("card");
+
+    companion object {
+        fun fromWire(raw: String?): ProjectionMode {
+            return when (raw?.trim()?.lowercase()?.replace('-', '_')?.replace(' ', '_')) {
+                "card", "floating", "panel", "window", "widget" -> CARD
+                else -> FULLSCREEN
+            }
+        }
+    }
+}
+
+enum class DrawBrush(val wireName: String, val defaultStrokeDp: Float) {
+    MARKER("marker", 6.5f),
+    HIGHLIGHTER("highlighter", 26f),
+    PEN("pen", 2.8f),
+    NEON("neon", 4.5f);
+
+    companion object {
+        fun fromWire(raw: String?, fallback: DrawBrush = MARKER): DrawBrush {
             val clean = raw?.trim()?.lowercase()?.replace('-', '_')?.replace(' ', '_').orEmpty()
-            if (clean.isEmpty()) return null
-            return entries.firstOrNull { it.wireName == clean || it.name.lowercase() == clean }
+            if (clean.isEmpty()) return fallback
+            return entries.firstOrNull { it.wireName == clean || it.name.equals(clean, ignoreCase = true) }
                 ?: when (clean) {
-                    "custom", "html", "svg", "diagram", "chart", "widget" -> CUSTOM
-                    "draw", "sketch", "annotate", "doodle", "freehand" -> DRAW
-                    "bullets", "bullet", "list", "points", "summary", "briefing" -> BULLET_POINTS
-                    "step", "walkthrough", "guide", "checklist" -> STEPS
-                    "stat", "stats_grid", "metrics", "metric", "kpi", "comparison", "table" -> STATS
-                    "schedule", "agenda", "history" -> TIMELINE
-                    "box", "spotlight", "focus", "rect" -> HIGHLIGHT
-                    "ring", "oval", "ellipse" -> CIRCLE
-                    "arrow", "pointer", "label", "annotation" -> CALLOUT
-                    else -> null
+                    "felt", "felt_tip", "sharpie", "broad", "bold" -> MARKER
+                    "highlight", "chisel", "chisel_tip", "translucent", "textmarker" -> HIGHLIGHTER
+                    "ink", "fine", "fineliner", "stylus", "pencil", "thin" -> PEN
+                    "laser", "glow", "holo", "hologram", "stark" -> NEON
+                    else -> fallback
                 }
         }
     }
@@ -112,7 +122,9 @@ data class DrawShape(
     val text: String = "",
     val label: String = "",
     val color: String = "theme",
-    val strokeWidth: Float = 4f,
+    val strokeWidth: Float = DrawBrush.MARKER.defaultStrokeDp,
+    val brush: DrawBrush = DrawBrush.MARKER,
+    val delayMs: Long = 0L,
     val smooth: Boolean = true,
     val closed: Boolean = false,
     val fill: Boolean = false,
@@ -147,7 +159,6 @@ object SvgPathHelper {
 
         val out = mutableListOf<SvgPathCommand>()
         var idx = 0
-        var activeCmd: Char? = null
 
         fun argCountFor(c: Char): Int = when (c) {
             'Z', 'z' -> 0
@@ -164,17 +175,11 @@ object SvgPathHelper {
                 val cmd = tok[0]
                 idx++
                 val needed = argCountFor(cmd)
-                if (needed < 0) {
-                    activeCmd = null
-                    continue
-                }
+                if (needed < 0) continue
                 if (needed == 0) {
                     out.add(SvgPathCommand(cmd, emptyList()))
-                    activeCmd = null
                     continue
                 }
-                activeCmd = cmd
-                // Consume first command group + any implicit repeated groups
                 var curCmd = cmd
                 while (idx + needed <= tokens.size && out.size < MAX_COMMANDS) {
                     val peek = tokens[idx]
@@ -195,7 +200,6 @@ object SvgPathHelper {
                     }
                     out.add(SvgPathCommand(curCmd, nums))
                     idx += needed
-                    // Per SVG spec, extra coordinate pairs after M/m become implicit L/l
                     curCmd = when (curCmd) {
                         'M' -> 'L'
                         'm' -> 'l'
@@ -203,7 +207,6 @@ object SvgPathHelper {
                     }
                 }
             } else {
-                // Stray number without a leading command
                 idx++
             }
         }
@@ -311,7 +314,8 @@ object SvgPathHelper {
 
 /**
  * Wraps self-made bespoke HTML/CSS/SVG/Canvas markup inside a strict offline-sandboxed
- * Stark dark-transparent HUD document with zero external network access.
+ * transparent document with zero external network access — supporting both full-screen
+ * click-through scene projections and floating Stark glass cards.
  */
 object VisualOverlayHtmlBuilder {
 
@@ -323,6 +327,82 @@ object VisualOverlayHtmlBuilder {
         Regex("""<meta\b[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>""", RegexOption.IGNORE_CASE)
     private val HEAD_OPEN_REGEX = Regex("""<head\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val HTML_OPEN_REGEX = Regex("""<html\b[^>]*>""", RegexOption.IGNORE_CASE)
+
+    fun wrapFullscreenProjectionHtml(rawHtml: String, accentHex: String): String {
+        val cleaned = stripMarkdownFences(rawHtml).take(MAX_HTML_CHARS).trim()
+        val parsedArgb = VisualOverlayColors.parseHexColorArgb(accentHex) ?: 0xFFF0B44C.toInt()
+        val safeAccent = VisualOverlayColors.toHexRgb(parsedArgb)
+        val r = (parsedArgb shr 16) and 0xFF
+        val g = (parsedArgb shr 8) and 0xFF
+        val b = parsedArgb and 0xFF
+
+        val headInjection = """
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+            <meta http-equiv="Content-Security-Policy" content="$STRICT_OFFLINE_CSP">
+            <style>
+            :root {
+              --accent: $safeAccent;
+              --accent-soft: rgba($r, $g, $b, 0.18);
+              --text: #F8FAFC;
+              --muted: #CBD5E1;
+              --border: rgba($r, $g, $b, 0.42);
+              --surface: rgba(8, 12, 18, 0.78);
+            }
+            * { box-sizing: border-box; }
+            html, body {
+              background: transparent !important;
+              width: 100vw;
+              height: 100vh;
+              margin: 0;
+              padding: 0;
+              overflow: hidden;
+              pointer-events: none;
+              color: var(--text);
+              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+              -webkit-font-smoothing: antialiased;
+            }
+            #jarvis-projection-root {
+              position: fixed;
+              inset: 0;
+              width: 100vw;
+              height: 100vh;
+              background: transparent !important;
+              overflow: hidden;
+            }
+            #jarvis-projection-root > svg {
+              width: 100%;
+              height: 100%;
+              display: block;
+            }
+            </style>
+        """.trimIndent()
+
+        val strippedCsp = EXISTING_CSP_META_REGEX.replace(cleaned, "")
+        val headMatch = HEAD_OPEN_REGEX.find(strippedCsp)
+        if (headMatch != null) {
+            val insertAt = headMatch.range.last + 1
+            return strippedCsp.substring(0, insertAt) + "\n" + headInjection + "\n" + strippedCsp.substring(insertAt)
+        }
+        val htmlMatch = HTML_OPEN_REGEX.find(strippedCsp)
+        if (htmlMatch != null) {
+            val insertAt = htmlMatch.range.last + 1
+            return strippedCsp.substring(0, insertAt) + "\n<head>\n$headInjection\n</head>\n" + strippedCsp.substring(insertAt)
+        }
+        return """
+            <!DOCTYPE html>
+            <html>
+            <head>
+            $headInjection
+            </head>
+            <body>
+            <div id="jarvis-projection-root">
+            $strippedCsp
+            </div>
+            </body>
+            </html>
+        """.trimIndent()
+    }
 
     fun wrapCustomHtml(rawHtml: String, accentHex: String): String {
         val cleaned = stripMarkdownFences(rawHtml).take(MAX_HTML_CHARS).trim()
@@ -422,7 +502,7 @@ object VisualOverlayHtmlBuilder {
         """.trimIndent()
     }
 
-    private fun stripMarkdownFences(raw: String): String {
+    fun stripMarkdownFences(raw: String): String {
         val t = raw.trim()
         if (!t.startsWith("```")) return t
         val afterOpen = t.substringAfter('\n', t.removePrefix("```"))
@@ -430,40 +510,22 @@ object VisualOverlayHtmlBuilder {
     }
 }
 
-data class VisualEntryItem(
-    val title: String,
-    val detail: String = "",
-    val time: String = "",
-    val status: String = "",
-    val value: String = "",
-    val done: Boolean = false
-)
-
 data class VisualOverlayItem(
     val id: String,
-    val preset: VisualPreset,
-    val title: String,
-    val subtitle: String,
-    val items: List<VisualEntryItem>,
-    val left01: Float,
-    val top01: Float,
-    val right01: Float,
-    val bottom01: Float,
-    val position: String,
-    val accentColor: String,
-    val durationSec: Float,
-    val createdAtMs: Long,
-    val expiresAtMs: Long,
+    val kind: VisualOverlayKind,
+    val projectionMode: ProjectionMode = ProjectionMode.FULLSCREEN,
+    val title: String = "",
     val html: String = "",
     val shapes: List<DrawShape> = emptyList(),
+    val modelUsed: String = "",
+    val position: String = "top_right",
+    val accentColor: String = "theme",
     val cardWidthDp: Int = 340,
-    val cardHeightDp: Int = 360
-) {
-    val centerX01: Float get() = ((left01 + right01) * 0.5f).coerceIn(0f, 1f)
-    val centerY01: Float get() = ((top01 + bottom01) * 0.5f).coerceIn(0f, 1f)
-    val width01: Float get() = (right01 - left01).coerceAtLeast(0.02f)
-    val height01: Float get() = (bottom01 - top01).coerceAtLeast(0.02f)
-}
+    val cardHeightDp: Int = 360,
+    val durationSec: Float = 30f,
+    val createdAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L
+)
 
 data class VisualAccentPalette(
     val primaryArgb: Int,
@@ -520,7 +582,17 @@ object VisualOverlayColors {
             )
         }
         return when (accentColor.trim().lowercase()) {
-            "amber", "gold", "orange", "yellow" -> VisualAccentPalette(
+            "yellow", "lemon", "highlighter" -> VisualAccentPalette(
+                primaryArgb = 0xFFFDE047.toInt(),
+                secondaryArgb = 0xFFEAB308.toInt(),
+                highlightArgb = 0xFFFEF9C3.toInt()
+            )
+            "pink", "magenta", "rose", "hotpink" -> VisualAccentPalette(
+                primaryArgb = 0xFFF472B6.toInt(),
+                secondaryArgb = 0xFFDB2777.toInt(),
+                highlightArgb = 0xFFFCE7F3.toInt()
+            )
+            "amber", "gold", "orange" -> VisualAccentPalette(
                 primaryArgb = 0xFFF0B44C.toInt(),
                 secondaryArgb = 0xFFC87D20.toInt(),
                 highlightArgb = 0xFFFFF3D6.toInt()
@@ -555,14 +627,15 @@ object VisualOverlayColors {
 }
 
 /**
- * Tolerant parser accepting structured JSON arrays, wrapper objects, or newline-separated
- * plain text so fast voice / Gemini Live turns never fail on escaping.
+ * Preset-free parser for over-screen marker/highlighter/pen/neon shapes, accent colors,
+ * and floating HUD card positions.
  */
 object VisualOverlayParser {
 
-    private const val MAX_ITEMS = 16
     const val MAX_DRAW_SHAPES = 48
     const val MAX_DRAW_POINTS = 256
+    const val DEFAULT_STAGGER_DELAY_MS = 120L
+    const val MAX_AUTO_STAGGER_MS = 2_400L
 
     private val VALID_POSITIONS = setOf(
         "top_right", "top_left", "top_center",
@@ -570,15 +643,7 @@ object VisualOverlayParser {
         "center"
     )
 
-    private val VALID_ACCENTS = setOf("theme", "amber", "cyan", "emerald", "red", "white")
-
-    private val CHECKED_PREFIX_REGEX = Regex("^\\[(x|X|✓)]\\s*")
-    private val UNCHECKED_PREFIX_REGEX = Regex("^\\[\\s?]\\s*")
-    private val LIST_MARKER_REGEX = Regex("^(?:[-*•▪▸]+|\\d{1,2}[.)])\\s+")
-    private val TIMELINE_LINE_REGEX = Regex(
-        "^(\\d{1,2}:\\d{2}(?:\\s?[aApP][mM])?|(?:Q[1-4]|\\d{4}|Step\\s?\\d+))\\s*[-–—|:]\\s*(.+)$"
-    )
-    private val STAT_LINE_REGEX = Regex("^([^:|]{1,42})\\s*[:|]\\s*(.+)$")
+    private val VALID_ACCENTS = setOf("theme", "amber", "yellow", "pink", "cyan", "emerald", "red", "white")
 
     fun normalizePosition(raw: String?): String {
         val clean = raw?.trim()?.lowercase()?.replace('-', '_')?.replace(' ', '_').orEmpty()
@@ -601,7 +666,9 @@ object VisualOverlayParser {
         val clean = trimmed.lowercase()
         return when {
             clean in VALID_ACCENTS -> clean
-            clean in setOf("gold", "orange", "yellow") -> "amber"
+            clean in setOf("lemon", "highlighter") -> "yellow"
+            clean in setOf("magenta", "rose", "hotpink") -> "pink"
+            clean in setOf("gold", "orange") -> "amber"
             clean in setOf("blue", "frost", "arc") -> "cyan"
             clean in setOf("green", "mint", "success") -> "emerald"
             clean in setOf("crimson", "danger", "alert") -> "red"
@@ -610,13 +677,29 @@ object VisualOverlayParser {
         }
     }
 
+    fun shortModelBadge(modelUsed: String): String {
+        val clean = modelUsed.trim().lowercase()
+        if (clean.isEmpty()) return ""
+        return when {
+            clean.contains("carbon") -> "CARBON"
+            clean.contains("neon") -> "NEON"
+            clean.contains("hydrogen") -> "HYDROGEN"
+            clean.contains("flash-lite") -> "FLASH-LITE"
+            else -> modelUsed.substringAfterLast('/').uppercase().take(12)
+        }
+    }
+
     /**
      * Parses a JSON array or wrapper object ({"shapes": [...]}) of over-screen drawing shapes,
-     * stripping markdown fences, capping at 48 shapes and 256 points per stroke, and normalizing
-     * 0..1000 or 0..1 coordinates cleanly into 0f..1f.
+     * stripping markdown fences, capping at 48 shapes and 256 points per stroke, normalizing
+     * 0..1000 or 0..1 coordinates into 0f..1f, resolving per-shape brush styles, and applying
+     * sequential staggered reveal delays (`delay_ms` or automatic 120ms stagger).
      */
-    fun parseDrawShapes(raw: String): List<DrawShape> {
-        val trimmed = stripCodeFences(raw).trim()
+    fun parseDrawShapes(
+        raw: String,
+        defaultBrush: DrawBrush = DrawBrush.MARKER
+    ): List<DrawShape> {
+        val trimmed = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
         if (trimmed.isEmpty()) return emptyList()
 
         val jsonArr: JSONArray? = when {
@@ -633,7 +716,6 @@ object VisualOverlayParser {
                 } else null
             }
             else -> {
-                // Attempt to extract embedded [...] array if model prefixed prose
                 val arrMatch = Regex("\\[.*]", RegexOption.DOT_MATCHES_ALL).find(trimmed)
                 arrMatch?.let { m -> runCatching { JSONArray(m.value) }.getOrNull() }
             }
@@ -644,12 +726,17 @@ object VisualOverlayParser {
         for (i in 0 until jsonArr.length()) {
             if (out.size >= MAX_DRAW_SHAPES) break
             val obj = jsonArr.optJSONObject(i) ?: continue
-            parseSingleDrawShape(obj)?.let { out.add(it) }
+            val autoDelay = (out.size * DEFAULT_STAGGER_DELAY_MS).coerceAtMost(MAX_AUTO_STAGGER_MS)
+            parseSingleDrawShape(obj, defaultBrush, autoDelay)?.let { out.add(it) }
         }
         return out
     }
 
-    private fun parseSingleDrawShape(obj: JSONObject): DrawShape? {
+    private fun parseSingleDrawShape(
+        obj: JSONObject,
+        defaultBrush: DrawBrush,
+        defaultDelayMs: Long
+    ): DrawShape? {
         fun firstStr(vararg keys: String): String {
             for (k in keys) {
                 if (obj.has(k) && !obj.isNull(k)) {
@@ -758,9 +845,9 @@ object VisualOverlayParser {
         }
         val pts = parsePointsList()
         val canonicalType = when (rawType) {
-            "freehand", "polyline", "stroke", "pen", "scribble", "curve", "polygon" -> "freehand"
+            "freehand", "polyline", "stroke", "pen", "scribble", "curve", "polygon", "marker" -> "freehand"
             "path" -> if (pts.isNotEmpty() || explicitSvgPath.isBlank()) "freehand" else "svg_path"
-            "line", "segment", "underline", "strike", "strikethrough" -> "line"
+            "line", "segment", "underline", "strike", "strikethrough", "highlighter" -> "line"
             "arrow", "pointer", "vector" -> "arrow"
             "rect", "box", "rectangle", "frame", "highlight", "square" -> "rect"
             "circle", "ellipse", "oval", "ring", "dot" -> "circle"
@@ -775,13 +862,23 @@ object VisualOverlayParser {
             else -> return null
         }
 
+        val brushStr = firstStr("brush", "style", "tool")
+        val inferredBrush = when {
+            brushStr.isNotBlank() -> DrawBrush.fromWire(brushStr, defaultBrush)
+            rawType == "highlighter" -> DrawBrush.HIGHLIGHTER
+            else -> defaultBrush
+        }
+        val delayMs = optNum("delay_ms", "delayMs", "delay")?.toLong()?.coerceIn(0L, 15_000L)
+            ?: defaultDelayMs
+
         val target = firstStr("target")
         val fromTarget = firstStr("from_target", "fromTarget")
         val toTarget = firstStr("to_target", "toTarget")
         val label = firstStr("label", "caption", "title")
         val color = normalizeAccentColor(firstStr("color", "stroke", "accent_color", "accentColor").ifBlank { "theme" })
-        val strokeWidth = (optNum("stroke_width", "strokeWidth", "width_dp", "thickness") ?: 4.0)
-            .toFloat().coerceIn(1f, 24f)
+        val strokeWidth = (optNum("stroke_width", "strokeWidth", "width_dp", "thickness")
+            ?: inferredBrush.defaultStrokeDp.toDouble())
+            .toFloat().coerceIn(1f, 44f)
         val smooth = obj.optBoolean("smooth", true)
         val closed = obj.optBoolean("closed", rawType == "polygon")
         val fill = obj.optBoolean("fill", false)
@@ -796,7 +893,6 @@ object VisualOverlayParser {
 
         val box = parseBox2d()
 
-        // Collect all present geometric scalars to determine 0..1000 vs 0..1 scale cleanly per shape
         val x1Raw = optNum("x1", "left")
         val y1Raw = optNum("y1", "top")
         val x2Raw = optNum("x2", "right")
@@ -828,6 +924,8 @@ object VisualOverlayParser {
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
                     smooth = smooth,
                     closed = closed,
                     fill = fill,
@@ -874,6 +972,8 @@ object VisualOverlayParser {
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
                     dashed = dashed,
                     target = target,
                     fromTarget = fromTarget,
@@ -927,6 +1027,8 @@ object VisualOverlayParser {
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
                     fill = fill,
                     dashed = dashed,
                     target = target
@@ -983,6 +1085,8 @@ object VisualOverlayParser {
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
                     fill = fill,
                     dashed = dashed,
                     target = target
@@ -1014,6 +1118,8 @@ object VisualOverlayParser {
                     text = txt,
                     label = label,
                     color = color,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
                     badge = badge,
                     textSizeSp = textSizeSp,
                     target = target
@@ -1028,6 +1134,8 @@ object VisualOverlayParser {
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
                     fill = fill,
                     dashed = dashed,
                     target = target
@@ -1037,182 +1145,17 @@ object VisualOverlayParser {
             else -> null
         }
     }
-
-    fun parseItems(
-        raw: String?,
-        preset: VisualPreset = VisualPreset.BULLET_POINTS
-    ): List<VisualEntryItem> {
-        val trimmed = stripCodeFences(raw.orEmpty()).trim()
-        if (trimmed.isEmpty()) return emptyList()
-
-        val isChecklistPrefix = CHECKED_PREFIX_REGEX.containsMatchIn(trimmed) ||
-            UNCHECKED_PREFIX_REGEX.containsMatchIn(trimmed)
-
-        // 1. Try JSON array directly (must be a complete [...] array, not a markdown checklist like "[x] Step 1")
-        if (!isChecklistPrefix && trimmed.startsWith("[") && trimmed.endsWith("]")) {
-            val arr = runCatching { JSONArray(trimmed) }.getOrNull()
-            if (arr != null) {
-                return parseJsonArray(arr, preset)
-            }
-        }
-
-        // 2. Try JSON object wrapper (e.g. {"items": [...]}) or single entry object
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-            val obj = runCatching { JSONObject(trimmed) }.getOrNull()
-            if (obj != null) {
-                val nested = obj.optJSONArray("items")
-                    ?: obj.optJSONArray("entries")
-                    ?: obj.optJSONArray("steps")
-                    ?: obj.optJSONArray("stats")
-                    ?: obj.optJSONArray("points")
-                if (nested != null) {
-                    return parseJsonArray(nested, preset)
-                }
-                parseJsonObjectEntry(obj)?.let { return listOf(it) }
-            }
-        }
-
-        // 3. Plain-text newline-separated fallback
-        return parsePlainText(trimmed, preset)
-    }
-
-    private fun stripCodeFences(raw: String): String {
-        val t = raw.trim()
-        if (!t.startsWith("```")) return t
-        val afterOpen = t.substringAfter('\n', t.removePrefix("```"))
-        return afterOpen.substringBeforeLast("```").trim()
-    }
-
-    private fun parseJsonArray(arr: JSONArray, preset: VisualPreset): List<VisualEntryItem> {
-        val out = mutableListOf<VisualEntryItem>()
-        for (i in 0 until arr.length()) {
-            if (out.size >= MAX_ITEMS) break
-            val el = arr.opt(i) ?: continue
-            when (el) {
-                is JSONObject -> parseJsonObjectEntry(el)?.let { out.add(it) }
-                is String -> parsePlainLine(el, preset)?.let { out.add(it) }
-                else -> {
-                    val s = el.toString().trim()
-                    if (s.isNotEmpty()) out.add(VisualEntryItem(title = s))
-                }
-            }
-        }
-        return out
-    }
-
-    private fun parseJsonObjectEntry(obj: JSONObject): VisualEntryItem? {
-        fun firstNonBlank(vararg keys: String): String {
-            for (k in keys) {
-                if (obj.has(k) && !obj.isNull(k)) {
-                    val v = obj.opt(k)?.toString()?.trim().orEmpty()
-                    if (v.isNotEmpty() && !v.equals("null", ignoreCase = true)) return v
-                }
-            }
-            return ""
-        }
-
-        val title = firstNonBlank("title", "label", "name", "text", "step", "heading", "event")
-        val detail = firstNonBlank("detail", "note", "description", "subtitle", "delta", "subtext", "info")
-        val time = firstNonBlank("time", "timestamp", "when", "date", "slot")
-        val value = firstNonBlank("value", "metric", "amount", "figure", "stat")
-        val rawStatus = firstNonBlank("status", "state").lowercase()
-        val activeFlag = obj.optBoolean("active", false) || obj.optBoolean("current", false)
-        val doneFlag = obj.optBoolean("done", false) ||
-            obj.optBoolean("completed", false) ||
-            rawStatus in setOf("done", "complete", "completed", "finished")
-        val resolvedStatus = when {
-            rawStatus.isNotEmpty() -> rawStatus
-            activeFlag -> "active"
-            doneFlag -> "done"
-            else -> ""
-        }
-
-        if (title.isEmpty() && value.isEmpty() && detail.isEmpty() && time.isEmpty()) return null
-        return VisualEntryItem(
-            title = title.ifEmpty { value.ifEmpty { detail } },
-            detail = if (title.isEmpty() && value.isEmpty()) "" else detail,
-            time = time,
-            status = resolvedStatus,
-            value = value,
-            done = doneFlag
-        )
-    }
-
-    private fun parsePlainText(raw: String, preset: VisualPreset): List<VisualEntryItem> {
-        val lines = raw.split(Regex("\\r?\\n"))
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .take(MAX_ITEMS)
-        return lines.mapNotNull { parsePlainLine(it, preset) }
-    }
-
-    private fun parsePlainLine(line: String, preset: VisualPreset): VisualEntryItem? {
-        var clean = line.trim()
-        if (clean.isEmpty()) return null
-
-        var done = false
-        var status = ""
-        if (CHECKED_PREFIX_REGEX.containsMatchIn(clean)) {
-            done = true
-            status = "done"
-            clean = clean.replaceFirst(CHECKED_PREFIX_REGEX, "").trim()
-        } else if (UNCHECKED_PREFIX_REGEX.containsMatchIn(clean)) {
-            clean = clean.replaceFirst(UNCHECKED_PREFIX_REGEX, "").trim()
-        }
-        clean = clean.replaceFirst(LIST_MARKER_REGEX, "").trim()
-        if (clean.isEmpty()) return null
-
-        return when (preset) {
-            VisualPreset.TIMELINE -> {
-                val m = TIMELINE_LINE_REGEX.find(clean)
-                if (m != null) {
-                    val t = m.groupValues[1].trim()
-                    val rest = m.groupValues[2].trim()
-                    val parts = rest.split(" — ", " · ", limit = 2)
-                    VisualEntryItem(
-                        title = parts[0].trim(),
-                        detail = parts.getOrNull(1)?.trim().orEmpty(),
-                        time = t,
-                        status = status,
-                        done = done
-                    )
-                } else {
-                    VisualEntryItem(title = clean, status = status, done = done)
-                }
-            }
-
-            VisualPreset.STATS -> {
-                val m = STAT_LINE_REGEX.find(clean)
-                if (m != null) {
-                    val lbl = m.groupValues[1].trim()
-                    val rhs = m.groupValues[2].trim()
-                    val noteMatch = Regex("^(.+?)\\s*\\(([^)]+)\\)$").find(rhs)
-                    if (noteMatch != null) {
-                        VisualEntryItem(
-                            title = lbl,
-                            value = noteMatch.groupValues[1].trim(),
-                            detail = noteMatch.groupValues[2].trim()
-                        )
-                    } else {
-                        VisualEntryItem(title = lbl, value = rhs)
-                    }
-                } else {
-                    VisualEntryItem(title = clean)
-                }
-            }
-
-            else -> VisualEntryItem(title = clean, status = status, done = done)
-        }
-    }
 }
 
 /**
- * System-wide over-app holographic visualisation manager hosted by JarvisAccessibilityService
- * via TYPE_ACCESSIBILITY_OVERLAY (zero extra permissions).
+ * Preset-free system-wide over-app Screen Marker & Holographic Scene Projection manager
+ * hosted by JarvisAccessibilityService via TYPE_ACCESSIBILITY_OVERLAY (zero extra permissions).
  *
- * Maintains pure JVM-testable StateFlow state and manages two non-blocking Android windows:
- * 1. Full-screen 100% click-through annotation Canvas (HIGHLIGHT, CIRCLE, CALLOUT)
- * 2. Compact floating Stark glass HUD card (TIMELINE, BULLET_POINTS, STEPS, STATS)
+ * Manages 4 clean windows:
+ * 1. Full-screen 100% click-through marker/highlighter/pen/neon Canvas (`DRAW`)
+ * 2. Full-screen 100% click-through transparent sandboxed WebView (`PROJECT` + `FULLSCREEN`)
+ * 3. Floating Stark glass interactive HUD card (`PROJECT` + `CARD`)
+ * 4. Compact 1-tap `Clear ×` pill whenever `DRAW` or `FULLSCREEN` projection is active
  */
 class JarvisVisualOverlayManager(
     private val settingsStore: SecureSettingsStore? = null,
@@ -1237,9 +1180,8 @@ class JarvisVisualOverlayManager(
     private var annotationView: JarvisAnnotationCanvasView? = null
     private var annotationAttached = false
 
-    private var cardView: JarvisVisualCardView? = null
-    private var cardAttached = false
-    private var lastCardPosition: String = ""
+    private var fullscreenProjectionView: JarvisFullscreenProjectionView? = null
+    private var fullscreenProjectionAttached = false
 
     private var customCardView: JarvisCustomWebCardView? = null
     private var customCardAttached = false
@@ -1247,6 +1189,7 @@ class JarvisVisualOverlayManager(
 
     private var drawClearChipView: JarvisDrawClearChipView? = null
     private var drawClearChipAttached = false
+    private var lastClearChipPosition: String = ""
 
     fun isHostAttached(): Boolean = hostContext != null
 
@@ -1259,22 +1202,11 @@ class JarvisVisualOverlayManager(
         } else {
             0L
         }
-        val cleanId = item.id.trim().ifBlank { "vis_${UUID.randomUUID().toString().take(8)}" }
-        val left = item.left01.coerceIn(0f, 1f)
-        val top = item.top01.coerceIn(0f, 1f)
-        val right = item.right01.coerceIn(0f, 1f).let { r ->
-            if (r > left) r else (left + 0.02f).coerceAtMost(1f)
-        }
-        val bottom = item.bottom01.coerceIn(0f, 1f).let { b ->
-            if (b > top) b else (top + 0.02f).coerceAtMost(1f)
-        }
+        val prefix = if (item.kind == VisualOverlayKind.DRAW) "draw_" else "proj_"
+        val cleanId = item.id.trim().ifBlank { "$prefix${UUID.randomUUID().toString().take(8)}" }
 
         val normalized = item.copy(
             id = cleanId,
-            left01 = left,
-            top01 = top,
-            right01 = right,
-            bottom01 = bottom,
             position = VisualOverlayParser.normalizePosition(item.position),
             accentColor = VisualOverlayParser.normalizeAccentColor(item.accentColor),
             durationSec = clampedDuration,
@@ -1290,7 +1222,6 @@ class JarvisVisualOverlayManager(
                 expiryJobs.clear()
                 mutableListOf()
             } else {
-                // Prune already-expired entries and remove duplicate ID if updating
                 val kept = mutableListOf<VisualOverlayItem>()
                 for (existing in _activeOverlays.value) {
                     val expired = existing.expiresAtMs in 1..nowMs
@@ -1356,11 +1287,25 @@ class JarvisVisualOverlayManager(
         synchronized(lock) {
             val before = _activeOverlays.value
             val after = before.filterNot { item ->
-                val isDraw = item.preset == VisualPreset.DRAW
-                if (isDraw) {
-                    expiryJobs.remove(item.id)?.cancel()
-                }
+                val isDraw = item.kind == VisualOverlayKind.DRAW
+                if (isDraw) expiryJobs.remove(item.id)?.cancel()
                 isDraw
+            }
+            val removed = before.size - after.size
+            if (removed > 0) {
+                _activeOverlays.value = after
+            }
+            return removed
+        }
+    }
+
+    fun clearProjections(): Int {
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val after = before.filterNot { item ->
+                val isProj = item.kind == VisualOverlayKind.PROJECT
+                if (isProj) expiryJobs.remove(item.id)?.cancel()
+                isProj
             }
             val removed = before.size - after.size
             if (removed > 0) {
@@ -1376,9 +1321,7 @@ class JarvisVisualOverlayManager(
             val before = _activeOverlays.value
             val after = before.filter { item ->
                 val expired = item.expiresAtMs in 1..nowMs
-                if (expired) {
-                    expiryJobs.remove(item.id)?.cancel()
-                }
+                if (expired) expiryJobs.remove(item.id)?.cancel()
                 !expired
             }
             val removed = before.size - after.size
@@ -1438,63 +1381,85 @@ class JarvisVisualOverlayManager(
         val ctx = hostContext ?: return
         val wm = windowManager ?: return
 
-        val annotations = items.filter { it.preset.isScreenAnnotation }
-        val cards = items.filterNot { it.preset.isScreenAnnotation }
+        val drawItems = items.filter { it.kind == VisualOverlayKind.DRAW && it.shapes.isNotEmpty() }
+        val fullscreenProjections = items.filter {
+            it.kind == VisualOverlayKind.PROJECT &&
+                it.projectionMode == ProjectionMode.FULLSCREEN &&
+                it.html.isNotBlank()
+        }
+        val cardProjections = items.filter {
+            it.kind == VisualOverlayKind.PROJECT &&
+                it.projectionMode == ProjectionMode.CARD &&
+                it.html.isNotBlank()
+        }
 
-        // 1. Full-screen pass-through annotation layer
-        if (annotations.isNotEmpty()) {
+        // 1. Full-screen 100% click-through transparent WebView scene projection (bottom layer)
+        val topFullscreen = fullscreenProjections.lastOrNull()
+        if (topFullscreen != null) {
+            val view = ensureFullscreenProjectionAttached(ctx, wm)
+            view?.updateProjection(topFullscreen, theme)
+        } else {
+            detachFullscreenProjectionWindow()
+        }
+
+        // 2. Full-screen 100% click-through marker/highlighter/pen/neon canvas (layers cleanly over projections)
+        if (drawItems.isNotEmpty()) {
             val view = ensureAnnotationAttached(ctx, wm)
-            view?.updateAnnotations(annotations, theme)
+            view?.updateAnnotations(drawItems, theme)
         } else {
             detachAnnotationWindow()
         }
 
-        // 2. Floating HUD card window (native Stark card OR sandboxed WebView for preset=CUSTOM)
-        val topCard = cards.lastOrNull()
-        if (topCard != null && topCard.preset == VisualPreset.CUSTOM && topCard.html.isNotBlank()) {
-            detachCardWindow()
+        // 3. Floating Stark glass interactive HUD card (`mode == CARD`)
+        val topCard = cardProjections.lastOrNull()
+        if (topCard != null) {
             val customView = ensureCustomCardAttached(ctx, wm, topCard.position)
             if (customView != null) {
                 if (customCardAttached && lastCustomCardPosition != topCard.position) {
                     lastCustomCardPosition = topCard.position
                     runCatching {
-                        wm.updateViewLayout(customView, buildCardLayoutParams(ctx, wm, topCard.position, "JarvisCustomHudCard"))
+                        wm.updateViewLayout(
+                            customView,
+                            buildCardLayoutParams(ctx, wm, topCard.position, "JarvisCustomHudCard")
+                        )
                     }
                 }
                 customView.updateCard(
                     item = topCard,
-                    stackIndex = cards.size,
-                    stackTotal = cards.size,
-                    theme = theme
-                )
-            }
-        } else if (topCard != null) {
-            detachCustomCardWindow()
-            val view = ensureCardAttached(ctx, wm, topCard.position)
-            if (view != null) {
-                if (cardAttached && lastCardPosition != topCard.position) {
-                    lastCardPosition = topCard.position
-                    runCatching {
-                        wm.updateViewLayout(view, buildCardLayoutParams(ctx, wm, topCard.position))
-                    }
-                }
-                view.updateCard(
-                    item = topCard,
-                    stackIndex = cards.size,
-                    stackTotal = cards.size,
+                    stackIndex = cardProjections.size,
+                    stackTotal = cardProjections.size,
                     theme = theme
                 )
             }
         } else {
-            detachCardWindow()
             detachCustomCardWindow()
         }
 
-        // 3. Compact top-right "Clear ×" chip when ONLY DRAW overlays are active (no HUD card visible)
-        val drawOverlays = annotations.filter { it.preset == VisualPreset.DRAW }
-        if (topCard == null && drawOverlays.isNotEmpty()) {
-            val chip = ensureDrawClearChipAttached(ctx, wm)
-            chip?.updateStyle(drawOverlays.last().accentColor, theme)
+        // 4. Compact floating 1-tap "Clear ×" pill whenever any DRAW or FULLSCREEN projection is active
+        if (drawItems.isNotEmpty() || topFullscreen != null) {
+            val chipPos = if (topCard != null && topCard.position == "top_right") "top_left" else "top_right"
+            val chip = ensureDrawClearChipAttached(ctx, wm, chipPos)
+            if (chip != null) {
+                if (drawClearChipAttached && lastClearChipPosition != chipPos) {
+                    lastClearChipPosition = chipPos
+                    runCatching {
+                        wm.updateViewLayout(chip, buildCardLayoutParams(ctx, wm, chipPos, "JarvisDrawClearChip"))
+                    }
+                }
+                val latestPassThrough = (fullscreenProjections + drawItems).maxByOrNull { it.createdAtMs }
+                val modePrefix = when {
+                    topFullscreen != null && drawItems.isNotEmpty() -> "Projection"
+                    topFullscreen != null -> "Projection"
+                    else -> "Marker"
+                }
+                val modelTag = VisualOverlayParser.shortModelBadge(latestPassThrough?.modelUsed.orEmpty())
+                chip.updateStyle(
+                    accentColor = latestPassThrough?.accentColor ?: "theme",
+                    theme = theme,
+                    modeLabel = modePrefix,
+                    modelTag = modelTag
+                )
+            }
         } else {
             detachDrawClearChipWindow()
         }
@@ -1504,13 +1469,13 @@ class JarvisVisualOverlayManager(
         val existing = annotationView
         if (existing != null && annotationAttached) return existing
         val view = existing ?: JarvisAnnotationCanvasView(ctx).also { annotationView = it }
-        val params = buildAnnotationLayoutParams()
+        val params = buildFullscreenPassthroughLayoutParams("JarvisVisualMarkerLayer")
         return runCatching {
             wm.addView(view, params)
             annotationAttached = true
             view
         }.onFailure { err ->
-            Log.w(TAG, "Unable to attach annotation overlay window: ${err.message}")
+            Log.w(TAG, "Unable to attach marker canvas overlay window: ${err.message}")
         }.getOrNull()
     }
 
@@ -1523,33 +1488,29 @@ class JarvisVisualOverlayManager(
         }
     }
 
-    private fun ensureCardAttached(ctx: Context, wm: WindowManager, position: String): JarvisVisualCardView? {
-        val existing = cardView
-        if (existing != null && cardAttached) return existing
-        val view = existing ?: JarvisVisualCardView(
-            context = ctx,
-            clock = clock,
-            onDismissRequested = { id -> dismiss(id) }
-        ).also { cardView = it }
-        val params = buildCardLayoutParams(ctx, wm, position)
+    private fun ensureFullscreenProjectionAttached(
+        ctx: Context,
+        wm: WindowManager
+    ): JarvisFullscreenProjectionView? {
+        val existing = fullscreenProjectionView
+        if (existing != null && fullscreenProjectionAttached) return existing
+        val view = existing ?: JarvisFullscreenProjectionView(ctx).also { fullscreenProjectionView = it }
+        val params = buildFullscreenPassthroughLayoutParams("JarvisFullscreenProjection")
         return runCatching {
             wm.addView(view, params)
-            cardAttached = true
-            lastCardPosition = position
+            fullscreenProjectionAttached = true
             view
         }.onFailure { err ->
-            Log.w(TAG, "Unable to attach HUD card overlay window: ${err.message}")
+            Log.w(TAG, "Unable to attach fullscreen projection WebView window: ${err.message}")
         }.getOrNull()
     }
 
-    private fun detachCardWindow() {
-        val view = cardView ?: return
-        view.stopAnimation()
-        if (cardAttached) {
+    private fun detachFullscreenProjectionWindow() {
+        val view = fullscreenProjectionView ?: return
+        if (fullscreenProjectionAttached) {
             runCatching { windowManager?.removeViewImmediate(view) }
-            cardAttached = false
+            fullscreenProjectionAttached = false
         }
-        lastCardPosition = ""
     }
 
     private fun ensureCustomCardAttached(
@@ -1587,21 +1548,23 @@ class JarvisVisualOverlayManager(
 
     private fun ensureDrawClearChipAttached(
         ctx: Context,
-        wm: WindowManager
+        wm: WindowManager,
+        position: String
     ): JarvisDrawClearChipView? {
         val existing = drawClearChipView
         if (existing != null && drawClearChipAttached) return existing
         val view = existing ?: JarvisDrawClearChipView(
             context = ctx,
-            onClearRequested = { clearDrawOverlays() }
+            onClearRequested = { clearAll() }
         ).also { drawClearChipView = it }
-        val params = buildCardLayoutParams(ctx, wm, "top_right", "JarvisDrawClearChip")
+        val params = buildCardLayoutParams(ctx, wm, position, "JarvisDrawClearChip")
         return runCatching {
             wm.addView(view, params)
             drawClearChipAttached = true
+            lastClearChipPosition = position
             view
         }.onFailure { err ->
-            Log.w(TAG, "Unable to attach Draw Clear chip window: ${err.message}")
+            Log.w(TAG, "Unable to attach Clear chip window: ${err.message}")
         }.getOrNull()
     }
 
@@ -1611,25 +1574,27 @@ class JarvisVisualOverlayManager(
             runCatching { windowManager?.removeViewImmediate(view) }
             drawClearChipAttached = false
         }
+        lastClearChipPosition = ""
     }
 
     private fun detachHostInternal() {
         renderJob?.cancel()
         renderJob = null
         detachAnnotationWindow()
-        detachCardWindow()
+        detachFullscreenProjectionWindow()
         detachCustomCardWindow()
         detachDrawClearChipWindow()
+        fullscreenProjectionView?.destroyWebView()
         customCardView?.destroyWebView()
         annotationView = null
-        cardView = null
+        fullscreenProjectionView = null
         customCardView = null
         drawClearChipView = null
         windowManager = null
         hostContext = null
     }
 
-    private fun buildAnnotationLayoutParams(): WindowManager.LayoutParams =
+    private fun buildFullscreenPassthroughLayoutParams(windowTitle: String): WindowManager.LayoutParams =
         WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -1645,20 +1610,19 @@ class JarvisVisualOverlayManager(
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
-            title = "JarvisVisualAnnotationLayer"
+            title = windowTitle
         }
 
     private fun buildCardLayoutParams(
         ctx: Context,
         wm: WindowManager,
         position: String,
-        windowTitle: String = "JarvisVisualHudCard"
+        windowTitle: String = "JarvisCustomHudCard"
     ): WindowManager.LayoutParams {
         val density = ctx.resources.displayMetrics.density
         val topInset = resolveTopSafeInsetPx(ctx, wm, density)
         val bottomInset = resolveBottomSafeInsetPx(ctx, wm, density)
         val edgeMargin = (12f * density).toInt()
-        // Leave clearance below the centered passive Ambient Pill (34dp tall at topInset+6dp)
         val topClearance = topInset + (50f * density).toInt()
         val bottomClearance = bottomInset + (16f * density).toInt()
 
@@ -1731,8 +1695,9 @@ class JarvisVisualOverlayManager(
 }
 
 /**
- * Full-screen 100% click-through Stark holographic annotation canvas (HIGHLIGHT, CIRCLE, CALLOUT).
- * Uses a 60 FPS ValueAnimator for pulsing reticles, laser-swept circles, and glowing callout vectors.
+ * Full-screen 100% click-through Preset-Free Screen Marker canvas (`kind == VisualOverlayKind.DRAW`).
+ * Supports true brush-specific painting (`MARKER`, `HIGHLIGHTER`, `PEN`, `NEON`) and staggered
+ * sequential stroke-draw reveal (`delayMs` + 500ms `PathMeasure.getSegment` animation).
  */
 class JarvisAnnotationCanvasView(context: Context) : View(context) {
 
@@ -1747,18 +1712,15 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
 
     private val boxRect = RectF()
     private val chipRect = RectF()
-    private val cardRect = RectF()
     private val ovalRect = RectF()
-    private val outerRingRect = RectF()
-    private val arrowPath = Path()
     private val arrowHeadPath = Path()
-    private val clipPath = Path()
     private val drawShapePath = Path()
     private val partialShapePath = Path()
     private val pathMeasure = PathMeasure()
     private val tipPos = FloatArray(2)
     private val tipTan = FloatArray(2)
     private val drawBoundsRect = RectF()
+
     private val drawTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         textSize = 16f * density
@@ -1768,11 +1730,15 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
-        color = Color.argb(200, 6, 8, 12)
+        color = Color.argb(205, 6, 8, 12)
     }
-
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val shadowStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
@@ -1782,27 +1748,19 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val dashedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.6f * density
-        pathEffect = DashPathEffect(floatArrayOf(9f * density, 6f * density), 0f)
-    }
     private val chipBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val chipBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.15f * density
     }
-    private val scanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         textSize = 13f * density
         color = Color.rgb(245, 247, 250)
     }
-    private val subtitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        textSize = 11.5f * density
-        color = Color.rgb(186, 196, 210)
-    }
+
+    private var cachedBlurRadius: Float = -1f
+    private var cachedBlurFilter: BlurMaskFilter? = null
 
     init {
         setWillNotDraw(false)
@@ -1856,26 +1814,12 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         if (w <= 0f || h <= 0f || annotations.isEmpty()) return
 
         val nowUptime = SystemClock.uptimeMillis()
-        val nowWall = System.currentTimeMillis()
         for (item in annotations) {
-            val enteredSec = ((nowUptime - (itemEntranceUptime[item.id] ?: nowUptime)) / 1000f).coerceAtLeast(0f)
-            val enterT = easeOutCubic((enteredSec / 0.28f).coerceIn(0f, 1f))
+            if (item.kind != VisualOverlayKind.DRAW || item.shapes.isEmpty()) continue
+            val itemStartUptime = itemEntranceUptime[item.id] ?: nowUptime
+            val drawElapsedMs = (nowUptime - itemStartUptime).coerceAtLeast(0L)
             val palette = VisualOverlayColors.resolvePalette(item.accentColor, theme)
-            when (item.preset) {
-                VisualPreset.HIGHLIGHT -> drawHighlight(canvas, w, h, item, palette, enterT)
-                VisualPreset.CIRCLE -> drawCircle(canvas, w, h, item, palette, enterT, enteredSec)
-                VisualPreset.CALLOUT -> drawCallout(canvas, w, h, item, palette, enterT)
-                VisualPreset.DRAW -> {
-                    val drawElapsedMs = if (item.createdAtMs > 0L && nowWall >= item.createdAtMs) {
-                        nowWall - item.createdAtMs
-                    } else {
-                        (enteredSec * 1000f).toLong()
-                    }
-                    val revealT = easeOutCubic((drawElapsedMs / 550f).coerceIn(0f, 1f))
-                    drawVectorShapes(canvas, w, h, item, palette, revealT)
-                }
-                else -> Unit
-            }
+            drawVectorShapes(canvas, w, h, item, palette, drawElapsedMs)
         }
     }
 
@@ -1885,19 +1829,27 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         h: Float,
         item: VisualOverlayItem,
         basePalette: VisualAccentPalette,
-        revealT: Float
+        drawElapsedMs: Long
     ) {
-        if (item.shapes.isEmpty()) return
         val pulse = 0.5f + 0.5f * sin(elapsedSec * 4.5f)
-        val fadeT = (revealT * 2.2f).coerceIn(0f, 1f)
 
         for (shape in item.shapes) {
+            if (drawElapsedMs < shape.delayMs) continue
+            val shapeElapsedMs = (drawElapsedMs - shape.delayMs).coerceAtLeast(0L)
+            val revealT = easeOutCubic((shapeElapsedMs / STROKE_REVEAL_DURATION_MS).coerceIn(0f, 1f))
+            val fadeT = (revealT * 2.2f).coerceIn(0f, 1f)
+
             val shapePalette = if (shape.color.isBlank() || shape.color.equals("theme", ignoreCase = true)) {
                 basePalette
             } else {
                 VisualOverlayColors.resolvePalette(shape.color, theme)
             }
-            val strokePx = shape.strokeWidth.coerceIn(1f, 24f) * density
+            val effectiveStrokeDp = if (shape.brush == DrawBrush.HIGHLIGHTER) {
+                shape.strokeWidth.coerceIn(10f, 44f)
+            } else {
+                shape.strokeWidth.coerceIn(1f, 36f)
+            }
+            val strokePx = effectiveStrokeDp * density
             val dashEffect = if (shape.dashed) {
                 DashPathEffect(floatArrayOf(strokePx * 3.0f, strokePx * 2.2f), 0f)
             } else {
@@ -1909,9 +1861,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     val pts = shape.points
                     if (pts.size < 2) continue
                     drawShapePath.reset()
-                    val x0 = pts[0].first * w
-                    val y0 = pts[0].second * h
-                    drawShapePath.moveTo(x0, y0)
+                    drawShapePath.moveTo(pts[0].first * w, pts[0].second * h)
                     if (shape.smooth && pts.size >= 3) {
                         for (i in 1 until pts.size - 1) {
                             val cx = pts[i].first * w
@@ -1929,14 +1879,15 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     if (shape.closed) drawShapePath.close()
 
                     if (shape.fill) {
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (38 * revealT).toInt())
+                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 54 else 38
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
                         canvas.drawPath(drawShapePath, fillPaint)
                     }
-                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
 
                     if (shape.label.isNotBlank()) {
                         drawShapePath.computeBounds(drawBoundsRect, true)
-                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
                     }
                 }
 
@@ -1948,13 +1899,13 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     drawShapePath.reset()
                     drawShapePath.moveTo(sx, sy)
                     drawShapePath.lineTo(ex, ey)
-                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
 
                     if (shape.label.isNotBlank()) {
                         val mx = (sx + ex) * 0.5f
                         val my = (sy + ey) * 0.5f
                         drawBoundsRect.set(mx - 4f, my - 4f, mx + 4f, my + 4f)
-                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
                     }
                 }
 
@@ -1965,7 +1916,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     val ey = shape.y2 * h
                     val dx = ex - sx
                     val dy = ey - sy
-                    val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+                    val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
                     val mx = (sx + ex) * 0.5f
                     val my = (sy + ey) * 0.5f
                     val ctrlX = mx + (-dy / dist) * (shape.curve * dist)
@@ -1978,18 +1929,17 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     } else {
                         drawShapePath.lineTo(ex, ey)
                     }
-                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
 
-                    // Crisp filled arrowhead riding the animated laser tip
-                    if (revealT > 0.12f) {
+                    if (revealT > 0.14f) {
                         pathMeasure.setPath(drawShapePath, false)
                         val len = pathMeasure.length
                         if (len > 2f && pathMeasure.getPosTan((len * revealT).coerceIn(0f, len), tipPos, tipTan)) {
                             val tipX = tipPos[0]
                             val tipY = tipPos[1]
                             val angle = atan2(tipTan[1].toDouble(), tipTan[0].toDouble())
-                            val headLen = max(13f * density, strokePx * 3.4f)
-                            val headSpread = 0.46
+                            val headLen = max(13f * density, strokePx * 2.8f).coerceAtMost(38f * density)
+                            val headSpread = 0.48
                             val ax1 = tipX - headLen * cos(angle - headSpread).toFloat()
                             val ay1 = tipY - headLen * sin(angle - headSpread).toFloat()
                             val ax2 = tipX - headLen * cos(angle + headSpread).toFloat()
@@ -2001,15 +1951,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                             arrowHeadPath.lineTo(ax2, ay2)
                             arrowHeadPath.close()
 
-                            glowPaint.pathEffect = null
-                            glowPaint.strokeWidth = strokePx * 1.8f
-                            glowPaint.color = withAlpha(shapePalette.primaryArgb, ((70 + 22 * pulse) * fadeT).toInt())
-                            canvas.drawPath(arrowHeadPath, glowPaint)
-
-                            fillPaint.color = withAlpha(shapePalette.primaryArgb, (245 * fadeT).toInt())
-                            canvas.drawPath(arrowHeadPath, fillPaint)
-                            fillPaint.color = withAlpha(shapePalette.highlightArgb, (180 * fadeT).toInt())
-                            canvas.drawPath(arrowHeadPath, fillPaint)
+                            drawArrowheadForBrush(canvas, arrowHeadPath, shape.brush, strokePx, shapePalette, fadeT, pulse)
                         }
                     }
 
@@ -2017,7 +1959,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                         val lx = if (abs(shape.curve) > 0.001f) (mx + ctrlX) * 0.5f else mx
                         val ly = if (abs(shape.curve) > 0.001f) (my + ctrlY) * 0.5f else my
                         drawBoundsRect.set(lx - 4f, ly - 4f, lx + 4f, ly + 4f)
-                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
                     }
                 }
 
@@ -2032,14 +1974,17 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
 
                     drawShapePath.reset()
                     drawShapePath.addRoundRect(boxRect, cr, cr, Path.Direction.CW)
-                    if (shape.fill) {
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (38 * revealT).toInt())
+                    if (shape.fill || shape.brush == DrawBrush.HIGHLIGHTER) {
+                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 88 else 38
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
                         canvas.drawRoundRect(boxRect, cr, cr, fillPaint)
                     }
-                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    if (shape.brush != DrawBrush.HIGHLIGHTER || !shape.fill) {
+                        strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    }
 
                     if (shape.label.isNotBlank()) {
-                        drawFloatingLabelChip(canvas, w, h, boxRect, shape.label, "", shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, boxRect, shape.label, shapePalette, fadeT)
                     }
                 }
 
@@ -2053,13 +1998,14 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     drawShapePath.reset()
                     drawShapePath.addOval(ovalRect, Path.Direction.CW)
                     if (shape.fill) {
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (34 * revealT).toInt())
+                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 62 else 34
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
                         canvas.drawOval(ovalRect, fillPaint)
                     }
-                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
 
                     if (shape.label.isNotBlank()) {
-                        drawFloatingLabelChip(canvas, w, h, ovalRect, shape.label, "", shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, ovalRect, shape.label, shapePalette, fadeT)
                     }
                 }
 
@@ -2068,15 +2014,16 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     drawShapePath.reset()
                     SvgPathHelper.buildAndroidPath(shape.svgPath, w, h, drawShapePath)
                     if (shape.fill) {
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (38 * revealT).toInt())
+                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 62 else 38
+                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
                         canvas.drawPath(drawShapePath, fillPaint)
                     }
-                    strokeLaserPath(canvas, drawShapePath, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
 
                     if (shape.label.isNotBlank()) {
                         drawShapePath.computeBounds(drawBoundsRect, true)
                         if (!drawBoundsRect.isEmpty) {
-                            drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, "", shapePalette, fadeT)
+                            drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
                         }
                     }
                 }
@@ -2090,9 +2037,10 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun strokeLaserPath(
+    private fun strokeBrushPath(
         canvas: Canvas,
         sourcePath: Path,
+        brush: DrawBrush,
         strokePx: Float,
         palette: VisualAccentPalette,
         revealT: Float,
@@ -2114,27 +2062,157 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             partialShapePath
         }
 
-        // 1. Soft neon glow outer halo
-        glowPaint.pathEffect = dashEffect
-        glowPaint.strokeWidth = strokePx * 2.7f
-        glowPaint.color = withAlpha(palette.primaryArgb, ((58 + 24 * pulse) * revealT.coerceAtLeast(0.35f)).toInt())
-        canvas.drawPath(targetPath, glowPaint)
+        when (brush) {
+            DrawBrush.MARKER -> {
+                // Felt-tip vibrant bold marker: soft drop shadow + solid rich ink (228) + inner highlight ridge
+                shadowStrokePaint.strokeCap = Paint.Cap.ROUND
+                shadowStrokePaint.strokeJoin = Paint.Join.ROUND
+                shadowStrokePaint.pathEffect = dashEffect
+                shadowStrokePaint.strokeWidth = strokePx * 1.24f
+                shadowStrokePaint.color = Color.argb(66, 4, 6, 10)
+                canvas.save()
+                canvas.translate(0f, 1.5f * density)
+                canvas.drawPath(targetPath, shadowStrokePaint)
+                canvas.restore()
 
-        // 2. Primary vivid stroke
-        strokePaint.pathEffect = dashEffect
-        strokePaint.strokeWidth = strokePx
-        strokePaint.color = withAlpha(palette.primaryArgb, 244)
-        canvas.drawPath(targetPath, strokePaint)
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                strokePaint.strokeJoin = Paint.Join.ROUND
+                strokePaint.pathEffect = dashEffect
+                strokePaint.strokeWidth = strokePx
+                strokePaint.color = withAlpha(palette.primaryArgb, 228)
+                canvas.drawPath(targetPath, strokePaint)
 
-        // 3. Hot laser core
-        if (strokePx >= 2.2f * density) {
-            strokePaint.strokeWidth = strokePx * 0.40f
-            strokePaint.color = withAlpha(palette.highlightArgb, 185)
-            canvas.drawPath(targetPath, strokePaint)
+                if (strokePx >= 3.2f * density) {
+                    strokePaint.strokeWidth = strokePx * 0.34f
+                    strokePaint.color = withAlpha(palette.highlightArgb, 96)
+                    canvas.drawPath(targetPath, strokePaint)
+                }
+                shadowStrokePaint.pathEffect = null
+                strokePaint.pathEffect = null
+            }
+
+            DrawBrush.HIGHLIGHTER -> {
+                // Wide semi-transparent chisel-tip neon highlighter: alpha 96 keeps underlying text 100% crisp
+                strokePaint.strokeCap = Paint.Cap.SQUARE
+                strokePaint.strokeJoin = Paint.Join.MITER
+                strokePaint.pathEffect = dashEffect
+                strokePaint.strokeWidth = strokePx
+                strokePaint.color = withAlpha(palette.primaryArgb, 96)
+                canvas.drawPath(targetPath, strokePaint)
+
+                // Soft bright center tint for luminous highlighter ink sheen without obscuring text
+                strokePaint.strokeWidth = strokePx * 0.55f
+                strokePaint.color = withAlpha(palette.highlightArgb, 38)
+                canvas.drawPath(targetPath, strokePaint)
+
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                strokePaint.strokeJoin = Paint.Join.ROUND
+                strokePaint.pathEffect = null
+            }
+
+            DrawBrush.PEN -> {
+                // Crisp precision ink: hairline dark contrast outline + sharp opaque ink (246)
+                shadowStrokePaint.strokeCap = Paint.Cap.ROUND
+                shadowStrokePaint.strokeJoin = Paint.Join.ROUND
+                shadowStrokePaint.pathEffect = dashEffect
+                shadowStrokePaint.strokeWidth = strokePx + 2.0f * density
+                shadowStrokePaint.color = Color.argb(122, 6, 8, 12)
+                canvas.drawPath(targetPath, shadowStrokePaint)
+
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                strokePaint.strokeJoin = Paint.Join.ROUND
+                strokePaint.pathEffect = dashEffect
+                strokePaint.strokeWidth = strokePx
+                strokePaint.color = withAlpha(palette.primaryArgb, 246)
+                canvas.drawPath(targetPath, strokePaint)
+
+                shadowStrokePaint.pathEffect = null
+                strokePaint.pathEffect = null
+            }
+
+            DrawBrush.NEON -> {
+                // Luminous Stark holographic laser: blurred outer halo + mid glow + primary + hot core
+                val blurR = (strokePx * 0.9f).coerceIn(2f * density, 18f * density)
+                if (cachedBlurFilter == null || abs(cachedBlurRadius - blurR) > 0.5f) {
+                    cachedBlurRadius = blurR
+                    cachedBlurFilter = BlurMaskFilter(blurR, BlurMaskFilter.Blur.NORMAL)
+                }
+                glowPaint.strokeCap = Paint.Cap.ROUND
+                glowPaint.strokeJoin = Paint.Join.ROUND
+                glowPaint.pathEffect = dashEffect
+                glowPaint.maskFilter = cachedBlurFilter
+                glowPaint.strokeWidth = strokePx * 2.8f
+                glowPaint.color = withAlpha(palette.primaryArgb, ((66 + 26 * pulse) * revealT.coerceAtLeast(0.35f)).toInt())
+                canvas.drawPath(targetPath, glowPaint)
+
+                glowPaint.maskFilter = null
+                glowPaint.strokeWidth = strokePx * 1.75f
+                glowPaint.color = withAlpha(palette.primaryArgb, ((102 + 24 * pulse) * revealT.coerceAtLeast(0.35f)).toInt())
+                canvas.drawPath(targetPath, glowPaint)
+
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                strokePaint.strokeJoin = Paint.Join.ROUND
+                strokePaint.pathEffect = dashEffect
+                strokePaint.strokeWidth = strokePx
+                strokePaint.color = withAlpha(palette.primaryArgb, 246)
+                canvas.drawPath(targetPath, strokePaint)
+
+                if (strokePx >= 2.0f * density) {
+                    strokePaint.strokeWidth = strokePx * 0.42f
+                    strokePaint.color = withAlpha(palette.highlightArgb, 215)
+                    canvas.drawPath(targetPath, strokePaint)
+                }
+
+                glowPaint.pathEffect = null
+                strokePaint.pathEffect = null
+            }
         }
+    }
 
-        glowPaint.pathEffect = null
-        strokePaint.pathEffect = null
+    private fun drawArrowheadForBrush(
+        canvas: Canvas,
+        headPath: Path,
+        brush: DrawBrush,
+        strokePx: Float,
+        palette: VisualAccentPalette,
+        fadeT: Float,
+        pulse: Float
+    ) {
+        when (brush) {
+            DrawBrush.HIGHLIGHTER -> {
+                fillPaint.color = withAlpha(palette.primaryArgb, (116 * fadeT).toInt())
+                canvas.drawPath(headPath, fillPaint)
+            }
+            DrawBrush.PEN -> {
+                shadowStrokePaint.strokeWidth = 2.0f * density
+                shadowStrokePaint.color = Color.argb((122 * fadeT).toInt(), 6, 8, 12)
+                canvas.drawPath(headPath, shadowStrokePaint)
+                fillPaint.color = withAlpha(palette.primaryArgb, (246 * fadeT).toInt())
+                canvas.drawPath(headPath, fillPaint)
+            }
+            DrawBrush.MARKER -> {
+                fillPaint.color = Color.argb((68 * fadeT).toInt(), 4, 6, 10)
+                canvas.save()
+                canvas.translate(0f, 1.5f * density)
+                canvas.drawPath(headPath, fillPaint)
+                canvas.restore()
+                fillPaint.color = withAlpha(palette.primaryArgb, (232 * fadeT).toInt())
+                canvas.drawPath(headPath, fillPaint)
+            }
+            DrawBrush.NEON -> {
+                glowPaint.pathEffect = null
+                glowPaint.maskFilter = cachedBlurFilter
+                glowPaint.strokeWidth = strokePx * 1.9f
+                glowPaint.color = withAlpha(palette.primaryArgb, ((78 + 24 * pulse) * fadeT).toInt())
+                canvas.drawPath(headPath, glowPaint)
+                glowPaint.maskFilter = null
+
+                fillPaint.color = withAlpha(palette.primaryArgb, (246 * fadeT).toInt())
+                canvas.drawPath(headPath, fillPaint)
+                fillPaint.color = withAlpha(palette.highlightArgb, (195 * fadeT).toInt())
+                canvas.drawPath(headPath, fillPaint)
+            }
+        }
     }
 
     private fun drawVectorTextBadge(
@@ -2178,9 +2256,9 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 radius,
                 fillPaint
             )
-            chipBgPaint.color = withAlpha(0xFF080A0E.toInt(), (224 * alphaT).toInt())
+            chipBgPaint.color = withAlpha(0xFF080A0E.toInt(), (226 * alphaT).toInt())
             canvas.drawRoundRect(chipRect, radius, radius, chipBgPaint)
-            chipBorderPaint.color = withAlpha(palette.primaryArgb, (195 * alphaT).toInt())
+            chipBorderPaint.color = withAlpha(palette.primaryArgb, (200 * alphaT).toInt())
             canvas.drawRoundRect(chipRect, radius, radius, chipBorderPaint)
 
             fillPaint.color = withAlpha(palette.highlightArgb, (245 * alphaT).toInt())
@@ -2196,298 +2274,12 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
 
             drawTextHaloPaint.textSize = drawTextPaint.textSize
             drawTextHaloPaint.strokeWidth = 4.5f * density
-            drawTextHaloPaint.color = Color.argb((210 * alphaT).toInt(), 6, 8, 12)
+            drawTextHaloPaint.color = Color.argb((215 * alphaT).toInt(), 6, 8, 12)
             canvas.drawText(ellipsized, drawX, baseline, drawTextHaloPaint)
 
             drawTextPaint.color = withAlpha(palette.highlightArgb, (250 * alphaT).toInt())
             canvas.drawText(ellipsized, drawX, baseline, drawTextPaint)
         }
-    }
-
-    private fun drawHighlight(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        item: VisualOverlayItem,
-        palette: VisualAccentPalette,
-        enterT: Float
-    ) {
-        val pulse = 0.5f + 0.5f * sin(elapsedSec * 4.4f)
-        val pad = (4f + pulse * 2f + (1f - enterT) * 14f) * density
-        val left = (item.left01 * w - pad).coerceIn(6f * density, w - 32f * density)
-        val top = (item.top01 * h - pad).coerceIn(6f * density, h - 32f * density)
-        val right = (item.right01 * w + pad).coerceIn(left + 24f * density, w - 6f * density)
-        val bottom = (item.bottom01 * h + pad).coerceIn(top + 24f * density, h - 6f * density)
-        boxRect.set(left, top, right, bottom)
-        val cornerR = min(14f * density, min(boxRect.width(), boxRect.height()) * 0.25f)
-
-        // 1. Translucent holographic fill
-        fillPaint.color = withAlpha(palette.primaryArgb, ((28 + 20 * pulse) * enterT).toInt())
-        canvas.drawRoundRect(boxRect, cornerR, cornerR, fillPaint)
-
-        // 2. Subtle vertical scan beam sweeping inside highlight box
-        clipPath.reset()
-        clipPath.addRoundRect(boxRect, cornerR, cornerR, Path.Direction.CW)
-        canvas.save()
-        canvas.clipPath(clipPath)
-        val scanCycle = (elapsedSec * 0.65f) % 1f
-        val scanY = boxRect.top - boxRect.height() * 0.2f + scanCycle * (boxRect.height() * 1.4f)
-        val beamHalf = max(14f * density, boxRect.height() * 0.18f)
-        scanPaint.shader = LinearGradient(
-            boxRect.left, scanY - beamHalf,
-            boxRect.left, scanY + beamHalf,
-            intArrayOf(
-                Color.TRANSPARENT,
-                withAlpha(palette.highlightArgb, (48 * enterT).toInt()),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.5f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(boxRect, scanPaint)
-        scanPaint.shader = null
-        canvas.restore()
-
-        // 3. Soft outer glow halo + pulsing rounded rect outline
-        glowPaint.strokeWidth = 7f * density
-        glowPaint.color = withAlpha(palette.primaryArgb, ((42 + 26 * pulse) * enterT).toInt())
-        canvas.drawRoundRect(boxRect, cornerR, cornerR, glowPaint)
-
-        strokePaint.strokeWidth = 1.8f * density
-        strokePaint.color = withAlpha(palette.primaryArgb, ((185 + 55 * pulse) * enterT).toInt())
-        canvas.drawRoundRect(boxRect, cornerR, cornerR, strokePaint)
-
-        // 4. Crisp Iron Man L-shaped corner reticles
-        val arm = min(18f * density, min(boxRect.width(), boxRect.height()) * 0.34f).coerceAtLeast(8f * density)
-        val inset = -2f * density
-        val rl = boxRect.left + inset
-        val rt = boxRect.top + inset
-        val rr = boxRect.right - inset
-        val rb = boxRect.bottom - inset
-        strokePaint.strokeWidth = 2.8f * density
-        strokePaint.color = withAlpha(palette.highlightArgb, (245 * enterT).toInt())
-
-        // Top-left L
-        canvas.drawLine(rl, rt + arm, rl, rt, strokePaint)
-        canvas.drawLine(rl, rt, rl + arm, rt, strokePaint)
-        // Top-right L
-        canvas.drawLine(rr - arm, rt, rr, rt, strokePaint)
-        canvas.drawLine(rr, rt, rr, rt + arm, strokePaint)
-        // Bottom-left L
-        canvas.drawLine(rl, rb - arm, rl, rb, strokePaint)
-        canvas.drawLine(rl, rb, rl + arm, rb, strokePaint)
-        // Bottom-right L
-        canvas.drawLine(rr - arm, rb, rr, rb, strokePaint)
-        canvas.drawLine(rr, rb - arm, rr, rb, strokePaint)
-
-        // 5. Floating label chip above or below box
-        if (item.title.isNotBlank() || item.subtitle.isNotBlank()) {
-            drawFloatingLabelChip(canvas, w, h, boxRect, item.title, item.subtitle, palette, enterT)
-        }
-    }
-
-    private fun drawCircle(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        item: VisualOverlayItem,
-        palette: VisualAccentPalette,
-        enterT: Float,
-        enteredSec: Float
-    ) {
-        val cx = item.centerX01 * w
-        val cy = item.centerY01 * h
-        val rawW = item.width01 * w
-        val rawH = item.height01 * h
-        val pulse = 0.5f + 0.5f * sin(elapsedSec * 4.6f)
-        val breathe = (pulse * 2.5f) * density
-
-        val rx = (rawW * 0.58f + 12f * density).coerceIn(28f * density, w * 0.44f) + breathe
-        val ry = (rawH * 0.58f + 12f * density).coerceIn(28f * density, h * 0.38f) + breathe
-        ovalRect.set(cx - rx, cy - ry, cx + rx, cy + ry)
-
-        // 1. Subtle translucent core tint
-        fillPaint.color = withAlpha(palette.primaryArgb, ((18 + 14 * pulse) * enterT).toInt())
-        canvas.drawOval(ovalRect, fillPaint)
-
-        // 2. Animated rotating dashed outer targeting ring + 4 cardinal ticks
-        val outerPad = 8.5f * density
-        outerRingRect.set(cx - rx - outerPad, cy - ry - outerPad, cx + rx + outerPad, cy + ry + outerPad)
-        canvas.save()
-        canvas.rotate((elapsedSec * 28f) % 360f, cx, cy)
-        dashedRingPaint.color = withAlpha(palette.primaryArgb, (150 * enterT).toInt())
-        canvas.drawOval(outerRingRect, dashedRingPaint)
-        canvas.restore()
-
-        val tickLen = 7f * density
-        strokePaint.strokeWidth = 2f * density
-        strokePaint.color = withAlpha(palette.highlightArgb, (220 * enterT).toInt())
-        canvas.drawLine(cx, outerRingRect.top - tickLen * 0.4f, cx, outerRingRect.top + tickLen * 0.7f, strokePaint)
-        canvas.drawLine(cx, outerRingRect.bottom - tickLen * 0.7f, cx, outerRingRect.bottom + tickLen * 0.4f, strokePaint)
-        canvas.drawLine(outerRingRect.left - tickLen * 0.4f, cy, outerRingRect.left + tickLen * 0.7f, cy, strokePaint)
-        canvas.drawLine(outerRingRect.right - tickLen * 0.7f, cy, outerRingRect.right + tickLen * 0.4f, cy, strokePaint)
-
-        // 3. Laser stroke-drawn glowing main oval/circle
-        val sweepDeg = (easeOutCubic((enteredSec / 0.38f).coerceIn(0f, 1f)) * 360f).coerceAtLeast(18f)
-        glowPaint.strokeWidth = 8.5f * density
-        glowPaint.color = withAlpha(palette.primaryArgb, ((54 + 28 * pulse) * enterT).toInt())
-        canvas.drawArc(ovalRect, -90f, sweepDeg, false, glowPaint)
-
-        strokePaint.strokeWidth = 2.6f * density
-        strokePaint.color = withAlpha(palette.highlightArgb, ((215 + 40 * pulse) * enterT).toInt())
-        canvas.drawArc(ovalRect, -90f, sweepDeg, false, strokePaint)
-
-        // 4. Floating label chip above or below ring
-        if (item.title.isNotBlank() || item.subtitle.isNotBlank()) {
-            drawFloatingLabelChip(canvas, w, h, outerRingRect, item.title, item.subtitle, palette, enterT)
-        }
-    }
-
-    private fun drawCallout(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        item: VisualOverlayItem,
-        palette: VisualAccentPalette,
-        enterT: Float
-    ) {
-        val tx = (item.centerX01 * w).coerceIn(18f * density, w - 18f * density)
-        val ty = (item.centerY01 * h).coerceIn(28f * density, h - 28f * density)
-        val pulse = 0.5f + 0.5f * sin(elapsedSec * 5.0f)
-
-        // 1. Target beacon + expanding sonar pulse right on target center
-        val sonarT = (elapsedSec * 1.1f) % 1f
-        strokePaint.strokeWidth = 1.6f * density
-        strokePaint.color = withAlpha(palette.primaryArgb, ((1f - sonarT) * 190f * enterT).toInt())
-        canvas.drawCircle(tx, ty, (5f + sonarT * 18f) * density, strokePaint)
-
-        fillPaint.color = withAlpha(palette.primaryArgb, (110 * enterT).toInt())
-        canvas.drawCircle(tx, ty, (7.5f + pulse * 2f) * density, fillPaint)
-        fillPaint.color = withAlpha(palette.highlightArgb, (250 * enterT).toInt())
-        canvas.drawCircle(tx, ty, 3.8f * density, fillPaint)
-
-        // 2. Measure floating Stark explanation card
-        val displayTitle = item.title.ifBlank { "Target" }
-        val displaySub = item.subtitle.trim()
-        val maxCardW = (w * 0.72f).coerceIn(170f * density, 276f * density)
-        val padH = 14f * density
-        val padV = 10f * density
-        val innerMaxW = (maxCardW - padH * 2f).toInt().coerceAtLeast(1)
-
-        titlePaint.color = Color.argb((248 * enterT).toInt(), 245, 247, 250)
-        subtitlePaint.color = Color.argb((215 * enterT).toInt(), 186, 196, 210)
-
-        val titleLayout = buildStaticLayout(displayTitle, titlePaint, innerMaxW, maxLines = 2)
-        val subLayout = if (displaySub.isNotEmpty()) {
-            buildStaticLayout(displaySub, subtitlePaint, innerMaxW, maxLines = 3)
-        } else null
-
-        val contentW = max(
-            maxLineWidth(titleLayout),
-            subLayout?.let { maxLineWidth(it) } ?: 0f
-        ).coerceIn(84f * density, innerMaxW.toFloat())
-        val cardW = contentW + padH * 2f + 10f * density
-        val gap = if (subLayout != null) 4f * density else 0f
-        val cardH = padV * 2f + titleLayout.height + gap + (subLayout?.height ?: 0)
-
-        val placeBelow = ty < h * 0.44f
-        val verticalGap = 54f * density
-        val cardTop = if (placeBelow) {
-            (ty + verticalGap).coerceAtMost(h - cardH - 36f * density)
-        } else {
-            (ty - verticalGap - cardH).coerceAtLeast(64f * density)
-        }
-        val desiredLeft = if (tx > w * 0.62f) {
-            tx - cardW * 0.78f
-        } else if (tx < w * 0.38f) {
-            tx - cardW * 0.22f
-        } else {
-            tx - cardW * 0.5f
-        }
-        val cardLeft = desiredLeft.coerceIn(14f * density, (w - cardW - 14f * density).coerceAtLeast(14f * density))
-        cardRect.set(cardLeft, cardTop, cardLeft + cardW, cardTop + cardH)
-
-        // 3. Curved glowing Bezier arrow from card edge to target center (stopping cleanly at beacon rim)
-        val startX = tx.coerceIn(cardRect.left + 20f * density, cardRect.right - 20f * density)
-        val startY = if (placeBelow) cardRect.top else cardRect.bottom
-        val dx = tx - startX
-        val dy = ty - startY
-        val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
-        val stopDist = 11f * density
-        val endX = tx - (dx / dist) * min(stopDist, dist * 0.35f)
-        val endY = ty - (dy / dist) * min(stopDist, dist * 0.35f)
-
-        val ctrlOffset = (if (tx >= w * 0.5f) -22f else 22f) * density
-        val ctrlX = (startX + endX) * 0.5f + ctrlOffset
-        val ctrlY = (startY + endY) * 0.5f
-
-        arrowPath.reset()
-        arrowPath.moveTo(startX, startY)
-        arrowPath.quadTo(ctrlX, ctrlY, endX, endY)
-
-        glowPaint.strokeWidth = 6.5f * density
-        glowPaint.color = withAlpha(palette.primaryArgb, ((62 + 24 * pulse) * enterT).toInt())
-        canvas.drawPath(arrowPath, glowPaint)
-
-        strokePaint.strokeWidth = 2.4f * density
-        strokePaint.color = withAlpha(palette.highlightArgb, (242 * enterT).toInt())
-        canvas.drawPath(arrowPath, strokePaint)
-
-        // Arrowhead aligned with tangent at t=1 (ctrl -> end)
-        val angle = atan2((endY - ctrlY).toDouble(), (endX - ctrlX).toDouble())
-        val headLen = 11f * density
-        val headSpread = 0.48
-        val x1 = endX - headLen * cos(angle - headSpread).toFloat()
-        val y1 = endY - headLen * sin(angle - headSpread).toFloat()
-        val x2 = endX - headLen * cos(angle + headSpread).toFloat()
-        val y2 = endY - headLen * sin(angle + headSpread).toFloat()
-        arrowHeadPath.reset()
-        arrowHeadPath.moveTo(endX, endY)
-        arrowHeadPath.lineTo(x1, y1)
-        arrowHeadPath.lineTo(x2, y2)
-        arrowHeadPath.close()
-        fillPaint.color = withAlpha(palette.highlightArgb, (248 * enterT).toInt())
-        canvas.drawPath(arrowHeadPath, fillPaint)
-
-        // 4. Floating Stark explanation card
-        val r = 13f * density
-        fillPaint.color = Color.argb((84 * enterT).toInt(), 0, 0, 0)
-        canvas.drawRoundRect(
-            cardRect.left - 2f * density,
-            cardRect.top + 3f * density,
-            cardRect.right + 2f * density,
-            cardRect.bottom + 6f * density,
-            r + 2f * density,
-            r + 2f * density,
-            fillPaint
-        )
-
-        chipBgPaint.color = withAlpha(0xFF080A0E.toInt(), (219 * enterT).toInt()) // #DB080A0E
-        canvas.drawRoundRect(cardRect, r, r, chipBgPaint)
-
-        // Left accent pillar inside card
-        fillPaint.color = withAlpha(palette.primaryArgb, (225 * enterT).toInt())
-        canvas.drawRoundRect(
-            cardRect.left + 5f * density,
-            cardRect.top + 8f * density,
-            cardRect.left + 8f * density,
-            cardRect.bottom - 8f * density,
-            2f * density,
-            2f * density,
-            fillPaint
-        )
-
-        chipBorderPaint.color = withAlpha(palette.primaryArgb, (165 * enterT).toInt())
-        canvas.drawRoundRect(cardRect, r, r, chipBorderPaint)
-
-        canvas.save()
-        canvas.translate(cardRect.left + padH + 4f * density, cardRect.top + padV)
-        titleLayout.draw(canvas)
-        if (subLayout != null) {
-            canvas.translate(0f, titleLayout.height + gap)
-            subLayout.draw(canvas)
-        }
-        canvas.restore()
     }
 
     private fun drawFloatingLabelChip(
@@ -2496,17 +2288,10 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         screenH: Float,
         anchorRect: RectF,
         title: String,
-        subtitle: String,
         palette: VisualAccentPalette,
         enterT: Float
     ) {
-        val labelText = buildString {
-            if (title.isNotBlank()) append(title.trim())
-            if (subtitle.isNotBlank()) {
-                if (isNotEmpty()) append(" · ")
-                append(subtitle.trim())
-            }
-        }.take(64)
+        val labelText = title.trim().take(64)
         if (labelText.isEmpty()) return
 
         titlePaint.color = Color.argb((248 * enterT).toInt(), 245, 247, 250)
@@ -2527,7 +2312,6 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         chipRect.set(chipLeft, chipTop, chipLeft + chipW, chipTop + chipH)
         val radius = chipH * 0.5f
 
-        // Shadow + Stark glass capsule
         fillPaint.color = Color.argb((78 * enterT).toInt(), 0, 0, 0)
         canvas.drawRoundRect(
             chipRect.left - 1.5f * density,
@@ -2538,799 +2322,116 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             radius,
             fillPaint
         )
-        chipBgPaint.color = withAlpha(0xFF080A0E.toInt(), (222 * enterT).toInt())
+        chipBgPaint.color = withAlpha(0xFF080A0E.toInt(), (224 * enterT).toInt())
         canvas.drawRoundRect(chipRect, radius, radius, chipBgPaint)
-        chipBorderPaint.color = withAlpha(palette.primaryArgb, (180 * enterT).toInt())
+        chipBorderPaint.color = withAlpha(palette.primaryArgb, (185 * enterT).toInt())
         canvas.drawRoundRect(chipRect, radius, radius, chipBorderPaint)
 
-        // Glowing accent dot
         fillPaint.color = withAlpha(palette.highlightArgb, (245 * enterT).toInt())
         canvas.drawCircle(chipRect.left + 12f * density, chipRect.centerY(), 3.2f * density, fillPaint)
 
-        // Ellipsized single-line chip text
         val availTextW = (chipW - 28f * density).coerceAtLeast(24f * density)
         val ellipsized = TextUtils.ellipsize(labelText, titlePaint, availTextW, TextUtils.TruncateAt.END).toString()
         val baseline = chipRect.centerY() - (titlePaint.descent() + titlePaint.ascent()) * 0.5f
         canvas.drawText(ellipsized, chipRect.left + 21f * density, baseline, titlePaint)
     }
 
-    private fun buildStaticLayout(text: String, paint: TextPaint, widthPx: Int, maxLines: Int): StaticLayout =
-        StaticLayout.Builder.obtain(text, 0, text.length, paint, widthPx.coerceAtLeast(1))
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(0f, 1.15f)
-            .setIncludePad(false)
-            .setMaxLines(maxLines)
-            .setEllipsize(TextUtils.TruncateAt.END)
-            .build()
-
-    private fun maxLineWidth(layout: StaticLayout): Float {
-        var maxW = 0f
-        for (i in 0 until layout.lineCount) {
-            maxW = max(maxW, layout.getLineWidth(i))
-        }
-        return maxW
-    }
-
     private fun withAlpha(color: Int, alpha: Int): Int =
         Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
 
     private fun easeOutCubic(t: Float): Float {
         val inv = 1f - t.coerceIn(0f, 1f)
         return 1f - inv * inv * inv
+    }
+
+    companion object {
+        const val STROKE_REVEAL_DURATION_MS = 500f
     }
 }
 
 /**
- * Compact floating Stark holographic HUD Card rendered via TYPE_ACCESSIBILITY_OVERLAY
- * (FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL). Touches outside the card pass straight through
- * to the app underneath; tapping the top-right × button (or swiping horizontally) dismisses cleanly.
+ * Full-screen 100% click-through transparent WebView projection window
+ * (`kind == VisualOverlayKind.PROJECT && projectionMode == ProjectionMode.FULLSCREEN`).
+ *
+ * Hosted in `TYPE_ACCESSIBILITY_OVERLAY` with `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE`
+ * and strictly offline CSP so animated SVG/HTML/Canvas scene projections (such as the water
+ * cycle overlaid directly onto a live photo of the sea and clouds) remain 100% touch pass-through.
  */
-class JarvisVisualCardView(
-    context: Context,
-    private val clock: () -> Long = { System.currentTimeMillis() },
-    private val onDismissRequested: (String) -> Unit
-) : View(context) {
+class JarvisFullscreenProjectionView(context: Context) : FrameLayout(context) {
 
-    private val density = resources.displayMetrics.density
-    private var currentItem: VisualOverlayItem? = null
-    private var stackIndex: Int = 1
-    private var stackTotal: Int = 1
-    private var theme: HudColorTheme = HudColorTheme.JARVIS_AMBER
-
-    private var animator: ValueAnimator? = null
-    private var entranceStartUptimeMs: Long = SystemClock.uptimeMillis()
-    private var elapsedSec: Float = 0f
-
-    private var touchDownX = 0f
-    private var touchDownY = 0f
-    private var dragOffsetX = 0f
-    private var draggingHorizontally = false
-
-    private val cardRect = RectF()
-    private val closeHitRect = RectF()
-    private val closeVisualRect = RectF()
-    private val tileRect = RectF()
-    private val barRect = RectF()
-
-    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.25f * density
-    }
-    private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1f * density
-    }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    private val tagPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        textSize = 9.5f * density
-        letterSpacing = 0.14f
-    }
-    private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        textSize = 15f * density
-        color = Color.rgb(245, 247, 250)
-    }
-    private val subtitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        textSize = 11.5f * density
-        color = Color.rgb(168, 178, 194)
-    }
-    private val itemTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        textSize = 13f * density
-        color = Color.rgb(238, 242, 247)
-    }
-    private val itemDetailPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        textSize = 11.2f * density
-        color = Color.rgb(160, 172, 190)
-    }
-    private val timePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.MONOSPACE
-        textSize = 10.5f * density
-    }
-    private val statLabelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        textSize = 10f * density
-        letterSpacing = 0.06f
-        color = Color.rgb(162, 174, 192)
-    }
-    private val statValuePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textSize = 16f * density
-        color = Color.rgb(248, 250, 252)
-    }
-    private val badgePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textSize = 10f * density
-        textAlign = Paint.Align.CENTER
-    }
-
-    private data class MeasuredRow(
-        val entry: VisualEntryItem,
-        val index: Int,
-        val titleLayout: StaticLayout,
-        val detailLayout: StaticLayout?,
-        val heightPx: Float
-    )
-
-    private var measuredCardW = 0f
-    private var measuredCardH = 0f
-    private var measuredTitleLayout: StaticLayout? = null
-    private var measuredSubtitleLayout: StaticLayout? = null
-    private var measuredRows: List<MeasuredRow> = emptyList()
-    private var measuredHeaderH = 0f
+    private val webView: WebView
+    private var lastLoadedKey: String = ""
 
     init {
-        setWillNotDraw(false)
-    }
+        setBackgroundColor(Color.TRANSPARENT)
+        isClickable = false
+        isFocusable = false
+        isFocusableInTouchMode = false
 
-    fun updateCard(
-        item: VisualOverlayItem,
-        stackIndex: Int,
-        stackTotal: Int,
-        theme: HudColorTheme
-    ) {
-        val isNewId = currentItem?.id != item.id
-        currentItem = item
-        this.stackIndex = stackIndex
-        this.stackTotal = stackTotal
-        this.theme = theme
-        dragOffsetX = 0f
-        if (isNewId) {
-            entranceStartUptimeMs = SystemClock.uptimeMillis()
-        }
-        startAnimation()
-        requestLayout()
-        invalidate()
-    }
-
-    fun stopAnimation() {
-        animator?.cancel()
-        animator = null
-    }
-
-    override fun onDetachedFromWindow() {
-        stopAnimation()
-        super.onDetachedFromWindow()
-    }
-
-    private fun startAnimation() {
-        if (animator?.isRunning == true) return
-        animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 4_000L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-            addUpdateListener {
-                elapsedSec = (SystemClock.uptimeMillis() - entranceStartUptimeMs) / 1000f
-                invalidate()
+        webView = WebView(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isHorizontalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = false
+            isClickable = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            settings.apply {
+                javaScriptEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                domStorageEnabled = false
+                blockNetworkLoads = true
+                loadsImagesAutomatically = true
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
+                cacheMode = WebSettings.LOAD_NO_CACHE
             }
-            start()
-        }
-    }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean = true
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val dm = resources.displayMetrics
-        val shadowPad = (6f * density)
-        val cardW = (dm.widthPixels * 0.86f).coerceIn(272f * density, 356f * density)
-        val maxCardH = (dm.heightPixels * 0.52f).coerceAtLeast(180f * density)
-        measuredCardW = cardW
-
-        val item = currentItem
-        if (item == null) {
-            setMeasuredDimension(1, 1)
-            return
-        }
-
-        val padH = 16f * density
-        val padTop = 14f * density
-        val padBottom = 16f * density
-        val closeReserve = 36f * density
-        val headerTextW = (cardW - padH * 2f - closeReserve).toInt().coerceAtLeast(80)
-
-        val tagRowH = 16f * density
-        val titleText = item.title.trim().ifBlank { presetDisplayLabel(item.preset) }
-        measuredTitleLayout = buildStaticLayout(titleText, titlePaint, headerTextW, maxLines = 2)
-        measuredSubtitleLayout = item.subtitle.trim().takeIf { it.isNotEmpty() }?.let {
-            buildStaticLayout(it, subtitlePaint, headerTextW, maxLines = 2)
-        }
-
-        val headerH = padTop + tagRowH + 4f * density +
-            (measuredTitleLayout?.height ?: 0) +
-            (measuredSubtitleLayout?.let { 3f * density + it.height } ?: 0f) +
-            10f * density
-        measuredHeaderH = headerH
-
-        val bodyH = measureBody(item, cardW - padH * 2f)
-        val totalH = (headerH + (if (bodyH > 0f) 10f * density + bodyH else 0f) + padBottom)
-            .coerceAtMost(maxCardH)
-        measuredCardH = totalH
-
-        val totalW = (cardW + shadowPad * 2f).toInt()
-        val totalMeasuredH = (totalH + shadowPad * 2f).toInt()
-        setMeasuredDimension(totalW, totalMeasuredH)
-    }
-
-    private fun measureBody(item: VisualOverlayItem, contentW: Float): Float {
-        measuredRows = emptyList()
-        val entries = item.items
-        if (entries.isEmpty()) return 0f
-
-        return when (item.preset) {
-            VisualPreset.STATS -> {
-                val visible = entries.take(8)
-                val rowCount = (visible.size + 1) / 2
-                val tileH = 62f * density
-                val gap = 8f * density
-                rowCount * tileH + max(0, rowCount - 1) * gap
+                @Suppress("DEPRECATION")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
             }
-
-            VisualPreset.TIMELINE,
-            VisualPreset.BULLET_POINTS,
-            VisualPreset.STEPS -> {
-                val visible = entries.take(8)
-                val leftColW = when (item.preset) {
-                    VisualPreset.STEPS -> 30f * density
-                    VisualPreset.TIMELINE -> 22f * density
-                    else -> 16f * density
-                }
-                val textW = (contentW - leftColW).toInt().coerceAtLeast(60)
-                val rowGap = 9f * density
-                val rows = mutableListOf<MeasuredRow>()
-                var total = 0f
-                visible.forEachIndexed { idx, entry ->
-                    val titleStr = if (item.preset == VisualPreset.TIMELINE && entry.time.isNotBlank()) {
-                        "${entry.time}  ·  ${entry.title}"
-                    } else {
-                        entry.title
-                    }
-                    val tLayout = buildStaticLayout(titleStr, itemTitlePaint, textW, maxLines = 2)
-                    val dLayout = entry.detail.trim().takeIf { it.isNotEmpty() }?.let {
-                        buildStaticLayout(it, itemDetailPaint, textW, maxLines = 2)
-                    }
-                    val minRowH = if (item.preset == VisualPreset.STEPS) 26f * density else 20f * density
-                    val h = max(minRowH, tLayout.height + (dLayout?.let { 2f * density + it.height } ?: 0f))
-                    rows.add(MeasuredRow(entry, idx, tLayout, dLayout, h))
-                    total += h + if (idx < visible.lastIndex) rowGap else 0f
-                }
-                measuredRows = rows
-                total
-            }
-
-            else -> 0f
-        }
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val item = currentItem ?: return
-        val palette = VisualOverlayColors.resolvePalette(item.accentColor, theme)
-        val enteredSec = ((SystemClock.uptimeMillis() - entranceStartUptimeMs) / 1000f).coerceAtLeast(0f)
-        val enterT = easeOutCubic((enteredSec / 0.24f).coerceIn(0f, 1f))
-        val swipeAlpha = (1f - (abs(dragOffsetX) / (measuredCardW * 0.7f))).coerceIn(0.25f, 1f)
-        val alpha = enterT * swipeAlpha
-
-        val shadowPad = 6f * density
-        val slideY = (1f - enterT) * -10f * density
-        cardRect.set(
-            shadowPad + dragOffsetX,
-            shadowPad + slideY,
-            shadowPad + measuredCardW + dragOffsetX,
-            shadowPad + measuredCardH + slideY
-        )
-        val cornerR = 16f * density
-
-        // 1. Ambient drop shadow for high contrast over bright white apps
-        shadowPaint.color = Color.argb((96 * alpha).toInt(), 0, 0, 0)
-        canvas.drawRoundRect(
-            cardRect.left - 2f * density,
-            cardRect.top + 3f * density,
-            cardRect.right + 2f * density,
-            cardRect.bottom + 6f * density,
-            cornerR + 2f * density,
-            cornerR + 2f * density,
-            shadowPaint
-        )
-
-        // 2. Dark translucent Stark glass (#DB080A0E)
-        bgPaint.color = withAlpha(0xFF080A0E.toInt(), (219 * alpha).toInt())
-        canvas.drawRoundRect(cardRect, cornerR, cornerR, bgPaint)
-
-        // 3. Subtle top-left holographic accent glow sheen
-        sheenPaint.shader = RadialGradient(
-            cardRect.left + 36f * density,
-            cardRect.top + 18f * density,
-            cardRect.width() * 0.72f,
-            intArrayOf(withAlpha(palette.primaryArgb, (34 * alpha).toInt()), Color.TRANSPARENT),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRoundRect(cardRect, cornerR, cornerR, sheenPaint)
-        sheenPaint.shader = null
-
-        // 4. Accent hairline border
-        borderPaint.color = withAlpha(palette.primaryArgb, (150 * alpha).toInt())
-        canvas.drawRoundRect(cardRect, cornerR, cornerR, borderPaint)
-
-        // 5. Header row: glowing indicator + preset label + optional stack badge + title + subtitle + × close
-        val padH = 16f * density
-        val contentLeft = cardRect.left + padH
-        val headerTop = cardRect.top + 14f * density
-
-        // Glowing dot + preset micro-label
-        fillPaint.color = withAlpha(palette.highlightArgb, (240 * alpha).toInt())
-        canvas.drawCircle(contentLeft + 4f * density, headerTop + 6f * density, 3.2f * density, fillPaint)
-
-        tagPaint.color = withAlpha(palette.primaryArgb, (230 * alpha).toInt())
-        val progressSuffix = buildHeaderSuffix(item)
-        val headerTag = buildString {
-            append(presetDisplayLabel(item.preset))
-            if (progressSuffix.isNotEmpty()) append("  ·  ").append(progressSuffix)
-            if (stackTotal > 1) append("  ·  $stackIndex/$stackTotal")
-        }
-        canvas.drawText(headerTag, contentLeft + 13f * density, headerTop + 9.5f * density, tagPaint)
-
-        // Close button (×) top-right
-        val closeSize = 26f * density
-        val closeRight = cardRect.right - 12f * density
-        val closeTop = cardRect.top + 12f * density
-        closeVisualRect.set(closeRight - closeSize, closeTop, closeRight, closeTop + closeSize)
-        closeHitRect.set(
-            closeVisualRect.left - 12f * density,
-            closeVisualRect.top - 10f * density,
-            closeVisualRect.right + 12f * density,
-            closeVisualRect.bottom + 12f * density
-        )
-        fillPaint.color = Color.argb((40 * alpha).toInt(), 255, 255, 255)
-        canvas.drawCircle(closeVisualRect.centerX(), closeVisualRect.centerY(), closeSize * 0.5f, fillPaint)
-        strokePaint.strokeWidth = 1.7f * density
-        strokePaint.color = Color.argb((220 * alpha).toInt(), 236, 240, 246)
-        val crossR = 4.6f * density
-        val ccx = closeVisualRect.centerX()
-        val ccy = closeVisualRect.centerY()
-        canvas.drawLine(ccx - crossR, ccy - crossR, ccx + crossR, ccy + crossR, strokePaint)
-        canvas.drawLine(ccx + crossR, ccy - crossR, ccx - crossR, ccy + crossR, strokePaint)
-
-        // Title & subtitle
-        var cursorY = headerTop + 20f * density
-        measuredTitleLayout?.let { tl ->
-            titlePaint.color = Color.argb((248 * alpha).toInt(), 245, 247, 250)
-            canvas.save()
-            canvas.translate(contentLeft, cursorY)
-            tl.draw(canvas)
-            canvas.restore()
-            cursorY += tl.height
-        }
-        measuredSubtitleLayout?.let { sl ->
-            cursorY += 3f * density
-            subtitlePaint.color = Color.argb((210 * alpha).toInt(), 168, 178, 194)
-            canvas.save()
-            canvas.translate(contentLeft, cursorY)
-            sl.draw(canvas)
-            canvas.restore()
         }
 
-        // 6. Divider + preset body (clipped cleanly inside card bounds)
-        val bodyTop = cardRect.top + measuredHeaderH
-        if (item.items.isNotEmpty()) {
-            dividerPaint.shader = LinearGradient(
-                contentLeft, bodyTop,
-                cardRect.right - padH, bodyTop,
-                intArrayOf(
-                    withAlpha(palette.primaryArgb, (110 * alpha).toInt()),
-                    Color.argb((38 * alpha).toInt(), 255, 255, 255),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0f, 0.65f, 1f),
-                Shader.TileMode.CLAMP
+        addView(
+            webView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
-            canvas.drawLine(contentLeft, bodyTop, cardRect.right - padH, bodyTop, dividerPaint)
-            dividerPaint.shader = null
+        )
+    }
 
-            val bodyStartY = bodyTop + 10f * density
-            val bodyClipBottom = cardRect.bottom - 10f * density
-            canvas.save()
-            canvas.clipRect(cardRect.left, bodyStartY - 2f * density, cardRect.right, bodyClipBottom)
-            when (item.preset) {
-                VisualPreset.TIMELINE -> drawTimelineBody(canvas, contentLeft, bodyStartY, palette, alpha)
-                VisualPreset.BULLET_POINTS -> drawBulletBody(canvas, contentLeft, bodyStartY, palette, alpha)
-                VisualPreset.STEPS -> drawStepsBody(canvas, contentLeft, bodyStartY, cardRect.width() - padH * 2f, palette, alpha)
-                VisualPreset.STATS -> drawStatsBody(canvas, contentLeft, bodyStartY, cardRect.width() - padH * 2f, item.items, palette, alpha)
-                else -> Unit
-            }
-            canvas.restore()
-        }
-
-        // 7. Subtle bottom countdown progress bar
-        if (item.durationSec > 0f && item.expiresAtMs > item.createdAtMs) {
-            val totalMs = (item.expiresAtMs - item.createdAtMs).toFloat().coerceAtLeast(1f)
-            val remMs = (item.expiresAtMs - clock()).toFloat().coerceIn(0f, totalMs)
-            val frac = (remMs / totalMs).coerceIn(0f, 1f)
-            val trackLeft = cardRect.left + 16f * density
-            val trackRight = cardRect.right - 16f * density
-            val barY = cardRect.bottom - 5.5f * density
-            val barH = 2.4f * density
-
-            barRect.set(trackLeft, barY, trackRight, barY + barH)
-            fillPaint.color = Color.argb((30 * alpha).toInt(), 255, 255, 255)
-            canvas.drawRoundRect(barRect, barH, barH, fillPaint)
-
-            val fillRight = trackLeft + (trackRight - trackLeft) * frac
-            barRect.set(trackLeft, barY, fillRight, barY + barH)
-            fillPaint.color = withAlpha(palette.primaryArgb, (210 * alpha).toInt())
-            canvas.drawRoundRect(barRect, barH, barH, fillPaint)
+    fun updateProjection(item: VisualOverlayItem, theme: HudColorTheme) {
+        val palette = VisualOverlayColors.resolvePalette(item.accentColor, theme)
+        val accentHex = VisualOverlayColors.toHexRgb(palette.primaryArgb)
+        val loadKey = "${item.id}|$accentHex|${item.html.hashCode()}"
+        if (lastLoadedKey != loadKey) {
+            lastLoadedKey = loadKey
+            val doc = VisualOverlayHtmlBuilder.wrapFullscreenProjectionHtml(item.html, accentHex)
+            webView.loadDataWithBaseURL(null, doc, "text/html", "UTF-8", null)
         }
     }
 
-    private fun drawTimelineBody(
-        canvas: Canvas,
-        left: Float,
-        startY: Float,
-        palette: VisualAccentPalette,
-        alpha: Float
-    ) {
-        if (measuredRows.isEmpty()) return
-        val railX = left + 7f * density
-        val rowGap = 9f * density
-        val pulse = 0.5f + 0.5f * sin(elapsedSec * 4.8f)
-
-        // Compute dot Y centers to draw continuous vertical glowing rail
-        val dotYs = FloatArray(measuredRows.size)
-        var y = startY
-        for (i in measuredRows.indices) {
-            dotYs[i] = y + 7.5f * density
-            y += measuredRows[i].heightPx + rowGap
+    fun destroyWebView() {
+        runCatching {
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
         }
-        if (dotYs.size >= 2) {
-            strokePaint.strokeWidth = 1.8f * density
-            strokePaint.color = withAlpha(palette.primaryArgb, (92 * alpha).toInt())
-            canvas.drawLine(railX, dotYs.first(), railX, dotYs.last(), strokePaint)
-        }
-
-        var rowY = startY
-        for (i in measuredRows.indices) {
-            val row = measuredRows[i]
-            val dotY = dotYs[i]
-            val st = row.entry.status.lowercase()
-            val isDone = row.entry.done || st in setOf("done", "complete", "completed")
-            val isActive = st in setOf("active", "current", "now", "in_progress")
-
-            when {
-                isActive -> {
-                    fillPaint.color = withAlpha(palette.primaryArgb, ((58 + 38 * pulse) * alpha).toInt())
-                    canvas.drawCircle(railX, dotY, (7.5f + pulse * 1.5f) * density, fillPaint)
-                    fillPaint.color = withAlpha(palette.highlightArgb, (250 * alpha).toInt())
-                    canvas.drawCircle(railX, dotY, 4.0f * density, fillPaint)
-                }
-
-                isDone -> {
-                    fillPaint.color = withAlpha(0xFF34D399.toInt(), (235 * alpha).toInt())
-                    canvas.drawCircle(railX, dotY, 4.4f * density, fillPaint)
-                    fillPaint.color = Color.argb((240 * alpha).toInt(), 8, 10, 14)
-                    canvas.drawCircle(railX, dotY, 1.5f * density, fillPaint)
-                }
-
-                else -> {
-                    fillPaint.color = Color.argb((240 * alpha).toInt(), 12, 16, 22)
-                    canvas.drawCircle(railX, dotY, 4.2f * density, fillPaint)
-                    strokePaint.strokeWidth = 1.6f * density
-                    strokePaint.color = withAlpha(palette.primaryArgb, (185 * alpha).toInt())
-                    canvas.drawCircle(railX, dotY, 4.2f * density, strokePaint)
-                }
-            }
-
-            itemTitlePaint.color = if (isActive) {
-                withAlpha(palette.highlightArgb, (252 * alpha).toInt())
-            } else {
-                Color.argb(((if (isDone) 195 else 242) * alpha).toInt(), 238, 242, 247)
-            }
-            itemDetailPaint.color = Color.argb((200 * alpha).toInt(), 160, 172, 190)
-
-            canvas.save()
-            canvas.translate(left + 22f * density, rowY)
-            row.titleLayout.draw(canvas)
-            row.detailLayout?.let { dl ->
-                canvas.translate(0f, row.titleLayout.height + 2f * density)
-                dl.draw(canvas)
-            }
-            canvas.restore()
-
-            rowY += row.heightPx + rowGap
-        }
-    }
-
-    private fun drawBulletBody(
-        canvas: Canvas,
-        left: Float,
-        startY: Float,
-        palette: VisualAccentPalette,
-        alpha: Float
-    ) {
-        val rowGap = 9f * density
-        var rowY = startY
-        for (row in measuredRows) {
-            val dotX = left + 4.5f * density
-            val dotY = rowY + 7.5f * density
-            fillPaint.color = withAlpha(palette.primaryArgb, (68 * alpha).toInt())
-            canvas.drawCircle(dotX, dotY, 5.2f * density, fillPaint)
-            fillPaint.color = withAlpha(palette.highlightArgb, (242 * alpha).toInt())
-            canvas.drawCircle(dotX, dotY, 2.5f * density, fillPaint)
-
-            itemTitlePaint.color = Color.argb((242 * alpha).toInt(), 238, 242, 247)
-            itemDetailPaint.color = Color.argb((200 * alpha).toInt(), 160, 172, 190)
-
-            canvas.save()
-            canvas.translate(left + 16f * density, rowY)
-            row.titleLayout.draw(canvas)
-            row.detailLayout?.let { dl ->
-                canvas.translate(0f, row.titleLayout.height + 2f * density)
-                dl.draw(canvas)
-            }
-            canvas.restore()
-
-            rowY += row.heightPx + rowGap
-        }
-    }
-
-    private fun drawStepsBody(
-        canvas: Canvas,
-        left: Float,
-        startY: Float,
-        contentW: Float,
-        palette: VisualAccentPalette,
-        alpha: Float
-    ) {
-        val rowGap = 9f * density
-        var rowY = startY
-        for (row in measuredRows) {
-            val st = row.entry.status.lowercase()
-            val isDone = row.entry.done || st in setOf("done", "complete", "completed")
-            val isActive = st in setOf("active", "current", "now", "in_progress")
-
-            if (isActive) {
-                tileRect.set(
-                    left - 4f * density,
-                    rowY - 3f * density,
-                    left + contentW + 4f * density,
-                    rowY + row.heightPx + 3f * density
-                )
-                fillPaint.color = withAlpha(palette.primaryArgb, (28 * alpha).toInt())
-                canvas.drawRoundRect(tileRect, 9f * density, 9f * density, fillPaint)
-            }
-
-            val badgeR = 10.5f * density
-            val bx = left + badgeR
-            val by = rowY + badgeR
-            when {
-                isDone -> {
-                    fillPaint.color = withAlpha(0xFF34D399.toInt(), (230 * alpha).toInt())
-                    canvas.drawCircle(bx, by, badgeR, fillPaint)
-                    badgePaint.color = Color.argb((250 * alpha).toInt(), 8, 12, 16)
-                }
-
-                isActive -> {
-                    fillPaint.color = withAlpha(palette.primaryArgb, (235 * alpha).toInt())
-                    canvas.drawCircle(bx, by, badgeR, fillPaint)
-                    badgePaint.color = Color.argb((250 * alpha).toInt(), 8, 10, 14)
-                }
-
-                else -> {
-                    fillPaint.color = Color.argb((220 * alpha).toInt(), 18, 22, 30)
-                    canvas.drawCircle(bx, by, badgeR, fillPaint)
-                    strokePaint.strokeWidth = 1.25f * density
-                    strokePaint.color = withAlpha(palette.primaryArgb, (160 * alpha).toInt())
-                    canvas.drawCircle(bx, by, badgeR, strokePaint)
-                    badgePaint.color = withAlpha(palette.highlightArgb, (230 * alpha).toInt())
-                }
-            }
-            val badgeText = if (isDone) "✓" else String.format("%02d", row.index + 1)
-            val badgeBase = by - (badgePaint.descent() + badgePaint.ascent()) * 0.5f
-            canvas.drawText(badgeText, bx, badgeBase, badgePaint)
-
-            itemTitlePaint.color = if (isActive) {
-                withAlpha(palette.highlightArgb, (252 * alpha).toInt())
-            } else {
-                Color.argb(((if (isDone) 190 else 242) * alpha).toInt(), 238, 242, 247)
-            }
-            itemDetailPaint.color = Color.argb((200 * alpha).toInt(), 160, 172, 190)
-
-            canvas.save()
-            canvas.translate(left + 30f * density, rowY + 1f * density)
-            row.titleLayout.draw(canvas)
-            row.detailLayout?.let { dl ->
-                canvas.translate(0f, row.titleLayout.height + 2f * density)
-                dl.draw(canvas)
-            }
-            canvas.restore()
-
-            rowY += row.heightPx + rowGap
-        }
-    }
-
-    private fun drawStatsBody(
-        canvas: Canvas,
-        left: Float,
-        startY: Float,
-        contentW: Float,
-        entries: List<VisualEntryItem>,
-        palette: VisualAccentPalette,
-        alpha: Float
-    ) {
-        val visible = entries.take(8)
-        val gap = 8f * density
-        val colW = (contentW - gap) * 0.5f
-        val tileH = 62f * density
-        val tileR = 11f * density
-
-        for (i in visible.indices) {
-            val entry = visible[i]
-            val row = i / 2
-            val col = i % 2
-            val isSoloLast = (i == visible.lastIndex && col == 0)
-            val x = left + col * (colW + gap)
-            val w = if (isSoloLast) contentW else colW
-            val y = startY + row * (tileH + gap)
-
-            tileRect.set(x, y, x + w, y + tileH)
-            fillPaint.color = Color.argb((24 * alpha).toInt(), 255, 255, 255)
-            canvas.drawRoundRect(tileRect, tileR, tileR, fillPaint)
-            strokePaint.strokeWidth = 1f * density
-            strokePaint.color = withAlpha(palette.primaryArgb, (76 * alpha).toInt())
-            canvas.drawRoundRect(tileRect, tileR, tileR, strokePaint)
-
-            val pad = 10f * density
-            val availW = (w - pad * 2f).coerceAtLeast(24f * density)
-
-            statLabelPaint.color = Color.argb((205 * alpha).toInt(), 162, 174, 192)
-            val labelEllip = TextUtils.ellipsize(
-                entry.title.uppercase(),
-                statLabelPaint,
-                availW,
-                TextUtils.TruncateAt.END
-            ).toString()
-            canvas.drawText(labelEllip, x + pad, y + 18f * density, statLabelPaint)
-
-            val valText = entry.value.ifBlank { entry.title }
-            statValuePaint.color = withAlpha(palette.highlightArgb, (250 * alpha).toInt())
-            val valEllip = TextUtils.ellipsize(valText, statValuePaint, availW, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(valEllip, x + pad, y + 39f * density, statValuePaint)
-
-            if (entry.detail.isNotBlank()) {
-                timePaint.color = withAlpha(palette.primaryArgb, (210 * alpha).toInt())
-                val noteEllip = TextUtils.ellipsize(entry.detail, timePaint, availW, TextUtils.TruncateAt.END).toString()
-                canvas.drawText(noteEllip, x + pad, y + 54f * density, timePaint)
-            }
-        }
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        val item = currentItem ?: return false
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                touchDownX = event.x
-                touchDownY = event.y
-                dragOffsetX = 0f
-                draggingHorizontally = false
-                return true
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                val dx = event.x - touchDownX
-                val dy = event.y - touchDownY
-                if (!draggingHorizontally && abs(dx) > 12f * density && abs(dx) > abs(dy) * 1.2f) {
-                    draggingHorizontally = true
-                }
-                if (draggingHorizontally) {
-                    dragOffsetX = dx
-                    invalidate()
-                }
-                return true
-            }
-
-            MotionEvent.ACTION_UP -> {
-                if (draggingHorizontally) {
-                    val shouldDismiss = abs(dragOffsetX) > 58f * density
-                    dragOffsetX = 0f
-                    draggingHorizontally = false
-                    invalidate()
-                    if (shouldDismiss) {
-                        onDismissRequested(item.id)
-                    }
-                    return true
-                }
-                if (closeHitRect.contains(event.x, event.y)) {
-                    onDismissRequested(item.id)
-                    return true
-                }
-                return true
-            }
-
-            MotionEvent.ACTION_CANCEL -> {
-                dragOffsetX = 0f
-                draggingHorizontally = false
-                invalidate()
-                return true
-            }
-        }
-        return super.onTouchEvent(event)
-    }
-
-    private fun presetDisplayLabel(preset: VisualPreset): String = when (preset) {
-        VisualPreset.CUSTOM -> "CUSTOM HUD"
-        VisualPreset.DRAW -> "DRAW"
-        VisualPreset.TIMELINE -> "TIMELINE"
-        VisualPreset.BULLET_POINTS -> "BRIEFING"
-        VisualPreset.STEPS -> "STEPS"
-        VisualPreset.STATS -> "TELEMETRY"
-        VisualPreset.HIGHLIGHT -> "HIGHLIGHT"
-        VisualPreset.CIRCLE -> "TARGET"
-        VisualPreset.CALLOUT -> "CALLOUT"
-    }
-
-    private fun buildHeaderSuffix(item: VisualOverlayItem): String {
-        if (item.preset != VisualPreset.STEPS || item.items.isEmpty()) return ""
-        val doneCount = item.items.count {
-            it.done || it.status.lowercase() in setOf("done", "complete", "completed")
-        }
-        val activeIdx = item.items.indexOfFirst {
-            it.status.lowercase() in setOf("active", "current", "now", "in_progress")
-        }
-        return when {
-            activeIdx >= 0 -> "${activeIdx + 1}/${item.items.size}"
-            doneCount > 0 -> "$doneCount/${item.items.size} DONE"
-            else -> "${item.items.size} STEPS"
-        }
-    }
-
-    private fun buildStaticLayout(text: String, paint: TextPaint, widthPx: Int, maxLines: Int): StaticLayout =
-        StaticLayout.Builder.obtain(text, 0, text.length, paint, widthPx.coerceAtLeast(1))
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(0f, 1.14f)
-            .setIncludePad(false)
-            .setMaxLines(maxLines)
-            .setEllipsize(TextUtils.TruncateAt.END)
-            .build()
-
-    private fun withAlpha(color: Int, alpha: Int): Int =
-        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
-
-    private fun easeOutCubic(t: Float): Float {
-        val inv = 1f - t.coerceIn(0f, 1f)
-        return 1f - inv * inv * inv
     }
 }
 
 /**
  * Floating Stark glass container hosting a strictly offline, transparent sandboxed Android WebView
- * for self-made bespoke HTML/CSS/SVG/Canvas visualisations (`preset == VisualPreset.CUSTOM`).
+ * for bespoke self-made HUD cards (`kind == VisualOverlayKind.PROJECT && projectionMode == ProjectionMode.CARD`).
  * Touches outside this card pass 100% through to the underlying app.
  */
 class JarvisCustomWebCardView(
@@ -3347,8 +2448,9 @@ class JarvisCustomWebCardView(
     private val cardBgDrawable: GradientDrawable
     private val dotView: View
     private val badgeTextView: TextView
+    private val modelPillView: TextView
+    private val modelPillBg: GradientDrawable
     private val titleTextView: TextView
-    private val subtitleTextView: TextView
     private val closeButton: TextView
     private val dividerView: View
     private val webView: WebView
@@ -3374,7 +2476,6 @@ class JarvisCustomWebCardView(
             clipToOutline = true
         }
 
-        // 1. Stark Header Bar (glowing dot + CUSTOM HUD badge + title/subtitle + 1-tap × dismiss)
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3407,7 +2508,7 @@ class JarvisCustomWebCardView(
             }
         }
         badgeTextView = TextView(context).apply {
-            text = "CUSTOM HUD"
+            text = "PROJECTION"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             letterSpacing = 0.14f
@@ -3415,8 +2516,31 @@ class JarvisCustomWebCardView(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        modelPillBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 8f * density
+            setColor(0x2CF0B44C)
+            setStroke((0.8f * density).toInt().coerceAtLeast(1), 0x80F0B44C.toInt())
+        }
+        modelPillView = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.08f
+            setTextColor(0xFFFFF3D6.toInt())
+            background = modelPillBg
+            setPadding((6f * density).toInt(), (1.5f * density).toInt(), (6f * density).toInt(), (1.5f * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (7f * density).toInt()
+            }
+            visibility = View.GONE
+        }
+
         tagRow.addView(dotView)
         tagRow.addView(badgeTextView)
+        tagRow.addView(modelPillView)
         headerTextCol.addView(tagRow)
 
         titleTextView = TextView(context).apply {
@@ -3429,17 +2553,6 @@ class JarvisCustomWebCardView(
         }
         headerTextCol.addView(titleTextView)
 
-        subtitleTextView = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
-            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-            setTextColor(Color.rgb(168, 178, 194))
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            visibility = View.GONE
-            setPadding(0, (2f * density).toInt(), 0, 0)
-        }
-        headerTextCol.addView(subtitleTextView)
-
         val closeBtnSize = (30f * density).toInt()
         closeButton = TextView(context).apply {
             text = "×"
@@ -3447,7 +2560,7 @@ class JarvisCustomWebCardView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.rgb(236, 240, 246))
-            contentDescription = "Dismiss visual overlay"
+            contentDescription = "Dismiss projection"
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.argb(44, 255, 255, 255))
@@ -3465,7 +2578,6 @@ class JarvisCustomWebCardView(
         headerRow.addView(closeButton)
         cardContainer.addView(headerRow)
 
-        // Divider hairline
         dividerView = View(context).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3478,7 +2590,6 @@ class JarvisCustomWebCardView(
         }
         cardContainer.addView(dividerView)
 
-        // 2. Strictly sandboxed, offline transparent WebView
         webView = WebView(context).apply {
             setBackgroundColor(Color.TRANSPARENT)
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -3514,7 +2625,6 @@ class JarvisCustomWebCardView(
             )
         )
 
-        // 3. Subtle bottom auto-dismiss progress bar
         countdownBar = CountdownBarView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3542,7 +2652,6 @@ class JarvisCustomWebCardView(
         val palette = VisualOverlayColors.resolvePalette(item.accentColor, theme)
         val accentHex = VisualOverlayColors.toHexRgb(palette.primaryArgb)
 
-        // Update Stark styling
         cardBgDrawable.setStroke(
             (1.25f * density).toInt().coerceAtLeast(1),
             Color.argb(155, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
@@ -3551,21 +2660,29 @@ class JarvisCustomWebCardView(
         badgeTextView.setTextColor(
             Color.argb(232, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
         )
-        badgeTextView.text = if (stackTotal > 1) "CUSTOM HUD  ·  $stackIndex/$stackTotal" else "CUSTOM HUD"
+        badgeTextView.text = if (stackTotal > 1) "PROJECTION  ·  $stackIndex/$stackTotal" else "PROJECTION"
+
+        val modelBadge = VisualOverlayParser.shortModelBadge(item.modelUsed)
+        if (modelBadge.isNotEmpty()) {
+            modelPillView.text = modelBadge
+            modelPillView.setTextColor(palette.highlightArgb)
+            modelPillBg.setColor(
+                Color.argb(44, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
+            )
+            modelPillBg.setStroke(
+                (0.8f * density).toInt().coerceAtLeast(1),
+                Color.argb(135, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
+            )
+            modelPillView.visibility = View.VISIBLE
+        } else {
+            modelPillView.visibility = View.GONE
+        }
+
         dividerView.setBackgroundColor(
             Color.argb(95, Color.red(palette.primaryArgb), Color.green(palette.primaryArgb), Color.blue(palette.primaryArgb))
         )
+        titleTextView.text = item.title.trim().ifBlank { "Holographic Projection" }
 
-        titleTextView.text = item.title.trim().ifBlank { "Holographic Visual" }
-        val cleanSub = item.subtitle.trim()
-        if (cleanSub.isNotEmpty()) {
-            subtitleTextView.text = cleanSub
-            subtitleTextView.visibility = View.VISIBLE
-        } else {
-            subtitleTextView.visibility = View.GONE
-        }
-
-        // Size container & WebView cleanly within viewport bounds
         val dm = resources.displayMetrics
         val maxW = (dm.widthPixels * 0.90f).toInt().coerceAtLeast((240f * density).toInt())
         val maxBodyH = (dm.heightPixels * 0.56f).toInt().coerceAtLeast((160f * density).toInt())
@@ -3583,7 +2700,6 @@ class JarvisCustomWebCardView(
             webView.layoutParams = webLp
         }
 
-        // Reload WebView HTML only when content or resolved accent changes
         val loadKey = "${item.id}|$accentHex|${item.html.hashCode()}"
         if (lastLoadedKey != loadKey) {
             lastLoadedKey = loadKey
@@ -3591,7 +2707,6 @@ class JarvisCustomWebCardView(
             webView.loadDataWithBaseURL(null, doc, "text/html", "UTF-8", null)
         }
 
-        // Update auto-dismiss countdown progress bar
         countdownBar.setAccentColor(palette.primaryArgb)
         if (item.durationSec > 0f && item.expiresAtMs > item.createdAtMs) {
             countdownBar.visibility = View.VISIBLE
@@ -3690,9 +2805,8 @@ class JarvisCustomWebCardView(
 }
 
 /**
- * Compact non-blocking top-right floating "Clear ×" chip shown when ONLY over-screen `DRAW`
- * annotations are active (no HUD card visible) so the user can erase drawings in 1 tap while
- * the entire drawing stays 100% click-through.
+ * Compact floating 1-tap "Marker · Clear ×" / "Projection · Clear ×" pill shown whenever
+ * any click-through DRAW or FULLSCREEN projection overlay is active, with optional model badge.
  */
 class JarvisDrawClearChipView(
     context: Context,
@@ -3702,6 +2816,7 @@ class JarvisDrawClearChipView(
     private val density = resources.displayMetrics.density
     private val pillBg: GradientDrawable
     private val dotView: View
+    private val labelView: TextView
 
     init {
         val pad = (4f * density).toInt()
@@ -3739,16 +2854,16 @@ class JarvisDrawClearChipView(
             }
         }
 
-        val label = TextView(context).apply {
-            text = "Clear ×"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        labelView = TextView(context).apply {
+            text = "Marker · Clear ×"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.rgb(245, 247, 250))
-            contentDescription = "Clear screen drawing"
+            contentDescription = "Clear active screen overlay"
         }
 
         row.addView(dotView)
-        row.addView(label)
+        row.addView(labelView)
         addView(
             row,
             LayoutParams(
@@ -3758,7 +2873,12 @@ class JarvisDrawClearChipView(
         )
     }
 
-    fun updateStyle(accentColor: String, theme: HudColorTheme) {
+    fun updateStyle(
+        accentColor: String,
+        theme: HudColorTheme,
+        modeLabel: String = "Marker",
+        modelTag: String = ""
+    ) {
         val palette = VisualOverlayColors.resolvePalette(accentColor, theme)
         pillBg.setStroke(
             (1.2f * density).toInt().coerceAtLeast(1),
@@ -3770,5 +2890,11 @@ class JarvisDrawClearChipView(
             )
         )
         (dotView.background as? GradientDrawable)?.setColor(palette.highlightArgb)
+        val cleanModel = modelTag.trim()
+        labelView.text = if (cleanModel.isNotEmpty()) {
+            "$modeLabel · $cleanModel · Clear ×"
+        } else {
+            "$modeLabel · Clear ×"
+        }
     }
 }

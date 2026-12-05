@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import html
+import logging
 import re
 import time
 import urllib.parse
@@ -21,10 +22,13 @@ from typing import Any
 import httpx
 
 from ..agent.gemini_client import GeminiClient
+from ..agent.model_router import route_model_for_task
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
 from .telemetry import get_foreground_window_title
 from .windows_camera import capture_camera_jpegs_sync
 from .windows_vision import capture_monitors_jpeg_sync, is_window_privacy_protected
+
+log = logging.getLogger("jarvis.ecosystem")
 
 
 def _parse_clock_or_iso_ms(raw: str) -> int | None:
@@ -699,17 +703,23 @@ class DeepThinkSpecialistTool(JarvisTool):
     spec = ToolSpec(
         name="deep_think_specialist",
         description=(
-            "Tier 2 deep-reasoning specialist powered by Gemini 4 Neon (thinkingLevel=MEDIUM). "
-            "Invoke for complex coding, debugging, system architecture, math, multi-step planning, "
-            "or detailed analysis of the user's screen or camera."
+            "Multi-tier deep-reasoning specialist with automatic model switching between Gemini 4 Neon (MEDIUM) "
+            "and Gemini 4 Carbon (MEDIUM). Invoke for difficult questions, complex coding, debugging, system "
+            "architecture, math/proofs, physics/science, multi-step planning, or detailed visual analysis."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
                 "task",
                 "string",
-                "Detailed description of the complex reasoning, coding, debugging, or planning task.",
+                "Detailed description of the complex reasoning, coding, debugging, scientific, or planning task.",
                 required=True,
+            ),
+            ToolParam(
+                "complexity",
+                "string",
+                "Optional reasoning tier override: 'auto' (default — routes between Gemini 4 Neon and Gemini 4 Carbon), 'deep' (Gemini 4 Neon), or 'frontier' (Gemini 4 Carbon).",
+                enum=["auto", "deep", "frontier"],
             ),
             ToolParam(
                 "include_screen",
@@ -725,10 +735,23 @@ class DeepThinkSpecialistTool(JarvisTool):
     )
 
     @staticmethod
-    def build_strong_client(ctx: ToolContext) -> GeminiClient:
+    def build_strong_client(
+        ctx: ToolContext,
+        task: str = "",
+        complexity: str = "auto",
+    ) -> GeminiClient:
         s = ctx.settings_store.current
-        strong_model = (getattr(s, "strong_model", "") or "gemini-4-neon").strip() or "gemini-4-neon"
-        return GeminiClient(api_key=s.gemini_api_key, model=strong_model, thinking_level="MEDIUM")
+        route = route_model_for_task(
+            task,
+            s,
+            task_kind="deep_think",
+            requested_complexity=complexity,
+        )
+        return GeminiClient(
+            api_key=s.gemini_api_key,
+            model=route.model,
+            thinking_level=route.thinking_level,
+        )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         task = str(args.get("task") or "").strip()
@@ -737,6 +760,10 @@ class DeepThinkSpecialistTool(JarvisTool):
         s = ctx.settings_store.current
         if not s.gemini_api_key.strip():
             return ToolResult.fail("Gemini API key is required for deep_think_specialist.")
+
+        complexity = str(args.get("complexity") or "auto").strip().lower()
+        if complexity not in ("auto", "deep", "frontier"):
+            complexity = "auto"
 
         include_screen = bool(args.get("include_screen", False))
         include_camera = bool(args.get("include_camera", False))
@@ -756,13 +783,29 @@ class DeepThinkSpecialistTool(JarvisTool):
             cam_caps = await asyncio.to_thread(capture_camera_jpegs_sync, "0")
             images.extend(cam_caps)
 
-        strong_client = self.build_strong_client(ctx)
+        route = route_model_for_task(
+            task,
+            s,
+            task_kind="deep_think",
+            requested_complexity=complexity,
+        )
+        log.info(
+            "deep_think_specialist [Model: %s] tier=%s thinking=%s: %s",
+            route.model,
+            route.tier,
+            route.thinking_level,
+            route.reason,
+        )
+        strong_client = self.build_strong_client(ctx, task=task, complexity=complexity)
         ans = await strong_client.deep_think(task=task, images=images or None)
         return ToolResult.ok(
             ans,
             data={
                 "model": strong_client.model,
+                "model_tag": f"[Model: {strong_client.model}]",
+                "tier": route.tier,
                 "thinking_level": strong_client.thinking_level,
+                "reason": route.reason,
                 "attached_images": len(images),
             },
         )

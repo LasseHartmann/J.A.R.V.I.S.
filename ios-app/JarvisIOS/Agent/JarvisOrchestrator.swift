@@ -471,8 +471,8 @@ final class JarvisOrchestrator: ObservableObject {
             DismissReminderTool(),
             DeepThinkSpecialistTool(),
             EndConversationTool(),
-            ShowVisualOverlayTool(store: overlayStore),
             DrawOnScreenTool(store: overlayStore),
+            ProjectOnScreenTool(store: overlayStore),
             DismissVisualOverlayTool(store: overlayStore),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
@@ -1811,49 +1811,50 @@ final class JarvisOrchestrator: ObservableObject {
         )
     }
 
-    /// Returns `(modelOverride, thinkingOverride)` when a turn should upgrade above `settings.geminiModel`
-    /// (either Tier 2 Neon escalation for deep prompts, or Gemini 4 Hydrogen `LOW` for inbound mesh directives
-    /// when the device defaults to Flash-Lite).
+    /// Returns `(modelOverride, thinkingOverride)` when a turn should route to a higher tier
+    /// via `ModelRouter` (`FAST`, `DEEP` `gemini-4-neon`, or `FRONTIER` `gemini-4-carbon`),
+    /// or upgrade Flash-Lite -> `gemini-4-hydrogen` (`LOW`) for inbound mesh directives.
+    /// Never routes to deprecated `gemini-4-argon` (HTTP 404).
     nonisolated static func resolvedTurnModelOverride(
         text: String,
         settings: JarvisSettings,
         isRemoteDirective: Bool
     ) -> (model: String, thinking: ThinkingLevel)? {
         guard settings.provider == .gemini else { return nil }
-        if shouldEscalateToStrongModel(text: text, settings: settings) {
-            let strong = settings.strongModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (strong.isEmpty ? GeminiModel.neon.rawValue : strong, .medium)
+        let decision = ModelRouter.route(text: text, settings: settings, taskKind: .chat)
+        let active = settings.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedActive = ModelRouter.sanitizeModel(active, fallback: GeminiModel.hydrogen.rawValue)
+
+        if decision.tier == .frontier {
+            if sanitizedActive != decision.model {
+                return (decision.model, decision.thinkingLevel)
+            }
+            return nil
         }
-        if isRemoteDirective && settings.geminiModel.lowercased().contains("flash-lite") {
+        if decision.tier == .deep {
+            if sanitizedActive != decision.model && sanitizedActive != GeminiModel.carbon.rawValue {
+                return (decision.model, decision.thinkingLevel)
+            }
+            return nil
+        }
+        if isRemoteDirective && sanitizedActive.lowercased().contains("flash-lite") {
             return (GeminiModel.hydrogen.rawValue, .low)
+        }
+        if sanitizedActive != active {
+            return (sanitizedActive, decision.thinkingLevel)
         }
         return nil
     }
+
     nonisolated static func shouldEscalateToStrongModel(text: String, settings: JarvisSettings) -> Bool {
         guard settings.autoEscalateStrongModel, settings.provider == .gemini else { return false }
-        let strong = settings.strongModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let active = settings.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if active == strong || active == GeminiModel.carbon.rawValue {
+        let decision = ModelRouter.route(text: text, settings: settings, taskKind: .chat)
+        guard decision.tier != .fast else { return false }
+        if active == decision.model || active == GeminiModel.carbon.rawValue {
             return false
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if trimmed.count >= 220 { return true }
-
-        let lower = trimmed.lowercased()
-        let complexityMarkers: [String] = [
-            "```", "traceback", "stack trace", "syntax error", "compile error", "fehlermeldung",
-            "debug", "debugge", "debuggen", "refactor", "refaktor", "architecture", "architektur",
-            "step-by-step", "step by step", "schritt für schritt", "schritt-für-schritt",
-            "multi-step", "mehrstufig", "trade-off", "tradeoff", "compare in detail",
-            "deep dive", "deep analysis", "tiefgehende analyse", "explain in detail",
-            "detailliert erklären", "genau erklären", "vergleiche ausführlich",
-            "write code", "write a script", "schreibe code", "schreibe ein skript",
-            "implementiere", "algorithm", "algorithmus", "optimize", "optimiere",
-            "code review", "root cause", "ursachenanalyse", "fehleranalyse",
-            "komplexer plan", "prove that", "derive"
-        ]
-        return complexityMarkers.contains { lower.contains($0) }
+        return true
     }
 
     private func buildGeminiClient(
@@ -1862,10 +1863,14 @@ final class JarvisOrchestrator: ObservableObject {
     ) -> GeminiClient {
         switch settings.provider {
         case .gemini:
+            let resolvedModel = ModelRouter.sanitizeModel(
+                modelOverride ?? settings.geminiModel,
+                fallback: GeminiModel.hydrogen.rawValue
+            )
             return GeminiClient(
                 provider: .gemini,
                 apiKey: keychain.getSecret(.geminiApiKey),
-                model: modelOverride ?? settings.geminiModel,
+                model: resolvedModel,
                 thinkingLevel: thinkingLevelOverride ?? settings.thinkingLevel
             )
         case .openAiCompatible:

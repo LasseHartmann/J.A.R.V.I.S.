@@ -151,7 +151,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("5.5.0");
+  const [appVersion, setAppVersion] = useState("5.6.0");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [oaiKeyDraft, setOaiKeyDraft] = useState("");
   const [oaiBaseUrlDraft, setOaiBaseUrlDraft] = useState("https://api.openai.com/v1");
@@ -1489,7 +1489,6 @@ export const HudView: React.FC = () => {
                       <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Fastest ~350 tok/s)</option>
                       <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (Ultra-Light)</option>
                       <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fastest Gen 4)</option>
-                      <option value="gemini-4-argon">Gemini 4 Argon (Tool Precision)</option>
                       <option value="gemini-4-neon">Gemini 4 Neon (Balanced Frontier)</option>
                       <option value="gemini-4-carbon">Gemini 4 Carbon (Deep Reasoning)</option>
                     </select>

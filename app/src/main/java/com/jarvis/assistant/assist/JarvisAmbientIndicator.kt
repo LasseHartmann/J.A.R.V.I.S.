@@ -80,7 +80,7 @@ object AmbientPillStateResolver {
                 raw.take(20)
             lower.contains("locate_and_tap") -> "Tapping screen"
             lower.contains("analyze_screen_vision") -> "Inspecting screen"
-            lower.contains("show_visual_overlay") -> "Projecting HUD"
+            lower.contains("project_on_screen") -> "Projecting HUD"
             lower.contains("draw_on_screen") -> "Drawing HUD"
             lower.contains("dismiss_visual_overlay") -> "Clearing HUD"
             lower.contains("look_with_camera") -> "Using camera"

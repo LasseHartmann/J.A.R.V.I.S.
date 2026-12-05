@@ -243,10 +243,11 @@ class Release51UpgradeTest {
         val spec = tool.spec
         assertEquals("deep_think_specialist", spec.name)
         assertEquals(RiskLevel.SAFE, spec.defaultRisk)
-        assertEquals(listOf("task", "include_screen", "include_camera"), spec.params.map { it.name })
+        assertEquals(listOf("task", "include_screen", "include_camera", "complexity"), spec.params.map { it.name })
         assertTrue(spec.params[0].required)
         assertFalse(spec.params[1].required)
         assertFalse(spec.params[2].required)
+        assertFalse(spec.params[3].required)
         assertEquals("Deep thinking", AmbientPillStateResolver.humanizeActionLabel("deep_think_specialist"))
 
         // Confirm ToolRegistry registers DeepThinkSpecialistTool

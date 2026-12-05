@@ -540,23 +540,32 @@ class JarvisOrchestrator(
                 return OrchestratorOutcome(reply = reply, traces = traces, replyLanguage = finalLang)
             }
 
-            // 2. Escalate to Cloud / Local LLM Agentic Loop:
-            //    - Auto-escalate deep reasoning/coding prompts to Tier 2 (Gemini 4 Neon, MEDIUM)
-            //    - Auto-upgrade inbound cross-device remote directives off Flash-Lite to Gemini 4 Hydrogen (LOW)
-            //      so multi-step visual screen-piloting & complex cross-device tasks match Gemini 4 Live quality.
-            val escalatedToStrong = shouldAutoEscalate(effectiveInput, settings)
+            // 2. Escalate to Cloud / Local LLM Agentic Loop via Automatic Multi-Tier ModelRouter:
+            //    - FAST (primary / Hydrogen LOW) for quick everyday commands
+            //    - DEEP (Gemini 4 Neon, MEDIUM) for coding, science, planning, complex sketches & projections
+            //    - FRONTIER (Gemini 4 Carbon, MEDIUM) for formal proofs, advanced physics/math & deep system design
+            //    - Remote mesh directives upgrade off Flash-Lite to Gemini 4 Hydrogen (LOW) for reliable multi-step piloting.
+            val routeDecision = ModelRouter.route(effectiveInput, settings, TaskKind.CHAT)
+            val currentModelClean = settings.geminiModel.trim()
+            val escalatedTier = settings.provider == AiProvider.GEMINI &&
+                routeDecision.tier != ModelTier.FAST &&
+                !currentModelClean.equals(routeDecision.model, ignoreCase = true)
             val upgradedRemoteModel = isRemoteDirective &&
-                !escalatedToStrong &&
+                !escalatedTier &&
                 settings.provider == AiProvider.GEMINI &&
-                settings.geminiModel.contains("flash-lite", ignoreCase = true)
+                currentModelClean.contains("flash-lite", ignoreCase = true)
             val turnSettings = when {
-                escalatedToStrong -> settings.copy(
-                    geminiModel = settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId },
-                    thinkingLevel = ThinkingLevel.MEDIUM.apiValue
+                escalatedTier -> settings.copy(
+                    geminiModel = routeDecision.model,
+                    thinkingLevel = routeDecision.thinkingLevel
                 )
                 upgradedRemoteModel -> settings.copy(
                     geminiModel = GeminiModel.HYDROGEN.apiId,
                     thinkingLevel = ThinkingLevel.LOW.apiValue
+                )
+                settings.provider == AiProvider.GEMINI && currentModelClean.contains("argon", ignoreCase = true) -> settings.copy(
+                    geminiModel = routeDecision.model,
+                    thinkingLevel = routeDecision.thinkingLevel
                 )
                 else -> settings
             }
@@ -621,8 +630,9 @@ class JarvisOrchestrator(
                     return OrchestratorOutcome(msg, traces, aborted = true, replyLanguage = userLang)
                 }
 
-                val thinkingLabel = if (escalatedToStrong && step == 1) {
-                    "Deep thinking (${GeminiModel.fromApiId(turnSettings.geminiModel).displayName})..."
+                val thinkingLabel = if (escalatedTier && step == 1) {
+                    val tierLabel = if (routeDecision.tier == ModelTier.FRONTIER) "Frontier reasoning" else "Deep thinking"
+                    "$tierLabel (${GeminiModel.fromApiId(turnSettings.geminiModel).displayName})..."
                 } else {
                     "Neural cycle $step/$maxSteps..."
                 }
@@ -966,40 +976,17 @@ class JarvisOrchestrator(
         const val CONFIRMATION_REQUIRED_PREFIX = "CONFIRMATION_REQUIRED [confirm_id="
         private const val DEFAULT_REMOTE_SESSION_KEY = "remote_default"
 
-        private val complexityPatterns = listOf(
-            // English deep reasoning, coding, debugging & multi-step planning
-            "debug", "refactor", "architect", "architecture", "algorithm", "optimize",
-            "explain in detail", "step by step", "step-by-step", "compare and contrast",
-            "trade-offs", "tradeoffs", "write a script", "write code", "code review",
-            "stack trace", "exception", "sql query", "regex", "derive", "prove that",
-            "deep dive", "roadmap", "itinerary", "multi-step plan", "design a system",
-            "kotlin", "python", "typescript", "javascript", "swift",
-            // German deep reasoning, coding, debugging & multi-step planning
-            "debugge", "debuggen", "refaktor", "architektur", "algorithmus", "optimiere", "optimieren",
-            "ausführlich", "ausfuehrlich", "schritt für schritt", "schritt-für-schritt",
-            "vergleiche", "vor- und nachteile", "schreib ein skript", "schreibe code",
-            "programmiere", "analysiere", "erstelle einen plan", "reiseplan", "zeitplan",
-            "erkläre mir genau", "erklaere mir genau", "fehlermeldung", "komplex"
-        ).map { kw -> Regex("(^|\\b)${Regex.escape(kw)}(\\b|$)", RegexOption.IGNORE_CASE) }
-
         /**
-         * Lightweight pre-flight complexity router: when autoEscalateStrongModel is enabled
-         * and the prompt clearly requires deep reasoning, coding/debugging, or multi-step planning,
-         * routes the turn directly to strongModel (default: gemini-4-neon, MEDIUM thinking).
+         * Pre-flight complexity check backed by [ModelRouter]: returns true when the turn will
+         * automatically escalate beyond the user's fast primary model to DEEP (Gemini 4 Neon)
+         * or FRONTIER (Gemini 4 Carbon).
          */
         fun shouldAutoEscalate(input: String, settings: JarvisSettings): Boolean {
             if (settings.provider != AiProvider.GEMINI) return false
             if (!settings.autoEscalateStrongModel) return false
-            val targetStrong = settings.strongModel.trim().ifBlank { GeminiModel.NEON.apiId }
-            val currentModel = settings.geminiModel.trim()
-            if (currentModel.equals(targetStrong, ignoreCase = true) ||
-                currentModel.equals(GeminiModel.CARBON.apiId, ignoreCase = true)
-            ) {
-                return false
-            }
-            val clean = input.trim()
-            if (clean.length > 220) return true
-            return complexityPatterns.any { it.containsMatchIn(clean) }
+            val decision = ModelRouter.route(input, settings, TaskKind.CHAT)
+            if (decision.tier == ModelTier.FAST) return false
+            return !settings.geminiModel.trim().equals(decision.model, ignoreCase = true)
         }
     }
 }

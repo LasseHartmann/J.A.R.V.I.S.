@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Resolves Stark holographic accent colors and hex values from overlay/shape overrides or active `HudTheme`.
+/// Resolves Stark holographic and physical marker colors + hex values from overlay/shape overrides or active `HudTheme`.
 private enum VisualAccentPalette {
     static func resolve(name: String, theme: HudTheme) -> Color {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -16,6 +16,10 @@ private enum VisualAccentPalette {
             return Color(red: 0.204, green: 0.827, blue: 0.600)
         case "red":
             return Color(red: 0.973, green: 0.341, blue: 0.341)
+        case "yellow":
+            return Color(red: 0.992, green: 0.878, blue: 0.278)
+        case "pink":
+            return Color(red: 0.957, green: 0.447, blue: 0.714)
         case "white":
             return Color.white
         case "", "theme":
@@ -45,6 +49,10 @@ private enum VisualAccentPalette {
             return "#34D399"
         case "red":
             return "#F85757"
+        case "yellow":
+            return "#FDE047"
+        case "pink":
+            return "#F472B6"
         case "white":
             return "#FFFFFF"
         case "", "theme":
@@ -74,9 +82,21 @@ private enum VisualAccentPalette {
     }
 }
 
-/// 100% sandboxed offline `WKWebView` wrapper for `preset == .custom` Stark HTML/CSS/SVG/Canvas cards.
+/// Formats subtle model tier pills (`NEON` / `CARBON`) for Vision-generated projections and marker drawings.
+private enum VisualModelBadge {
+    static func shortLabel(for modelUsed: String) -> String {
+        let lower = modelUsed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("carbon") { return "CARBON" }
+        if lower.contains("neon") { return "NEON" }
+        if lower.contains("hydrogen") { return "HYDROGEN" }
+        return ""
+    }
+}
+
+/// 100% sandboxed offline `WKWebView` wrapper for transparent full-screen scene projections and floating interactive cards.
 private struct SandboxedCustomWebView: UIViewRepresentable {
     let htmlContent: String
+    let isInteractive: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -96,6 +116,10 @@ private struct SandboxedCustomWebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.isOpaque = false
         webView.scrollView.showsHorizontalScrollIndicator = false
+        webView.scrollView.showsVerticalScrollIndicator = isInteractive
+        webView.scrollView.isScrollEnabled = isInteractive
+        webView.scrollView.bounces = isInteractive
+        webView.isUserInteractionEnabled = isInteractive
         webView.navigationDelegate = context.coordinator
 
         context.coordinator.lastLoadedHtml = htmlContent
@@ -104,6 +128,9 @@ private struct SandboxedCustomWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        webView.isUserInteractionEnabled = isInteractive
+        webView.scrollView.isScrollEnabled = isInteractive
+        webView.scrollView.bounces = isInteractive
         if context.coordinator.lastLoadedHtml != htmlContent {
             context.coordinator.lastLoadedHtml = htmlContent
             webView.loadHTMLString(htmlContent, baseURL: nil)
@@ -131,9 +158,9 @@ private struct SandboxedCustomWebView: UIViewRepresentable {
     }
 }
 
-/// Holographic Stark visual overlay stage layered over `JarvisMainView`.
-/// Non-card regions pass taps straight through so the Fibonacci orb and controls remain unobstructed,
-/// while HUD cards and shared-image preview frames respond immediately to dismiss taps.
+/// Preset-free Stark screen marker & holographic scene projection stage layered over `JarvisMainView`.
+/// Full-screen projections and marker drawings stay pass-through so the Fibonacci orb and controls remain unobstructed,
+/// while shared-photo frames, top-right clear pills, and floating interactive cards respond cleanly to taps.
 struct VisualOverlayStageView: View {
     @ObservedObject var store: VisualOverlayStore
     let theme: HudTheme
@@ -145,15 +172,27 @@ struct VisualOverlayStageView: View {
         store.activeOverlays
     }
 
-    private var annotations: [VisualOverlayItem] {
+    private var sceneItems: [VisualOverlayItem] {
         activeOverlays.filter { (item: VisualOverlayItem) -> Bool in
-            item.preset.isScreenAnnotation
+            item.kind == .draw || (item.kind == .project && item.projectionMode == .fullscreen)
         }
     }
 
-    private var cards: [VisualOverlayItem] {
+    private var drawSceneItems: [VisualOverlayItem] {
+        sceneItems.filter { (item: VisualOverlayItem) -> Bool in
+            item.kind == .draw
+        }
+    }
+
+    private var fullscreenProjectionItems: [VisualOverlayItem] {
+        sceneItems.filter { (item: VisualOverlayItem) -> Bool in
+            item.kind == .project && item.projectionMode == .fullscreen && !item.html.isEmpty
+        }
+    }
+
+    private var cardItems: [VisualOverlayItem] {
         activeOverlays.filter { (item: VisualOverlayItem) -> Bool in
-            !item.preset.isScreenAnnotation
+            item.kind == .project && item.projectionMode == .card
         }
     }
 
@@ -168,21 +207,21 @@ struct VisualOverlayStageView: View {
 
     var body: some View {
         ZStack {
-            if !annotations.isEmpty {
+            if !sceneItems.isEmpty {
                 if let uiImage = sharedImage {
-                    sharedImageAnnotationStage(uiImage: uiImage)
+                    sharedImageSceneStage(uiImage: uiImage)
                         .transition(.asymmetric(
                             insertion: .scale(scale: 0.94).combined(with: .opacity),
                             removal: .opacity
                         ))
                 } else {
-                    workspaceAnnotationStage
+                    workspaceSceneStage
                         .transition(.opacity)
                 }
             }
 
-            if !cards.isEmpty {
-                hudCardsStage
+            if !cardItems.isEmpty {
+                floatingCardsStage
                     .transition(.asymmetric(
                         insertion: .scale(scale: 0.94).combined(with: .opacity),
                         removal: .opacity
@@ -192,14 +231,18 @@ struct VisualOverlayStageView: View {
         .animation(.spring(response: 0.34, dampingFraction: 0.84), value: activeOverlays)
     }
 
-    // MARK: - Shared-Image Annotation Stage
+    // MARK: - Shared-Image Scene Projection & Marker Stage
 
-    private func sharedImageAnnotationStage(uiImage: UIImage) -> some View {
-        let primary = annotations.last ?? annotations[0]
+    private func sharedImageSceneStage(uiImage: UIImage) -> some View {
+        let primary = sceneItems.last ?? sceneItems[0]
         let accent = VisualAccentPalette.resolve(name: primary.accentColor, theme: theme)
-        let imgAspect = max(0.25, min(4.0, uiImage.size.width / max(1.0, uiImage.size.height)))
-        let maxCardWidth: CGFloat = isRegularWidth ? 560 : 350
-        let maxImageHeight: CGFloat = isRegularWidth ? 400 : 280
+        let modelBadge = VisualModelBadge.shortLabel(for: primary.modelUsed)
+        let headerKindLabel = primary.kind == .project ? "SCENE PROJECTION" : "SCREEN MARKER"
+        let imgWidth = Double(uiImage.size.width)
+        let imgHeight = max(1.0, Double(uiImage.size.height))
+        let imgAspect = CGFloat(max(0.25, min(4.0, imgWidth / imgHeight)))
+        let maxCardWidth: CGFloat = isRegularWidth ? 580.0 : 356.0
+        let maxImageHeight: CGFloat = isRegularWidth ? 420.0 : 300.0
 
         return VStack {
             Spacer(minLength: 0)
@@ -210,10 +253,14 @@ struct VisualOverlayStageView: View {
                         .frame(width: 7, height: 7)
                         .shadow(color: accent.opacity(0.8), radius: 4)
 
-                    Text("VISION · \(primary.preset.badgeLabel)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    Text(headerKindLabel)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .tracking(1.4)
                         .foregroundStyle(accent)
+
+                    if !modelBadge.isEmpty {
+                        ModelBadgePill(label: modelBadge, accent: accent)
+                    }
 
                     if !primary.title.isEmpty {
                         Text(primary.title)
@@ -225,7 +272,7 @@ struct VisualOverlayStageView: View {
                     Spacer(minLength: 6)
 
                     Button {
-                        dismissAnnotations()
+                        dismissSceneItems()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .bold))
@@ -234,40 +281,55 @@ struct VisualOverlayStageView: View {
                             .background(Color.white.opacity(0.10), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss visual annotation")
+                    .accessibilityLabel("Dismiss scene overlay")
                 }
 
                 Image(uiImage: uiImage)
                     .resizable()
                     .aspectRatio(imgAspect, contentMode: .fit)
-                    .frame(maxWidth: maxCardWidth - 24, maxHeight: maxImageHeight)
+                    .frame(maxWidth: maxCardWidth - 24.0, maxHeight: maxImageHeight)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .overlay {
-                        GeometryReader { geo in
-                            TimelineView(.animation) { timeline in
-                                AnnotationCanvasLayer(
-                                    annotations: annotations,
-                                    theme: theme,
-                                    canvasSize: geo.size,
-                                    now: timeline.date
+                        ZStack {
+                            ForEach(fullscreenProjectionItems) { (item: VisualOverlayItem) in
+                                let hex = VisualAccentPalette.resolveHex(name: item.accentColor, theme: theme)
+                                let wrapped = VisualOverlayHtmlBuilder.wrapFullscreenProjectionHtml(
+                                    rawHtml: item.html,
+                                    accentHex: hex
                                 )
+                                SandboxedCustomWebView(htmlContent: wrapped, isInteractive: false)
+                                    .allowsHitTesting(false)
+                            }
+
+                            if !drawSceneItems.isEmpty {
+                                GeometryReader { geo in
+                                    TimelineView(.animation) { timeline in
+                                        ZStack(alignment: .topLeading) {
+                                            ForEach(drawSceneItems) { (item: VisualOverlayItem) in
+                                                let itemAccent = VisualAccentPalette.resolve(name: item.accentColor, theme: theme)
+                                                DrawAnnotationOverlay(
+                                                    item: item,
+                                                    defaultAccent: itemAccent,
+                                                    theme: theme,
+                                                    canvasSize: geo.size,
+                                                    now: timeline.date
+                                                )
+                                            }
+                                        }
+                                        .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                                    }
+                                }
+                                .allowsHitTesting(false)
                             }
                         }
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
                         .allowsHitTesting(false)
                     }
                     .overlay(
                         RoundedRectangle(cornerRadius: 12)
-                            .stroke(accent.opacity(0.35), lineWidth: 1)
+                            .stroke(accent.opacity(0.38), lineWidth: 1)
                             .allowsHitTesting(false)
                     )
-
-                if !primary.subtitle.isEmpty {
-                    Text(primary.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.78))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                }
             }
             .padding(14)
             .frame(maxWidth: maxCardWidth)
@@ -287,46 +349,71 @@ struct VisualOverlayStageView: View {
         .padding(.bottom, 78)
     }
 
-    // MARK: - Workspace Annotation Stage (Pass-Through Over Canvas)
+    // MARK: - Full-Workspace Transparent Projection & Marker Stage
 
-    private var workspaceAnnotationStage: some View {
-        let primary = annotations.last ?? annotations[0]
+    private var workspaceSceneStage: some View {
+        let primary = sceneItems.last ?? sceneItems[0]
         let accent = VisualAccentPalette.resolve(name: primary.accentColor, theme: theme)
-        let pillLabel: String = {
-            if primary.preset == .draw {
-                return primary.title.isEmpty ? "Clear" : "\(primary.title) · Clear"
-            }
-            return primary.title.isEmpty ? primary.preset.badgeLabel : primary.title
-        }()
+        let modelBadge = VisualModelBadge.shortLabel(for: primary.modelUsed)
+        let defaultKindName = primary.kind == .project ? "Projection" : "Marker"
+        let pillLabel = primary.title.isEmpty
+            ? "\(defaultKindName) · Clear"
+            : "\(primary.title) · Clear"
 
         return ZStack {
-            GeometryReader { geo in
-                TimelineView(.animation) { timeline in
-                    AnnotationCanvasLayer(
-                        annotations: annotations,
-                        theme: theme,
-                        canvasSize: geo.size,
-                        now: timeline.date
-                    )
-                }
+            ForEach(fullscreenProjectionItems) { (item: VisualOverlayItem) in
+                let hex = VisualAccentPalette.resolveHex(name: item.accentColor, theme: theme)
+                let wrapped = VisualOverlayHtmlBuilder.wrapFullscreenProjectionHtml(
+                    rawHtml: item.html,
+                    accentHex: hex
+                )
+                SandboxedCustomWebView(htmlContent: wrapped, isInteractive: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
 
-            // Compact top-right dismiss chip so workspace annotations stay 100% pass-through yet 1-tap dismissible
+            if !drawSceneItems.isEmpty {
+                GeometryReader { geo in
+                    TimelineView(.animation) { timeline in
+                        ZStack(alignment: .topLeading) {
+                            ForEach(drawSceneItems) { (item: VisualOverlayItem) in
+                                let itemAccent = VisualAccentPalette.resolve(name: item.accentColor, theme: theme)
+                                DrawAnnotationOverlay(
+                                    item: item,
+                                    defaultAccent: itemAccent,
+                                    theme: theme,
+                                    canvasSize: geo.size,
+                                    now: timeline.date
+                                )
+                            }
+                        }
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Compact top-right dismiss pill so full-screen projections & marker strokes stay 100% pass-through
             VStack {
                 HStack {
                     Spacer(minLength: 0)
                     Button {
-                        dismissAnnotations()
+                        dismissSceneItems()
                     } label: {
                         HStack(spacing: 6) {
                             Circle()
                                 .fill(accent)
                                 .frame(width: 6, height: 6)
+
+                            if !modelBadge.isEmpty {
+                                ModelBadgePill(label: modelBadge, accent: accent)
+                            }
+
                             Text(pillLabel)
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.90))
+                                .foregroundStyle(.white.opacity(0.92))
                                 .lineLimit(1)
+
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(accent)
@@ -337,7 +424,7 @@ struct VisualOverlayStageView: View {
                         .overlay(Capsule().stroke(accent.opacity(0.45), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Clear visual drawing")
+                    .accessibilityLabel("Clear screen overlay")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 64)
@@ -346,14 +433,13 @@ struct VisualOverlayStageView: View {
         }
     }
 
-    // MARK: - HUD Preset Cards Stage
+    // MARK: - Floating Self-Made Interactive Card Stage (`mode == .card`)
 
-    private var hudCardsStage: some View {
-        let anchorPosition = cards.last?.position ?? "top_right"
+    private var floatingCardsStage: some View {
+        let anchorPosition = cardItems.last?.position ?? "top_right"
         let verticalAnchor = resolvedVerticalAnchor(anchorPosition)
         let horizontalAnchor = resolvedHorizontalAnchor(anchorPosition)
-        let defaultMaxCardWidth: CGFloat = isRegularWidth ? 390 : 340
-        let customHeightCap: CGFloat = isRegularWidth ? 460 : 320
+        let customHeightCap: CGFloat = isRegularWidth ? 460.0 : 320.0
 
         return VStack(spacing: 0) {
             if verticalAnchor == .bottom || verticalAnchor == .center {
@@ -366,17 +452,16 @@ struct VisualOverlayStageView: View {
                 }
 
                 VStack(spacing: 10) {
-                    ForEach(cards) { (item: VisualOverlayItem) in
-                        HudPresetCardView(
+                    ForEach(cardItems) { (item: VisualOverlayItem) in
+                        ProjectionCardView(
                             item: item,
                             theme: theme,
-                            maxBodyHeight: isRegularWidth ? 320 : 240,
                             maxCustomHeight: customHeightCap,
                             onDismiss: {
                                 store.dismiss(id: item.id)
                             }
                         )
-                        .frame(maxWidth: resolvedCardMaxWidth(for: item, defaultWidth: defaultMaxCardWidth))
+                        .frame(maxWidth: resolvedCardMaxWidth(for: item))
                     }
                 }
 
@@ -422,105 +507,158 @@ struct VisualOverlayStageView: View {
         }
     }
 
-    private func resolvedCardMaxWidth(for item: VisualOverlayItem, defaultWidth: CGFloat) -> CGFloat {
-        if item.preset == .custom {
-            let requested = CGFloat(item.cardWidth)
-            return isRegularWidth
-                ? min(580.0, max(300.0, requested))
-                : min(360.0, max(280.0, requested))
-        }
-        return defaultWidth
+    private func resolvedCardMaxWidth(for item: VisualOverlayItem) -> CGFloat {
+        let requested = CGFloat(item.cardWidth)
+        return isRegularWidth
+            ? min(580.0, max(300.0, requested))
+            : min(360.0, max(280.0, requested))
     }
 
-    private func dismissAnnotations() {
-        for item in annotations {
+    private func dismissSceneItems() {
+        for item in sceneItems {
             store.dismiss(id: item.id)
         }
     }
 }
 
-// MARK: - Animated Vector Annotations (highlight, circle, callout, draw)
+// MARK: - Subtle Model Badge Pill & Label Pill
 
-private struct AnnotationCanvasLayer: View {
-    let annotations: [VisualOverlayItem]
-    let theme: HudTheme
-    let canvasSize: CGSize
-    let now: Date
+private struct ModelBadgePill: View {
+    let label: String
+    let accent: Color
 
     var body: some View {
-        let elapsed = now.timeIntervalSinceReferenceDate
-        let pulse = 0.5 + 0.5 * sin(elapsed * 3.8)
-        let dashPhase = CGFloat(elapsed * 26.0)
-
-        return ZStack(alignment: .topLeading) {
-            if canvasSize.width > 1.0 && canvasSize.height > 1.0 {
-                ForEach(annotations) { (item: VisualOverlayItem) in
-                    singleAnnotation(item: item, pulse: pulse, dashPhase: dashPhase)
-                }
-            }
-        }
-        .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
-    }
-
-    @ViewBuilder
-    private func singleAnnotation(item: VisualOverlayItem, pulse: Double, dashPhase: CGFloat) -> some View {
-        let accent = VisualAccentPalette.resolve(name: item.accentColor, theme: theme)
-        let rect = resolvedRect(for: item)
-
-        switch item.preset {
-        case .highlight:
-            HighlightAnnotationOverlay(
-                rect: rect,
-                canvasSize: canvasSize,
-                title: item.title,
-                subtitle: item.subtitle,
-                accent: accent,
-                pulse: pulse
-            )
-        case .circle:
-            CircleAnnotationOverlay(
-                rect: rect,
-                canvasSize: canvasSize,
-                title: item.title,
-                subtitle: item.subtitle,
-                accent: accent,
-                pulse: pulse,
-                dashPhase: dashPhase
-            )
-        case .callout:
-            CalloutAnnotationOverlay(
-                rect: rect,
-                canvasSize: canvasSize,
-                title: item.title,
-                subtitle: item.subtitle,
-                accent: accent,
-                pulse: pulse
-            )
-        case .draw:
-            DrawAnnotationOverlay(
-                item: item,
-                defaultAccent: accent,
-                theme: theme,
-                canvasSize: canvasSize,
-                now: now
-            )
-        default:
-            EmptyView()
-        }
-    }
-
-    private func resolvedRect(for item: VisualOverlayItem) -> CGRect {
-        let w = max(28.0, CGFloat(item.right01 - item.left01) * canvasSize.width)
-        let h = max(24.0, CGFloat(item.bottom01 - item.top01) * canvasSize.height)
-        let cx = CGFloat((item.left01 + item.right01) * 0.5) * canvasSize.width
-        let cy = CGFloat((item.top01 + item.bottom01) * 0.5) * canvasSize.height
-        let x = max(4.0, min(canvasSize.width - w - 4.0, cx - w * 0.5))
-        let y = max(4.0, min(canvasSize.height - h - 4.0, cy - h * 0.5))
-        return CGRect(x: x, y: y, width: min(w, max(24.0, canvasSize.width - 8.0)), height: min(h, max(20.0, canvasSize.height - 8.0)))
+        Text(label)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .tracking(0.8)
+            .foregroundStyle(accent)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(accent.opacity(0.16), in: Capsule())
+            .overlay(Capsule().stroke(accent.opacity(0.40), lineWidth: 0.8))
     }
 }
 
-// MARK: - Direct Over-Screen Drawing Overlay (`preset == .draw`)
+private struct AnnotationBadgePill: View {
+    let title: String
+    let accent: Color
+
+    var body: some View {
+        Text(title)
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.white)
+            .lineLimit(2)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(
+                Color(red: 0.05, green: 0.06, blue: 0.08).opacity(0.92),
+                in: RoundedRectangle(cornerRadius: 10)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(accent.opacity(0.65), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.45), radius: 6)
+    }
+}
+
+// MARK: - Floating Interactive Projection Card (`mode == .card`)
+
+private struct ProjectionCardView: View {
+    let item: VisualOverlayItem
+    let theme: HudTheme
+    let maxCustomHeight: CGFloat
+    let onDismiss: () -> Void
+
+    private var accent: Color {
+        VisualAccentPalette.resolve(name: item.accentColor, theme: theme)
+    }
+
+    private var accentHex: String {
+        VisualAccentPalette.resolveHex(name: item.accentColor, theme: theme)
+    }
+
+    private var modelBadge: String {
+        VisualModelBadge.shortLabel(for: item.modelUsed)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 7, height: 7)
+                            .shadow(color: accent.opacity(0.85), radius: 4)
+
+                        Text("PROJECTION")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .tracking(1.6)
+                            .foregroundStyle(accent)
+
+                        if !modelBadge.isEmpty {
+                            ModelBadgePill(label: modelBadge, accent: accent)
+                        }
+                    }
+
+                    if !item.title.isEmpty {
+                        Text(item.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss projection card")
+            }
+
+            if !item.html.isEmpty {
+                let wrappedHtml = VisualOverlayHtmlBuilder.wrapCustomHtml(
+                    rawHtml: item.html,
+                    accentHex: accentHex
+                )
+                let resolvedHeight = min(maxCustomHeight, max(160.0, CGFloat(item.cardHeight)))
+                SandboxedCustomWebView(htmlContent: wrappedHtml, isInteractive: true)
+                    .frame(height: resolvedHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding(16)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 18)
+                    .fill(Color(red: 0.05, green: 0.06, blue: 0.08).opacity(0.92))
+                RoundedRectangle(cornerRadius: 18)
+                    .fill(
+                        LinearGradient(
+                            colors: [accent.opacity(0.09), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .stroke(accent.opacity(0.45), lineWidth: 1)
+        )
+        .shadow(color: accent.opacity(0.16), radius: 16, x: 0, y: 6)
+    }
+}
+
+// MARK: - Live Screen Marker Canvas (`kind == .draw`, marker | highlighter | pen | neon)
 
 private struct IndexedDrawShape: Identifiable {
     let index: Int
@@ -542,33 +680,118 @@ private struct DrawAnnotationOverlay: View {
         }
 
         ZStack(alignment: .topLeading) {
-            ForEach(indexed) { (row: IndexedDrawShape) in
-                let stagger = min(0.18, Double(row.index) * 0.03)
-                let linearT = max(0.0, min(1.0, (ageSec - stagger) / 0.55))
-                let inv = 1.0 - linearT
-                let reveal = 1.0 - (inv * inv * inv)
-                let shapeColor = VisualAccentPalette.resolveShapeColor(
-                    shapeColor: row.shape.color,
-                    fallback: defaultAccent,
-                    theme: theme
-                )
-                drawSingleShape(shape: row.shape, color: shapeColor, reveal: reveal)
+            if canvasSize.width > 1.0 && canvasSize.height > 1.0 {
+                ForEach(indexed) { (row: IndexedDrawShape) in
+                    let delaySec: Double = row.shape.delayMs > 0
+                        ? (Double(row.shape.delayMs) / 1000.0)
+                        : min(1.2, Double(row.index) * 0.09)
+                    let linearT = max(0.0, min(1.0, (ageSec - delaySec) / 0.50))
+                    let inv = 1.0 - linearT
+                    let reveal = 1.0 - (inv * inv * inv)
+                    let shapeColor = VisualAccentPalette.resolveShapeColor(
+                        shapeColor: row.shape.color,
+                        fallback: defaultAccent,
+                        theme: theme
+                    )
+                    if reveal > 0.001 {
+                        drawSingleShape(shape: row.shape, color: shapeColor, reveal: reveal)
+                    }
+                }
             }
         }
         .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
     }
 
     @ViewBuilder
+    private func styledStroke<S: Shape>(_ pathShape: S, shape: DrawShape, color: Color, reveal: Double) -> some View {
+        let dashPattern: [CGFloat] = shape.dashed ? [9.0, 6.0] : []
+        let trimEnd = CGFloat(reveal)
+
+        switch shape.brush {
+        case .marker:
+            let width = max(4.0, shape.strokeWidth)
+            let style = StrokeStyle(lineWidth: CGFloat(width), lineCap: .round, lineJoin: .round, dash: dashPattern)
+            pathShape
+                .trim(from: 0.0, to: trimEnd)
+                .stroke(color.opacity(0.90), style: style)
+                .shadow(color: Color.black.opacity(0.32), radius: 2.0, x: 0, y: 1)
+
+        case .highlighter:
+            let baseW = shape.strokeWidth >= 12.0 ? shape.strokeWidth : (shape.strokeWidth * 2.4)
+            let width = min(36.0, max(14.0, baseW))
+            let style = StrokeStyle(lineWidth: CGFloat(width), lineCap: .butt, lineJoin: .round, dash: dashPattern)
+            pathShape
+                .trim(from: 0.0, to: trimEnd)
+                .stroke(color.opacity(0.42), style: style)
+
+        case .pen:
+            let width = max(1.5, min(4.5, shape.strokeWidth))
+            let style = StrokeStyle(lineWidth: CGFloat(width), lineCap: .round, lineJoin: .round, dash: dashPattern)
+            pathShape
+                .trim(from: 0.0, to: trimEnd)
+                .stroke(color.opacity(0.98), style: style)
+                .shadow(color: Color.black.opacity(0.42), radius: 1.0, x: 0, y: 0.5)
+
+        case .neon:
+            let width = max(2.2, shape.strokeWidth)
+            let haloStyle = StrokeStyle(lineWidth: CGFloat(width * 2.4), lineCap: .round, lineJoin: .round, dash: dashPattern)
+            let coreStyle = StrokeStyle(lineWidth: CGFloat(width), lineCap: .round, lineJoin: .round, dash: dashPattern)
+            let hotStyle = StrokeStyle(lineWidth: CGFloat(max(1.0, width * 0.35)), lineCap: .round, lineJoin: .round, dash: dashPattern)
+            ZStack(alignment: .topLeading) {
+                pathShape
+                    .trim(from: 0.0, to: trimEnd)
+                    .stroke(color.opacity(0.28), style: haloStyle)
+                    .blur(radius: 3.5)
+                pathShape
+                    .trim(from: 0.0, to: trimEnd)
+                    .stroke(color, style: coreStyle)
+                    .shadow(color: color.opacity(0.85), radius: 8.0)
+                pathShape
+                    .trim(from: 0.0, to: trimEnd)
+                    .stroke(Color.white.opacity(0.55), style: hotStyle)
+            }
+        }
+    }
+
+    private func fillAlpha(for brush: DrawBrush) -> Double {
+        switch brush {
+        case .highlighter: return 0.22
+        case .marker: return 0.14
+        case .pen: return 0.10
+        case .neon: return 0.15
+        }
+    }
+
+    @ViewBuilder
+    private func styledArrowHead(_ headShape: DrawArrowHeadPath, brush: DrawBrush, color: Color, headOpacity: Double) -> some View {
+        switch brush {
+        case .highlighter:
+            headShape
+                .fill(color.opacity(0.46))
+                .opacity(headOpacity)
+        case .marker:
+            headShape
+                .fill(color.opacity(0.92))
+                .shadow(color: Color.black.opacity(0.32), radius: 2.0, x: 0, y: 1)
+                .opacity(headOpacity)
+        case .pen:
+            headShape
+                .fill(color.opacity(0.98))
+                .shadow(color: Color.black.opacity(0.40), radius: 1.0, x: 0, y: 0.5)
+                .opacity(headOpacity)
+        case .neon:
+            headShape
+                .fill(color)
+                .shadow(color: color.opacity(0.85), radius: 7.0)
+                .opacity(headOpacity)
+        }
+    }
+
+    @ViewBuilder
     private func drawSingleShape(shape: DrawShape, color: Color, reveal: Double) -> some View {
         let w = Double(canvasSize.width)
         let h = Double(canvasSize.height)
-        let dashPattern: [CGFloat] = shape.dashed ? [9.0, 6.0] : []
-        let strokeStyle = StrokeStyle(
-            lineWidth: CGFloat(shape.strokeWidth),
-            lineCap: .round,
-            lineJoin: .round,
-            dash: dashPattern
-        )
+        let fAlpha = fillAlpha(for: shape.brush)
 
         switch shape.type {
         case "freehand":
@@ -582,18 +805,15 @@ private struct DrawAnnotationOverlay: View {
                 ZStack(alignment: .topLeading) {
                     if shape.fill && shape.closed {
                         freehandShape
-                            .fill(color.opacity(0.14 * reveal))
+                            .fill(color.opacity(fAlpha * reveal))
                     }
-                    freehandShape
-                        .trim(from: 0.0, to: CGFloat(reveal))
-                        .stroke(color, style: strokeStyle)
-                        .shadow(color: color.opacity(0.75), radius: 7.0)
+                    styledStroke(freehandShape, shape: shape, color: color, reveal: reveal)
 
                     if !shape.label.isEmpty {
                         let lx = max(68.0, min(w - 68.0, (shape.x1 + shape.x2) * 0.5 * w))
                         let lyRaw = shape.y1 * h - 18.0
                         let ly = lyRaw < 24.0 ? min(h - 24.0, shape.y2 * h + 18.0) : lyRaw
-                        AnnotationBadgePill(title: shape.label, subtitle: "", accent: color)
+                        AnnotationBadgePill(title: shape.label, accent: color)
                             .position(x: CGFloat(lx), y: CGFloat(ly))
                             .opacity(reveal)
                     }
@@ -609,15 +829,12 @@ private struct DrawAnnotationOverlay: View {
                 canvasSize: canvasSize
             )
             ZStack(alignment: .topLeading) {
-                lineShape
-                    .trim(from: 0.0, to: CGFloat(reveal))
-                    .stroke(color, style: strokeStyle)
-                    .shadow(color: color.opacity(0.72), radius: 6.0)
+                styledStroke(lineShape, shape: shape, color: color, reveal: reveal)
 
                 if !shape.label.isEmpty {
                     let mx = max(68.0, min(w - 68.0, (shape.x1 + shape.x2) * 0.5 * w))
                     let my = max(24.0, min(h - 24.0, (shape.y1 + shape.y2) * 0.5 * h - 16.0))
-                    AnnotationBadgePill(title: shape.label, subtitle: "", accent: color)
+                    AnnotationBadgePill(title: shape.label, accent: color)
                         .position(x: CGFloat(mx), y: CGFloat(my))
                         .opacity(reveal)
                 }
@@ -634,38 +851,34 @@ private struct DrawAnnotationOverlay: View {
             let cy = (y1d + y2d) * 0.5 + dx * shape.curve
             let headOpacity = reveal > 0.72 ? min(1.0, (reveal - 0.72) / 0.28) : 0.0
 
-            ZStack(alignment: .topLeading) {
-                DrawArrowShaftPath(
-                    x1: x1d,
-                    y1: y1d,
-                    cx: cx,
-                    cy: cy,
-                    x2: x2d,
-                    y2: y2d
-                )
-                .trim(from: 0.0, to: CGFloat(reveal))
-                .stroke(color, style: strokeStyle)
-                .shadow(color: color.opacity(0.75), radius: 6.0)
+            let shaftShape = DrawArrowShaftPath(
+                x1: x1d,
+                y1: y1d,
+                cx: cx,
+                cy: cy,
+                x2: x2d,
+                y2: y2d
+            )
+            let headShape = DrawArrowHeadPath(
+                fromX: x1d,
+                fromY: y1d,
+                controlX: cx,
+                controlY: cy,
+                toX: x2d,
+                toY: y2d,
+                strokeWidth: shape.strokeWidth
+            )
 
-                DrawArrowHeadPath(
-                    fromX: x1d,
-                    fromY: y1d,
-                    controlX: cx,
-                    controlY: cy,
-                    toX: x2d,
-                    toY: y2d,
-                    strokeWidth: shape.strokeWidth
-                )
-                .fill(color)
-                .shadow(color: color.opacity(0.80), radius: 6.0)
-                .opacity(headOpacity)
+            ZStack(alignment: .topLeading) {
+                styledStroke(shaftShape, shape: shape, color: color, reveal: reveal)
+                styledArrowHead(headShape, brush: shape.brush, color: color, headOpacity: headOpacity)
 
                 if !shape.label.isEmpty {
                     let qx = 0.25 * x1d + 0.5 * cx + 0.25 * x2d
                     let qy = 0.25 * y1d + 0.5 * cy + 0.25 * y2d - 16.0
                     let lx = max(68.0, min(w - 68.0, qx))
                     let ly = max(24.0, min(h - 24.0, qy))
-                    AnnotationBadgePill(title: shape.label, subtitle: "", accent: color)
+                    AnnotationBadgePill(title: shape.label, accent: color)
                         .position(x: CGFloat(lx), y: CGFloat(ly))
                         .opacity(reveal)
                 }
@@ -679,27 +892,25 @@ private struct DrawAnnotationOverlay: View {
             let rw = max(14.0, rx2 - rx1)
             let rh = max(14.0, ry2 - ry1)
             let rcx = rx1 + rw * 0.5
-            let rcy = ry1 + rh * 0.5
-            let cr = CGFloat(shape.cornerRadius)
+            let rectShape = DrawRectPath(
+                x: rx1,
+                y: ry1,
+                width: rw,
+                height: rh,
+                cornerRadius: shape.cornerRadius
+            )
 
             ZStack(alignment: .topLeading) {
                 if shape.fill {
-                    RoundedRectangle(cornerRadius: cr)
-                        .fill(color.opacity(0.14 * reveal))
-                        .frame(width: CGFloat(rw), height: CGFloat(rh))
-                        .position(x: CGFloat(rcx), y: CGFloat(rcy))
+                    rectShape
+                        .fill(color.opacity(fAlpha * reveal))
                 }
-                RoundedRectangle(cornerRadius: cr)
-                    .trim(from: 0.0, to: CGFloat(reveal))
-                    .stroke(color, style: strokeStyle)
-                    .shadow(color: color.opacity(0.72), radius: 8.0)
-                    .frame(width: CGFloat(rw), height: CGFloat(rh))
-                    .position(x: CGFloat(rcx), y: CGFloat(rcy))
+                styledStroke(rectShape, shape: shape, color: color, reveal: reveal)
 
                 if !shape.label.isEmpty {
                     let lx = max(72.0, min(w - 72.0, rcx))
                     let ly = ry1 < 38.0 ? min(h - 22.0, ry2 + 20.0) : max(22.0, ry1 - 20.0)
-                    AnnotationBadgePill(title: shape.label, subtitle: "", accent: color)
+                    AnnotationBadgePill(title: shape.label, accent: color)
                         .position(x: CGFloat(lx), y: CGFloat(ly))
                         .opacity(reveal)
                 }
@@ -710,27 +921,21 @@ private struct DrawAnnotationOverlay: View {
             let cy = shape.y1 * h
             let ew = max(18.0, shape.rx * 2.0 * w)
             let eh = max(18.0, shape.ry * 2.0 * h)
+            let ellipseShape = DrawEllipsePath(cx: cx, cy: cy, width: ew, height: eh)
 
             ZStack(alignment: .topLeading) {
                 if shape.fill {
-                    Ellipse()
-                        .fill(color.opacity(0.14 * reveal))
-                        .frame(width: CGFloat(ew), height: CGFloat(eh))
-                        .position(x: CGFloat(cx), y: CGFloat(cy))
+                    ellipseShape
+                        .fill(color.opacity(fAlpha * reveal))
                 }
-                Ellipse()
-                    .trim(from: 0.0, to: CGFloat(reveal))
-                    .stroke(color, style: strokeStyle)
-                    .shadow(color: color.opacity(0.75), radius: 8.0)
-                    .frame(width: CGFloat(ew), height: CGFloat(eh))
-                    .position(x: CGFloat(cx), y: CGFloat(cy))
+                styledStroke(ellipseShape, shape: shape, color: color, reveal: reveal)
 
                 if !shape.label.isEmpty {
                     let topEdge = cy - eh * 0.5
                     let botEdge = cy + eh * 0.5
                     let lx = max(72.0, min(w - 72.0, cx))
                     let ly = topEdge < 38.0 ? min(h - 22.0, botEdge + 20.0) : max(22.0, topEdge - 20.0)
-                    AnnotationBadgePill(title: shape.label, subtitle: "", accent: color)
+                    AnnotationBadgePill(title: shape.label, accent: color)
                         .position(x: CGFloat(lx), y: CGFloat(ly))
                         .opacity(reveal)
                 }
@@ -758,7 +963,7 @@ private struct DrawAnnotationOverlay: View {
                             RoundedRectangle(cornerRadius: 10)
                                 .stroke(color.opacity(0.75), lineWidth: 1.2)
                         )
-                        .shadow(color: color.opacity(0.35), radius: 8.0)
+                        .shadow(color: Color.black.opacity(0.45), radius: 6.0)
                         .position(x: CGFloat(tx), y: CGFloat(ty))
                         .opacity(reveal)
                 } else {
@@ -767,7 +972,6 @@ private struct DrawAnnotationOverlay: View {
                         .foregroundStyle(color)
                         .multilineTextAlignment(.center)
                         .shadow(color: Color.black.opacity(0.85), radius: 4.0, x: 0, y: 1)
-                        .shadow(color: color.opacity(0.55), radius: 6.0)
                         .position(x: CGFloat(tx), y: CGFloat(ty))
                         .opacity(reveal)
                 }
@@ -781,19 +985,16 @@ private struct DrawAnnotationOverlay: View {
                 ZStack(alignment: .topLeading) {
                     if shape.fill {
                         svgShape
-                            .fill(color.opacity(0.14 * reveal))
+                            .fill(color.opacity(fAlpha * reveal))
                     }
-                    svgShape
-                        .trim(from: 0.0, to: CGFloat(reveal))
-                        .stroke(color, style: strokeStyle)
-                        .shadow(color: color.opacity(0.75), radius: 7.0)
+                    styledStroke(svgShape, shape: shape, color: color, reveal: reveal)
 
                     if !shape.label.isEmpty {
                         let lx = max(72.0, min(w - 72.0, Double(bounds.midX)))
                         let ly = Double(bounds.minY) < 38.0
                             ? min(h - 22.0, Double(bounds.maxY) + 20.0)
                             : max(22.0, Double(bounds.minY) - 20.0)
-                        AnnotationBadgePill(title: shape.label, subtitle: "", accent: color)
+                        AnnotationBadgePill(title: shape.label, accent: color)
                             .position(x: CGFloat(lx), y: CGFloat(ly))
                             .opacity(reveal)
                     }
@@ -803,6 +1004,44 @@ private struct DrawAnnotationOverlay: View {
         default:
             EmptyView()
         }
+    }
+}
+
+// MARK: - Pure-Double Vector Path Primitives
+
+private struct DrawRectPath: Shape {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+    let cornerRadius: Double
+
+    func path(in _: CGRect) -> Path {
+        let clampedR = max(0.0, min(cornerRadius, min(width, height) * 0.5))
+        let rect = CGRect(
+            x: CGFloat(x),
+            y: CGFloat(y),
+            width: CGFloat(width),
+            height: CGFloat(height)
+        )
+        return Path(roundedRect: rect, cornerRadius: CGFloat(clampedR))
+    }
+}
+
+private struct DrawEllipsePath: Shape {
+    let cx: Double
+    let cy: Double
+    let width: Double
+    let height: Double
+
+    func path(in _: CGRect) -> Path {
+        let rect = CGRect(
+            x: CGFloat(cx - width * 0.5),
+            y: CGFloat(cy - height * 0.5),
+            width: CGFloat(width),
+            height: CGFloat(height)
+        )
+        return Path(ellipseIn: rect)
     }
 }
 
@@ -910,7 +1149,7 @@ private struct DrawArrowHeadPath: Shape {
         }
 
         let angle = atan2(uy, ux)
-        let headLen = max(11.0, strokeWidth * 3.8)
+        let headLen = max(11.0, min(26.0, strokeWidth * 3.4))
         let spread = 0.44
 
         let tip = CGPoint(x: CGFloat(toX), y: CGFloat(toY))
@@ -1041,643 +1280,5 @@ private struct DrawSvgPathShape: Shape {
         }
 
         return p
-    }
-}
-
-private struct HighlightAnnotationOverlay: View {
-    let rect: CGRect
-    let canvasSize: CGSize
-    let title: String
-    let subtitle: String
-    let accent: Color
-    let pulse: Double
-
-    var body: some View {
-        let reticleExpand = CGFloat(pulse * 3.0)
-        let bracketLen = max(10.0, min(20.0, min(rect.width, rect.height) * 0.28))
-
-        ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(accent.opacity(0.08 + 0.09 * pulse))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(accent.opacity(0.68 + 0.28 * pulse), lineWidth: 1.8)
-                )
-                .shadow(color: accent.opacity(0.45), radius: 10)
-                .frame(width: rect.width, height: rect.height)
-                .position(x: rect.midX, y: rect.midY)
-
-            CornerReticlesPath(
-                rect: rect.insetBy(dx: -reticleExpand, dy: -reticleExpand),
-                bracketLength: bracketLen
-            )
-            .stroke(accent, style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round))
-            .shadow(color: accent.opacity(0.75), radius: 6)
-
-            if !title.isEmpty || !subtitle.isEmpty {
-                let placeBelow = rect.minY < 46.0
-                let badgeY = placeBelow
-                    ? min(canvasSize.height - 22.0, rect.maxY + 22.0)
-                    : max(22.0, rect.minY - 22.0)
-                let badgeX = max(84.0, min(canvasSize.width - 84.0, rect.midX))
-
-                AnnotationBadgePill(title: title, subtitle: subtitle, accent: accent)
-                    .position(x: badgeX, y: badgeY)
-            }
-        }
-    }
-}
-
-private struct CornerReticlesPath: Shape {
-    let rect: CGRect
-    let bracketLength: CGFloat
-
-    func path(in _: CGRect) -> Path {
-        var p = Path()
-        let l = bracketLength
-
-        // Top-left
-        p.move(to: CGPoint(x: rect.minX, y: rect.minY + l))
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.minX + l, y: rect.minY))
-
-        // Top-right
-        p.move(to: CGPoint(x: rect.maxX - l, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + l))
-
-        // Bottom-right
-        p.move(to: CGPoint(x: rect.maxX, y: rect.maxY - l))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-        p.addLine(to: CGPoint(x: rect.maxX - l, y: rect.maxY))
-
-        // Bottom-left
-        p.move(to: CGPoint(x: rect.minX + l, y: rect.maxY))
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - l))
-
-        return p
-    }
-}
-
-private struct CircleAnnotationOverlay: View {
-    let rect: CGRect
-    let canvasSize: CGSize
-    let title: String
-    let subtitle: String
-    let accent: Color
-    let pulse: Double
-    let dashPhase: CGFloat
-
-    var body: some View {
-        let paddedW = min(canvasSize.width - 10.0, max(44.0, rect.width * 1.16))
-        let paddedH = min(canvasSize.height - 10.0, max(44.0, rect.height * 1.16))
-        let outerGrow = CGFloat(8.0 + pulse * 5.0)
-        let ellipseRect = CGRect(
-            x: rect.midX - paddedW * 0.5,
-            y: rect.midY - paddedH * 0.5,
-            width: paddedW,
-            height: paddedH
-        )
-
-        ZStack(alignment: .topLeading) {
-            Ellipse()
-                .stroke(
-                    accent.opacity(0.45 + 0.30 * pulse),
-                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [8, 6], dashPhase: dashPhase)
-                )
-                .frame(width: paddedW + outerGrow, height: paddedH + outerGrow)
-                .position(x: rect.midX, y: rect.midY)
-
-            Ellipse()
-                .fill(accent.opacity(0.06 + 0.06 * pulse))
-                .overlay(
-                    Ellipse()
-                        .stroke(accent.opacity(0.90), lineWidth: 2.6)
-                )
-                .shadow(color: accent.opacity(0.65), radius: 9)
-                .frame(width: paddedW, height: paddedH)
-                .position(x: rect.midX, y: rect.midY)
-
-            CardinalTicksPath(rect: ellipseRect, tickLength: 7.0)
-                .stroke(accent, style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
-
-            if !title.isEmpty || !subtitle.isEmpty {
-                let placeBelow = ellipseRect.minY < 46.0
-                let badgeY = placeBelow
-                    ? min(canvasSize.height - 22.0, ellipseRect.maxY + 24.0)
-                    : max(22.0, ellipseRect.minY - 24.0)
-                let badgeX = max(84.0, min(canvasSize.width - 84.0, rect.midX))
-
-                AnnotationBadgePill(title: title, subtitle: subtitle, accent: accent)
-                    .position(x: badgeX, y: badgeY)
-            }
-        }
-    }
-}
-
-private struct CardinalTicksPath: Shape {
-    let rect: CGRect
-    let tickLength: CGFloat
-
-    func path(in _: CGRect) -> Path {
-        var p = Path()
-        let t = tickLength
-        // North
-        p.move(to: CGPoint(x: rect.midX, y: rect.minY - t * 0.6))
-        p.addLine(to: CGPoint(x: rect.midX, y: rect.minY + t * 0.6))
-        // South
-        p.move(to: CGPoint(x: rect.midX, y: rect.maxY - t * 0.6))
-        p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY + t * 0.6))
-        // West
-        p.move(to: CGPoint(x: rect.minX - t * 0.6, y: rect.midY))
-        p.addLine(to: CGPoint(x: rect.minX + t * 0.6, y: rect.midY))
-        // East
-        p.move(to: CGPoint(x: rect.maxX - t * 0.6, y: rect.midY))
-        p.addLine(to: CGPoint(x: rect.maxX + t * 0.6, y: rect.midY))
-        return p
-    }
-}
-
-private struct CalloutAnnotationOverlay: View {
-    let rect: CGRect
-    let canvasSize: CGSize
-    let title: String
-    let subtitle: String
-    let accent: Color
-    let pulse: Double
-
-    var body: some View {
-        let targetPt = CGPoint(x: rect.midX, y: rect.midY)
-        let placeLeft = targetPt.x > canvasSize.width * 0.54
-        let placeBelow = targetPt.y < canvasSize.height * 0.30
-        let dx: CGFloat = placeLeft ? -min(110.0, canvasSize.width * 0.28) : min(110.0, canvasSize.width * 0.28)
-        let dy: CGFloat = placeBelow ? 64.0 : -64.0
-        let badgeCenter = CGPoint(
-            x: max(92.0, min(canvasSize.width - 92.0, targetPt.x + dx)),
-            y: max(30.0, min(canvasSize.height - 30.0, targetPt.y + dy))
-        )
-        let rippleSize: CGFloat = CGFloat(18.0 + pulse * 14.0)
-
-        ZStack(alignment: .topLeading) {
-            CalloutArrowPath(from: badgeCenter, to: targetPt)
-                .stroke(accent, style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
-                .shadow(color: accent.opacity(0.75), radius: 6)
-
-            Circle()
-                .stroke(accent.opacity(0.60 - 0.35 * pulse), lineWidth: 1.8)
-                .frame(width: rippleSize, height: rippleSize)
-                .position(targetPt)
-
-            Circle()
-                .fill(accent)
-                .frame(width: 9, height: 9)
-                .shadow(color: accent.opacity(0.9), radius: 6)
-                .position(targetPt)
-
-            AnnotationBadgePill(
-                title: title.isEmpty ? "TARGET" : title,
-                subtitle: subtitle,
-                accent: accent
-            )
-            .position(badgeCenter)
-        }
-    }
-}
-
-private struct CalloutArrowPath: Shape {
-    let from: CGPoint
-    let to: CGPoint
-
-    func path(in _: CGRect) -> Path {
-        var p = Path()
-        let control = CGPoint(x: from.x, y: to.y)
-        p.move(to: from)
-        p.addQuadCurve(to: to, control: control)
-
-        // Tangent at t = 1 for quadratic Bezier is (to - control)
-        let tx = Double(to.x - control.x)
-        let ty = Double(to.y - control.y)
-        let len = hypot(tx, ty)
-        let ux = len > 0.001 ? tx / len : (to.x >= from.x ? 1.0 : -1.0)
-        let uy = len > 0.001 ? ty / len : 0.0
-        let headLen = 11.0
-        let headAngle = 0.45
-        let baseAngle = atan2(uy, ux)
-
-        let leftPt = CGPoint(
-            x: Double(to.x) - headLen * cos(baseAngle - headAngle),
-            y: Double(to.y) - headLen * sin(baseAngle - headAngle)
-        )
-        let rightPt = CGPoint(
-            x: Double(to.x) - headLen * cos(baseAngle + headAngle),
-            y: Double(to.y) - headLen * sin(baseAngle + headAngle)
-        )
-
-        p.move(to: leftPt)
-        p.addLine(to: to)
-        p.addLine(to: rightPt)
-        return p
-    }
-}
-
-private struct AnnotationBadgePill: View {
-    let title: String
-    let subtitle: String
-    let accent: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if !title.isEmpty {
-                Text(title)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-            }
-            if !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.76))
-                    .lineLimit(2)
-            }
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .background(
-            Color(red: 0.05, green: 0.06, blue: 0.08).opacity(0.94),
-            in: RoundedRectangle(cornerRadius: 10)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(accent.opacity(0.65), lineWidth: 1)
-        )
-        .shadow(color: accent.opacity(0.28), radius: 8)
-    }
-}
-
-// MARK: - HUD Preset Cards (custom, timeline, bullet_points, steps, stats)
-
-private struct HudPresetCardView: View {
-    let item: VisualOverlayItem
-    let theme: HudTheme
-    let maxBodyHeight: CGFloat
-    let maxCustomHeight: CGFloat
-    let onDismiss: () -> Void
-
-    private var accent: Color {
-        VisualAccentPalette.resolve(name: item.accentColor, theme: theme)
-    }
-
-    private var accentHex: String {
-        VisualAccentPalette.resolveHex(name: item.accentColor, theme: theme)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            cardHeader
-
-            if item.preset == .custom && !item.html.isEmpty {
-                let wrappedHtml = VisualOverlayHtmlBuilder.wrapCustomHtml(
-                    rawHtml: item.html,
-                    accentHex: accentHex
-                )
-                let resolvedHeight = min(maxCustomHeight, max(160.0, CGFloat(item.cardHeight)))
-                SandboxedCustomWebView(htmlContent: wrappedHtml)
-                    .frame(height: resolvedHeight)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else if !item.items.isEmpty {
-                ScrollView(.vertical, showsIndicators: false) {
-                    presetBody
-                }
-                .frame(maxHeight: maxBodyHeight)
-            } else if !item.subtitle.isEmpty {
-                Text(item.subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.84))
-            }
-        }
-        .padding(16)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 18)
-                    .fill(Color(red: 0.05, green: 0.06, blue: 0.08).opacity(0.92))
-                RoundedRectangle(cornerRadius: 18)
-                    .fill(
-                        LinearGradient(
-                            colors: [accent.opacity(0.09), Color.clear],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-            }
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18)
-                .stroke(accent.opacity(0.45), lineWidth: 1)
-        )
-        .shadow(color: accent.opacity(0.16), radius: 16, x: 0, y: 6)
-    }
-
-    private var cardHeader: some View {
-        let hasBodyContent = !item.items.isEmpty || (item.preset == .custom && !item.html.isEmpty)
-
-        return HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(accent)
-                        .frame(width: 7, height: 7)
-                        .shadow(color: accent.opacity(0.85), radius: 4)
-
-                    Text(item.preset.badgeLabel)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .tracking(1.6)
-                        .foregroundStyle(accent)
-
-                    if item.preset == .steps && !item.items.isEmpty {
-                        let doneCount = item.items.filter { (entry: VisualEntryItem) -> Bool in
-                            entry.done || entry.status == "done"
-                        }.count
-                        Text("\(doneCount)/\(item.items.count)")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.75))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(accent.opacity(0.16), in: Capsule())
-                    }
-                }
-
-                if !item.title.isEmpty {
-                    Text(item.title)
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if !item.subtitle.isEmpty && hasBodyContent {
-                    Text(item.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.68))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.78))
-                    .frame(width: 26, height: 26)
-                    .background(Color.white.opacity(0.08), in: Circle())
-                    .overlay(Circle().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss visual overlay")
-        }
-    }
-
-    @ViewBuilder
-    private var presetBody: some View {
-        switch item.preset {
-        case .timeline:
-            TimelinePresetBody(items: item.items, accent: accent)
-        case .steps:
-            StepsPresetBody(items: item.items, accent: accent)
-        case .stats:
-            StatsPresetBody(items: item.items, accent: accent)
-        default:
-            BulletPointsPresetBody(items: item.items, accent: accent)
-        }
-    }
-}
-
-private struct IndexedVisualEntry: Identifiable {
-    let index: Int
-    let entry: VisualEntryItem
-    var id: String { entry.id }
-}
-
-private struct TimelinePresetBody: View {
-    let items: [VisualEntryItem]
-    let accent: Color
-
-    var body: some View {
-        let indexed: [IndexedVisualEntry] = items.enumerated().map { (pair: (offset: Int, element: VisualEntryItem)) -> IndexedVisualEntry in
-            IndexedVisualEntry(index: pair.offset, entry: pair.element)
-        }
-
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(indexed) { (row: IndexedVisualEntry) in
-                let entry = row.entry
-                let isLast = row.index == indexed.count - 1
-                let isDone = entry.done || entry.status == "done" || entry.status == "completed"
-                let isActive = !isDone && (entry.status == "active" || entry.status == "current" || entry.status == "in_progress")
-
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(spacing: 0) {
-                        ZStack {
-                            if isActive {
-                                Circle()
-                                    .fill(accent.opacity(0.28))
-                                    .frame(width: 18, height: 18)
-                                Circle()
-                                    .fill(accent)
-                                    .frame(width: 9, height: 9)
-                                    .shadow(color: accent.opacity(0.9), radius: 5)
-                            } else if isDone {
-                                Circle()
-                                    .fill(accent)
-                                    .frame(width: 14, height: 14)
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(.black)
-                            } else {
-                                Circle()
-                                    .fill(Color(red: 0.05, green: 0.06, blue: 0.08))
-                                    .frame(width: 12, height: 12)
-                                    .overlay(Circle().stroke(accent.opacity(0.60), lineWidth: 1.6))
-                            }
-                        }
-                        .frame(width: 18, height: 18)
-
-                        if !isLast {
-                            Rectangle()
-                                .fill(accent.opacity(isDone ? 0.55 : 0.24))
-                                .frame(width: 1.6)
-                                .frame(minHeight: 22)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        if !entry.time.isEmpty {
-                            Text(entry.time)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(accent)
-                        }
-
-                        Text(entry.title)
-                            .font(.subheadline.weight(isActive ? .semibold : .medium))
-                            .foregroundStyle(isDone ? .white.opacity(0.75) : .white)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if !entry.detail.isEmpty {
-                            Text(entry.detail)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.66))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.bottom, isLast ? 2 : 12)
-                }
-            }
-        }
-    }
-}
-
-private struct BulletPointsPresetBody: View {
-    let items: [VisualEntryItem]
-    let accent: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(items) { (entry: VisualEntryItem) in
-                HStack(alignment: .top, spacing: 10) {
-                    Circle()
-                        .fill(accent)
-                        .frame(width: 6, height: 6)
-                        .shadow(color: accent.opacity(0.8), radius: 3)
-                        .padding(.top, 6)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(entry.title)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.white.opacity(0.95))
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            if !entry.value.isEmpty {
-                                Spacer(minLength: 4)
-                                Text(entry.value)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(accent)
-                            }
-                        }
-
-                        if !entry.detail.isEmpty {
-                            Text(entry.detail)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.68))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct StepsPresetBody: View {
-    let items: [VisualEntryItem]
-    let accent: Color
-
-    var body: some View {
-        let indexed: [IndexedVisualEntry] = items.enumerated().map { (pair: (offset: Int, element: VisualEntryItem)) -> IndexedVisualEntry in
-            IndexedVisualEntry(index: pair.offset, entry: pair.element)
-        }
-
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(indexed) { (row: IndexedVisualEntry) in
-                let entry = row.entry
-                let stepNum = String(format: "%02d", row.index + 1)
-                let isDone = entry.done || entry.status == "done" || entry.status == "completed"
-                let isActive = !isDone && (entry.status == "active" || entry.status == "current" || entry.status == "in_progress")
-
-                HStack(alignment: .top, spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(isActive || isDone ? accent : Color.white.opacity(0.06))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .stroke(accent.opacity(isActive ? 0.95 : 0.40), lineWidth: 1)
-                            )
-                        if isDone {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.black)
-                        } else {
-                            Text(stepNum)
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(isActive ? .black : accent)
-                        }
-                    }
-                    .frame(width: 26, height: 24)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.title)
-                            .font(.subheadline.weight(isActive ? .semibold : .medium))
-                            .foregroundStyle(isDone ? .white.opacity(0.68) : .white)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if !entry.detail.isEmpty {
-                            Text(entry.detail)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.66))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                .padding(.horizontal, isActive ? 8 : 0)
-                .padding(.vertical, isActive ? 6 : 0)
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(isActive ? accent.opacity(0.11) : Color.clear)
-                )
-            }
-        }
-    }
-}
-
-private struct StatsPresetBody: View {
-    let items: [VisualEntryItem]
-    let accent: Color
-
-    private let columns: [GridItem] = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10)
-    ]
-
-    var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
-            ForEach(items) { (entry: VisualEntryItem) in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(entry.title.uppercased())
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(.white.opacity(0.60))
-                        .lineLimit(1)
-
-                    Text(entry.value.isEmpty ? entry.title : entry.value)
-                        .font(.system(size: 19, weight: .bold, design: .monospaced))
-                        .foregroundStyle(accent)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-
-                    if !entry.detail.isEmpty {
-                        Text(entry.detail)
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(accent.opacity(0.24), lineWidth: 0.9)
-                )
-            }
-        }
     }
 }

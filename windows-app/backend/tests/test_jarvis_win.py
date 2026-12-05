@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.5.0"
-    assert is_newer_version("5.6.0", "5.5.0") is True
-    assert is_newer_version("5.10.0", "5.5.0") is True
-    assert is_newer_version("5.5.0", "5.5.0") is False
-    assert is_newer_version("5.4.0", "5.5.0") is False
+    assert __version__ == "5.6.0"
+    assert is_newer_version("5.7.0", "5.6.0") is True
+    assert is_newer_version("5.10.0", "5.6.0") is True
+    assert is_newer_version("5.6.0", "5.6.0") is False
+    assert is_newer_version("5.5.0", "5.6.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.5.0"
-        assert body["build"] == 33
+        assert body["version"] == "5.6.0"
+        assert body["build"] == 34
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -3581,227 +3581,89 @@ def test_v532_british_rp_and_hochdeutsch_language_code_locks(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
+async def test_v540_visual_overlay_lifecycle_ttl_rest_and_ws(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Comprehensive v5.4.0 test covering all 7 visual presets, tolerant items parsing, Vision box_2d grounding,
-    direct coords, stacking/dismiss, TTL expiry, REST/WS endpoints, and Gemini Live tool curation."""
+    """Verifies VisualOverlayManager stacking, dismiss, TTL expiry, REST /ui/visuals & /ws/ui broadcast,
+    and Gemini Live tool curation for preset-free visual overlays."""
     from jarvis_win.agent.persona import build_system_prompt
     from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
     from jarvis_win.tools import visual_overlay as vo_mod
     from jarvis_win.tools.base import ToolContext
     from jarvis_win.tools.visual_overlay import (
-        SCREEN_ANNOTATION_PRESETS,
-        VALID_VISUAL_PRESETS,
+        VALID_BRUSHES,
+        VALID_OVERLAY_KINDS,
         VisualOverlayManager,
-        parse_visual_items,
         visual_overlay_tools,
     )
 
-    assert VALID_VISUAL_PRESETS == (
-        "custom",
-        "draw",
-        "timeline",
-        "bullet_points",
-        "highlight",
-        "circle",
-        "callout",
-        "steps",
-        "stats",
-    )
-    assert SCREEN_ANNOTATION_PRESETS == ("draw", "highlight", "circle", "callout")
+    assert VALID_OVERLAY_KINDS == ("draw", "project")
+    assert VALID_BRUSHES == ("marker", "highlighter", "pen", "neon")
 
-    # 1) Tolerant items_json parsing (JSON arrays, wrapped objects, and plain newline/bullet text)
-    tl_json = parse_visual_items(
-        "timeline",
-        json.dumps([{"time": "09:00", "title": "Standup", "detail": "Core sync", "status": "done"}]),
-    )
-    assert tl_json == [{"time": "09:00", "title": "Standup", "detail": "Core sync", "status": "done"}]
-
-    tl_plain = parse_visual_items("timeline", "09:00 - Standup\n11:00 - Architecture Review")
-    assert len(tl_plain) == 2
-    assert tl_plain[0]["time"] == "09:00" and tl_plain[0]["title"] == "Standup"
-    assert tl_plain[1]["time"] == "11:00" and tl_plain[1]["title"] == "Architecture Review"
-
-    bullets_plain = parse_visual_items("bullet_points", "- Fast Vision grounding\n• Click-through glass HUD")
-    assert [b["title"] for b in bullets_plain] == ["Fast Vision grounding", "Click-through glass HUD"]
-
-    bullets_wrapped = parse_visual_items("bullet_points", json.dumps({"items": ["Alpha", "Beta"]}))
-    assert [b["title"] for b in bullets_wrapped] == ["Alpha", "Beta"]
-
-    steps_plain = parse_visual_items("steps", "[x] 1. Open Settings\n[>] 2. Enable Overlay\n3. Verify HUD")
-    assert len(steps_plain) == 3
-    assert steps_plain[0]["done"] is True and steps_plain[1]["active"] is True
-
-    stats_plain = parse_visual_items("stats", "CPU: 12% (Nominal)\nRAM: 48% (15.4 / 32 GB)")
-    assert stats_plain[0] == {"label": "CPU", "value": "12%", "note": "Nominal"}
-    assert stats_plain[1]["label"] == "RAM" and stats_plain[1]["value"] == "48%"
-
-    # 2) Direct tool execution across all 7 presets + Vision auto-grounding + Privacy Shield + TTL
     events: list[dict] = []
 
     async def _capture_emit(payload: dict) -> None:
         events.append(payload)
 
     manager = VisualOverlayManager(emit_ui=_capture_emit)
-    show_tool, _draw_tool, dismiss_tool = visual_overlay_tools(manager)
+    draw_tool, project_tool, dismiss_tool = visual_overlay_tools(manager)
 
     store = SettingsStore(tmp_path / "v540_vis_settings.json")
     store.update({"gemini_api_key": "fake-vision-key", "gemini_model": "gemini-3.8-flash-lite"})
     db = JarvisDatabase(tmp_path / "v540_vis.db")
-
-    vision_calls: list[tuple[str | None, str | None, str]] = []
-
-    class _FakeVisionClient:
-        def __init__(self, model_name: str | None = None, thinking: str | None = None) -> None:
-            self.model_name = model_name
-            self.thinking = thinking
-
-        async def analyze_images(self, images, prompt, system_instruction=""):
-            vision_calls.append((self.model_name, self.thinking, prompt))
-            return json.dumps(
-                {
-                    "found": True,
-                    "monitor_number": 2,
-                    "box_2d": [240, 600, 320, 760],
-                    "x_norm": 680,
-                    "y_norm": 280,
-                    "label": "Export Button",
-                }
-            )
-
-    def _fake_gemini_factory(model_override: str | None = None, thinking_override: str | None = None):
-        return _FakeVisionClient(model_override, thinking_override)
-
     ctx = ToolContext(
         settings_store=store,
         db=db,
-        gemini_factory=_fake_gemini_factory,
+        gemini_factory=lambda m=None, t=None: None,
         phone_hub=None,
         notify_ui=_capture_emit,
-    )
-
-    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Visual Studio Code")
-    monkeypatch.setattr(
-        vo_mod,
-        "capture_monitors_jpeg_sync",
-        lambda monitor="all", max_width=1600: [
-            ("Monitor 1 (Left, Primary, 1920x1080)", b"\xff\xd8fake1"),
-            ("Monitor 2 (Right, Secondary, 2560x1440)", b"\xff\xd8fake2"),
-        ],
     )
     monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 2 if str(m) == "2" else 0)
 
     try:
-        # 2a) Vision auto-grounding for 'highlight' (upgrades Flash-Lite -> gemini-4-hydrogen LOW)
-        res_hl = await show_tool.execute(
-            {"preset": "highlight", "target": "the Export button", "accent_color": "cyan", "duration_sec": 0},
-            ctx,
-        )
-        assert res_hl.success is True
-        assert res_hl.data is not None and res_hl.data["grounded_via_vision"] is True
-        ov_hl = res_hl.data["overlay"]
-        assert ov_hl["preset"] == "highlight"
-        assert ov_hl["box_2d"] == [240.0, 600.0, 320.0, 760.0]
-        assert ov_hl["x"] == 680.0 and ov_hl["y"] == 280.0
-        assert ov_hl["width"] == 160.0 and ov_hl["height"] == 80.0
-        assert ov_hl["monitor_index"] == 2
-        assert ov_hl["title"] == "Export Button"
-        assert len(vision_calls) == 1
-        assert vision_calls[0][0] == "gemini-4-hydrogen" and vision_calls[0][1] == "LOW"
-
-        # 2b) Vision auto-grounding for 'circle' with replace=False (stacking)
-        res_cir = await show_tool.execute(
-            {"preset": "circle", "target": "the Export button", "replace": False, "duration_sec": 0},
-            ctx,
-        )
-        assert res_cir.success is True
-        assert len(manager.active_items()) == 2
-        assert len(vision_calls) == 2
-
-        # 2c) Privacy Shield blocks Vision auto-grounding on password manager / banking window
-        monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "1Password - Vault")
-        res_priv = await show_tool.execute({"preset": "highlight", "target": "Save"}, ctx)
-        assert res_priv.success is False
-        assert "Privacy Shield" in res_priv.output
-        assert len(vision_calls) == 2  # Never called Vision!
-        monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Visual Studio Code")
-
-        # 2d) Direct x/y coordinate path for 'callout' -> ZERO Vision call!
-        res_call = await show_tool.execute(
+        # Stack multiple cards & drawings, dismiss by ID, then clear all
+        r1 = await project_tool.execute(
             {
-                "preset": "callout",
-                "title": "Start Here",
-                "subtitle": "Click to deploy",
-                "x": 350,
-                "y": 420,
-                "width": 120,
-                "height": 60,
+                "title": "System Metrics",
+                "html": "<div>CPU 12%</div>",
+                "mode": "card",
                 "monitor": "2",
-                "replace": False,
                 "duration_sec": 0,
             },
             ctx,
         )
-        assert res_call.success is True
-        assert res_call.data is not None and res_call.data["grounded_via_vision"] is False
-        assert len(vision_calls) == 2  # Zero extra Vision calls!
-        ov_call = res_call.data["overlay"]
-        assert ov_call["box_2d"] == [390.0, 290.0, 450.0, 410.0]
-        assert ov_call["monitor_index"] == 2
+        assert r1.success is True and r1.data is not None
+        assert r1.data["overlay"]["kind"] == "project"
+        assert r1.data["overlay"]["mode"] == "card"
+        assert r1.data["overlay"]["monitor_index"] == 2
 
-        # 2e) HUD Card presets (timeline, bullet_points, steps, stats) stacked with replace=False
-        for preset_name, payload_items in (
-            ("timeline", "09:00 - Kickoff\n10:30 - Demo"),
-            ("bullet_points", "- Point A\n- Point B"),
-            ("steps", "1. Pull branch\n2. Run tests"),
-            ("stats", json.dumps([{"label": "Latency", "value": "0.39s", "note": "Live"}])),
-        ):
-            r = await show_tool.execute(
-                {
-                    "preset": preset_name,
-                    "title": f"Test {preset_name}",
-                    "items_json": payload_items,
-                    "position": "top_right",
-                    "replace": False,
-                    "duration_sec": 0,
-                },
-                ctx,
-            )
-            assert r.success is True
-            assert r.data is not None and r.data["overlay"]["preset"] == preset_name
-            assert len(r.data["overlay"]["items"]) >= 1
+        r2 = await draw_tool.execute(
+            {
+                "title": "Quick Note",
+                "shapes_json": json.dumps([{"type": "circle", "x": 400, "y": 300, "radius": 50}]),
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert r2.success is True
+        assert len(manager.active_items()) == 2
 
-        # All 7 v5.4.0 built-in overlays stacked cleanly (<= 8 max)
-        active = manager.active_items()
-        assert len(active) == 7
-        assert {it["preset"] for it in active} == {
-            "timeline",
-            "bullet_points",
-            "highlight",
-            "circle",
-            "callout",
-            "steps",
-            "stats",
-        }
-
-        # 2f) Dismiss one specific overlay by ID, then clear all
-        first_id = active[0]["id"]
+        first_id = manager.active_items()[0]["id"]
         d1 = await dismiss_tool.execute({"overlay_id": first_id}, ctx)
-        assert d1.success is True and d1.data == {"removed": 1, "remaining": 6}
+        assert d1.success is True and d1.data == {"removed": 1, "remaining": 1}
         assert all(it["id"] != first_id for it in manager.active_items())
 
         d_all = await dismiss_tool.execute({}, ctx)
-        assert d_all.success is True and d_all.data == {"removed": 6, "remaining": 0}
+        assert d_all.success is True and d_all.data == {"removed": 1, "remaining": 0}
         assert manager.active_items() == []
 
-        # 2g) Auto-dismiss TTL expiry automatically prunes & broadcasts empty list
+        # Auto-dismiss TTL expiry automatically prunes & broadcasts empty list
         events.clear()
-        res_ttl = await show_tool.execute(
+        res_ttl = await project_tool.execute(
             {
-                "preset": "bullet_points",
                 "title": "Ephemeral",
-                "items_json": "- Auto fades quickly",
+                "html": "<p>Auto fades quickly</p>",
+                "mode": "card",
                 "duration_sec": 0.08,
             },
             ctx,
@@ -3817,33 +3679,36 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
         manager.stop()
         db.close()
 
-    # 3) FastAPI integration: /ui/visuals, /ui/visuals/dismiss, /ws/ui init + visual_overlay + dismiss_visual, Live curation & Persona
+    # FastAPI integration: /ui/visuals, /ui/visuals/dismiss, /ws/ui init + visual_overlay + dismiss_visual
     store_api = SettingsStore(tmp_path / "v540_api_settings.json")
     store_api.update({"tts_enabled": False, "sound_effects_enabled": False})
     db_api = JarvisDatabase(tmp_path / "v540_api.db")
     app = create_app(settings_store=store_api, db=db_api, enable_hardware=False)
 
     assert MAX_LIVE_TOOLS == 40
-    assert "show_visual_overlay" in CURATED_LIVE_TOOL_NAMES
+    assert "project_on_screen" in CURATED_LIVE_TOOL_NAMES
+    assert "draw_on_screen" in CURATED_LIVE_TOOL_NAMES
     assert "dismiss_visual_overlay" in CURATED_LIVE_TOOL_NAMES
+    assert "show_visual_overlay" not in CURATED_LIVE_TOOL_NAMES
 
     with TestClient(app) as client:
         rt = app.state.runtime
         live_selected = [sp.name for sp in select_live_tools(rt.registry.specs())]
         assert len(live_selected) <= MAX_LIVE_TOOLS
-        assert "show_visual_overlay" in live_selected
+        assert "project_on_screen" in live_selected
+        assert "draw_on_screen" in live_selected
         assert "dismiss_visual_overlay" in live_selected
+        assert "show_visual_overlay" not in live_selected
 
         prompt = build_system_prompt(store_api.current, "CPU 10%", "Not connected.", [], [])
-        assert "show_visual_overlay" in prompt
+        assert "project_on_screen" in prompt
+        assert "draw_on_screen" in prompt
         assert "dismiss_visual_overlay" in prompt
 
-        # Preserves all required opt-in defaults
         assert store_api.current.hotkey_enabled is False
         assert store_api.current.show_overlay_captions is False
         assert store_api.current.live_clipboard_auto_sync is False
 
-        # Initially empty
         r0 = client.get("/ui/visuals")
         assert r0.status_code == 200 and r0.json()["items"] == []
 
@@ -3852,16 +3717,15 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
             assert init_msg["type"] == "init"
             assert init_msg["visual_overlays"] == []
 
-            # Show a visual via the runtime's tool registry (runs inside FastAPI event loop)
-            # Trigger via WebSocket-safe background call using runtime.visual_manager.show on server loop
-            show_res = rt.registry.get("show_visual_overlay")
-            assert show_res is not None
+            assert rt.registry.get("project_on_screen") is not None
+            assert rt.registry.get("show_visual_overlay") is None
             fut = asyncio.run_coroutine_threadsafe(
                 rt.visual_manager.show(
                     {
-                        "preset": "stats",
+                        "kind": "project",
+                        "mode": "card",
                         "title": "System Metrics",
-                        "items": [{"label": "CPU", "value": "14%", "note": "Cool"}],
+                        "html": "<div>CPU 14%</div>",
                         "duration_sec": 0,
                     },
                     replace=True,
@@ -3876,27 +3740,29 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
             assert len(ev_show["items"]) == 1
             assert ev_show["items"][0]["id"] == ov_id
 
-            # REST GET /ui/visuals sees the active item
             r1 = client.get("/ui/visuals")
             assert r1.status_code == 200 and len(r1.json()["items"]) == 1
 
-            # New WS client receives active visual in 'init' snapshot immediately
             with client.websocket_connect("/ws/ui") as ui_ws2:
                 init2 = json.loads(ui_ws2.receive_text())
                 assert init2["type"] == "init"
                 assert len(init2["visual_overlays"]) == 1
                 assert init2["visual_overlays"][0]["id"] == ov_id
 
-            # Dismiss over WS via dismiss_visual
             ui_ws.send_text(json.dumps({"type": "dismiss_visual", "overlay_id": ov_id}))
             ev_dismiss = json.loads(ui_ws.receive_text())
             assert ev_dismiss["type"] == "visual_overlay"
             assert ev_dismiss["items"] == []
 
-            # Add another and dismiss via REST POST /ui/visuals/dismiss
             fut2 = asyncio.run_coroutine_threadsafe(
                 rt.visual_manager.show(
-                    {"preset": "bullet_points", "title": "Notes", "items": [{"title": "Done", "detail": ""}], "duration_sec": 0},
+                    {
+                        "kind": "project",
+                        "mode": "fullscreen",
+                        "title": "Water Cycle",
+                        "html": "<svg viewBox='0 0 1000 1000'></svg>",
+                        "duration_sec": 0,
+                    },
                     replace=True,
                 ),
                 rt.loop,
@@ -3916,25 +3782,18 @@ async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
 async def test_v550_custom_self_made_visuals_and_draw_on_screen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Comprehensive v5.5.0 test covering self-made custom HTML/SVG visuals, all 7 draw_on_screen vector
-    primitives, coordinate clamping, layering vs replace, one-shot multi-target Vision grounding,
-    Privacy Shield protection, Gemini Live tool curation, and updated persona doctrine."""
-    from jarvis_win.agent.persona import build_system_prompt
-    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    """Verifies direct HTML/SVG custom cards, all 7 draw_on_screen vector primitives,
+    coordinate clamping, layering vs replace, one-shot multi-target Vision grounding, and Privacy Shield."""
     from jarvis_win.tools import visual_overlay as vo_mod
     from jarvis_win.tools.base import RiskLevel, ToolContext
     from jarvis_win.tools.visual_overlay import (
         MAX_CUSTOM_HTML_BYTES,
-        SCREEN_ANNOTATION_PRESETS,
-        VALID_VISUAL_PRESETS,
         DrawOnScreenTool,
+        ProjectOnScreenTool,
         VisualOverlayManager,
         parse_draw_shapes,
         visual_overlay_tools,
     )
-
-    assert "custom" in VALID_VISUAL_PRESETS and "draw" in VALID_VISUAL_PRESETS
-    assert "draw" in SCREEN_ANNOTATION_PRESETS
 
     events: list[dict] = []
 
@@ -3944,10 +3803,13 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
     manager = VisualOverlayManager(emit_ui=_capture_emit)
     tools = visual_overlay_tools(manager)
     assert len(tools) == 3
-    show_tool, draw_tool, dismiss_tool = tools
+    draw_tool, project_tool, dismiss_tool = tools
     assert isinstance(draw_tool, DrawOnScreenTool)
+    assert isinstance(project_tool, ProjectOnScreenTool)
     assert draw_tool.spec.name == "draw_on_screen"
     assert draw_tool.spec.risk_level == RiskLevel.SAFE
+    assert project_tool.spec.name == "project_on_screen"
+    assert project_tool.spec.risk_level == RiskLevel.SAFE
 
     store = SettingsStore(tmp_path / "v550_vis_settings.json")
     store.update({"gemini_api_key": "fake-vision-key", "gemini_model": "gemini-3.8-flash-lite"})
@@ -3993,10 +3855,10 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
     monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 2 if str(m) == "2" else 0)
 
     try:
-        # 1) show_visual_overlay(preset="custom", html=..., card_width=..., card_height=...)
-        res_html = await show_tool.execute(
+        # 1) project_on_screen(mode="card", html=..., card_width=..., card_height=...)
+        res_html = await project_tool.execute(
             {
-                "preset": "custom",
+                "mode": "card",
                 "title": "Architecture Comparison",
                 "subtitle": "Interactive benchmark",
                 "html": '<div class="chart"><canvas id="c"></canvas><button onclick="1">Toggle</button></div>',
@@ -4009,38 +3871,35 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
         )
         assert res_html.success is True and res_html.data is not None
         ov_html = res_html.data["overlay"]
-        assert ov_html["preset"] == "custom"
-        assert "<canvas id=\"c\">" in ov_html["html"]
+        assert ov_html["kind"] == "project" and ov_html["mode"] == "card"
+        assert '<canvas id="c">' in ov_html["html"]
         assert ov_html["card_width"] == 640
         assert ov_html["card_height"] == 420
         assert ov_html["interactive"] is True
 
-        # Clamping bounds & 64 KB size cap + unsafe iframe stripping
+        # Clamping bounds (260..960, 140..760) & 96 KB size cap + unsafe iframe stripping
         huge_html = "<div>" + ("A" * (MAX_CUSTOM_HTML_BYTES + 2000)) + "</div><iframe src='http://evil'></iframe>"
-        res_clamped = await show_tool.execute(
+        res_clamped = await project_tool.execute(
             {
-                "preset": "custom",
+                "mode": "card",
                 "title": "Clamped",
                 "html": huge_html,
                 "card_width": 9999,
                 "card_height": 50,
-                "interactive": False,
                 "duration_sec": 0,
             },
             ctx,
         )
         assert res_clamped.success is True and res_clamped.data is not None
         ov_clamp = res_clamped.data["overlay"]
-        assert ov_clamp["card_width"] == 920
+        assert ov_clamp["card_width"] == 960
         assert ov_clamp["card_height"] == 140
-        assert ov_clamp["interactive"] is False
         assert len(ov_clamp["html"].encode("utf-8")) <= MAX_CUSTOM_HTML_BYTES
         assert "<iframe" not in ov_clamp["html"].lower()
 
-        # 2) show_visual_overlay(preset="custom", svg=...) shorthand wraps cleanly into html
-        res_svg = await show_tool.execute(
+        # 2) project_on_screen(svg=...) shorthand wraps cleanly into html
+        res_svg = await project_tool.execute(
             {
-                "preset": "custom",
                 "title": "Sin Wave Plot",
                 "svg": '<svg viewBox="0 0 200 100"><path d="M 0 50 Q 50 0 100 50 T 200 50" stroke="var(--accent)" fill="none"/></svg>',
                 "duration_sec": 0,
@@ -4049,11 +3908,11 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
         )
         assert res_svg.success is True and res_svg.data is not None
         ov_svg = res_svg.data["overlay"]
-        assert ov_svg["preset"] == "custom"
+        assert ov_svg["kind"] == "project" and ov_svg["mode"] == "card"
         assert "jarvis-svg-wrap" in ov_svg["html"]
         assert "<svg viewBox=" in ov_svg["html"]
-        assert ov_svg["card_width"] == 440
-        assert ov_svg["card_height"] == 380
+        assert ov_svg["card_width"] == 480
+        assert ov_svg["card_height"] == 400
         assert ov_svg["interactive"] is True
 
         # 3) draw_on_screen with all 7 vector primitives + coordinate clamping + fenced wrapper parsing
@@ -4132,11 +3991,10 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
             "text",
             "svg_path",
         ]
-        # Coordinate clamping check on freehand points (-50 -> 0.0, 1050 -> 1000.0)
         assert parsed_preview[0]["points"][0] == [0.0, 100.0]
         assert parsed_preview[0]["points"][2] == [450.0, 1000.0]
+        assert [s["delay_ms"] for s in parsed_preview] == [0, 110, 220, 330, 440, 550, 660]
 
-        # Clear custom card, draw layer 1 (replace=True), then draw layer 2 (default replace=False)
         res_d1 = await draw_tool.execute(
             {
                 "shapes_json": fenced_payload,
@@ -4152,7 +4010,7 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
         assert res_d1.data["grounded_via_vision"] is False
         assert len(vision_calls) == 0
         assert len(manager.active_items()) == 1
-        assert manager.active_items()[0]["preset"] == "draw"
+        assert manager.active_items()[0]["kind"] == "draw"
 
         # Layer a second stroke with default replace=False
         res_d2 = await draw_tool.execute(
@@ -4164,22 +4022,7 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
             ctx,
         )
         assert res_d2.success is True
-        assert len(manager.active_items()) == 2  # Layered without wiping Layer 1!
-
-        # Also verify show_visual_overlay(preset="draw", shapes_json=...) replaces cleanly when replace=True
-        res_d3 = await show_tool.execute(
-            {
-                "preset": "draw",
-                "title": "Replaced Drawing",
-                "shapes_json": json.dumps([{"type": "line", "from": [10, 10], "to": [990, 990]}]),
-                "replace": True,
-                "duration_sec": 0,
-            },
-            ctx,
-        )
-        assert res_d3.success is True
-        assert len(manager.active_items()) == 1
-        assert manager.active_items()[0]["title"] == "Replaced Drawing"
+        assert len(manager.active_items()) == 2
 
         # 4) Vision multi-target grounding: ONE Vision call grounds from_target -> to_target arrow + target rect!
         grounded_shapes_json = json.dumps(
@@ -4211,62 +4054,408 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
         )
         assert res_vis_draw.success is True and res_vis_draw.data is not None
         assert res_vis_draw.data["grounded_via_vision"] is True
-        assert len(vision_calls) == 1  # ONE single multi-target Vision call!
+        assert len(vision_calls) == 1
         assert vision_calls[0][0] == "gemini-4-hydrogen" and vision_calls[0][1] == "LOW"
         ov_gd = res_vis_draw.data["overlay"]
         assert ov_gd["monitor_index"] == 2
         arrow_sh, rect_sh = ov_gd["shapes"]
-        # Run button box [100, 200, 160, 280] -> center [240.0, 130.0]
-        # Terminal panel box [700, 600, 900, 920] -> center [760.0, 800.0]
         assert arrow_sh["from"] == [240.0, 130.0]
         assert arrow_sh["to"] == [760.0, 800.0]
-        # Search input box [40, 300, 80, 520] -> x=300, y=40, w=220, h=40
         assert rect_sh["x"] == 300.0 and rect_sh["y"] == 40.0
         assert rect_sh["width"] == 220.0 and rect_sh["height"] == 40.0
         assert rect_sh["box_2d"] == [40.0, 300.0, 80.0, 520.0]
 
-        # Privacy Shield blocks Vision target grounding for draw_on_screen on banking/vault windows
+        # Privacy Shield blocks Vision target grounding on password managers
         monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Bitwarden Password Manager")
         res_priv = await draw_tool.execute({"shapes_json": grounded_shapes_json}, ctx)
         assert res_priv.success is False
         assert "Privacy Shield" in res_priv.output
-        assert len(vision_calls) == 1  # Never called Vision!
+        assert len(vision_calls) == 1
 
-        # Clean up manager
         await dismiss_tool.execute({}, ctx)
         assert manager.active_items() == []
     finally:
         manager.stop()
         db.close()
 
-    # 5) GeminiLiveClient Live tool curation + Persona Operating Doctrine rule 11
-    assert MAX_LIVE_TOOLS == 40
-    assert len(CURATED_LIVE_TOOL_NAMES) <= MAX_LIVE_TOOLS
-    assert "draw_on_screen" in CURATED_LIVE_TOOL_NAMES
-    assert "show_visual_overlay" in CURATED_LIVE_TOOL_NAMES
-    assert "dismiss_visual_overlay" in CURATED_LIVE_TOOL_NAMES
 
-    store_app = SettingsStore(tmp_path / "v550_app_settings.json")
-    store_app.update({"tts_enabled": False, "sound_effects_enabled": False})
-    db_app = JarvisDatabase(tmp_path / "v550_app.db")
-    app = create_app(settings_store=store_app, db=db_app, enable_hardware=False)
+@pytest.mark.asyncio
+async def test_v560_marker_scene_projection_and_auto_model_router(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive v5.6.0 test verifying:
+    1) Zero presets remain (show_visual_overlay removed; draw_on_screen, project_on_screen, dismiss_visual_overlay curated).
+    2) Automatic multi-tier model router across FAST (gemini-4-hydrogen), DEEP (gemini-4-neon),
+       and FRONTIER (gemini-4-carbon), and NEVER selecting deprecated gemini-4-argon.
+    3) draw_on_screen brushes (marker/highlighter/pen/neon), yellow/pink colors, staggered delay_ms,
+       and Vision-guided prompt auto-routing (Hydrogen for quick marks, Neon for complex sketches, Carbon for frontier).
+    4) project_on_screen mode='fullscreen' scene-aware projection (mocked sea & clouds screenshot -> animated
+       water-cycle SVG/HTML broadcast over /ws/ui) AND mode='card' bespoke custom visual.
+    5) deep_think_specialist auto-switching between gemini-4-neon and gemini-4-carbon."""
+    from jarvis_win.agent.gemini_client import LlmResponse
+    from jarvis_win.agent.model_router import ModelTier, route_model_for_task
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools import ecosystem as eco_mod
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.ecosystem import DeepThinkSpecialistTool
+    from jarvis_win.tools.visual_overlay import (
+        VALID_BRUSHES,
+        VALID_OVERLAY_KINDS,
+        VisualOverlayManager,
+        parse_draw_shapes,
+        visual_overlay_tools,
+    )
+
+    # 1) Zero presets remain
+    assert not hasattr(vo_mod, "ShowVisualOverlayTool")
+    assert not hasattr(vo_mod, "VALID_VISUAL_PRESETS")
+    assert VALID_OVERLAY_KINDS == ("draw", "project")
+    assert VALID_BRUSHES == ("marker", "highlighter", "pen", "neon")
+
+    # 2) Multi-tier model router verification (FAST / DEEP / FRONTIER & NEVER gemini-4-argon!)
+    store = SettingsStore(tmp_path / "v560_settings.json")
+    store.update(
+        {
+            "gemini_api_key": "fake-v560-key",
+            "gemini_model": "gemini-4-hydrogen",
+            "thinking_level": "MINIMAL",
+            "auto_escalate_strong_model": True,
+            "strong_model": "gemini-4-neon",
+            "tts_enabled": False,
+            "sound_effects_enabled": False,
+        }
+    )
+
+    # Chat tier checks
+    r_fast = route_model_for_task("Open Spotify", store.current, task_kind="chat")
+    assert r_fast.tier == ModelTier.FAST == "fast"
+    assert r_fast.model == "gemini-4-hydrogen"
+    assert r_fast.thinking_level == "LOW"
+
+    r_deep_en = route_model_for_task("Explain how TCP congestion control works", store.current, task_kind="chat")
+    assert r_deep_en.tier == "deep" and r_deep_en.model == "gemini-4-neon" and r_deep_en.thinking_level == "MEDIUM"
+
+    r_deep_de = route_model_for_task("Erkläre mir den Wasserkreislauf visuell", store.current, task_kind="chat")
+    assert r_deep_de.tier == "deep" and r_deep_de.model == "gemini-4-neon" and r_deep_de.thinking_level == "MEDIUM"
+
+    r_deep_long = route_model_for_task("x" * 205, store.current, task_kind="chat")
+    assert r_deep_long.tier == "deep" and r_deep_long.model == "gemini-4-neon"
+
+    r_frontier_proof = route_model_for_task(
+        "Prove the spectral theorem for compact self-adjoint operators",
+        store.current,
+        task_kind="chat",
+    )
+    assert r_frontier_proof.tier == ModelTier.FRONTIER == "frontier"
+    assert r_frontier_proof.model == "gemini-4-carbon"
+    assert r_frontier_proof.thinking_level == "MEDIUM"
+
+    r_frontier_de = route_model_for_task(
+        "Beweise den Satz von Pythagoras und nutze carbon",
+        store.current,
+        task_kind="chat",
+    )
+    assert r_frontier_de.tier == "frontier" and r_frontier_de.model == "gemini-4-carbon"
+
+    # auto_escalate_strong_model=False respected for chat(auto)
+    store.update({"auto_escalate_strong_model": False})
+    r_disabled = route_model_for_task("Prove the Navier-Stokes uniqueness theorem", store.current, task_kind="chat")
+    assert r_disabled.tier == "fast" and r_disabled.model == "gemini-4-hydrogen"
+    store.update({"auto_escalate_strong_model": True})
+
+    # NEVER auto-route to deprecated gemini-4-argon (even if present in legacy settings!)
+    store.update({"gemini_model": "gemini-4-argon", "strong_model": "gemini-4-argon"})
+    for kind in ("chat", "draw", "project", "deep_think"):
+        for prompt_txt in ("Hi", "Circle the button", "Explain the water cycle", "Prove Fermat's little theorem"):
+            dec = route_model_for_task(prompt_txt, store.current, task_kind=kind)
+            assert "argon" not in dec.model.lower(), f"Routed to deprecated argon for {kind}/{prompt_txt}"
+    # Flash-lite upgrades to gemini-4-hydrogen LOW for Vision draw/project FAST tier
+    store.update({"gemini_model": "gemini-3.5-flash-lite", "strong_model": "gemini-4-neon"})
+    r_draw_quick = route_model_for_task("Circle the save button", store.current, task_kind="draw")
+    assert r_draw_quick.tier == "fast" and r_draw_quick.model == "gemini-4-hydrogen" and r_draw_quick.thinking_level == "LOW"
+
+    r_draw_complex = route_model_for_task(
+        "Sketch the water cycle with rising evaporation arrows from the sea, swirls in the clouds, rain over land, and runoff",
+        store.current,
+        task_kind="draw",
+    )
+    assert r_draw_complex.tier == "deep" and r_draw_complex.model == "gemini-4-neon" and r_draw_complex.thinking_level == "MEDIUM"
+
+    r_proj_default = route_model_for_task("Create a clean interactive OAuth2 flowchart", store.current, task_kind="project")
+    assert r_proj_default.tier == "deep" and r_proj_default.model == "gemini-4-neon" and r_proj_default.thinking_level == "MEDIUM"
+
+    r_proj_simple = route_model_for_task("Simple label", store.current, task_kind="project", requested_complexity="simple")
+    assert r_proj_simple.tier == "fast" and r_proj_simple.model == "gemini-4-hydrogen" and r_proj_simple.thinking_level == "LOW"
+
+    r_proj_frontier = route_model_for_task(
+        "Project quantum Schrödinger eigenfunction wave interference patterns",
+        store.current,
+        task_kind="project",
+    )
+    assert r_proj_frontier.tier == "frontier" and r_proj_frontier.model == "gemini-4-carbon" and r_proj_frontier.thinking_level == "MEDIUM"
+
+    # 3) Brush styles, defaults, colors (yellow/pink), and staggered delay_ms
+    brush_shapes = parse_draw_shapes(
+        [
+            {"type": "line", "brush": "highlighter", "from": [100, 200], "to": [600, 200], "color": "yellow"},
+            {"type": "freehand", "brush": "marker", "points": [[100, 300], [300, 320]], "color": "pink"},
+            {"type": "arrow", "brush": "pen", "from": [120, 400], "to": [480, 400], "delay_ms": 500},
+            {"type": "circle", "brush": "neon", "x": 500, "y": 500, "radius": 60, "color": "cyan"},
+        ]
+    )
+    assert [s["brush"] for s in brush_shapes] == ["highlighter", "marker", "pen", "neon"]
+    assert [s["stroke_width"] for s in brush_shapes] == [26.0, 7.0, 3.0, 5.0]
+    assert brush_shapes[0]["color"] == "yellow" and brush_shapes[1]["color"] == "pink"
+    assert [s["delay_ms"] for s in brush_shapes] == [0, 110, 500, 330]
+
+    # 4) End-to-end Vision-guided draw_on_screen & project_on_screen (sea & clouds water cycle)
+    events: list[dict] = []
+
+    async def _capture_emit(payload: dict) -> None:
+        events.append(payload)
+
+    manager = VisualOverlayManager(emit_ui=_capture_emit)
+    draw_tool, project_tool, dismiss_tool = visual_overlay_tools(manager)
+    db = JarvisDatabase(tmp_path / "v560.db")
+
+    artist_calls: list[tuple[str | None, str | None, int, str]] = []
+
+    class _FakeArtistVisionClient:
+        def __init__(self, model_name: str | None = None, thinking: str | None = None) -> None:
+            self.model_name = model_name
+            self.thinking = thinking
+
+        async def analyze_images(self, images, prompt, system_instruction="", max_output_tokens=900):
+            artist_calls.append((self.model_name, self.thinking, len(images), prompt))
+            if "Screen Marker Drawing Request" in prompt:
+                return json.dumps(
+                    {
+                        "monitor_number": 1,
+                        "title": "Water Cycle Sketch" if "water cycle" in prompt.lower() else "Quick Mark",
+                        "shapes": [
+                            {
+                                "type": "arrow",
+                                "brush": "marker",
+                                "from": [240, 760],
+                                "to": [280, 260],
+                                "curve": 0.18,
+                                "color": "cyan",
+                                "label": "Evaporation",
+                            },
+                            {
+                                "type": "line",
+                                "brush": "highlighter",
+                                "from": [180, 780],
+                                "to": [620, 780],
+                                "color": "yellow",
+                            },
+                        ],
+                    }
+                )
+            if "Full-Screen Transparent Holographic Projection" in prompt:
+                return json.dumps(
+                    {
+                        "monitor_number": 1,
+                        "title": "Water Cycle Projection",
+                        "html": (
+                            "<style>@keyframes rise{from{stroke-dashoffset:40}to{stroke-dashoffset:0}}"
+                            ".evap{stroke-dasharray:10 6;animation:rise 1.8s linear infinite}</style>"
+                            '<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" '
+                            'style="position:fixed;inset:0;width:100vw;height:100vh;background:transparent;">'
+                            '<path class="evap" d="M 260 760 Q 250 520 310 260" stroke="#38BDF8" stroke-width="5" fill="none"/>'
+                            "</svg>"
+                        ),
+                    }
+                )
+            return json.dumps(
+                {
+                    "title": "OAuth2 Flowchart",
+                    "html": '<div class="oauth-card"><h3>OAuth2 PKCE</h3><svg viewBox="0 0 300 120"><rect width="80" height="40"/></svg></div>',
+                }
+            )
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _FakeArtistVisionClient(m, t),
+        phone_hub=None,
+        notify_ui=_capture_emit,
+    )
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Photos - ocean_clouds.jpg")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [("Monitor 1 (Primary, 1920x1080)", b"\xff\xd8sea_and_clouds_jpeg")],
+    )
+    monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 1)
+
+    try:
+        # 4a) Quick mark via draw_on_screen(prompt=...) -> routes to gemini-4-hydrogen (LOW)
+        res_quick = await draw_tool.execute(
+            {"prompt": "Circle the sun icon", "brush": "marker", "duration_sec": 0},
+            ctx,
+        )
+        assert res_quick.success is True and res_quick.data is not None
+        assert res_quick.data["model_used"] == "gemini-4-hydrogen"
+        assert res_quick.data["grounded_via_vision"] is True
+        assert artist_calls[-1][0] == "gemini-4-hydrogen" and artist_calls[-1][1] == "LOW" and artist_calls[-1][2] == 1
+
+        # 4b) Complex sketch via draw_on_screen(prompt=...) -> routes to gemini-4-neon (MEDIUM)
+        res_sketch = await draw_tool.execute(
+            {
+                "prompt": "Sketch the water cycle with rising evaporation arrows from the sea, swirls in the clouds, rain over land, and runoff",
+                "brush": "marker",
+                "duration_sec": 0,
+                "replace": True,
+            },
+            ctx,
+        )
+        assert res_sketch.success is True and res_sketch.data is not None
+        assert res_sketch.data["model_used"] == "gemini-4-neon"
+        assert "gemini-4-neon" in res_sketch.output
+        assert artist_calls[-1][0] == "gemini-4-neon" and artist_calls[-1][1] == "MEDIUM"
+
+        # 4c) Scene-aware fullscreen projection onto sea & clouds photo -> auto-detects mode='fullscreen' + inspect_screen=True + gemini-4-neon!
+        events.clear()
+        res_scene = await project_tool.execute(
+            {
+                "prompt": "Project the water cycle onto the photo of the sea and clouds on screen: animated rising evaporation arrows, condensation swirls, precipitation, and runoff",
+                "accent_color": "cyan",
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_scene.success is True and res_scene.data is not None
+        ov_scene = res_scene.data["overlay"]
+        assert ov_scene["kind"] == "project"
+        assert ov_scene["mode"] == "fullscreen"
+        assert ov_scene["interactive"] is False
+        assert ov_scene["model_used"] == "gemini-4-neon"
+        assert ov_scene["monitor_index"] == 1
+        assert "<svg viewBox=" in ov_scene["html"] and "background:transparent" in ov_scene["html"]
+        assert artist_calls[-1][0] == "gemini-4-neon" and artist_calls[-1][1] == "MEDIUM" and artist_calls[-1][2] == 1
+        assert events[-1]["type"] == "visual_overlay" and events[-1]["items"][0]["mode"] == "fullscreen"
+
+        # 4d) Bespoke floating card via project_on_screen(prompt=..., mode='card') -> zero screen capture, gemini-4-neon
+        res_card = await project_tool.execute(
+            {
+                "prompt": "Create a bespoke interactive flowchart explaining OAuth2",
+                "mode": "card",
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_card.success is True and res_card.data is not None
+        ov_card = res_card.data["overlay"]
+        assert ov_card["kind"] == "project" and ov_card["mode"] == "card"
+        assert ov_card["interactive"] is True
+        assert ov_card["model_used"] == "gemini-4-neon"
+        assert "OAuth2 PKCE" in ov_card["html"]
+        assert artist_calls[-1][2] == 0  # inspect_screen=False for card mode
+
+        # 4e) Privacy Shield blocks fullscreen scene projection on password managers
+        monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "1Password - Vault")
+        res_priv_proj = await project_tool.execute(
+            {"prompt": "Project annotations onto the screen", "mode": "fullscreen"},
+            ctx,
+        )
+        assert res_priv_proj.success is False and "Privacy Shield" in res_priv_proj.output
+
+        await dismiss_tool.execute({}, ctx)
+        assert manager.active_items() == []
+    finally:
+        manager.stop()
+
+    # 5) deep_think_specialist auto-switches between gemini-4-neon and gemini-4-carbon
+    dt_tool = DeepThinkSpecialistTool()
+    dt_invoked_models: list[tuple[str, str]] = []
+
+    class _FakeDeepThinkClient:
+        def __init__(self, model: str, thinking_level: str) -> None:
+            self.model = model
+            self.thinking_level = thinking_level
+
+        async def deep_think(self, task: str, images=None):
+            dt_invoked_models.append((self.model, self.thinking_level))
+            return f"Solved with {self.model}"
+
+    def _fake_build_strong(ctx_arg, task="", complexity="auto"):
+        dec = route_model_for_task(task, ctx_arg.settings_store.current, task_kind="deep_think", requested_complexity=complexity)
+        return _FakeDeepThinkClient(dec.model, dec.thinking_level)
+
+    monkeypatch.setattr(dt_tool, "build_strong_client", _fake_build_strong)
+
+    dt_neon = await dt_tool.execute({"task": "Refactor this FastAPI WebSocket hub cleanly"}, ctx)
+    assert dt_neon.success is True and dt_neon.data is not None
+    assert dt_neon.data["model"] == "gemini-4-neon" and dt_neon.data["thinking_level"] == "MEDIUM"
+    assert dt_neon.data["model_tag"] == "[Model: gemini-4-neon]"
+
+    dt_carbon_auto = await dt_tool.execute(
+        {"task": "Derive the Navier-Stokes momentum equation and prove energy conservation"},
+        ctx,
+    )
+    assert dt_carbon_auto.success is True and dt_carbon_auto.data is not None
+    assert dt_carbon_auto.data["model"] == "gemini-4-carbon" and dt_carbon_auto.data["thinking_level"] == "MEDIUM"
+    assert dt_carbon_auto.data["tier"] == "frontier"
+    assert dt_carbon_auto.data["model_tag"] == "[Model: gemini-4-carbon]"
+
+    dt_carbon_explicit = await dt_tool.execute(
+        {"task": "Review my small helper", "complexity": "frontier"},
+        ctx,
+    )
+    assert dt_carbon_explicit.success is True and dt_carbon_explicit.data is not None
+    assert dt_carbon_explicit.data["model"] == "gemini-4-carbon"
+    assert dt_invoked_models == [
+        ("gemini-4-neon", "MEDIUM"),
+        ("gemini-4-carbon", "MEDIUM"),
+        ("gemini-4-carbon", "MEDIUM"),
+    ]
+
+    # 6) Runtime wiring: Live curation, Persona, Orchestrator multi-tier turn routing
+    store.update({"gemini_model": "gemini-4-hydrogen"})
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
     with TestClient(app):
         rt = app.state.runtime
+        assert rt.registry.get("show_visual_overlay") is None
         assert rt.registry.get("draw_on_screen") is not None
-        live_selected = [sp.name for sp in select_live_tools(rt.registry.specs())]
-        assert len(live_selected) <= MAX_LIVE_TOOLS
-        assert "draw_on_screen" in live_selected
-        assert "show_visual_overlay" in live_selected
+        assert rt.registry.get("project_on_screen") is not None
+        assert rt.registry.get("dismiss_visual_overlay") is not None
 
-        prompt = build_system_prompt(store_app.current, "CPU 10%", "Not connected.", [], [])
-        assert "preset='custom'" in prompt
-        assert "draw_on_screen" in prompt
-        assert "from_target" in prompt and "to_target" in prompt
+        live_names = [sp.name for sp in select_live_tools(rt.registry.specs())]
+        assert len(live_names) <= MAX_LIVE_TOOLS
+        assert "project_on_screen" in live_names
+        assert "draw_on_screen" in live_names
+        assert "dismiss_visual_overlay" in live_names
+        assert "show_visual_overlay" not in live_names
 
-        # All opt-in defaults remain untouched
-        assert store_app.current.hotkey_enabled is False
-        assert store_app.current.show_overlay_captions is False
-        assert store_app.current.live_clipboard_auto_sync is False
+        prompt_txt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [])
+        assert "project_on_screen" in prompt_txt
+        assert "draw_on_screen" in prompt_txt
+        assert "gemini-4-carbon" in prompt_txt.lower() or "gemini 4 carbon" in prompt_txt.lower()
+        assert "show_visual_overlay" not in prompt_txt
+
+        # Verify orchestrator _execute_turn routes frontier prompts to gemini-4-carbon!
+        seen_overrides: list[tuple[str | None, str | None]] = []
+
+        class _FakeReplyClient:
+            async def complete_streaming(self, _sys, _msgs, _tools, on_delta=None):
+                return LlmResponse(text="Proof complete, Sir.")
+
+        def _capture_build_llm(**kw):
+            seen_overrides.append((kw.get("model_override"), kw.get("thinking_level_override")))
+            return _FakeReplyClient()
+
+        monkeypatch.setattr(rt.orchestrator, "build_llm_client", _capture_build_llm)
+        ans_turn = await rt.orchestrator._execute_turn(
+            user_text="Prove Euler's identity using Taylor series derivation",
+            audio_wav=None,
+            speak=False,
+        )
+        assert ans_turn == "Proof complete, Sir."
+        assert seen_overrides[-1] == ("gemini-4-carbon", "MEDIUM")
+
 
 
 

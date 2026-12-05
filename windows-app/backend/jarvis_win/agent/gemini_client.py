@@ -281,9 +281,10 @@ class GeminiClient:
         system_instruction: str = (
             "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the provided desktop screenshots."
         ),
+        max_output_tokens: int = 900,
     ) -> str:
         url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
-        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": 900}
+        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": max(256, int(max_output_tokens))}
         if self.model.lower().startswith(("gemini-4", "gemini-3")):
             gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
 
@@ -306,7 +307,9 @@ class GeminiClient:
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_config,
         }
-        async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=12.0)) as client:
+        is_heavy = max_output_tokens > 1500 or "neon" in self.model.lower() or "carbon" in self.model.lower()
+        timeout_sec = 90.0 if is_heavy else 45.0
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
             resp = await client.post(url, json=body)
             if resp.status_code >= 400:
                 raise RuntimeError(f"Gemini Vision error ({resp.status_code}): {_extract_error(resp.text)}")

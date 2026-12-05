@@ -1,98 +1,65 @@
 import Foundation
 
-/// Built-in Stark holographic visualisation presets shared 1:1 across Windows, Android, and iOS/iPadOS.
-enum VisualOverlayPreset: String, Codable, CaseIterable, Sendable {
-    case timeline = "timeline"
-    case bulletPoints = "bullet_points"
-    case highlight = "highlight"
-    case circle = "circle"
-    case callout = "callout"
-    case steps = "steps"
-    case stats = "stats"
-    case custom = "custom"
+/// Preset-free visual overlay category rendered by `VisualOverlayStageView`.
+enum VisualOverlayKind: String, Codable, Sendable {
     case draw = "draw"
+    case project = "project"
+}
 
-    var isScreenAnnotation: Bool {
-        switch self {
-        case .highlight, .circle, .callout, .draw:
-            return true
-        case .timeline, .bulletPoints, .steps, .stats, .custom:
-            return false
-        }
-    }
+/// Presentation mode for `project_on_screen` overlays.
+enum ProjectionMode: String, Codable, Sendable {
+    case fullscreen = "fullscreen"
+    case card = "card"
 
-    var badgeLabel: String {
-        switch self {
-        case .timeline: return "TIMELINE"
-        case .bulletPoints: return "BRIEFING"
-        case .highlight: return "HIGHLIGHT"
-        case .circle: return "TARGET"
-        case .callout: return "CALLOUT"
-        case .steps: return "STEPS"
-        case .stats: return "METRICS"
-        case .custom: return "CUSTOM HUD"
-        case .draw: return "DRAWING"
-        }
-    }
-
-    static func fromWire(_ raw: String) -> VisualOverlayPreset {
+    static func fromWire(_ raw: String) -> ProjectionMode {
         let normalized = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "-", with: "_")
             .replacingOccurrences(of: " ", with: "_")
-
         switch normalized {
-        case "timeline", "schedule":
-            return .timeline
-        case "bullet_points", "bullets", "bullet", "points", "list", "briefing":
-            return .bulletPoints
-        case "highlight", "spotlight", "box", "rect":
-            return .highlight
-        case "circle", "ring", "oval", "ellipse", "target":
-            return .circle
-        case "callout", "arrow", "pointer", "label":
-            return .callout
-        case "steps", "step", "walkthrough", "checklist":
-            return .steps
-        case "stats", "stat", "metrics", "metric", "kpi", "kpis", "comparison":
-            return .stats
-        case "custom", "html", "svg", "diagram", "chart", "widget":
-            return .custom
-        case "draw", "sketch", "annotate", "doodle", "freehand":
-            return .draw
+        case "card", "panel", "widget", "hud", "floating", "compact":
+            return .card
         default:
-            return VisualOverlayPreset(rawValue: normalized) ?? .bulletPoints
+            return .fullscreen
         }
     }
 }
 
-/// A single structured row inside a HUD card overlay (`timeline`, `bullet_points`, `steps`, `stats`).
-struct VisualEntryItem: Identifiable, Codable, Equatable, Sendable {
-    let id: String
-    let title: String
-    let detail: String
-    let time: String
-    let status: String
-    let value: String
-    let done: Bool
+/// Physical and holographic brush styles for `draw_on_screen` screen marker strokes.
+enum DrawBrush: String, Codable, CaseIterable, Sendable {
+    case marker
+    case highlighter
+    case pen
+    case neon
 
-    init(
-        id: String = String(UUID().uuidString.prefix(8)),
-        title: String,
-        detail: String = "",
-        time: String = "",
-        status: String = "",
-        value: String = "",
-        done: Bool = false
-    ) {
-        self.id = id
-        self.title = title
-        self.detail = detail
-        self.time = time
-        self.status = status
-        self.value = value
-        self.done = done
+    var defaultStrokeWidth: Double {
+        switch self {
+        case .marker: return 5.0
+        case .highlighter: return 16.0
+        case .pen: return 2.2
+        case .neon: return 3.5
+        }
+    }
+
+    static func fromWire(_ raw: String) -> DrawBrush {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch normalized {
+        case "highlighter", "highlight", "chisel", "translucent":
+            return .highlighter
+        case "pen", "fine", "ink", "thin", "stylus", "pencil":
+            return .pen
+        case "neon", "laser", "glow", "hologram", "holo", "stark":
+            return .neon
+        case "marker", "felt", "sharpie", "bold", "whiteboard", "":
+            return .marker
+        default:
+            return DrawBrush(rawValue: normalized) ?? .marker
+        }
     }
 }
 
@@ -113,7 +80,7 @@ enum SvgPathCommand: Equatable, Sendable {
     case closePath
 }
 
-/// A single vector or freehand drawing primitive rendered by `VisualOverlayStageView` for `preset == .draw`.
+/// A single vector or freehand screen-marker primitive rendered by `VisualOverlayStageView`.
 struct DrawShape: Identifiable, Equatable, Sendable {
     let id: String
     let type: String
@@ -130,6 +97,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
     let label: String
     let color: String
     let strokeWidth: Double
+    let brush: DrawBrush
+    let delayMs: Int
     let smooth: Bool
     let closed: Bool
     let fill: Bool
@@ -156,7 +125,9 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         text: String = "",
         label: String = "",
         color: String = "",
-        strokeWidth: Double = 3.0,
+        strokeWidth: Double = 5.0,
+        brush: DrawBrush = .marker,
+        delayMs: Int = 0,
         smooth: Bool = true,
         closed: Bool = false,
         fill: Bool = false,
@@ -183,6 +154,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         self.label = label
         self.color = color
         self.strokeWidth = strokeWidth
+        self.brush = brush
+        self.delayMs = max(0, delayMs)
         self.smooth = smooth
         self.closed = closed
         self.fill = fill
@@ -219,6 +192,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             label: label,
             color: color,
             strokeWidth: strokeWidth,
+            brush: brush,
+            delayMs: delayMs,
             smooth: smooth,
             closed: closed,
             fill: fill,
@@ -233,80 +208,147 @@ struct DrawShape: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Active holographic visual overlay item rendered by `VisualOverlayStageView`.
+/// Active preset-free drawing or holographic scene projection rendered by `VisualOverlayStageView`.
 struct VisualOverlayItem: Identifiable, Equatable, Sendable {
     let id: String
-    let preset: VisualOverlayPreset
+    let kind: VisualOverlayKind
+    let projectionMode: ProjectionMode
     let title: String
-    let subtitle: String
-    let items: [VisualEntryItem]
-    let left01: Double
-    let top01: Double
-    let right01: Double
-    let bottom01: Double
+    let html: String
+    let shapes: [DrawShape]
+    let modelUsed: String
     let position: String
     let accentColor: String
+    let cardWidth: Double
+    let cardHeight: Double
     let durationSec: Double
     let createdAt: Date
     let expiresAt: Date?
     let attachToSharedImage: Bool
-    let html: String
-    let shapes: [DrawShape]
-    let cardWidth: Double
-    let cardHeight: Double
 
     init(
         id: String = "vis_\(UUID().uuidString.prefix(8))",
-        preset: VisualOverlayPreset,
+        kind: VisualOverlayKind,
+        projectionMode: ProjectionMode = .fullscreen,
         title: String = "",
-        subtitle: String = "",
-        items: [VisualEntryItem] = [],
-        left01: Double = 0.25,
-        top01: Double = 0.30,
-        right01: Double = 0.75,
-        bottom01: Double = 0.58,
-        position: String = "top_right",
-        accentColor: String = "theme",
-        durationSec: Double = 18.0,
-        createdAt: Date = Date(),
-        expiresAt: Date? = nil,
-        attachToSharedImage: Bool = false,
         html: String = "",
         shapes: [DrawShape] = [],
-        cardWidth: Double = 420,
-        cardHeight: Double = 360
+        modelUsed: String = "",
+        position: String = "top_right",
+        accentColor: String = "theme",
+        cardWidth: Double = 420.0,
+        cardHeight: Double = 360.0,
+        durationSec: Double = 30.0,
+        createdAt: Date = Date(),
+        expiresAt: Date? = nil,
+        attachToSharedImage: Bool = false
     ) {
-        let clampedLeft = max(0.0, min(1.0, left01))
-        let clampedTop = max(0.0, min(1.0, top01))
-        let clampedRight = max(clampedLeft, min(1.0, right01))
-        let clampedBottom = max(clampedTop, min(1.0, bottom01))
-
         self.id = id
-        self.preset = preset
+        self.kind = kind
+        self.projectionMode = projectionMode
         self.title = title
-        self.subtitle = subtitle
-        self.items = items
-        self.left01 = clampedLeft
-        self.top01 = clampedTop
-        self.right01 = clampedRight
-        self.bottom01 = clampedBottom
-        self.position = position
-        self.accentColor = accentColor
-        self.durationSec = max(0.0, durationSec)
-        self.createdAt = createdAt
-        self.expiresAt = expiresAt ?? (durationSec > 0 ? createdAt.addingTimeInterval(durationSec) : nil)
-        self.attachToSharedImage = attachToSharedImage
         self.html = html
         self.shapes = shapes
+        self.modelUsed = modelUsed
+        self.position = position
+        self.accentColor = accentColor
         self.cardWidth = max(240.0, min(920.0, cardWidth))
         self.cardHeight = max(140.0, min(720.0, cardHeight))
+        self.durationSec = max(0.0, durationSec)
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt ?? (durationSec > 0.0 ? createdAt.addingTimeInterval(durationSec) : nil)
+        self.attachToSharedImage = attachToSharedImage
     }
 }
 
-/// Builds a sandboxed offline Stark HTML document for `preset == .custom` HUD cards.
+/// Builds 100% sandboxed offline HTML documents for both floating Stark cards and full-viewport transparent scene projections.
 enum VisualOverlayHtmlBuilder {
     static let strictOfflineCsp =
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:"
+
+    static func wrapFullscreenProjectionHtml(rawHtml: String, accentHex: String) -> String {
+        let cleaned = VisualOverlayParser.stripCodeFences(rawHtml).trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeAccent = sanitizeHexColor(accentHex, fallback: "#F0B44C")
+        let accentSoft = rgbaSoft(fromHex: safeAccent, alpha: 0.18)
+
+        let cspMeta = """
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <meta http-equiv="Content-Security-Policy" content="\(strictOfflineCsp)">
+        """
+
+        let projectionStyle = """
+        <style id="jarvis-fullscreen-projection">
+        :root {
+            --accent: \(safeAccent);
+            --accent-soft: \(accentSoft);
+            --text: rgba(255, 255, 255, 0.96);
+            --muted: rgba(255, 255, 255, 0.74);
+            --border: rgba(255, 255, 255, 0.18);
+        }
+        *, *::before, *::after { box-sizing: border-box; }
+        html, body {
+            background: transparent !important;
+            width: 100vw;
+            height: 100vh;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+        .jarvis-projection-stage {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            background: transparent !important;
+            overflow: hidden;
+            pointer-events: none;
+        }
+        .jarvis-projection-stage > svg {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+        </style>
+        """
+
+        let headInjection = "\(cspMeta)\n\(projectionStyle)"
+        let lower = cleaned.lowercased()
+        if lower.contains("<html") || lower.contains("<!doctype") {
+            var patched = cleaned
+            if let headOpenRange = patched.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+                patched.insert(contentsOf: "\n\(cspMeta)\n", at: headOpenRange.upperBound)
+                if let headCloseRange = patched.range(of: "</head>", options: [.caseInsensitive]) {
+                    patched.insert(contentsOf: "\n\(projectionStyle)\n", at: headCloseRange.lowerBound)
+                } else if let reOpen = patched.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+                    patched.insert(contentsOf: "\n\(projectionStyle)\n", at: reOpen.upperBound)
+                }
+                return patched
+            }
+            if let htmlRange = patched.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+                patched.insert(contentsOf: "\n<head>\n\(headInjection)\n</head>\n", at: htmlRange.upperBound)
+                return patched
+            }
+            return "<head>\n\(headInjection)\n</head>\n\(cleaned)"
+        }
+
+        return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        \(headInjection)
+        </head>
+        <body>
+        <div class="jarvis-projection-stage">
+        \(cleaned)
+        </div>
+        </body>
+        </html>
+        """
+    }
 
     static func wrapCustomHtml(rawHtml: String, accentHex: String) -> String {
         let cleaned = VisualOverlayParser.stripCodeFences(rawHtml).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -459,109 +501,30 @@ struct GroundedVisionBox: Equatable, Sendable {
     let bottom01: Double
 }
 
-/// Tolerant parser for HUD card entries, Gemini Vision `box_2d` JSON, `draw_on_screen` shapes, and SVG paths.
+/// Tolerant parser for screen-marker shapes, pure-Swift SVG paths, and multi-target Gemini Vision grounding boxes.
 enum VisualOverlayParser {
-    private static let maxItems = 16
     static let maxDrawShapes = 48
     static let maxPointsPerStroke = 256
     static let maxSvgCommands = 512
 
-    static func parseItems(preset: VisualOverlayPreset, raw: String) -> [VisualEntryItem] {
-        let trimmed = stripCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+    // MARK: - Draw Shape Parser (v5.6.0 Brush + Delay Support)
 
-        if let data = trimmed.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) {
-            if let array = json as? [Any] {
-                let parsed = parseJsonArray(array, preset: preset)
-                if !parsed.isEmpty { return parsed }
-            } else if let dict = json as? [String: Any],
-                      let nested = dict["items"] as? [Any] {
-                let parsed = parseJsonArray(nested, preset: preset)
-                if !parsed.isEmpty { return parsed }
-            }
-        }
-
-        return parsePlainLines(trimmed, preset: preset)
-    }
-
-    static func parseJsonArray(_ array: [Any], preset: VisualOverlayPreset) -> [VisualEntryItem] {
-        var result: [VisualEntryItem] = []
-        result.reserveCapacity(min(array.count, maxItems))
-
-        for entry in array {
-            if result.count >= maxItems { break }
-            if let text = entry as? String {
-                let clean = cleanLineText(text)
-                if !clean.isEmpty {
-                    result.append(makePlainLineItem(clean, preset: preset))
-                }
-            } else if let dict = entry as? [String: Any] {
-                let titleVal = firstString(in: dict, keys: ["title", "label", "name", "step", "text", "heading", "metric"])
-                let detailVal = firstString(in: dict, keys: ["detail", "note", "description", "subtitle", "body", "delta", "subtext"])
-                let timeVal = firstString(in: dict, keys: ["time", "timestamp", "at", "when", "date"])
-                var statusVal = firstString(in: dict, keys: ["status", "state"]).lowercased()
-                let valueVal = firstString(in: dict, keys: ["value", "metric_value", "amount", "count", "stat"])
-                let doneFlag = firstBool(in: dict, keys: ["done", "completed", "checked"])
-                    || statusVal == "done"
-                    || statusVal == "completed"
-                let activeFlag = firstBool(in: dict, keys: ["active", "current"])
-
-                if statusVal.isEmpty {
-                    if doneFlag {
-                        statusVal = "done"
-                    } else if activeFlag {
-                        statusVal = "active"
-                    }
-                }
-
-                let resolvedTitle: String
-                let resolvedDetail: String
-                if !titleVal.isEmpty {
-                    resolvedTitle = titleVal
-                    resolvedDetail = detailVal
-                } else if !detailVal.isEmpty {
-                    resolvedTitle = detailVal
-                    resolvedDetail = ""
-                } else if !valueVal.isEmpty {
-                    resolvedTitle = valueVal
-                    resolvedDetail = ""
-                } else {
-                    continue
-                }
-
-                result.append(VisualEntryItem(
-                    title: resolvedTitle,
-                    detail: resolvedDetail,
-                    time: timeVal,
-                    status: statusVal,
-                    value: valueVal,
-                    done: doneFlag
-                ))
-            }
-        }
-        return result
-    }
-
-    // MARK: - Draw Shape Parser (v5.5.0)
-
-    static func parseDrawShapes(raw: String) -> [DrawShape] {
+    static func parseDrawShapes(raw: String, defaultBrush: DrawBrush = .marker) -> [DrawShape] {
         let stripped = stripCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !stripped.isEmpty else { return [] }
 
         if let data = stripped.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) {
-            return parseDrawShapesFromJsonObject(json)
+            return parseDrawShapesFromJsonObject(json, defaultBrush: defaultBrush)
         }
 
-        // Tolerant bracket extraction if surrounded by stray prose
         if let firstBracket = stripped.firstIndex(of: "["),
            let lastBracket = stripped.lastIndex(of: "]"),
            firstBracket <= lastBracket {
             let slice = String(stripped[firstBracket...lastBracket])
             if let data = slice.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) {
-                return parseDrawShapesFromJsonObject(json)
+                return parseDrawShapesFromJsonObject(json, defaultBrush: defaultBrush)
             }
         }
         if let firstBrace = stripped.firstIndex(of: "{"),
@@ -570,44 +533,50 @@ enum VisualOverlayParser {
             let slice = String(stripped[firstBrace...lastBrace])
             if let data = slice.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) {
-                return parseDrawShapesFromJsonObject(json)
+                return parseDrawShapesFromJsonObject(json, defaultBrush: defaultBrush)
             }
         }
 
         return []
     }
 
-    static func parseDrawShapesFromJsonObject(_ json: Any) -> [DrawShape] {
+    static func parseDrawShapesFromJsonObject(_ json: Any, defaultBrush: DrawBrush = .marker) -> [DrawShape] {
         if let array = json as? [Any] {
-            return parseDrawShapeArray(array)
+            return parseDrawShapeArray(array, defaultBrush: defaultBrush)
         }
         if let dict = json as? [String: Any] {
+            let wrapperBrushRaw = firstString(in: dict, keys: ["brush", "style"])
+            let effectiveBrush = wrapperBrushRaw.isEmpty ? defaultBrush : DrawBrush.fromWire(wrapperBrushRaw)
             if let shapesArr = dict["shapes"] as? [Any] {
-                return parseDrawShapeArray(shapesArr)
+                return parseDrawShapeArray(shapesArr, defaultBrush: effectiveBrush)
             }
             if let itemsArr = dict["items"] as? [Any] {
-                return parseDrawShapeArray(itemsArr)
+                return parseDrawShapeArray(itemsArr, defaultBrush: effectiveBrush)
             }
-            return parseDrawShapeArray([dict])
+            return parseDrawShapeArray([dict], defaultBrush: effectiveBrush)
         }
         return []
     }
 
-    static func parseDrawShapeArray(_ array: [Any]) -> [DrawShape] {
+    static func parseDrawShapeArray(_ array: [Any], defaultBrush: DrawBrush = .marker) -> [DrawShape] {
         var shapes: [DrawShape] = []
         shapes.reserveCapacity(min(array.count, maxDrawShapes))
 
         for (index, entry) in array.enumerated() {
             if shapes.count >= maxDrawShapes { break }
             guard let dict = entry as? [String: Any] else { continue }
-            if let shape = parseSingleDrawShape(dict, index: index) {
+            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: defaultBrush) {
                 shapes.append(shape)
             }
         }
         return shapes
     }
 
-    private static func parseSingleDrawShape(_ dict: [String: Any], index: Int) -> DrawShape? {
+    private static func parseSingleDrawShape(
+        _ dict: [String: Any],
+        index: Int,
+        defaultBrush: DrawBrush
+    ) -> DrawShape? {
         let rawType = firstString(in: dict, keys: ["type", "shape", "kind"])
             .lowercased()
             .replacingOccurrences(of: "-", with: "_")
@@ -620,9 +589,9 @@ enum VisualOverlayParser {
 
         let normalizedType: String
         switch rawType {
-        case "freehand", "stroke", "polyline", "sketch", "pen", "doodle":
+        case "freehand", "stroke", "polyline", "sketch", "pen", "doodle", "marker", "highlighter":
             normalizedType = "freehand"
-        case "line", "segment":
+        case "line", "segment", "underline":
             normalizedType = "line"
         case "arrow", "pointer", "vector":
             normalizedType = "arrow"
@@ -648,12 +617,26 @@ enum VisualOverlayParser {
             return nil
         }
 
-        let shapeId = firstString(in: dict, keys: ["id"]).isEmpty
-            ? "shp_\(index)_\(UUID().uuidString.prefix(6))"
-            : firstString(in: dict, keys: ["id"])
+        let explicitId = firstString(in: dict, keys: ["id"])
+        let shapeId = explicitId.isEmpty ? "shp_\(index)_\(UUID().uuidString.prefix(6))" : explicitId
         let color = firstString(in: dict, keys: ["color", "stroke", "stroke_color", "accent_color", "accent"])
+
+        let explicitBrushRaw = firstString(in: dict, keys: ["brush", "brush_style", "style"])
+        let brush: DrawBrush
+        if !explicitBrushRaw.isEmpty {
+            brush = DrawBrush.fromWire(explicitBrushRaw)
+        } else if rawType == "highlighter" || rawType == "pen" {
+            brush = DrawBrush.fromWire(rawType)
+        } else {
+            brush = defaultBrush
+        }
+
         let strokeRaw = firstDouble(in: dict, keys: ["stroke_width", "strokeWidth", "thickness", "line_width"])
-        let strokeWidth = max(1.0, min(24.0, strokeRaw ?? 3.0))
+        let strokeWidth = max(1.0, min(36.0, strokeRaw ?? brush.defaultStrokeWidth))
+
+        let delayRaw = firstDouble(in: dict, keys: ["delay_ms", "delayMs", "delay"])
+        let delayMs = max(0, min(10_000, Int((delayRaw ?? 0.0).rounded())))
+
         let smooth = optionalBool(in: dict, key: "smooth") ?? true
         let closed = optionalBool(in: dict, key: "closed") ?? optionalBool(in: dict, key: "close") ?? false
         let fill = optionalBool(in: dict, key: "fill") ?? optionalBool(in: dict, key: "filled") ?? false
@@ -708,6 +691,8 @@ enum VisualOverlayParser {
                 label: label,
                 color: color,
                 strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
                 smooth: smooth,
                 closed: closed,
                 fill: fill,
@@ -755,6 +740,8 @@ enum VisualOverlayParser {
                 label: label,
                 color: color,
                 strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
                 smooth: smooth,
                 closed: closed,
                 fill: fill,
@@ -780,6 +767,8 @@ enum VisualOverlayParser {
                     label: label,
                     color: color,
                     strokeWidth: strokeWidth,
+                    brush: brush,
+                    delayMs: delayMs,
                     fill: fill,
                     dashed: dashed,
                     badge: badge,
@@ -849,6 +838,8 @@ enum VisualOverlayParser {
                 label: label,
                 color: color,
                 strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
                 fill: fill,
                 dashed: dashed,
                 badge: badge,
@@ -877,6 +868,8 @@ enum VisualOverlayParser {
                     label: label,
                     color: color,
                     strokeWidth: strokeWidth,
+                    brush: brush,
+                    delayMs: delayMs,
                     fill: fill,
                     dashed: dashed,
                     badge: badge,
@@ -919,6 +912,8 @@ enum VisualOverlayParser {
                 label: label,
                 color: color,
                 strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
                 fill: fill,
                 dashed: dashed,
                 badge: badge,
@@ -951,6 +946,8 @@ enum VisualOverlayParser {
                 label: label,
                 color: color,
                 strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
                 fill: fill,
                 dashed: dashed,
                 badge: badge,
@@ -969,6 +966,8 @@ enum VisualOverlayParser {
                 label: label,
                 color: color,
                 strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
                 closed: closed,
                 fill: fill,
                 dashed: dashed,
@@ -1039,6 +1038,15 @@ enum VisualOverlayParser {
         return nil
     }
 
+    private static func firstArray(in dict: [String: Any], keys: [String]) -> [Any]? {
+        for key in keys {
+            if let arr = dict[key] as? [Any] {
+                return arr
+            }
+        }
+        return nil
+    }
+
     private static func extractSinglePoint(_ raw: Any?) -> (Double, Double)? {
         if let arr = raw as? [Any], arr.count >= 2,
            let x = asDouble(arr[0]), let y = asDouble(arr[1]) {
@@ -1052,8 +1060,10 @@ enum VisualOverlayParser {
     }
 
     private static func extractBox2d(from dict: [String: Any]) -> GroundedVisionBox? {
-        let boxRaw = (dict["box_2d"] as? [Any]) ?? (dict["box2d"] as? [Any]) ?? (dict["bbox"] as? [Any])
-        guard let coords = boxRaw, coords.count >= 4 else { return nil }
+        guard let coords = firstArray(in: dict, keys: ["box_2d", "box2d", "bbox"]),
+              coords.count >= 4 else {
+            return nil
+        }
         let nums: [Double] = coords.prefix(4).compactMap { (item: Any) -> Double? in
             asDouble(item)
         }
@@ -1123,7 +1133,6 @@ enum VisualOverlayParser {
                 i = start
                 return nil
             }
-            // Optional exponent (e.g. 1e-3, 2.5E+2)
             if i < count && (chars[i] == "e" || chars[i] == "E") {
                 let expStart = i
                 i += 1
@@ -1181,7 +1190,6 @@ enum VisualOverlayParser {
                 }
                 let rel = (cmd == "m")
                 commands.append(.moveTo(x: x, y: y, relative: rel))
-                // SVG spec: subsequent coordinate pairs after M/m are implicit L/l
                 activeCmd = rel ? "l" : "L"
 
             case "L", "l":
@@ -1236,7 +1244,6 @@ enum VisualOverlayParser {
                 ))
 
             default:
-                // Skip unsupported SVG command parameters safely until the next command letter
                 if readNumber() == nil {
                     activeCmd = nil
                 }
@@ -1286,9 +1293,11 @@ enum VisualOverlayParser {
                 for (k, v) in targetsDict {
                     if let sub = v as? [String: Any] {
                         record(key: k, entry: sub)
-                    } else if let coords = v as? [Any], coords.count >= 4,
-                              let box = extractBox2d(from: ["box_2d": coords]) {
-                        result[k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = box
+                    } else if let coords = v as? [Any], coords.count >= 4 {
+                        let boxDict: [String: Any] = ["box_2d": coords]
+                        if let box = extractBox2d(from: boxDict) {
+                            result[k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = box
+                        }
                     }
                 }
             } else if let targetsArr = dict["targets"] as? [Any] {
@@ -1388,7 +1397,6 @@ enum VisualOverlayParser {
                     nx2 = (tb.left01 + tb.right01) * 0.5
                     ny2 = (tb.top01 + tb.bottom01) * 0.5
                     if fromBox == nil && shape.fromTarget.isEmpty && abs(nx1 - 0.20) < 0.001 && abs(ny1 - 0.30) < 0.001 {
-                        // Place a clean lead-in origin pointing towards the resolved target
                         let dx = nx2 > 0.5 ? -0.18 : 0.18
                         let dy = ny2 > 0.35 ? -0.14 : 0.14
                         nx1 = clamp01(nx2 + dx)
@@ -1410,154 +1418,6 @@ enum VisualOverlayParser {
         return (updated, resolvedCount)
     }
 
-    static func parseVisionBox(
-        raw: String
-    ) -> (found: Bool, left01: Double, top01: Double, right01: Double, bottom01: Double, label: String, reason: String)? {
-        let stripped = stripCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !stripped.isEmpty else { return nil }
-
-        let candidateJson: String
-        if let firstBrace = stripped.firstIndex(of: "{"),
-           let lastBrace = stripped.lastIndex(of: "}"),
-           firstBrace <= lastBrace {
-            candidateJson = String(stripped[firstBrace...lastBrace])
-        } else {
-            candidateJson = stripped
-        }
-
-        guard let data = candidateJson.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-
-        let label = firstString(in: dict, keys: ["label", "name", "target"])
-        let reason = firstString(in: dict, keys: ["reason", "note", "error"])
-        let explicitFound: Bool? = optionalBool(in: dict, key: "found")
-
-        if explicitFound == false {
-            return (found: false, left01: 0.0, top01: 0.0, right01: 0.0, bottom01: 0.0, label: label, reason: reason)
-        }
-
-        let boxRaw = (dict["box_2d"] as? [Any]) ?? (dict["box2d"] as? [Any]) ?? (dict["bbox"] as? [Any])
-        if let coords = boxRaw, coords.count >= 4 {
-            let nums: [Double] = coords.prefix(4).compactMap { (item: Any) -> Double? in
-                asDouble(item)
-            }
-            if nums.count == 4 {
-                // Gemini Vision box_2d order: [ymin, xmin, ymax, xmax] in 0..1000
-                let ymin = nums[0]
-                let xmin = nums[1]
-                let ymax = nums[2]
-                let xmax = nums[3]
-                let maxCoord = max(max(ymin, xmin), max(ymax, xmax))
-                let scale: Double = (maxCoord > 0.0 && maxCoord <= 1.0) ? 1.0 : 1000.0
-                let top01 = clamp01(min(ymin, ymax) / scale)
-                let bottom01 = clamp01(max(ymin, ymax) / scale)
-                let left01 = clamp01(min(xmin, xmax) / scale)
-                let right01 = clamp01(max(xmin, xmax) / scale)
-                return (
-                    found: true,
-                    left01: left01,
-                    top01: top01,
-                    right01: right01,
-                    bottom01: bottom01,
-                    label: label,
-                    reason: reason
-                )
-            }
-        }
-
-        if let xRaw = asDouble(dict["x"]), let yRaw = asDouble(dict["y"]) {
-            let cx = normalizeCoord(xRaw)
-            let cy = normalizeCoord(yRaw)
-            let w = asDouble(dict["width"]).map { (v: Double) -> Double in normalizeSpan(v, fallback: 0.16) } ?? 0.16
-            let h = asDouble(dict["height"]).map { (v: Double) -> Double in normalizeSpan(v, fallback: 0.10) } ?? 0.10
-            let left01 = clamp01(cx - w / 2.0)
-            let right01 = clamp01(cx + w / 2.0)
-            let top01 = clamp01(cy - h / 2.0)
-            let bottom01 = clamp01(cy + h / 2.0)
-            return (
-                found: true,
-                left01: left01,
-                top01: top01,
-                right01: right01,
-                bottom01: bottom01,
-                label: label,
-                reason: reason
-            )
-        }
-
-        return nil
-    }
-
-    private static func parsePlainLines(_ raw: String, preset: VisualOverlayPreset) -> [VisualEntryItem] {
-        let lines = raw.components(separatedBy: CharacterSet.newlines)
-        var out: [VisualEntryItem] = []
-        for line in lines {
-            if out.count >= maxItems { break }
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            out.append(makePlainLineItem(trimmed, preset: preset))
-        }
-        return out
-    }
-
-    private static func makePlainLineItem(_ line: String, preset: VisualOverlayPreset) -> VisualEntryItem {
-        var working = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        var isDone = false
-
-        // Strip leading bullet markers (-, *, •, –, —)
-        let bulletPrefixes = ["- ", "• ", "* ", "– ", "— "]
-        for prefix in bulletPrefixes {
-            if working.hasPrefix(prefix) {
-                working = String(working.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-                break
-            }
-        }
-
-        // Check markdown checkboxes ([x], [ ])
-        if working.hasPrefix("[x] ") || working.hasPrefix("[X] ") {
-            isDone = true
-            working = String(working.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-        } else if working.hasPrefix("[ ] ") {
-            working = String(working.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-        }
-
-        // Strip leading step numbers like "1. " or "02) " (preserve timestamps like "09:30")
-        if let range = working.range(of: #"^\d{1,2}[.)]\s+"#, options: .regularExpression) {
-            working = String(working[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-        }
-
-        let status = isDone ? "done" : ""
-
-        if preset == .stats {
-            if let sepIdx = working.firstIndex(of: ":") {
-                let left = String(working[..<sepIdx]).trimmingCharacters(in: .whitespaces)
-                let right = String(working[working.index(after: sepIdx)...]).trimmingCharacters(in: .whitespaces)
-                if !left.isEmpty && !right.isEmpty {
-                    return VisualEntryItem(title: left, detail: "", time: "", status: status, value: right, done: isDone)
-                }
-            }
-        } else if preset == .timeline {
-            if let timeRange = working.range(of: #"^\d{1,2}:\d{2}(?:\s?[AaPp][Mm])?"#, options: .regularExpression) {
-                let timePart = String(working[timeRange]).trimmingCharacters(in: .whitespaces)
-                let rest = String(working[timeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                if let sepRange = rest.range(of: #"^[-–—|:]\s*"#, options: .regularExpression) {
-                    let titlePart = String(rest[sepRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    if !timePart.isEmpty && !titlePart.isEmpty {
-                        return VisualEntryItem(title: titlePart, detail: "", time: timePart, status: status, value: "", done: isDone)
-                    }
-                }
-            }
-        }
-
-        return VisualEntryItem(title: working, detail: "", time: "", status: status, value: "", done: isDone)
-    }
-
-    private static func cleanLineText(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     static func stripCodeFences(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```") {
@@ -1573,7 +1433,7 @@ enum VisualOverlayParser {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func firstString(in dict: [String: Any], keys: [String]) -> String {
+    static func firstString(in dict: [String: Any], keys: [String]) -> String {
         for key in keys {
             if let s = dict[key] as? String {
                 let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1584,15 +1444,6 @@ enum VisualOverlayParser {
             }
         }
         return ""
-    }
-
-    private static func firstBool(in dict: [String: Any], keys: [String]) -> Bool {
-        for key in keys {
-            if let b = optionalBool(in: dict, key: key) {
-                return b
-            }
-        }
-        return false
     }
 
     private static func optionalBool(in dict: [String: Any], key: String) -> Bool? {
@@ -1629,19 +1480,6 @@ enum VisualOverlayParser {
         max(0.0, min(1.0, value))
     }
 
-    static func normalizeCoord(_ value: Double) -> Double {
-        if value >= 0.0 && value <= 1.0 {
-            return value
-        }
-        return clamp01(value / 1000.0)
-    }
-
-    static func normalizeSpan(_ value: Double, fallback: Double) -> Double {
-        guard value > 0.0 else { return fallback }
-        let normalized = value <= 1.0 ? value : (value / 1000.0)
-        return max(0.04, min(0.95, normalized))
-    }
-
     static func collectShapeTargets(_ shapes: [DrawShape]) -> [String] {
         var seen = Set<String>()
         var ordered: [String] = []
@@ -1659,13 +1497,14 @@ enum VisualOverlayParser {
     }
 }
 
-/// Shared multi-target Vision grounding helper used by `DrawOnScreenTool` and `ShowVisualOverlayTool(preset="draw")`.
+/// Shared multi-target Vision grounding helper used by `DrawOnScreenTool` when `shapes_json` includes target labels.
 private enum DrawVisionGrounder {
     static func groundIfNeeded(
         shapes: [DrawShape],
+        inspectScreen: Bool,
         ctx: ToolRuntimeContext
     ) async -> (shapes: [DrawShape], attachToSharedImage: Bool, note: String, error: String?) {
-        let sharedJpeg = ctx.sharedImageProvider()
+        let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
         let targets = VisualOverlayParser.collectShapeTargets(shapes)
         guard !targets.isEmpty, let jpegData = sharedJpeg else {
             return (shapes, sharedJpeg != nil, "", nil)
@@ -1706,7 +1545,7 @@ private enum DrawVisionGrounder {
     }
 }
 
-/// MainActor observable store managing active holographic visual overlays, stacking (max 8), and TTL timers.
+/// MainActor observable store managing active screen-marker drawings and holographic scene projections (max 8 stacked).
 @MainActor
 final class VisualOverlayStore: ObservableObject {
     static let maxActiveOverlays = 8
@@ -1778,6 +1617,10 @@ final class VisualOverlayStore: ObservableObject {
 }
 
 private enum VisualToolArgHelper {
+    static let validAccentNames: Set<String> = [
+        "theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink"
+    ]
+
     static func stringArg(_ args: [String: Any], _ key: String) -> String {
         ((args[key] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1803,8 +1646,7 @@ private enum VisualToolArgHelper {
     static func normalizeAccent(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
-        let valid: Set<String> = ["theme", "amber", "cyan", "emerald", "red", "white"]
-        if valid.contains(lower) {
+        if validAccentNames.contains(lower) {
             return lower
         }
         let hexCheck = VisualOverlayHtmlBuilder.sanitizeHexColor(trimmed, fallback: "")
@@ -1814,245 +1656,30 @@ private enum VisualToolArgHelper {
         return "theme"
     }
 
-    static func parseShapesArg(_ args: [String: Any]) -> [DrawShape] {
+    static func parseShapesArg(_ args: [String: Any], defaultBrush: DrawBrush) -> [DrawShape] {
         if let directArray = args["shapes_json"] as? [Any] {
-            return VisualOverlayParser.parseDrawShapeArray(directArray)
+            return VisualOverlayParser.parseDrawShapeArray(directArray, defaultBrush: defaultBrush)
         }
         if let directShapes = args["shapes"] as? [Any] {
-            return VisualOverlayParser.parseDrawShapeArray(directShapes)
+            return VisualOverlayParser.parseDrawShapeArray(directShapes, defaultBrush: defaultBrush)
         }
         if let directDict = args["shapes_json"] as? [String: Any] {
-            return VisualOverlayParser.parseDrawShapesFromJsonObject(directDict)
+            return VisualOverlayParser.parseDrawShapesFromJsonObject(directDict, defaultBrush: defaultBrush)
         }
         let rawStr = stringArg(args, "shapes_json")
         if !rawStr.isEmpty {
-            return VisualOverlayParser.parseDrawShapes(raw: rawStr)
+            return VisualOverlayParser.parseDrawShapes(raw: rawStr, defaultBrush: defaultBrush)
         }
         let fallbackStr = stringArg(args, "shapes")
         if !fallbackStr.isEmpty {
-            return VisualOverlayParser.parseDrawShapes(raw: fallbackStr)
+            return VisualOverlayParser.parseDrawShapes(raw: fallbackStr, defaultBrush: defaultBrush)
         }
         return []
     }
 }
 
-/// Projects a Stark holographic visual overlay (`custom`, `timeline`, `bullet_points`, `steps`, `stats`, `highlight`, `circle`, `callout`, `draw`).
-struct ShowVisualOverlayTool: JarvisTool {
-    private let overlayStore: VisualOverlayStore
-
-    init(store: VisualOverlayStore) {
-        self.overlayStore = store
-    }
-
-    let spec = ToolSpec(
-        name: "show_visual_overlay",
-        description: "Projects a Stark holographic visual overlay over J.A.R.V.I.S. or a shared screenshot/photo. Use preset='custom' with 'html' or 'svg' to build bespoke self-made diagrams, charts, tables, gauges, or interactive offline widgets inside a Stark dark glass card; use fast presets ('timeline', 'bullet_points', 'steps', 'stats') for structured HUD cards; use ('highlight', 'circle', 'callout') or 'draw' (with 'shapes_json') for direct screen/image annotations with optional Gemini Vision target grounding.",
-        riskLevel: .safe,
-        params: [
-            ToolParamSpec(
-                "preset",
-                "string",
-                "Visual preset: 'custom' (self-made HTML/CSS/SVG/Canvas widget), 'timeline', 'bullet_points', 'steps', 'stats', 'highlight', 'circle', 'callout', or 'draw'.",
-                required: true,
-                enumValues: ["custom", "timeline", "bullet_points", "highlight", "circle", "callout", "steps", "stats", "draw"]
-            ),
-            ToolParamSpec("title", "string", "Optional heading or annotation label text."),
-            ToolParamSpec("subtitle", "string", "Optional subtitle, explanation, or context line."),
-            ToolParamSpec("items_json", "string", "For HUD cards (timeline, bullet_points, steps, stats): JSON array of items or plain newline-separated lines."),
-            ToolParamSpec("html", "string", "For preset='custom': self-contained HTML/CSS/SVG/JS markup rendered inside a sandboxed offline Stark HUD card. Use CSS vars --accent, --accent-soft, --text, --muted, --border."),
-            ToolParamSpec("svg", "string", "Shorthand for preset='custom': raw <svg>...</svg> graphic rendered inside the Stark HUD card."),
-            ToolParamSpec("shapes_json", "string", "For preset='draw': JSON array of drawing shapes (freehand, line, arrow, rect, circle, text, svg_path) in 0..1000 or 0..1 coordinates."),
-            ToolParamSpec("card_width", "number", "Optional width in points for preset='custom' cards (default 420, clamped to screen)."),
-            ToolParamSpec("card_height", "number", "Optional height in points for preset='custom' cards (default 360, clamped to screen)."),
-            ToolParamSpec("target", "string", "For highlight/circle/callout: natural-language target to locate on the shared screenshot/photo via Gemini Vision."),
-            ToolParamSpec("x", "number", "Optional horizontal center coordinate (0..1000, or 0..1) for highlight/circle/callout."),
-            ToolParamSpec("y", "number", "Optional vertical center coordinate (0..1000, or 0..1) for highlight/circle/callout."),
-            ToolParamSpec("width", "number", "Optional box width (0..1000, or 0..1) for highlight/circle/callout."),
-            ToolParamSpec("height", "number", "Optional box height (0..1000, or 0..1) for highlight/circle/callout."),
-            ToolParamSpec(
-                "position",
-                "string",
-                "HUD card anchor position (default top_right).",
-                enumValues: ["top_right", "top_left", "top_center", "bottom_right", "bottom_left", "center"]
-            ),
-            ToolParamSpec(
-                "accent_color",
-                "string",
-                "Accent color override ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', or #RRGGBB hex).",
-                enumValues: ["theme", "amber", "cyan", "emerald", "red", "white"]
-            ),
-            ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 25 for custom/draw, 18 for cards, 10 for annotations; 0 stays until dismissed)."),
-            ToolParamSpec("replace", "boolean", "If true (default), replaces existing overlays; if false, stacks alongside active overlays.")
-        ]
-    )
-
-    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
-        let presetRaw = VisualToolArgHelper.stringArg(args, "preset")
-        guard !presetRaw.isEmpty else {
-            return .fail("Missing required 'preset' parameter.")
-        }
-
-        let preset = VisualOverlayPreset.fromWire(presetRaw)
-        var title = VisualToolArgHelper.stringArg(args, "title")
-        let subtitle = VisualToolArgHelper.stringArg(args, "subtitle")
-        let target = VisualToolArgHelper.stringArg(args, "target")
-        let position = VisualToolArgHelper.normalizePosition(VisualToolArgHelper.stringArg(args, "position"))
-        let accentColor = VisualToolArgHelper.normalizeAccent(VisualToolArgHelper.stringArg(args, "accent_color"))
-        let replace = VisualToolArgHelper.boolArg(args, "replace", defaultValue: true)
-
-        let defaultDuration: Double
-        if preset == .custom || preset == .draw {
-            defaultDuration = 25.0
-        } else if preset.isScreenAnnotation {
-            defaultDuration = 10.0
-        } else {
-            defaultDuration = 18.0
-        }
-        let durationSec = max(0.0, VisualOverlayParser.asDouble(args["duration_sec"]) ?? defaultDuration)
-
-        let htmlRaw = VisualToolArgHelper.stringArg(args, "html")
-        let svgRaw = VisualToolArgHelper.stringArg(args, "svg")
-        let combinedHtml = !htmlRaw.isEmpty ? htmlRaw : svgRaw
-        let cardWidth = VisualOverlayParser.asDouble(args["card_width"]) ?? 420.0
-        let cardHeight = VisualOverlayParser.asDouble(args["card_height"]) ?? 360.0
-
-        if preset == .custom && combinedHtml.isEmpty {
-            return .fail("preset='custom' requires non-empty 'html' or 'svg' markup.")
-        }
-
-        var drawShapes: [DrawShape] = []
-        if preset == .draw {
-            drawShapes = VisualToolArgHelper.parseShapesArg(args)
-            if drawShapes.isEmpty {
-                return .fail("preset='draw' requires non-empty 'shapes_json' with valid drawing shapes.")
-            }
-        }
-
-        let items: [VisualEntryItem]
-        if preset == .custom || preset == .draw {
-            items = []
-        } else if let directArray = args["items_json"] as? [Any] {
-            items = VisualOverlayParser.parseJsonArray(directArray, preset: preset)
-        } else if let directItems = args["items"] as? [Any] {
-            items = VisualOverlayParser.parseJsonArray(directItems, preset: preset)
-        } else {
-            let itemsRaw = VisualToolArgHelper.stringArg(args, "items_json")
-            items = VisualOverlayParser.parseItems(preset: preset, raw: itemsRaw)
-        }
-
-        let xArg = VisualOverlayParser.asDouble(args["x"])
-        let yArg = VisualOverlayParser.asDouble(args["y"])
-        let wArg = VisualOverlayParser.asDouble(args["width"])
-        let hArg = VisualOverlayParser.asDouble(args["height"])
-
-        var left01 = 0.28
-        var top01 = 0.32
-        var right01 = 0.72
-        var bottom01 = 0.56
-        var attachToSharedImage = false
-        var groundingNote = ""
-
-        if preset == .draw {
-            let grounded = await DrawVisionGrounder.groundIfNeeded(shapes: drawShapes, ctx: ctx)
-            if let err = grounded.error {
-                return .fail(err)
-            }
-            drawShapes = grounded.shapes
-            attachToSharedImage = grounded.attachToSharedImage
-            groundingNote = grounded.note
-        } else if preset.isScreenAnnotation {
-            let sharedJpeg = ctx.sharedImageProvider()
-            if let xVal = xArg, let yVal = yArg {
-                let cx = VisualOverlayParser.normalizeCoord(xVal)
-                let cy = VisualOverlayParser.normalizeCoord(yVal)
-                let defaultW: Double = preset == .callout ? 0.14 : 0.24
-                let defaultH: Double = preset == .callout ? 0.10 : 0.16
-                let w = wArg.map { (v: Double) -> Double in VisualOverlayParser.normalizeSpan(v, fallback: defaultW) } ?? defaultW
-                let h = hArg.map { (v: Double) -> Double in VisualOverlayParser.normalizeSpan(v, fallback: defaultH) } ?? defaultH
-                left01 = VisualOverlayParser.clamp01(cx - w / 2.0)
-                right01 = VisualOverlayParser.clamp01(cx + w / 2.0)
-                top01 = VisualOverlayParser.clamp01(cy - h / 2.0)
-                bottom01 = VisualOverlayParser.clamp01(cy + h / 2.0)
-                attachToSharedImage = (sharedJpeg != nil)
-            } else if !target.isEmpty, let jpegData = sharedJpeg {
-                let visionPrompt = """
-                Locate the exact UI element or object on this image matching: "\(target)".
-                Return ONLY a valid JSON object:
-                {"found": true, "box_2d": [ymin, xmin, ymax, xmax], "label": "short label", "reason": "brief reason"}
-                Coordinates in box_2d MUST be integers from 0 to 1000 relative to the full image (ymin=top, xmin=left, ymax=bottom, xmax=right).
-                If the target is not visible, return {"found": false, "label": "", "reason": "why it is not visible"}.
-                """
-                let visionSystem = "You are J.A.R.V.I.S. precision visual grounding core. Output strictly raw JSON only, no markdown or extra text."
-                do {
-                    let rawVision = try await ctx.geminiFactory().analyzeImage(
-                        jpegData: jpegData,
-                        prompt: visionPrompt,
-                        systemInstruction: visionSystem
-                    )
-                    if let parsedBox = VisualOverlayParser.parseVisionBox(raw: rawVision) {
-                        if !parsedBox.found {
-                            let reasonSuffix = parsedBox.reason.isEmpty ? "." : ": \(parsedBox.reason)"
-                            return .fail("Could not locate '\(target)' on the shared image\(reasonSuffix)")
-                        }
-                        left01 = parsedBox.left01
-                        top01 = parsedBox.top01
-                        right01 = max(left01 + 0.04, parsedBox.right01)
-                        bottom01 = max(top01 + 0.04, parsedBox.bottom01)
-                        attachToSharedImage = true
-                        if title.isEmpty && !parsedBox.label.isEmpty {
-                            title = parsedBox.label
-                        }
-                        groundingNote = " (grounded on shared image)"
-                    } else if rawVision.lowercased().contains("api key") {
-                        return .fail(rawVision)
-                    } else {
-                        attachToSharedImage = true
-                        groundingNote = " (shared image preview)"
-                    }
-                } catch {
-                    return .fail("Vision grounding failed for '\(target)': \(error.localizedDescription)")
-                }
-            }
-        }
-
-        if title.isEmpty && !target.isEmpty {
-            title = target
-        }
-
-        let overlayId = "vis_\(UUID().uuidString.prefix(8))"
-        let now = Date()
-        let expiresAt: Date? = durationSec > 0.0 ? now.addingTimeInterval(durationSec) : nil
-
-        let item = VisualOverlayItem(
-            id: overlayId,
-            preset: preset,
-            title: title,
-            subtitle: subtitle,
-            items: items,
-            left01: left01,
-            top01: top01,
-            right01: right01,
-            bottom01: bottom01,
-            position: position,
-            accentColor: accentColor,
-            durationSec: durationSec,
-            createdAt: now,
-            expiresAt: expiresAt,
-            attachToSharedImage: attachToSharedImage,
-            html: combinedHtml,
-            shapes: drawShapes,
-            cardWidth: cardWidth,
-            cardHeight: cardHeight
-        )
-
-        await overlayStore.show(item, replace: replace)
-
-        let titleSummary = title.isEmpty ? "" : " '\(title)'"
-        return .ok("Projected \(preset.rawValue) visual overlay\(titleSummary) (overlay_id=\(overlayId))\(groundingNote).")
-    }
-}
-
-/// Draws glowing vector and freehand annotations directly over the J.A.R.V.I.S. workspace or a shared screenshot/photo.
+/// Draws live screen-marker strokes (marker, highlighter, pen, neon) directly over the workspace or a shared photo/screenshot.
+/// Supports both instant direct `shapes_json` and Vision Scene Marker Artist mode via `prompt`.
 struct DrawOnScreenTool: JarvisTool {
     private let overlayStore: VisualOverlayStore
 
@@ -2062,37 +1689,134 @@ struct DrawOnScreenTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "draw_on_screen",
-        description: "Draws glowing Stark vector & freehand sketches directly over the J.A.R.V.I.S. canvas or a shared screenshot/photo (pass-through & layered by default). Supports freehand strokes, lines, curved arrows, rectangles, circles/ellipses, text labels/badges, and SVG paths in 0..1000 or 0..1 coordinates, plus automatic single-pass Gemini Vision multi-target grounding via 'target', 'from_target', and 'to_target'.",
+        description: "Draws live screen-marker strokes (marker, highlighter, pen, neon) directly over the J.A.R.V.I.S. workspace or a shared photo/screenshot. Pass 'shapes_json' for instant 0ms vector/freehand strokes (with optional multi-target Vision grounding via target/from_target/to_target), OR pass 'prompt' for Vision Scene Marker Artist mode (automatically routes via ModelRouter to Hydrogen, Neon, or Carbon and aligns marker strokes directly onto objects in the shared photo when inspect_screen=true).",
         riskLevel: .safe,
         params: [
+            ToolParamSpec("prompt", "string", "Natural-language drawing instruction for the Vision Scene Marker Artist (e.g. 'Circle the lighthouse and draw a marker arrow to the storm cloud')."),
+            ToolParamSpec("shapes_json", "string", "Optional JSON array of direct shapes (freehand|line|arrow|rect|circle|text|svg_path) in 0..1000 or 0..1 coordinates with optional brush, delay_ms, color, stroke_width, smooth, closed, fill, dashed, curve, corner_radius, badge, text_size, label, text, svg_path, target, from_target, to_target."),
             ToolParamSpec(
-                "shapes_json",
+                "brush",
                 "string",
-                "JSON array of drawing shapes. Each shape has 'type' (freehand|line|arrow|rect|circle|text|svg_path), coordinates (0..1000 or 0..1, or box_2d), optional styling (color, stroke_width, smooth, closed, fill, dashed, curve, corner_radius, badge, text_size, label, text, svg_path), and optional Vision grounding ('target', 'from_target', 'to_target').",
-                required: true
+                "Default brush style: 'marker' (bold felt marker), 'highlighter' (wide translucent chisel), 'pen' (crisp fine ink), or 'neon' (glowing Stark laser).",
+                enumValues: ["marker", "highlighter", "pen", "neon"]
             ),
-            ToolParamSpec("title", "string", "Optional short label shown in the top-right dismiss pill."),
-            ToolParamSpec("accent_color", "string", "Default accent color ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', or #RRGGBB hex)."),
-            ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 25, clamped 0..180; 0 stays until dismissed)."),
-            ToolParamSpec("replace", "boolean", "If false (default), layers this sketch onto existing drawings; if true, replaces active overlays.")
+            ToolParamSpec("inspect_screen", "boolean", "When true (default), inspects the currently shared photo/screenshot with Gemini Vision so marker strokes align pixel-accurately onto the real scene."),
+            ToolParamSpec(
+                "complexity",
+                "string",
+                "Optional model tier override for prompt artist mode: 'auto' (default), 'simple' (Hydrogen), 'complex' (Neon), or 'frontier' (Carbon).",
+                enumValues: ["auto", "simple", "complex", "frontier"]
+            ),
+            ToolParamSpec("title", "string", "Optional short title shown on the clear pill."),
+            ToolParamSpec(
+                "accent_color",
+                "string",
+                "Default color override ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', 'yellow', 'pink', or #RRGGBB hex).",
+                enumValues: ["theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink"]
+            ),
+            ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 30, clamped 0..180; 0 stays until dismissed)."),
+            ToolParamSpec("replace", "boolean", "If false (default), layers new strokes onto existing drawings; if true, replaces active overlays.")
         ]
     )
 
     func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
-        let parsedShapes = VisualToolArgHelper.parseShapesArg(args)
-        guard !parsedShapes.isEmpty else {
-            return .fail("Missing or invalid 'shapes_json' — provide a JSON array of drawing shapes (freehand, line, arrow, rect, circle, text, svg_path).")
-        }
-
+        let prompt = VisualToolArgHelper.stringArg(args, "prompt")
+        let brush = DrawBrush.fromWire(VisualToolArgHelper.stringArg(args, "brush"))
+        let inspectScreen = VisualToolArgHelper.boolArg(args, "inspect_screen", defaultValue: true)
+        let complexity = VisualToolArgHelper.stringArg(args, "complexity").isEmpty
+            ? "auto"
+            : VisualToolArgHelper.stringArg(args, "complexity")
         let title = VisualToolArgHelper.stringArg(args, "title")
         let accentColor = VisualToolArgHelper.normalizeAccent(VisualToolArgHelper.stringArg(args, "accent_color"))
         let replace = VisualToolArgHelper.boolArg(args, "replace", defaultValue: false)
-        let rawDuration = VisualOverlayParser.asDouble(args["duration_sec"]) ?? 25.0
+        let rawDuration = VisualOverlayParser.asDouble(args["duration_sec"]) ?? 30.0
         let durationSec = min(180.0, max(0.0, rawDuration))
 
-        let grounded = await DrawVisionGrounder.groundIfNeeded(shapes: parsedShapes, ctx: ctx)
-        if let err = grounded.error {
-            return .fail(err)
+        let directShapes = VisualToolArgHelper.parseShapesArg(args, defaultBrush: brush)
+        var finalShapes: [DrawShape] = []
+        var attachToSharedImage = false
+        var modelUsed = ""
+        var detailNote = ""
+
+        if !directShapes.isEmpty {
+            let grounded = await DrawVisionGrounder.groundIfNeeded(
+                shapes: directShapes,
+                inspectScreen: inspectScreen,
+                ctx: ctx
+            )
+            if let err = grounded.error {
+                return .fail(err)
+            }
+            finalShapes = grounded.shapes
+            attachToSharedImage = grounded.attachToSharedImage
+            detailNote = grounded.note
+        } else if !prompt.isEmpty {
+            let apiKey = ctx.keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !apiKey.isEmpty else {
+                return .fail("Gemini API key is required for AI scene marker drawing. Add it in Settings -> AI Engine.")
+            }
+
+            let route = ModelRouter.route(
+                text: prompt,
+                settings: ctx.settingsProvider(),
+                taskKind: .draw,
+                requestedComplexity: complexity
+            )
+            let artistClient = GeminiClient(
+                provider: .gemini,
+                apiKey: apiKey,
+                model: route.model,
+                thinkingLevel: route.thinkingLevel
+            )
+            let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
+            let sceneContext = sharedJpeg != nil
+                ? "An exact photo/screenshot is attached. Inspect the real visual regions and objects carefully, and align EVERY circle, freehand stroke, arrow, highlight, and label directly onto those exact coordinates (0..1000)."
+                : "No photo is attached; compose a clean, well-balanced sketch across the 0..1000 workspace canvas leaving breathing room around edges (80..920)."
+
+            let artistPrompt = """
+            Draw the following live screen-marker annotation:
+            "\(prompt)"
+
+            Default brush: \(brush.rawValue)
+            Default accent: \(accentColor)
+            \(sceneContext)
+
+            Return ONLY a raw JSON array of 1 to 28 shape objects (no markdown fences, no commentary).
+            Supported shape types in 0..1000 normalized coordinates:
+            - {"type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|#RRGGBB","stroke_width":5,"smooth":true,"closed":false,"delay_ms":0,"label":""}
+            - {"type":"arrow","x1":200,"y1":300,"x2":500,"y2":450,"curve":0.2,"brush":"\(brush.rawValue)","color":"amber","stroke_width":5,"delay_ms":150,"label":"short label"}
+            - {"type":"line","x1":100,"y1":700,"x2":850,"y2":700,"brush":"\(brush.rawValue)","dashed":false,"color":"cyan","delay_ms":100}
+            - {"type":"rect","x1":200,"y1":200,"x2":500,"y2":400,"brush":"\(brush.rawValue)","fill":false,"corner_radius":12,"color":"yellow","delay_ms":200,"label":""}
+            - {"type":"circle","cx":500,"cy":500,"rx":120,"ry":90,"brush":"\(brush.rawValue)","fill":false,"color":"pink","delay_ms":250,"label":""}
+            - {"type":"text","x":500,"y":120,"text":"Concise Label","badge":true,"text_size":15,"color":"white","delay_ms":300}
+            - {"type":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","brush":"\(brush.rawValue)","color":"cyan","stroke_width":5,"delay_ms":200}
+
+            Use staggered delay_ms (0, 140, 280, 420...) so strokes draw naturally one after another like a human hand with a real \(brush.rawValue).
+            """
+            let artistSystem = "You are J.A.R.V.I.S. Vision Scene Marker Artist. Output strictly a raw JSON array of drawing shape objects with zero prose or code fences."
+
+            do {
+                let rawJson = try await artistClient.generateDeepResponse(
+                    prompt: artistPrompt,
+                    imageJpeg: sharedJpeg,
+                    systemInstruction: artistSystem,
+                    maxOutputTokens: 2400
+                )
+                let generated = VisualOverlayParser.parseDrawShapes(raw: rawJson, defaultBrush: brush)
+                guard !generated.isEmpty else {
+                    return .fail("Scene marker artist did not produce valid drawing shapes for '\(prompt)'.")
+                }
+                finalShapes = generated
+                attachToSharedImage = (sharedJpeg != nil)
+                modelUsed = route.model
+                detailNote = sharedJpeg != nil
+                    ? " via \(route.model) (scene-grounded on shared image)"
+                    : " via \(route.model)"
+            } catch {
+                return .fail("Scene marker artist failed: \(error.localizedDescription)")
+            }
+        } else {
+            return .fail("Provide either 'shapes_json' or 'prompt' for draw_on_screen.")
         }
 
         let overlayId = "drw_\(UUID().uuidString.prefix(8))"
@@ -2101,28 +1825,225 @@ struct DrawOnScreenTool: JarvisTool {
 
         let item = VisualOverlayItem(
             id: overlayId,
-            preset: .draw,
+            kind: .draw,
+            projectionMode: .fullscreen,
             title: title,
-            subtitle: "",
-            items: [],
+            html: "",
+            shapes: finalShapes,
+            modelUsed: modelUsed,
             position: "top_right",
             accentColor: accentColor,
             durationSec: durationSec,
             createdAt: now,
             expiresAt: expiresAt,
-            attachToSharedImage: grounded.attachToSharedImage,
-            html: "",
-            shapes: grounded.shapes
+            attachToSharedImage: attachToSharedImage
         )
 
         await overlayStore.show(item, replace: replace)
 
         let titleSummary = title.isEmpty ? "" : " '\(title)'"
-        return .ok("Drew \(grounded.shapes.count) shape(s) on screen\(titleSummary) (overlay_id=\(overlayId))\(grounded.note).")
+        return .ok("Drew \(finalShapes.count) \(brush.rawValue) shape(s) on screen\(titleSummary) (overlay_id=\(overlayId))\(detailNote).")
     }
 }
 
-/// Dismisses a specific holographic visual overlay by ID, or clears all active overlays.
+/// Projects preset-free transparent animated scene overlays directly onto the workspace or shared photo,
+/// or floats bespoke interactive offline HTML/CSS/SVG/Canvas cards.
+struct ProjectOnScreenTool: JarvisTool {
+    private let overlayStore: VisualOverlayStore
+
+    init(store: VisualOverlayStore) {
+        self.overlayStore = store
+    }
+
+    let spec = ToolSpec(
+        name: "project_on_screen",
+        description: "Projects preset-free holographic visualisations directly onto the screen or shared photo. Use mode='fullscreen' (default) for transparent animated SVG/HTML scene projections aligned over the exact shared photo (e.g. animated water cycle over a photo of the sea and clouds) or across the workspace, OR mode='card' for a floating bespoke interactive HTML/CSS/SVG/Canvas card. Pass 'html'/'svg' directly OR pass 'prompt' for Vision Scene Projection mode (automatically routes via ModelRouter to Gemini 4 Neon MEDIUM or Gemini 4 Carbon MEDIUM).",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec("prompt", "string", "Natural-language scene projection or interactive widget request (e.g. 'Explain the water cycle with rising evaporation waves over the sea, condensation in the clouds, and falling rain')."),
+            ToolParamSpec("html", "string", "Optional self-contained offline HTML/CSS/SVG/Canvas/JS markup to project directly."),
+            ToolParamSpec("svg", "string", "Optional raw <svg>...</svg> shorthand to project directly."),
+            ToolParamSpec(
+                "mode",
+                "string",
+                "Projection mode: 'fullscreen' (default — transparent full-viewport / full-photo scene overlay) or 'card' (floating Stark glass card).",
+                enumValues: ["fullscreen", "card"]
+            ),
+            ToolParamSpec("inspect_screen", "boolean", "When true (default), inspects the currently shared photo/screenshot with Gemini Vision so transparent animated elements align directly over the exact photo regions."),
+            ToolParamSpec(
+                "complexity",
+                "string",
+                "Optional model tier override for prompt projection mode: 'auto' (default), 'simple' (Hydrogen), 'complex' (Neon), or 'frontier' (Carbon).",
+                enumValues: ["auto", "simple", "complex", "frontier"]
+            ),
+            ToolParamSpec("title", "string", "Optional short title shown in the projection pill or card header."),
+            ToolParamSpec(
+                "position",
+                "string",
+                "Card anchor position when mode='card' (default top_right).",
+                enumValues: ["top_right", "top_left", "top_center", "bottom_right", "bottom_left", "center"]
+            ),
+            ToolParamSpec("card_width", "number", "Optional width in points for mode='card' (default 420)."),
+            ToolParamSpec("card_height", "number", "Optional height in points for mode='card' (default 360)."),
+            ToolParamSpec(
+                "accent_color",
+                "string",
+                "Accent color override ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', 'yellow', 'pink', or #RRGGBB hex).",
+                enumValues: ["theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink"]
+            ),
+            ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 30, clamped 0..300; 0 stays until dismissed)."),
+            ToolParamSpec("replace", "boolean", "If true (default), replaces active overlays; if false, stacks alongside active overlays.")
+        ]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        let prompt = VisualToolArgHelper.stringArg(args, "prompt")
+        let htmlRaw = VisualToolArgHelper.stringArg(args, "html")
+        let svgRaw = VisualToolArgHelper.stringArg(args, "svg")
+        let directMarkup = !htmlRaw.isEmpty ? htmlRaw : svgRaw
+
+        let mode = ProjectionMode.fromWire(VisualToolArgHelper.stringArg(args, "mode"))
+        let inspectScreen = VisualToolArgHelper.boolArg(args, "inspect_screen", defaultValue: true)
+        let complexity = VisualToolArgHelper.stringArg(args, "complexity").isEmpty
+            ? "auto"
+            : VisualToolArgHelper.stringArg(args, "complexity")
+        let title = VisualToolArgHelper.stringArg(args, "title")
+        let position = VisualToolArgHelper.normalizePosition(VisualToolArgHelper.stringArg(args, "position"))
+        let accentColor = VisualToolArgHelper.normalizeAccent(VisualToolArgHelper.stringArg(args, "accent_color"))
+        let cardWidth = VisualOverlayParser.asDouble(args["card_width"]) ?? 420.0
+        let cardHeight = VisualOverlayParser.asDouble(args["card_height"]) ?? 360.0
+        let replace = VisualToolArgHelper.boolArg(args, "replace", defaultValue: true)
+        let rawDuration = VisualOverlayParser.asDouble(args["duration_sec"]) ?? 30.0
+        let durationSec = min(300.0, max(0.0, rawDuration))
+
+        let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
+        var finalHtml = ""
+        var attachToSharedImage = false
+        var modelUsed = ""
+        var detailNote = ""
+
+        if !directMarkup.isEmpty {
+            finalHtml = VisualOverlayParser.stripCodeFences(directMarkup)
+            attachToSharedImage = (mode == .fullscreen && sharedJpeg != nil)
+            if attachToSharedImage {
+                detailNote = " (projected onto shared image)"
+            }
+        } else if !prompt.isEmpty {
+            let apiKey = ctx.keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !apiKey.isEmpty else {
+                return .fail("Gemini API key is required for AI scene projection. Add it in Settings -> AI Engine.")
+            }
+
+            let route = ModelRouter.route(
+                text: prompt,
+                settings: ctx.settingsProvider(),
+                taskKind: .project,
+                requestedComplexity: complexity
+            )
+            let projClient = GeminiClient(
+                provider: .gemini,
+                apiKey: apiKey,
+                model: route.model,
+                thinkingLevel: route.thinkingLevel
+            )
+
+            let projPrompt: String
+            let projSystem: String
+            if mode == .fullscreen && sharedJpeg != nil {
+                projPrompt = """
+                Create a transparent full-frame animated SVG/HTML holographic scene projection directly over the attached photo for:
+                "\(prompt)"
+
+                Requirements:
+                1. Inspect the exact visual regions in the attached photo (e.g. sea/water surface, sky/clouds, mountains, objects, UI regions) and align every animated graphic, flow arrow, wave, particle, and callout pill precisely onto those exact coordinates using an inline `<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" style="width:100%;height:100%;background:transparent;">`.
+                2. Background MUST stay 100% transparent so the underlying photo shines through completely unobstructed.
+                3. Include smooth, vivid CSS `@keyframes` animations (e.g. rising wavy heat/evaporation lines, swirling condensation loops, falling rain droplets, pulsing flow paths, glowing arrowheads).
+                4. Style every text label inside a crisp compact dark translucent pill (`rgba(8, 10, 16, 0.78)` with subtle colored border) so labels remain razor-sharp over both bright sky and dark water.
+                5. 100% self-contained offline markup — ZERO external URLs, CDNs, scripts, or web fonts.
+                Output ONLY raw HTML/SVG markup with zero markdown fences or prose.
+                """
+                projSystem = "You are J.A.R.V.I.S. Vision Scene Projection Architect. Output strictly clean, transparent-background, self-contained animated HTML/SVG markup aligned to the attached photo."
+            } else if mode == .fullscreen {
+                projPrompt = """
+                Create a transparent full-viewport animated SVG/HTML holographic projection for:
+                "\(prompt)"
+
+                Requirements:
+                1. Use an inline responsive `<svg viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid meet" style="width:100%;height:100%;background:transparent;">` or transparent positioned HTML with smooth CSS `@keyframes` animations.
+                2. Background MUST stay 100% transparent (never paint a solid full-screen backdrop).
+                3. Use crisp Stark holographic contrast, legible dark translucent label pills, and `--accent` / `#52D6FC` / `#F0B44C` / `#34D399` highlights.
+                4. 100% self-contained offline markup — ZERO external URLs, CDNs, or web fonts.
+                Output ONLY raw HTML/SVG markup with zero markdown fences or prose.
+                """
+                projSystem = "You are J.A.R.V.I.S. Holographic Projection Architect. Output strictly clean, transparent-background, self-contained animated HTML/SVG markup."
+            } else {
+                projPrompt = """
+                Build a bespoke, self-contained offline interactive HTML/CSS/SVG/Canvas widget card for:
+                "\(prompt)"
+
+                Requirements:
+                1. Style using Stark HUD CSS variables (`--accent`, `--accent-soft`, `--text`, `--muted`, `--border`) on a transparent background (the host provides the dark glass card frame).
+                2. Keep layout clean, responsive, legible, and visually rich (diagrams, live SVG charts, gauges, tables, or interactive controls).
+                3. 100% offline — ZERO external URLs, CDNs, or remote images.
+                Output ONLY raw HTML/SVG markup with zero markdown fences or prose.
+                """
+                projSystem = "You are J.A.R.V.I.S. Interactive HUD Widget Architect. Output strictly clean, self-contained offline HTML/SVG markup."
+            }
+
+            do {
+                let rawMarkup = try await projClient.generateDeepResponse(
+                    prompt: projPrompt,
+                    imageJpeg: sharedJpeg,
+                    systemInstruction: projSystem,
+                    maxOutputTokens: 3600
+                )
+                let cleaned = VisualOverlayParser.stripCodeFences(rawMarkup).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty, cleaned.contains("<"), cleaned.contains(">") else {
+                    return .fail("Scene projection model did not return valid HTML/SVG markup for '\(prompt)'.")
+                }
+                finalHtml = cleaned
+                attachToSharedImage = (mode == .fullscreen && sharedJpeg != nil)
+                modelUsed = route.model
+                detailNote = attachToSharedImage
+                    ? " via \(route.model) (scene-projected onto shared image)"
+                    : " via \(route.model)"
+            } catch {
+                return .fail("Scene projection failed: \(error.localizedDescription)")
+            }
+        } else {
+            return .fail("Provide 'prompt', 'html', or 'svg' for project_on_screen.")
+        }
+
+        let overlayId = "prj_\(UUID().uuidString.prefix(8))"
+        let now = Date()
+        let expiresAt: Date? = durationSec > 0.0 ? now.addingTimeInterval(durationSec) : nil
+
+        let item = VisualOverlayItem(
+            id: overlayId,
+            kind: .project,
+            projectionMode: mode,
+            title: title,
+            html: finalHtml,
+            shapes: [],
+            modelUsed: modelUsed,
+            position: position,
+            accentColor: accentColor,
+            cardWidth: cardWidth,
+            cardHeight: cardHeight,
+            durationSec: durationSec,
+            createdAt: now,
+            expiresAt: expiresAt,
+            attachToSharedImage: attachToSharedImage
+        )
+
+        await overlayStore.show(item, replace: replace)
+
+        let titleSummary = title.isEmpty ? "" : " '\(title)'"
+        return .ok("Projected \(mode.rawValue) visual\(titleSummary) (overlay_id=\(overlayId))\(detailNote).")
+    }
+}
+
+/// Dismisses a specific active drawing or projection by ID, or erases all active visuals when omitted.
 struct DismissVisualOverlayTool: JarvisTool {
     private let overlayStore: VisualOverlayStore
 
@@ -2132,10 +2053,10 @@ struct DismissVisualOverlayTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "dismiss_visual_overlay",
-        description: "Dismisses an active holographic visual overlay by overlay_id, or clears all active visual overlays when overlay_id is omitted.",
+        description: "Dismisses a specific active drawing or projection by overlay_id, or erases all active drawings and projections when overlay_id is omitted.",
         riskLevel: .safe,
         params: [
-            ToolParamSpec("overlay_id", "string", "Optional overlay_id to dismiss. Leave empty to dismiss all active visual overlays.")
+            ToolParamSpec("overlay_id", "string", "Optional overlay_id to dismiss. Leave empty to clear all active drawings and projections.")
         ]
     )
 
