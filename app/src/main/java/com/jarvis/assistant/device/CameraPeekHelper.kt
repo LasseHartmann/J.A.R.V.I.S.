@@ -15,21 +15,26 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.ExifInterface
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import android.view.Surface
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
 /**
- * Headless Camera2 single-frame rear-camera capture for Jarvis Camera Peek ("What am I looking at?").
- * Opens the back camera briefly, lets auto-exposure settle, grabs one oriented JPEG <= 1080px, and closes cleanly.
+ * Headless Camera2 single-frame rear/front camera capture for Jarvis Camera Peek
+ * ("What am I looking at?") and the Floating Image Canvas Window (v5.9.0).
+ * Opens the requested camera briefly, grabs one properly oriented JPEG <= maxDimension, and closes cleanly.
  */
 object CameraPeekHelper {
 
@@ -39,6 +44,15 @@ object CameraPeekHelper {
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
 
+    fun normalizeLens(raw: String?): String {
+        val clean = raw?.trim()?.lowercase().orEmpty()
+        return if (clean in setOf("front", "selfie", "user", "facing_front", "vorne", "frontkamera")) {
+            "front"
+        } else {
+            "back"
+        }
+    }
+
     @SuppressLint("MissingPermission")
     suspend fun captureRearCameraJpeg(context: Context, maxDimension: Int = 1080): Pair<ByteArray?, String> =
         captureCameraJpeg(context, lens = "back", maxDimension = maxDimension)
@@ -47,7 +61,8 @@ object CameraPeekHelper {
     suspend fun captureCameraJpeg(
         context: Context,
         lens: String = "back",
-        maxDimension: Int = 1080
+        maxDimension: Int = 1280,
+        unmirrorFront: Boolean = false
     ): Pair<ByteArray?, String> =
         withContext(Dispatchers.IO) {
             if (!hasCameraPermission(context)) {
@@ -57,18 +72,31 @@ object CameraPeekHelper {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
                 ?: return@withContext null to "Camera service unavailable on this device."
 
-            val wantFront = lens.trim().lowercase() in setOf("front", "selfie")
+            val normalizedLens = normalizeLens(lens)
+            val wantFront = normalizedLens == "front"
+            val lensLabel = if (wantFront) "front" else "rear"
             val cameraId = findCameraId(manager, wantFront)
-                ?: return@withContext null to "No ${if (wantFront) "front" else "rear"} camera found."
+                ?: return@withContext null to "No $lensLabel camera found on this device."
 
             val characteristics = runCatching { manager.getCameraCharacteristics(cameraId) }.getOrNull()
-            val sensorOrientation = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val sensorOrientation = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (wantFront) 270 else 90
+            val deviceRotationDegrees = resolveDisplayRotationDegrees(context)
+            val jpegOrientation = computeJpegOrientation(
+                sensorOrientation = sensorOrientation,
+                deviceRotationDegrees = deviceRotationDegrees,
+                isFrontFacing = wantFront
+            )
+            val afModes = characteristics?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            val supportsContinuousAf = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true
+
             val map = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
+            val targetMax = maxDimension.coerceIn(480, 2048)
             val chosen = jpegSizes
-                .filter { maxOf(it.width, it.height) <= 1600 && minOf(it.width, it.height) >= 480 }
-                .minByOrNull { kotlin.math.abs(maxOf(it.width, it.height) - 1280) }
-                ?: jpegSizes.minByOrNull { it.width * it.height }
+                .filter { maxOf(it.width, it.height) <= maxOf(1600, targetMax) && minOf(it.width, it.height) >= 480 }
+                .minByOrNull { kotlin.math.abs(maxOf(it.width, it.height) - targetMax) }
+                ?: jpegSizes.minByOrNull { kotlin.math.abs(maxOf(it.width, it.height) - targetMax) }
+                ?: jpegSizes.firstOrNull()
             val capW = chosen?.width ?: 1280
             val capH = chosen?.height ?: 720
 
@@ -102,7 +130,7 @@ object CameraPeekHelper {
                 )
 
                 cameraDevice = withTimeoutOrNull(3_500L) { deviceDeferred.await() }
-                    ?: return@withContext null to "Unable to open rear camera (may be busy or blocked in background)."
+                    ?: return@withContext null to "Unable to open $lensLabel camera (may be busy or blocked in background)."
 
                 val imageDeferred = CompletableDeferred<ByteArray?>()
                 imageReader.setOnImageAvailableListener({ reader ->
@@ -137,27 +165,34 @@ object CameraPeekHelper {
                 cameraDevice.createCaptureSession(sessionConfig)
 
                 captureSession = withTimeoutOrNull(3_000L) { sessionDeferred.await() }
-                    ?: return@withContext null to "Camera capture session configuration failed."
+                    ?: return@withContext null to "Unable to configure $lensLabel camera capture session."
 
                 val reqBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(imageReader.surface)
                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    if (supportsContinuousAf) {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    }
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
-                    set(CaptureRequest.JPEG_QUALITY, 82.toByte())
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                    set(CaptureRequest.JPEG_QUALITY, 85.toByte())
                 }
                 captureSession.capture(reqBuilder.build(), null, handler)
 
-                val rawJpeg = withTimeoutOrNull(4_000L) { imageDeferred.await() }
-                    ?: return@withContext null to "Timed out waiting for camera frame."
+                val rawJpeg = withTimeoutOrNull(4_500L) { imageDeferred.await() }
+                    ?: return@withContext null to "Timed out waiting for $lensLabel camera frame."
 
-                val normalized = normalizeJpeg(rawJpeg, maxDimension)
-                Log.i(TAG, "Captured rear camera frame: ${normalized.size / 1024} KB (sensor=${sensorOrientation}deg)")
-                normalized to "Captured camera frame (${normalized.size / 1024} KB)."
+                val normalized = normalizeJpeg(
+                    rawJpeg = rawJpeg,
+                    maxDim = targetMax,
+                    horizontalFlip = wantFront && unmirrorFront
+                )
+                Log.i(TAG, "Captured $lensLabel camera frame: ${normalized.size / 1024} KB (sensor=${sensorOrientation}deg, jpegOrient=${jpegOrientation}deg)")
+                normalized to "Captured $lensLabel camera frame (${normalized.size / 1024} KB)."
             } catch (err: Throwable) {
-                Log.w(TAG, "Camera peek failed: ${err.message}")
-                null to "Camera peek failed: ${err.message}"
+                Log.w(TAG, "Camera peek ($lensLabel) failed: ${err.message}")
+                null to "Failed to capture $lensLabel camera: ${err.message}"
             } finally {
                 runCatching { captureSession?.close() }
                 runCatching { cameraDevice?.close() }
@@ -167,27 +202,95 @@ object CameraPeekHelper {
             }
         }
 
+    internal fun computeJpegOrientation(
+        sensorOrientation: Int,
+        deviceRotationDegrees: Int,
+        isFrontFacing: Boolean
+    ): Int {
+        val normDevice = ((deviceRotationDegrees % 360) + 360) % 360
+        return if (isFrontFacing) {
+            (sensorOrientation + normDevice) % 360
+        } else {
+            (sensorOrientation - normDevice + 360) % 360
+        }
+    }
+
+    private fun resolveDisplayRotationDegrees(context: Context): Int = runCatching {
+        @Suppress("DEPRECATION")
+        val rot = (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+            ?.defaultDisplay
+            ?.rotation
+            ?: Surface.ROTATION_0
+        when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }.getOrDefault(0)
+
     private fun findCameraId(manager: CameraManager, front: Boolean): String? = runCatching {
         val targetFacing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
         manager.cameraIdList.firstOrNull { id ->
             val facing = manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
             facing == targetFacing
-        } ?: manager.cameraIdList.firstOrNull()
+        }
     }.getOrNull()
 
-    private fun normalizeJpeg(rawJpeg: ByteArray, maxDim: Int): ByteArray {
+    private fun normalizeJpeg(rawJpeg: ByteArray, maxDim: Int, horizontalFlip: Boolean = false): ByteArray {
         val bmp = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size) ?: return rawJpeg
+        val exifOrientation = runCatching {
+            ExifInterface(ByteArrayInputStream(rawJpeg))
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val transform = Matrix()
+        var needsTransform = false
+        when (exifOrientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
+                transform.postScale(-1f, 1f); needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_180 -> {
+                transform.postRotate(180f); needsTransform = true
+            }
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                transform.postScale(1f, -1f); needsTransform = true
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                transform.postRotate(90f); transform.postScale(-1f, 1f); needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> {
+                transform.postRotate(90f); needsTransform = true
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                transform.postRotate(270f); transform.postScale(-1f, 1f); needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> {
+                transform.postRotate(270f); needsTransform = true
+            }
+        }
+        if (horizontalFlip) {
+            transform.postScale(-1f, 1f)
+            needsTransform = true
+        }
+
         val longest = maxOf(bmp.width, bmp.height)
-        val outBmp = if (longest > maxDim) {
+        if (longest > maxDim) {
             val scale = maxDim.toFloat() / longest.toFloat()
-            val m = Matrix().apply { postScale(scale, scale) }
-            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
+            transform.postScale(scale, scale)
+            needsTransform = true
+        }
+
+        val outBmp = if (needsTransform) {
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, transform, true).also {
                 if (it !== bmp) bmp.recycle()
             }
-        } else bmp
+        } else {
+            bmp
+        }
 
         val baos = ByteArrayOutputStream()
-        outBmp.compress(Bitmap.CompressFormat.JPEG, 80, baos)
+        outBmp.compress(Bitmap.CompressFormat.JPEG, 85, baos)
         outBmp.recycle()
         return baos.toByteArray()
     }

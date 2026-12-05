@@ -10,6 +10,7 @@ import com.jarvis.assistant.agent.JarvisState
 import com.jarvis.assistant.agent.LlmClient
 import com.jarvis.assistant.agent.OpenAiCompatibleLlmClient
 import com.jarvis.assistant.agent.TokenUsageTracker
+import com.jarvis.assistant.assist.ImageCanvasManager
 import com.jarvis.assistant.assist.JarvisAmbientIndicator
 import com.jarvis.assistant.assist.JarvisTaskCoordinator
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
@@ -39,6 +40,7 @@ class JarvisAppContainer(context: Context) {
     val voiceEngine = JarvisVoiceEngine(appContext)
     val geminiLiveClient = GeminiLiveClient()
     val visualOverlayManager = JarvisVisualOverlayManager(settingsStore)
+    val imageCanvasManager = ImageCanvasManager(appContext = appContext, settingsStore = settingsStore)
 
     lateinit var taskCoordinator: JarvisTaskCoordinator
         private set
@@ -85,7 +87,8 @@ class JarvisAppContainer(context: Context) {
                 taskCoordinator.clearRemoteControlTarget()
             }
         },
-        visualOverlayManager = visualOverlayManager
+        visualOverlayManager = visualOverlayManager,
+        imageCanvasManager = imageCanvasManager
     )
 
     val orchestrator = JarvisOrchestrator(

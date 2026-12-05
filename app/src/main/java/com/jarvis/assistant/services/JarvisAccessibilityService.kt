@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -34,6 +35,9 @@ class JarvisAccessibilityService : AccessibilityService() {
             val container = (applicationContext as? JarvisApplication)?.container
             container?.ambientIndicator?.attachHost(this)
             container?.visualOverlayManager?.attachHost(this)
+            (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.let { wm ->
+                container?.imageCanvasManager?.attachWindowHost(wm, this, isAccessibilityHost = true)
+            }
         }
         Log.i(TAG, "JarvisAccessibilityService connected (canPerformGestures=true)")
     }
@@ -54,6 +58,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             val container = (applicationContext as? JarvisApplication)?.container
             container?.ambientIndicator?.detachHost(this)
             container?.visualOverlayManager?.detachHost(this)
+            container?.imageCanvasManager?.detachWindowHost(this)
         }
         if (instance === this) {
             instance = null

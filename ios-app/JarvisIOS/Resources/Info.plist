@@ -115,7 +115,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>J.A.R.V.I.S. uses the camera for Gemini Camera Vision and scanning the Windows PC Link QR code.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>J.A.R.V.I.S. saves desktop screenshots beamed from your linked Windows PC into Photos.</string>
+	<string>J.A.R.V.I.S. saves edited canvas images and desktop screenshots into Photos.</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>J.A.R.V.I.S. reads and creates calendar events when you ask.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>

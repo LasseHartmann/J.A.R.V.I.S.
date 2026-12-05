@@ -182,7 +182,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("5.8.0");
+  const [appVersion, setAppVersion] = useState("5.9.0");
   const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
   const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
   const [resettingTokens, setResettingTokens] = useState(false);
@@ -241,6 +241,11 @@ export const HudView: React.FC = () => {
       }
       if (data.token_usage) {
         setTokenUsage(data.token_usage);
+      }
+      if (Array.isArray(data.image_canvases) && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
+        for (const c of data.image_canvases) {
+          void window.jarvisDesktop.imageCanvasOpenOrUpdate(c);
+        }
       }
       setWakeRunning(Boolean(data.wake_word_running));
       setWakeError(data.wake_word_error || "");
@@ -387,6 +392,25 @@ export const HudView: React.FC = () => {
             }
             if (msg.telemetry) setTelemetry(msg.telemetry);
             setWakeRunning(Boolean(msg.wake_word_running));
+            if (Array.isArray(msg.image_canvases) && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
+              for (const c of msg.image_canvases) {
+                void window.jarvisDesktop.imageCanvasOpenOrUpdate(c);
+              }
+            }
+          } else if (msg.type === "image_canvas_updated") {
+            if (msg.canvas && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
+              void window.jarvisDesktop.imageCanvasOpenOrUpdate(msg.canvas);
+            }
+          } else if (msg.type === "image_canvas_closed") {
+            if (window.jarvisDesktop?.imageCanvasClose) {
+              void window.jarvisDesktop.imageCanvasClose(
+                msg.window_id ? String(msg.window_id) : undefined
+              );
+            }
+          } else if (msg.type === "image_canvas_visibility") {
+            if (window.jarvisDesktop?.imageCanvasSetTemporaryHidden) {
+              void window.jarvisDesktop.imageCanvasSetTemporaryHidden(Boolean(msg.hidden));
+            }
           } else if (msg.type === "state") {
             const nextState = (msg.state || "IDLE") as JarvisState;
             setState(nextState);

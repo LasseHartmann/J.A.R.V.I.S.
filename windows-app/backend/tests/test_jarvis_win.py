@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.8.0"
-    assert is_newer_version("5.9.0", "5.8.0") is True
-    assert is_newer_version("5.10.0", "5.8.0") is True
-    assert is_newer_version("5.8.0", "5.8.0") is False
-    assert is_newer_version("5.7.1", "5.8.0") is False
+    assert __version__ == "5.9.0"
+    assert is_newer_version("5.10.0", "5.9.0") is True
+    assert is_newer_version("6.0.0", "5.9.0") is True
+    assert is_newer_version("5.9.0", "5.9.0") is False
+    assert is_newer_version("5.8.0", "5.9.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.8.0"
-        assert body["build"] == 37
+        assert body["version"] == "5.9.0"
+        assert body["build"] == 38
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -5565,6 +5565,369 @@ async def test_v580_orchestrator_dynamic_max_steps_live_usage_and_rest_ws_endpoi
             assert reset_res["token_usage"]["total_tokens"] == 0
             assert reset_res["token_usage"]["formatted_total"] == "£0.0000"
             assert client.get("/about").json()["token_usage"]["request_count"] == 0
+
+
+def test_v590_image_canvas_all_operations() -> None:
+    """Verifies all 25+ Pillow/NumPy image canvas operations (geometry, color/tone, filters, regions, caption, draw)."""
+    from PIL import Image, ImageDraw
+    from jarvis_win.tools.image_canvas import apply_image_operations
+
+    def _sample_img(w: int = 400, h: int = 300) -> Image.Image:
+        img = Image.new("RGB", (w, h), (30, 50, 90))
+        d = ImageDraw.Draw(img)
+        d.rectangle((0, 0, w // 2, h // 2), fill=(220, 60, 40))
+        d.rectangle((w // 2, 0, w, h // 2), fill=(40, 190, 90))
+        d.rectangle((0, h // 2, w // 2, h), fill=(50, 90, 220))
+        d.rectangle((w // 2, h // 2, w, h), fill=(230, 200, 60))
+        return img
+
+    base = _sample_img()
+    base_arr = np.asarray(base)
+
+    # 1) Geometry: box crop, aspect crops, rotate, flip, resize (scale + dims), border
+    cropped, app_c = apply_image_operations(base, [{"op": "crop", "box": [100, 100, 900, 900]}])
+    assert cropped.size == (320, 240) and app_c
+
+    for aspect, expected_ratio in (("1:1", 1.0), ("16:9", 16 / 9), ("4:3", 4 / 3), ("9:16", 9 / 16)):
+        ac, a_desc = apply_image_operations(base, [{"op": "crop", "aspect": aspect}])
+        assert a_desc and abs((ac.width / ac.height) - expected_ratio) < 0.03
+
+    rot90, r_desc = apply_image_operations(base, [{"op": "rotate", "degrees": 90}])
+    assert rot90.size == (300, 400) and r_desc
+    rot45, _ = apply_image_operations(base, [{"op": "rotate", "degrees": 45}])
+    assert rot45.width > base.width and rot45.height > base.height
+
+    fh, _ = apply_image_operations(base, [{"op": "flip", "direction": "horizontal"}])
+    assert fh.getpixel((10, 10)) == base.getpixel((base.width - 11, 10))
+    fv, _ = apply_image_operations(base, [{"op": "flip", "direction": "vertical"}])
+    assert fv.getpixel((10, 10)) == base.getpixel((10, base.height - 11))
+
+    rs_dims, _ = apply_image_operations(base, [{"op": "resize", "width": 200, "height": 150}])
+    assert rs_dims.size == (200, 150)
+    rs_scale, _ = apply_image_operations(base, [{"op": "resize", "scale": 0.5}])
+    assert rs_scale.size == (200, 150)
+
+    bordered, _ = apply_image_operations(base, [{"op": "border", "width": 12, "color": "amber"}])
+    assert bordered.size == (424, 324)
+    assert bordered.getpixel((2, 2)) == (240, 180, 76)
+
+    # 2) Color & Tone: brightness, contrast, saturation, warmth, sharpness, auto_enhance
+    for op in (
+        {"op": "brightness", "factor": 1.35},
+        {"op": "contrast", "factor": 1.4},
+        {"op": "saturation", "factor": 0.3},
+        {"op": "warmth", "amount": 0.45},
+        {"op": "warmth", "amount": -0.45},
+        {"op": "sharpness", "factor": 2.2},
+        {"op": "auto_enhance"},
+    ):
+        out, desc = apply_image_operations(base, [op])
+        assert out.size == base.size and len(desc) == 1
+        assert not np.array_equal(np.asarray(out), base_arr)
+
+    # 3) Filters: grayscale, sepia, invert, blur, pixelate, posterize, vignette, sketch, edge_detect
+    gray, _ = apply_image_operations(base, [{"op": "grayscale"}])
+    gp = gray.getpixel((20, 20))
+    assert gp[0] == gp[1] == gp[2]
+
+    inv, _ = apply_image_operations(base, [{"op": "invert"}])
+    assert inv.getpixel((20, 20)) == tuple(255 - c for c in base.getpixel((20, 20)))
+
+    for fop in (
+        {"op": "sepia", "strength": 1.0},
+        {"op": "blur", "radius": 6},
+        {"op": "pixelate", "block_size": 20},
+        {"op": "posterize", "bits": 2},
+        {"op": "vignette", "strength": 0.75},
+        {"op": "sketch"},
+        {"op": "edge_detect"},
+    ):
+        out, desc = apply_image_operations(base, [fop])
+        assert out.size == base.size and len(desc) == 1
+        assert not np.array_equal(np.asarray(out), base_arr)
+
+    # 4) Privacy & Focus Regions (0..1000 [x1,y1,x2,y2])
+    blur_reg, d_br = apply_image_operations(base, [{"op": "blur_region", "box": [400, 400, 600, 600], "radius": 16}])
+    assert d_br == ["blur_region"] and not np.array_equal(np.asarray(blur_reg), base_arr)
+    assert blur_reg.getpixel((10, 10)) == base.getpixel((10, 10))
+
+    pix_reg, d_pr = apply_image_operations(base, [{"op": "pixelate_region", "box": [400, 400, 600, 600], "block_size": 16}])
+    assert d_pr == ["pixelate_region"] and pix_reg.getpixel((10, 10)) == base.getpixel((10, 10))
+
+    red_reg, d_rr = apply_image_operations(
+        base, [{"op": "redact_region", "box": [100, 100, 350, 300], "color": "black", "label": "SECRET"}]
+    )
+    assert d_rr == ["redact_region"] and red_reg.getpixel((45, 35)) == (15, 23, 42)
+
+    spot_reg, d_sr = apply_image_operations(
+        base, [{"op": "spotlight_region", "box": [100, 100, 400, 400], "dim": 0.7, "color": "cyan"}]
+    )
+    assert d_sr == ["spotlight_region"]
+    # Inside spotlight stayed bright; outside darkened
+    assert sum(spot_reg.getpixel((100, 75))) > sum(spot_reg.getpixel((380, 280)))
+
+    # 5) Caption bars (overlay + extend)
+    cap_ov, d_co = apply_image_operations(base, [{"op": "caption", "text": "Bottom Stark Caption", "position": "bottom"}])
+    assert cap_ov.size == base.size and d_co == ["caption (bottom)"]
+    cap_ex, d_ce = apply_image_operations(
+        base, [{"op": "caption", "text": "Top Extended Header", "position": "top", "mode": "extend"}]
+    )
+    assert cap_ex.height > base.height and d_ce == ["caption (top)"]
+
+    # 6) Drawing: freehand (4 brushes), line, arrow, rect, rounded_rect, circle, ellipse, text, textbox (5 styles)
+    draw_shapes = [
+        {"type": "freehand", "brush": "marker", "points": [[100, 100], [220, 140], [310, 200]], "color": "amber", "stroke_width": 8},
+        {"type": "freehand", "brush": "highlighter", "points": [[100, 300], [450, 300]], "color": "yellow", "stroke_width": 24},
+        {"type": "freehand", "brush": "pen", "points": [[500, 120], [600, 180], [680, 140]], "color": "black", "stroke_width": 3},
+        {"type": "freehand", "brush": "neon", "points": [[600, 400], [800, 450], [900, 380]], "color": "cyan", "stroke_width": 6},
+        {"type": "line", "from": [50, 50], "to": [250, 50], "color": "white", "dashed": True},
+        {"type": "arrow", "from": [120, 750], "to": [450, 550], "curve": 0.25, "color": "red", "label": "Target"},
+        {"type": "rect", "box": [500, 500, 700, 680], "color": "emerald", "fill": True},
+        {"type": "rounded_rect", "box": [720, 500, 940, 680], "color": "pink", "corner_radius": 18},
+        {"type": "circle", "x": 200, "y": 550, "radius": 80, "color": "blue"},
+        {"type": "ellipse", "x": 380, "y": 200, "rx": 90, "ry": 45, "color": "purple"},
+        {"type": "text", "x": 500, "y": 80, "text": "Annotated", "size": 20, "color": "white", "badge": True},
+    ]
+    for idx, style_name in enumerate(("glass", "paper", "sticky", "transparent", "outline")):
+        draw_shapes.append(
+            {
+                "type": "textbox",
+                "x": 40 + idx * 180,
+                "y": 720,
+                "width": 170,
+                "title": style_name,
+                "text": f"Style {style_name}\nLine 2",
+                "box_style": style_name,
+                "color": "navy" if style_name == "paper" else "amber",
+            }
+        )
+    drawn, d_dr = apply_image_operations(base, [{"op": "draw", "shapes": draw_shapes}])
+    assert drawn.size == base.size and d_dr == [f"draw ({len(draw_shapes)} shapes)"]
+    assert not np.array_equal(np.asarray(drawn), base_arr)
+
+
+@pytest.mark.asyncio
+async def test_v590_image_canvas_manager_tools_vision_and_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests ImageCanvasManager, 20-step Undo/Redo/Reset, Privacy Shield + auto-hide, 4-window cap,
+    Vision-guided edit_image_window, control_image_window, Persona, and all /image-canvas REST endpoints."""
+    import io
+    from PIL import Image
+    from jarvis_win import APP_BUILD, BUILD_NUMBER, __version__
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.tools import image_canvas as ic_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.image_canvas import (
+        MAX_CANVAS_WINDOWS,
+        MAX_HISTORY_STEPS,
+        ImageCanvasManager,
+        image_canvas_tools,
+    )
+
+    assert __version__ == "5.9.0" and APP_BUILD == 38 and BUILD_NUMBER == 38
+
+    def _make_jpeg(rgb: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", size, rgb).save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    cam_jpg = _make_jpeg((180, 70, 50), (320, 240))
+    scr_jpg = _make_jpeg((40, 120, 200), (640, 360))
+    monkeypatch.setattr(ic_mod, "capture_camera_jpegs_sync", lambda sel="0", max_width=1600: [("Camera 0 (USB Cam, 320x240)", cam_jpg)])
+    monkeypatch.setattr(ic_mod, "capture_monitors_jpeg_sync", lambda mon="primary", max_width=1920: [("Monitor 1 (Primary, 640x360)", scr_jpg)])
+    monkeypatch.setattr(ic_mod, "get_foreground_window_title", lambda: "Visual Studio Code")
+
+    events: list[dict] = []
+
+    async def _emit(payload: dict) -> None:
+        events.append(payload)
+
+    mgr = ImageCanvasManager(emit_ui=_emit)
+    tools = image_canvas_tools(mgr)
+    assert [t.spec.name for t in tools] == [
+        "capture_image_window",
+        "edit_image_window",
+        "control_image_window",
+    ]
+    cap_tool, edit_tool, ctrl_tool = tools
+
+    store = SettingsStore(tmp_path / "v590_ic_settings.json")
+    store.update({"gemini_api_key": "fake-v590-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v590_ic.db")
+
+    vision_calls: list[dict] = []
+
+    class _FakeCanvasVisionClient:
+        def __init__(self, model=None, thinking=None) -> None:
+            self.model = model
+            self.thinking = thinking
+
+        async def analyze_images(
+            self, images, prompt, system_instruction="", max_output_tokens=2048, response_mime_type=None
+        ):
+            vision_calls.append(
+                {
+                    "model": self.model,
+                    "thinking": self.thinking,
+                    "max_output_tokens": max_output_tokens,
+                    "response_mime_type": response_mime_type,
+                    "prompt": prompt,
+                }
+            )
+            if "Image Canvas Edit Request:" in prompt:
+                return json.dumps(
+                    {
+                        "operations": [
+                            {"op": "draw", "shapes": [{"type": "arrow", "from": [100, 100], "to": [500, 500], "color": "amber"}]},
+                            {"op": "caption", "text": "Vision Edited", "position": "bottom"},
+                        ]
+                    }
+                )
+            return "A vibrant test canvas with an amber arrow and caption."
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _FakeCanvasVisionClient(m, t),
+        phone_hub=None,
+        notify_ui=_emit,
+        image_canvas_manager=mgr,
+    )
+
+    # 1) Capture camera + analyze_prompt
+    r_cam = await cap_tool.execute(
+        {"source": "camera", "camera": "0", "title": "Desk Cam", "position": "top_left", "analyze_prompt": "What do you see?"},
+        ctx,
+    )
+    assert r_cam.success and r_cam.data is not None
+    wid1 = r_cam.data["window_id"]
+    assert r_cam.data["canvas"]["width"] == 320 and r_cam.data["canvas"]["height"] == 240
+    assert r_cam.data["analysis"] is not None
+
+    # 2) Screen capture automatically broadcasts image_canvas_visibility hidden=True then False when windows exist + supports region_box
+    events.clear()
+    r_scr = await cap_tool.execute(
+        {"source": "screen", "monitor": "primary", "region_box": "[0, 0, 500, 500]", "title": "Region Shot"},
+        ctx,
+    )
+    assert r_scr.success and r_scr.data is not None
+    wid2 = r_scr.data["window_id"]
+    assert r_scr.data["canvas"]["width"] == 320 and r_scr.data["canvas"]["height"] == 180
+    vis_events = [e for e in events if e.get("type") == "image_canvas_visibility"]
+    assert [e["hidden"] for e in vis_events] == [True, False]
+
+    # 3) Privacy Shield blocks sensitive window capture
+    monkeypatch.setattr(ic_mod, "get_foreground_window_title", lambda: "1Password - Vault")
+    r_priv = await cap_tool.execute({"source": "screen"}, ctx)
+    assert r_priv.success is False and "Privacy Shield" in r_priv.output
+    monkeypatch.setattr(ic_mod, "get_foreground_window_title", lambda: "Visual Studio Code")
+
+    # 4) Vision-guided edit_image_window (LOW thinking, application/json, 8192 max_output_tokens)
+    vision_calls.clear()
+    r_vedit = await edit_tool.execute(
+        {"prompt": "Draw an arrow to the center and add a caption", "window_id": wid1, "brush": "marker"},
+        ctx,
+    )
+    assert r_vedit.success and r_vedit.data is not None
+    assert vision_calls[0]["thinking"] == "LOW"
+    assert vision_calls[0]["response_mime_type"] == "application/json"
+    assert vision_calls[0]["max_output_tokens"] == 8192
+    assert r_vedit.data["canvas"]["can_undo"] is True
+
+    # 5) 20-step Undo/Redo cap + Reset to Original
+    orig_bytes = mgr.get_session(wid1).original.tobytes()
+    for _ in range(23):
+        res_step = await edit_tool.execute({"operations_json": json.dumps([{"op": "invert"}]), "window_id": wid1}, ctx)
+        assert res_step.success
+    assert mgr.get_session(wid1).to_meta()["undo_depth"] == MAX_HISTORY_STEPS
+
+    r_undo = await ctrl_tool.execute({"action": "undo", "window_id": wid1}, ctx)
+    assert r_undo.success and r_undo.data["canvas"]["can_redo"] is True
+    r_redo = await ctrl_tool.execute({"action": "redo", "window_id": wid1}, ctx)
+    assert r_redo.success and r_redo.data["canvas"]["undo_depth"] == MAX_HISTORY_STEPS
+    r_reset = await ctrl_tool.execute({"action": "reset", "window_id": wid1}, ctx)
+    assert r_reset.success and mgr.get_session(wid1).current.tobytes() == orig_bytes
+
+    # 6) Move, Resize, Save PNG/JPEG to temp dir, Inspect
+    r_move = await ctrl_tool.execute({"action": "move", "window_id": wid1, "position": "bottom_left"}, ctx)
+    assert r_move.success and r_move.data["canvas"]["bounds"]["position"] == "bottom_left"
+    r_size = await ctrl_tool.execute({"action": "resize", "window_id": wid1, "size": "large"}, ctx)
+    assert r_size.success and r_size.data["canvas"]["bounds"]["width"] == 680 and r_size.data["canvas"]["bounds"]["height"] == 520
+
+    save_target = tmp_path / "saved_canvas.png"
+    r_save = await ctrl_tool.execute({"action": "save", "window_id": wid1, "filename": str(save_target)}, ctx)
+    assert r_save.success and save_target.is_file() and save_target.read_bytes().startswith(b"\x89PNG")
+
+    r_insp = await ctrl_tool.execute({"action": "inspect", "window_id": wid1, "question": "Describe edits"}, ctx)
+    assert r_insp.success and "arrow" in r_insp.output.lower()
+
+    # 7) Max 4 concurrent windows eviction
+    for i in range(4):
+        await cap_tool.execute({"source": "camera", "title": f"Extra {i}"}, ctx)
+    assert len(mgr.list_sessions()) == MAX_CANVAS_WINDOWS
+    r_close_all = await ctrl_tool.execute({"action": "close_all"}, ctx)
+    assert r_close_all.success and len(mgr.list_sessions()) == 0
+
+    # 8) FastAPI REST & WS integration + Persona + Tool Registration
+    persona_txt = build_system_prompt(store.current, "CPU 12%", "Not connected.", [], [])
+    assert "capture_image_window" in persona_txt and "edit_image_window" in persona_txt and "control_image_window" in persona_txt
+
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    live_names = [sp.name for sp in select_live_tools(app.state.runtime.registry.specs())]
+    assert len(CURATED_LIVE_TOOL_NAMES) <= MAX_LIVE_TOOLS
+    assert len(live_names) <= MAX_LIVE_TOOLS
+    for tname in ("capture_image_window", "edit_image_window", "control_image_window"):
+        assert app.state.runtime.registry.get(tname) is not None
+        assert tname in CURATED_LIVE_TOOL_NAMES
+        assert tname in live_names
+
+    monkeypatch.setenv("JARVIS_PICTURES_DIR", str(tmp_path / "jarvis_pics"))
+    with TestClient(app) as client:
+        # Capture directly via runtime manager to test all REST endpoints
+        meta_rest, err_rest = await app.state.runtime.image_canvas_manager.capture(source="camera", title="REST Canvas")
+        assert err_rest is None and meta_rest is not None
+        rwid = meta_rest["window_id"]
+
+        boot = client.get("/ui/bootstrap").json()
+        assert len(boot["image_canvases"]) == 1 and boot["image_canvases"][0]["window_id"] == rwid
+
+        lst = client.get("/image-canvas").json()
+        assert lst["ok"] is True and len(lst["canvases"]) == 1
+
+        png_resp = client.get(f"/image-canvas/{rwid}/image.png")
+        assert png_resp.status_code == 200
+        assert png_resp.headers["content-type"] == "image/png"
+        assert "no-store" in png_resp.headers.get("cache-control", "")
+        assert png_resp.content.startswith(b"\x89PNG")
+
+        ed_resp = client.post(f"/image-canvas/{rwid}/edit", json={"operations": [{"op": "grayscale"}, {"op": "rotate", "degrees": 90}]}).json()
+        assert ed_resp["ok"] is True and ed_resp["canvas"]["width"] == 240 and ed_resp["canvas"]["height"] == 320
+
+        st_resp = client.post(
+            f"/image-canvas/{rwid}/stroke",
+            json={"points": [[100, 100], [400, 400], [700, 200]], "color": "#F0B44C", "stroke_width": 8, "brush": "marker"},
+        ).json()
+        assert st_resp["ok"] is True and st_resp["canvas"]["can_undo"] is True
+
+        assert client.post(f"/image-canvas/{rwid}/undo").json()["ok"] is True
+        assert client.post(f"/image-canvas/{rwid}/redo").json()["ok"] is True
+        assert client.post(f"/image-canvas/{rwid}/reset").json()["ok"] is True
+
+        rt_resp = client.post(f"/image-canvas/{rwid}/retake", json={"source": "screen"}).json()
+        assert rt_resp["ok"] is True and rt_resp["canvas"]["source"] == "screen"
+
+        sv_resp = client.post(f"/image-canvas/{rwid}/save", json={"filename": "rest_saved.png"}).json()
+        assert sv_resp["ok"] is True and Path(sv_resp["path"]).is_file()
+
+        bd_resp = client.post(f"/image-canvas/{rwid}/bounds", json={"x": 120, "y": 80, "width": 500, "height": 400, "pinned": False}).json()
+        assert bd_resp["ok"] is True and bd_resp["canvas"]["bounds"]["pinned"] is False and bd_resp["canvas"]["bounds"]["width"] == 500
+
+        cl_resp = client.post(f"/image-canvas/{rwid}/close").json()
+        assert cl_resp["ok"] is True and cl_resp["closed"] == 1
+        assert client.get(f"/image-canvas/{rwid}/image.png").status_code == 404
+    db.close()
 
 
 

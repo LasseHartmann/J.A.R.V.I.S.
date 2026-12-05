@@ -17,6 +17,17 @@ contextBridge.exposeInMainWorld("jarvisDesktop", {
   setAutostart: (enabled: boolean) => ipcRenderer.invoke("desktop:setAutostart", enabled),
   getAutostart: () => ipcRenderer.invoke("desktop:getAutostart"),
   openExternal: (url: string) => ipcRenderer.invoke("desktop:openExternal", url),
+  imageCanvasOpenOrUpdate: (canvas: Record<string, unknown>) =>
+    ipcRenderer.invoke("imageCanvas:openOrUpdate", canvas),
+  imageCanvasClose: (windowId?: string) => ipcRenderer.invoke("imageCanvas:close", windowId),
+  imageCanvasSetBounds: (windowId: string, bounds: Record<string, unknown>) =>
+    ipcRenderer.invoke("imageCanvas:setBounds", { windowId, bounds }),
+  imageCanvasSetAlwaysOnTop: (windowId: string, pinned: boolean) =>
+    ipcRenderer.invoke("imageCanvas:setAlwaysOnTop", { windowId, pinned }),
+  imageCanvasSetTemporaryHidden: (hidden: boolean) =>
+    ipcRenderer.invoke("imageCanvas:setTemporaryHidden", Boolean(hidden)),
+  imageCanvasCopyPng: (payload: { windowId?: string; dataUrl?: string } | string) =>
+    ipcRenderer.invoke("imageCanvas:copyPng", payload),
   onOpenQr: (cb: () => void) => {
     const handler = () => cb();
     ipcRenderer.on("hud:openQr", handler);

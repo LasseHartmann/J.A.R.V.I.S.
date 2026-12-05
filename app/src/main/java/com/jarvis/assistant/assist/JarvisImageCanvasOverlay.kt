@@ -1,0 +1,1890 @@
+package com.jarvis.assistant.assist
+
+import android.annotation.SuppressLint
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.jarvis.assistant.agent.HudColorTheme
+import com.jarvis.assistant.data.SecureSettingsStore
+import com.jarvis.assistant.device.CameraPeekHelper
+import com.jarvis.assistant.services.JarvisAccessibilityService
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Immutable snapshot of the active floating Image Canvas session.
+ */
+data class ImageCanvasSnapshot(
+    val windowId: String,
+    val title: String,
+    val source: String,
+    val cameraLens: String,
+    val originalBytes: ByteArray,
+    val currentBytes: ByteArray,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val undoDepth: Int,
+    val redoDepth: Int,
+    val revision: Int,
+    val xPx: Int,
+    val yPx: Int,
+    val widthPx: Int,
+    val heightPx: Int,
+    val minimized: Boolean,
+    val visible: Boolean,
+    val statusBanner: String = ""
+) {
+    val canUndo: Boolean get() = undoDepth > 0
+    val canRedo: Boolean get() = redoDepth > 0
+}
+
+data class ImageCanvasActionResult(
+    val ok: Boolean,
+    val message: String,
+    val snapshot: ImageCanvasSnapshot? = null,
+    val appliedOps: List<String> = emptyList()
+)
+
+data class ImageCanvasSaveResult(
+    val ok: Boolean,
+    val message: String,
+    val displayName: String = "",
+    val uriString: String = ""
+)
+
+/**
+ * Thread-safe manager for the J.A.R.V.I.S. Floating Movable & Resizable Image Canvas Window (v5.9.0).
+ *
+ * Hosts a compact interactive Stark dark-glass window via `TYPE_ACCESSIBILITY_OVERLAY` (zero extra
+ * permissions when JarvisAccessibilityService is connected), with automatic `TYPE_APPLICATION_OVERLAY`
+ * fallback whenever `Settings.canDrawOverlays(context)` is granted.
+ *
+ * Maintains a 20-step compressed Undo/Redo history stack + Reset to Original, supports live touch
+ * drag-to-move, corner drag-to-resize, interactive finger drawing, minimize-to-pill, and clean
+ * 140ms temporary hide during live screen capture so it never captures itself.
+ */
+class ImageCanvasManager(
+    private val appContext: Context? = null,
+    private val settingsStore: SecureSettingsStore? = null,
+    private val workerDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val uiDispatcher: CoroutineDispatcher? = null,
+    private val screenMetricsProvider: (() -> ScreenMetricsSnapshot)? = null,
+    private val editBytesProcessor: ((ByteArray, List<JSONObject>, DrawBrush, Int) -> Pair<ByteArray, List<String>>?)? = null,
+    private val imageDimensionDecoder: ((ByteArray) -> Pair<Int, Int>?)? = null
+) {
+
+    data class ScreenMetricsSnapshot(
+        val widthPx: Int,
+        val heightPx: Int,
+        val density: Float,
+        val topInsetPx: Int,
+        val bottomInsetPx: Int
+    )
+
+    private class MutableSession(
+        val windowId: String,
+        var title: String,
+        var source: String,
+        var cameraLens: String,
+        var originalBytes: ByteArray,
+        var currentBytes: ByteArray,
+        var imageWidth: Int,
+        var imageHeight: Int,
+        val undoStack: ArrayDeque<ByteArray> = ArrayDeque(),
+        val redoStack: ArrayDeque<ByteArray> = ArrayDeque(),
+        var revision: Int = 1,
+        var xPx: Int = 24,
+        var yPx: Int = 140,
+        var widthPx: Int = 780,
+        var heightPx: Int = 820,
+        var minimized: Boolean = false,
+        var visible: Boolean = true,
+        var statusBanner: String = ""
+    ) {
+        fun toSnapshot(): ImageCanvasSnapshot = ImageCanvasSnapshot(
+            windowId = windowId,
+            title = title,
+            source = source,
+            cameraLens = cameraLens,
+            originalBytes = originalBytes,
+            currentBytes = currentBytes,
+            imageWidth = imageWidth,
+            imageHeight = imageHeight,
+            undoDepth = undoStack.size,
+            redoDepth = redoStack.size,
+            revision = revision,
+            xPx = xPx,
+            yPx = yPx,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            minimized = minimized,
+            visible = visible,
+            statusBanner = statusBanner
+        )
+    }
+
+    private val lock = Any()
+    private val workerScope = CoroutineScope(SupervisorJob() + workerDispatcher)
+    private var uiScope: CoroutineScope? = null
+
+    private val _activeCanvas = MutableStateFlow<ImageCanvasSnapshot?>(null)
+    val activeCanvas: StateFlow<ImageCanvasSnapshot?> = _activeCanvas.asStateFlow()
+
+    private var session: MutableSession? = null
+    private var statusClearJob: Job? = null
+
+    @Volatile
+    private var hostContext: Context? = null
+    @Volatile
+    private var hostWindowManager: WindowManager? = null
+    @Volatile
+    private var hostIsAccessibility: Boolean = false
+    private var renderJob: Job? = null
+    private var windowView: JarvisImageCanvasWindowView? = null
+    private var windowParams: WindowManager.LayoutParams? = null
+    private var windowAttached: Boolean = false
+    @Volatile
+    private var temporarilyHidden: Boolean = false
+
+    // Optional hooks for retake overrides (useful in tests or custom hosts)
+    var onRetakeCamera: (suspend (lens: String) -> Pair<ByteArray?, String>)? = null
+    var onRetakeScreen: (suspend () -> Pair<ByteArray?, String>)? = null
+
+    fun isHostAttached(): Boolean {
+        if (hostWindowManager != null && hostContext != null) return true
+        return canUseAppOverlayFallback()
+    }
+
+    fun isAccessibilityHostAttached(): Boolean = hostWindowManager != null && hostIsAccessibility
+
+    private fun canUseAppOverlayFallback(): Boolean {
+        val ctx = appContext ?: return false
+        return runCatching { Settings.canDrawOverlays(ctx) }.getOrDefault(false)
+    }
+
+    fun currentSnapshot(): ImageCanvasSnapshot? = _activeCanvas.value
+
+    fun attachWindowHost(
+        windowManager: WindowManager,
+        context: Context,
+        isAccessibilityHost: Boolean = true
+    ) {
+        val scope = ensureUiScope()
+        scope.launch {
+            detachHostInternal()
+            hostContext = context
+            hostWindowManager = windowManager
+            hostIsAccessibility = isAccessibilityHost
+            startObserving(scope)
+            Log.i(TAG, "Attached image canvas host (accessibility=$isAccessibilityHost)")
+        }
+    }
+
+    fun detachWindowHost(context: Context? = null) {
+        val scope = uiScope ?: return
+        scope.launch {
+            if (context == null || hostContext === context) {
+                detachHostInternal()
+                Log.i(TAG, "Detached image canvas host")
+            }
+        }
+    }
+
+    private fun ensureFallbackHostIfAvailable() {
+        if (hostWindowManager != null && hostContext != null) return
+        val ctx = appContext ?: return
+        if (!canUseAppOverlayFallback()) return
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+        attachWindowHost(wm, ctx, isAccessibilityHost = false)
+    }
+
+    /**
+     * Temporarily hides the floating canvas overlay window so `takeScreenshot()` never captures
+     * the floating image canvas itself. Waits 140ms on Main thread for SurfaceFlinger settle.
+     */
+    suspend fun <T> withTemporarilyHidden(block: suspend () -> T): T {
+        val hadAttached = windowAttached && windowView != null
+        if (!hadAttached) {
+            return block()
+        }
+        val mainDisp = uiDispatcher ?: Dispatchers.Main.immediate
+        temporarilyHidden = true
+        runCatching {
+            withContext(mainDisp) {
+                windowView?.visibility = View.INVISIBLE
+                windowView?.alpha = 0f
+            }
+        }
+        delay(SELF_CAPTURE_HIDE_SETTLE_MS)
+        return try {
+            block()
+        } finally {
+            temporarilyHidden = false
+            runCatching {
+                withContext(mainDisp) {
+                    if (windowAttached && session != null && session?.visible == true) {
+                        windowView?.alpha = 1f
+                        windowView?.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens a new image (or replaces the active window) in the floating canvas.
+     */
+    suspend fun openImage(
+        imageBytes: ByteArray,
+        source: String,
+        cameraLens: String = "back",
+        title: String = "",
+        position: String? = "top_right",
+        widthDp: Int? = null,
+        heightDp: Int? = null,
+        windowId: String? = null,
+        initialCropBox: DoubleArray? = null,
+        initialCropYMinFirst: Boolean = false
+    ): ImageCanvasActionResult = withContext(workerDispatcher) {
+        if (imageBytes.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "Cannot open empty image in canvas window.")
+        }
+
+        val normalizedBytes: ByteArray
+        val imgW: Int
+        val imgH: Int
+
+        if (editBytesProcessor != null) {
+            val maybeCropped = if (initialCropBox != null) {
+                val cropObj = JSONObject().put("op", "crop").put(
+                    if (initialCropYMinFirst) "box_2d" else "box",
+                    JSONArray().apply { initialCropBox.forEach { put(it) } }
+                )
+                editBytesProcessor.invoke(imageBytes, listOf(cropObj), DrawBrush.MARKER, activeThemePrimaryArgb())?.first
+                    ?: imageBytes
+            } else imageBytes
+            normalizedBytes = maybeCropped
+            val dims = imageDimensionDecoder?.invoke(normalizedBytes) ?: (1080 to 1440)
+            imgW = dims.first
+            imgH = dims.second
+        } else {
+            val decoded = ImageCanvasEngine.decodeWorkingBitmap(imageBytes, ImageCanvasEngine.MAX_WORKING_DIMENSION)
+                ?: return@withContext ImageCanvasActionResult(false, "Failed to decode captured image.")
+            val processed = if (initialCropBox != null) {
+                val cropObj = JSONObject().put("op", "crop").put(
+                    if (initialCropYMinFirst) "box_2d" else "box",
+                    JSONArray().apply { initialCropBox.forEach { put(it) } }
+                )
+                val (outBmp, _) = ImageCanvasEngine.applyOperations(decoded, listOf(cropObj))
+                decoded.recycle()
+                outBmp
+            } else {
+                decoded
+            }
+            imgW = processed.width
+            imgH = processed.height
+            normalizedBytes = ImageCanvasEngine.encodeSnapshotBytes(processed)
+            processed.recycle()
+        }
+
+        val metrics = resolveScreenMetrics()
+        val density = metrics.density
+        val minW = (ImageCanvasEngine.MIN_WINDOW_WIDTH_DP * density).roundToInt()
+        val minH = (ImageCanvasEngine.MIN_WINDOW_HEIGHT_DP * density).roundToInt()
+        val maxW = (metrics.widthPx - (16f * density).roundToInt()).coerceAtLeast(minW)
+        val maxH = (metrics.heightPx * 0.80f).roundToInt().coerceAtLeast(minH)
+
+        val defaultW = (widthDp?.coerceIn(ImageCanvasEngine.MIN_WINDOW_WIDTH_DP, 640)
+            ?: ImageCanvasEngine.DEFAULT_WINDOW_WIDTH_DP) * density
+        val defaultH = if (heightDp != null) {
+            heightDp.coerceIn(ImageCanvasEngine.MIN_WINDOW_HEIGHT_DP, 860) * density
+        } else {
+            val aspect = if (imgW > 0 && imgH > 0) imgH.toFloat() / imgW.toFloat() else 1.0f
+            val chromePx = (92f * density)
+            val estBody = (defaultW * aspect.coerceIn(0.62f, 1.38f))
+            (estBody + chromePx).coerceIn(minH.toFloat(), maxH * 0.72f)
+        }
+
+        val bounds = ImageCanvasEngine.resolvePositionBounds(
+            position = position ?: "top_right",
+            widthPx = defaultW.roundToInt(),
+            heightPx = defaultH.roundToInt(),
+            screenWidthPx = metrics.widthPx,
+            screenHeightPx = metrics.heightPx,
+            minWidthPx = minW,
+            minHeightPx = minH,
+            maxWidthPx = maxW,
+            maxHeightPx = maxH,
+            topInsetPx = metrics.topInsetPx,
+            bottomInsetPx = metrics.bottomInsetPx,
+            edgeMarginPx = (10f * density).roundToInt()
+        )
+
+        val cleanSource = if (source.trim().equals("screen", ignoreCase = true)) "screen" else "camera"
+        val cleanLens = CameraPeekHelper.normalizeLens(cameraLens)
+        val cleanId = windowId?.trim()?.takeIf { it.isNotBlank() } ?: "img_${UUID.randomUUID().toString().take(8)}"
+        val cleanTitle = title.trim().ifBlank {
+            if (cleanSource == "screen") "Screen Capture"
+            else if (cleanLens == "front") "Front Camera" else "Camera Capture"
+        }
+
+        val snap = synchronized(lock) {
+            val newSession = MutableSession(
+                windowId = cleanId,
+                title = cleanTitle,
+                source = cleanSource,
+                cameraLens = cleanLens,
+                originalBytes = normalizedBytes.copyOf(),
+                currentBytes = normalizedBytes.copyOf(),
+                imageWidth = imgW,
+                imageHeight = imgH,
+                revision = 1,
+                xPx = bounds.xPx,
+                yPx = bounds.yPx,
+                widthPx = bounds.widthPx,
+                heightPx = bounds.heightPx,
+                minimized = false,
+                visible = true,
+                statusBanner = ""
+            )
+            session = newSession
+            newSession.toSnapshot().also { _activeCanvas.value = it }
+        }
+
+        ensureFallbackHostIfAvailable()
+        ImageCanvasActionResult(
+            ok = true,
+            message = "Opened floating image canvas '${snap.title}' (${imgW}x${imgH}) [window_id=${snap.windowId}].",
+            snapshot = snap
+        )
+    }
+
+    /**
+     * Applies one or more editing operations onto the active canvas image and records an undo snapshot.
+     */
+    suspend fun applyOperations(
+        ops: List<JSONObject>,
+        defaultBrush: DrawBrush = DrawBrush.MARKER,
+        windowId: String? = null
+    ): ImageCanvasActionResult = withContext(workerDispatcher) {
+        if (ops.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "No image editing operations were provided.")
+        }
+
+        val (beforeBytes, expectedId) = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return@withContext ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            s.currentBytes.copyOf() to s.windowId
+        }
+
+        val themeArgb = activeThemePrimaryArgb()
+        val editedBytes: ByteArray
+        val appliedOps: List<String>
+        val newW: Int
+        val newH: Int
+
+        if (editBytesProcessor != null) {
+            val result = editBytesProcessor.invoke(beforeBytes, ops, defaultBrush, themeArgb)
+                ?: return@withContext ImageCanvasActionResult(false, "No valid editing operations could be applied.")
+            editedBytes = result.first
+            appliedOps = result.second
+            if (appliedOps.isEmpty()) {
+                return@withContext ImageCanvasActionResult(false, "No valid editing operations could be applied.")
+            }
+            val dims = imageDimensionDecoder?.invoke(editedBytes)
+            newW = dims?.first ?: (session?.imageWidth ?: 1080)
+            newH = dims?.second ?: (session?.imageHeight ?: 1440)
+        } else {
+            val srcBmp = ImageCanvasEngine.decodeWorkingBitmap(beforeBytes, ImageCanvasEngine.MAX_WORKING_DIMENSION)
+                ?: return@withContext ImageCanvasActionResult(false, "Unable to decode current canvas image for editing.")
+            val (outBmp, applied) = try {
+                ImageCanvasEngine.applyOperations(
+                    source = srcBmp,
+                    ops = ops,
+                    defaultBrush = defaultBrush,
+                    themePrimaryArgb = themeArgb
+                )
+            } finally {
+                srcBmp.recycle()
+            }
+            if (applied.isEmpty()) {
+                outBmp.recycle()
+                return@withContext ImageCanvasActionResult(false, "No valid editing operations could be applied.")
+            }
+            newW = outBmp.width
+            newH = outBmp.height
+            editedBytes = ImageCanvasEngine.encodeSnapshotBytes(outBmp)
+            outBmp.recycle()
+            appliedOps = applied
+        }
+
+        val snap = synchronized(lock) {
+            val s = session
+            if (s == null || s.windowId != expectedId) {
+                return@withContext ImageCanvasActionResult(false, "Active image canvas changed while editing.")
+            }
+            pushUndoLocked(s, s.currentBytes)
+            s.redoStack.clear()
+            s.currentBytes = editedBytes
+            s.imageWidth = newW
+            s.imageHeight = newH
+            s.revision++
+            s.statusBanner = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+
+        ImageCanvasActionResult(
+            ok = true,
+            message = "Applied ${appliedOps.size} edit${if (appliedOps.size == 1) "" else "s"} (${appliedOps.distinct().joinToString(", ")}) [rev=${snap.revision}, ${newW}x${newH}].",
+            snapshot = snap,
+            appliedOps = appliedOps
+        )
+    }
+
+    /**
+     * Commits a direct interactive user finger stroke (normalized 0..1 image coordinates) to the canvas & Undo stack.
+     */
+    fun commitUserStroke(
+        normalizedPoints: List<Pair<Float, Float>>,
+        colorHex: String,
+        brush: DrawBrush = DrawBrush.MARKER,
+        strokeWidthDp: Float = 6.5f
+    ) {
+        if (normalizedPoints.isEmpty()) return
+        val pts = if (normalizedPoints.size == 1) {
+            val p = normalizedPoints[0]
+            listOf(p, (p.first + 0.004f).coerceAtMost(1f) to (p.second + 0.004f).coerceAtMost(1f))
+        } else normalizedPoints
+
+        val ptsArr = JSONArray()
+        for ((nx, ny) in pts) {
+            ptsArr.put(
+                JSONArray()
+                    .put((nx.coerceIn(0f, 1f) * 1000f).roundToInt())
+                    .put((ny.coerceIn(0f, 1f) * 1000f).roundToInt())
+            )
+        }
+        val op = JSONObject()
+            .put("op", "draw")
+            .put("shape", "freehand")
+            .put("points", ptsArr)
+            .put("color", colorHex)
+            .put("brush", brush.wireName)
+            .put("stroke_width", strokeWidthDp.toDouble())
+            .put("smooth", true)
+
+        workerScope.launch {
+            applyOperations(listOf(op), defaultBrush = brush)
+        }
+    }
+
+    fun undo(windowId: String? = null): ImageCanvasActionResult {
+        val snap = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            if (s.undoStack.isEmpty()) {
+                return ImageCanvasActionResult(false, "Nothing to undo on '${s.title}'.", s.toSnapshot())
+            }
+            val prev = s.undoStack.removeLast()
+            pushRedoLocked(s, s.currentBytes)
+            s.currentBytes = prev
+            updateDimsFromBytesLocked(s, prev)
+            s.revision++
+            s.statusBanner = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        return ImageCanvasActionResult(
+            ok = true,
+            message = "Undid last edit (undo=${snap.undoDepth}, redo=${snap.redoDepth}).",
+            snapshot = snap
+        )
+    }
+
+    fun redo(windowId: String? = null): ImageCanvasActionResult {
+        val snap = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            if (s.redoStack.isEmpty()) {
+                return ImageCanvasActionResult(false, "Nothing to redo on '${s.title}'.", s.toSnapshot())
+            }
+            val next = s.redoStack.removeLast()
+            pushUndoLocked(s, s.currentBytes)
+            s.currentBytes = next
+            updateDimsFromBytesLocked(s, next)
+            s.revision++
+            s.statusBanner = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        return ImageCanvasActionResult(
+            ok = true,
+            message = "Redid edit (undo=${snap.undoDepth}, redo=${snap.redoDepth}).",
+            snapshot = snap
+        )
+    }
+
+    fun reset(windowId: String? = null): ImageCanvasActionResult {
+        val snap = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            if (s.currentBytes.contentEquals(s.originalBytes) && s.undoStack.isEmpty()) {
+                return ImageCanvasActionResult(true, "Image '${s.title}' is already at its original capture.", s.toSnapshot())
+            }
+            pushUndoLocked(s, s.currentBytes)
+            s.redoStack.clear()
+            s.currentBytes = s.originalBytes.copyOf()
+            updateDimsFromBytesLocked(s, s.currentBytes)
+            s.revision++
+            s.statusBanner = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        return ImageCanvasActionResult(
+            ok = true,
+            message = "Reset '${snap.title}' to original capture.",
+            snapshot = snap
+        )
+    }
+
+    fun moveWindow(
+        xPx: Int? = null,
+        yPx: Int? = null,
+        position: String? = null,
+        windowId: String? = null
+    ): ImageCanvasActionResult {
+        val metrics = resolveScreenMetrics()
+        val density = metrics.density
+        val minW = (ImageCanvasEngine.MIN_WINDOW_WIDTH_DP * density).roundToInt()
+        val minH = (ImageCanvasEngine.MIN_WINDOW_HEIGHT_DP * density).roundToInt()
+        val maxW = (metrics.widthPx - (16f * density).roundToInt()).coerceAtLeast(minW)
+        val maxH = (metrics.heightPx * 0.80f).roundToInt().coerceAtLeast(minH)
+
+        val snap = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            val bounds = if (!position.isNullOrBlank()) {
+                ImageCanvasEngine.resolvePositionBounds(
+                    position = position,
+                    widthPx = s.widthPx,
+                    heightPx = s.heightPx,
+                    screenWidthPx = metrics.widthPx,
+                    screenHeightPx = metrics.heightPx,
+                    minWidthPx = minW,
+                    minHeightPx = minH,
+                    maxWidthPx = maxW,
+                    maxHeightPx = maxH,
+                    topInsetPx = metrics.topInsetPx,
+                    bottomInsetPx = metrics.bottomInsetPx,
+                    edgeMarginPx = (10f * density).roundToInt()
+                )
+            } else {
+                ImageCanvasEngine.clampWindowBounds(
+                    xPx = xPx ?: s.xPx,
+                    yPx = yPx ?: s.yPx,
+                    widthPx = s.widthPx,
+                    heightPx = s.heightPx,
+                    screenWidthPx = metrics.widthPx,
+                    screenHeightPx = metrics.heightPx,
+                    minWidthPx = minW,
+                    minHeightPx = minH,
+                    maxWidthPx = maxW,
+                    maxHeightPx = maxH,
+                    topInsetPx = metrics.topInsetPx,
+                    bottomInsetPx = metrics.bottomInsetPx,
+                    edgeMarginPx = (8f * density).roundToInt()
+                )
+            }
+            s.xPx = bounds.xPx
+            s.yPx = bounds.yPx
+            s.widthPx = bounds.widthPx
+            s.heightPx = bounds.heightPx
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        return ImageCanvasActionResult(
+            ok = true,
+            message = "Moved image canvas to (${snap.xPx}, ${snap.yPx}).",
+            snapshot = snap
+        )
+    }
+
+    fun resizeWindow(
+        widthPx: Int? = null,
+        heightPx: Int? = null,
+        widthDp: Int? = null,
+        heightDp: Int? = null,
+        sizePreset: String? = null,
+        windowId: String? = null
+    ): ImageCanvasActionResult {
+        val metrics = resolveScreenMetrics()
+        val density = metrics.density
+        val minW = (ImageCanvasEngine.MIN_WINDOW_WIDTH_DP * density).roundToInt()
+        val minH = (ImageCanvasEngine.MIN_WINDOW_HEIGHT_DP * density).roundToInt()
+        val maxW = (metrics.widthPx - (16f * density).roundToInt()).coerceAtLeast(minW)
+        val maxH = (metrics.heightPx * 0.80f).roundToInt().coerceAtLeast(minH)
+
+        val preset = ImageCanvasEngine.resolveSizePresetDp(sizePreset)
+        val snap = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            val desiredW = when {
+                widthPx != null && widthPx > 0 -> widthPx
+                widthDp != null && widthDp > 0 -> (widthDp * density).roundToInt()
+                preset != null -> (preset.first * density).roundToInt()
+                else -> s.widthPx
+            }
+            val desiredH = when {
+                heightPx != null && heightPx > 0 -> heightPx
+                heightDp != null && heightDp > 0 -> (heightDp * density).roundToInt()
+                preset != null -> (preset.second * density).roundToInt()
+                else -> s.heightPx
+            }
+            val clamped = ImageCanvasEngine.clampWindowBounds(
+                xPx = s.xPx,
+                yPx = s.yPx,
+                widthPx = desiredW,
+                heightPx = desiredH,
+                screenWidthPx = metrics.widthPx,
+                screenHeightPx = metrics.heightPx,
+                minWidthPx = minW,
+                minHeightPx = minH,
+                maxWidthPx = maxW,
+                maxHeightPx = maxH,
+                topInsetPx = metrics.topInsetPx,
+                bottomInsetPx = metrics.bottomInsetPx,
+                edgeMarginPx = (8f * density).roundToInt()
+            )
+            s.xPx = clamped.xPx
+            s.yPx = clamped.yPx
+            s.widthPx = clamped.widthPx
+            s.heightPx = clamped.heightPx
+            s.minimized = false
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        return ImageCanvasActionResult(
+            ok = true,
+            message = "Resized image canvas to ${snap.widthPx}x${snap.heightPx}px.",
+            snapshot = snap
+        )
+    }
+
+    fun setMinimized(minimized: Boolean, windowId: String? = null): ImageCanvasActionResult {
+        val snap = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            s.minimized = minimized
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        return ImageCanvasActionResult(
+            ok = true,
+            message = if (minimized) "Minimized image canvas to floating pill." else "Expanded image canvas window.",
+            snapshot = snap
+        )
+    }
+
+    internal fun commitTouchBounds(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int) {
+        synchronized(lock) {
+            val s = session ?: return
+            s.xPx = xPx
+            s.yPx = yPx
+            if (!s.minimized) {
+                s.widthPx = widthPx
+                s.heightPx = heightPx
+            }
+            _activeCanvas.value = s.toSnapshot()
+        }
+    }
+
+    fun close(windowId: String? = null): Boolean {
+        val closed = synchronized(lock) {
+            val s = session ?: return false
+            if (!windowId.isNullOrBlank() && s.windowId != windowId.trim()) {
+                return false
+            }
+            session = null
+            _activeCanvas.value = null
+            true
+        }
+        statusClearJob?.cancel()
+        return closed
+    }
+
+    /**
+     * Saves the active canvas image as a lossless PNG into `Pictures/JARVIS` via MediaStore
+     * (API 31+ scoped storage — zero legacy WRITE_EXTERNAL_STORAGE permission required).
+     */
+    suspend fun saveToGallery(
+        context: Context,
+        filename: String? = null,
+        windowId: String? = null
+    ): ImageCanvasSaveResult = withContext(Dispatchers.IO) {
+        val bytes = synchronized(lock) {
+            resolveSessionLocked(windowId)?.currentBytes?.copyOf()
+        } ?: return@withContext ImageCanvasSaveResult(false, noActiveWindowMessage(windowId))
+
+        val pngBytes = run {
+            val bmp = ImageCanvasEngine.decodeWorkingBitmap(bytes, ImageCanvasEngine.MAX_WORKING_DIMENSION)
+            if (bmp != null) {
+                try {
+                    ImageCanvasEngine.encodePngBytes(bmp)
+                } finally {
+                    bmp.recycle()
+                }
+            } else {
+                bytes
+            }
+        }
+
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val baseName = sanitizeFilename(filename).ifBlank { "JARVIS_Canvas_$timestamp" }
+        val displayName = if (baseName.endsWith(".png", ignoreCase = true)) baseName else "$baseName.png"
+
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/JARVIS")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+
+        return@withContext runCatching {
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@runCatching ImageCanvasSaveResult(false, "MediaStore rejected creating '$displayName'.")
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(pngBytes)
+                out.flush()
+            } ?: run {
+                resolver.delete(uri, null, null)
+                return@runCatching ImageCanvasSaveResult(false, "Unable to write PNG bytes to Gallery.")
+            }
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            flashStatusBanner("Saved to Pictures/JARVIS ✓")
+            ImageCanvasSaveResult(
+                ok = true,
+                message = "Saved PNG to Pictures/JARVIS/$displayName.",
+                displayName = displayName,
+                uriString = uri.toString()
+            )
+        }.getOrElse { err ->
+            Log.w(TAG, "saveToGallery failed: ${err.message}")
+            ImageCanvasSaveResult(false, "Failed to save image: ${err.message}")
+        }
+    }
+
+    /**
+     * Retakes the active capture (camera with optional lens flip, OR live screen with 140ms hide).
+     */
+    suspend fun retakeActiveCapture(toggleCameraLens: Boolean = false): ImageCanvasActionResult {
+        val snap = currentSnapshot() ?: return ImageCanvasActionResult(false, "No active image canvas window.")
+        val ctx = hostContext ?: appContext
+        val isScreen = snap.source == "screen" && !toggleCameraLens
+        val nextLens = if (toggleCameraLens) {
+            if (snap.cameraLens == "front") "back" else "front"
+        } else {
+            snap.cameraLens
+        }
+
+        flashStatusBanner(if (isScreen) "Capturing screen…" else "Capturing $nextLens camera…")
+        val (bytes, msg) = if (isScreen) {
+            withTemporarilyHidden {
+                val override = onRetakeScreen
+                if (override != null) {
+                    override.invoke()
+                } else {
+                    val a11y = JarvisAccessibilityService.instance
+                    if (a11y == null) null to "Accessibility service offline for screen retake."
+                    else a11y.captureScreenJpeg(maxDimension = 1280, quality = 86)
+                }
+            }
+        } else {
+            val override = onRetakeCamera
+            if (override != null) {
+                override.invoke(nextLens)
+            } else if (ctx == null) {
+                null to "No Android context available for camera retake."
+            } else {
+                CameraPeekHelper.captureCameraJpeg(ctx, lens = nextLens, maxDimension = 1280)
+            }
+        }
+
+        if (bytes == null || bytes.isEmpty()) {
+            flashStatusBanner(msg.take(40))
+            return ImageCanvasActionResult(false, msg)
+        }
+
+        return withContext(workerDispatcher) {
+            val normalizedBytes: ByteArray
+            val imgW: Int
+            val imgH: Int
+            if (editBytesProcessor != null) {
+                normalizedBytes = bytes
+                val dims = imageDimensionDecoder?.invoke(bytes) ?: (snap.imageWidth to snap.imageHeight)
+                imgW = dims.first; imgH = dims.second
+            } else {
+                val bmp = ImageCanvasEngine.decodeWorkingBitmap(bytes, ImageCanvasEngine.MAX_WORKING_DIMENSION)
+                    ?: return@withContext ImageCanvasActionResult(false, "Failed to decode retaken image.")
+                imgW = bmp.width; imgH = bmp.height
+                normalizedBytes = ImageCanvasEngine.encodeSnapshotBytes(bmp)
+                bmp.recycle()
+            }
+
+            val updated = synchronized(lock) {
+                val s = session ?: return@withContext ImageCanvasActionResult(false, "Image canvas closed.")
+                pushUndoLocked(s, s.currentBytes)
+                s.redoStack.clear()
+                s.source = if (isScreen) "screen" else "camera"
+                s.cameraLens = nextLens
+                s.originalBytes = normalizedBytes.copyOf()
+                s.currentBytes = normalizedBytes.copyOf()
+                s.imageWidth = imgW
+                s.imageHeight = imgH
+                s.revision++
+                s.statusBanner = ""
+                s.toSnapshot().also { _activeCanvas.value = it }
+            }
+            flashStatusBanner(if (isScreen) "Screen retaken ✓" else "${nextLens.replaceFirstChar { it.uppercase() }} camera ✓")
+            ImageCanvasActionResult(true, "Retook capture (${imgW}x${imgH}).", updated)
+        }
+    }
+
+    fun flashStatusBanner(message: String, durationMs: Long = 2_400L) {
+        synchronized(lock) {
+            val s = session ?: return
+            s.statusBanner = message
+            _activeCanvas.value = s.toSnapshot()
+        }
+        statusClearJob?.cancel()
+        statusClearJob = workerScope.launch {
+            delay(durationMs)
+            synchronized(lock) {
+                val s = session ?: return@launch
+                if (s.statusBanner == message) {
+                    s.statusBanner = ""
+                    _activeCanvas.value = s.toSnapshot()
+                }
+            }
+        }
+    }
+
+    private fun pushUndoLocked(s: MutableSession, bytes: ByteArray) {
+        while (s.undoStack.size >= MAX_HISTORY_DEPTH) {
+            s.undoStack.removeFirst()
+        }
+        s.undoStack.addLast(bytes.copyOf())
+    }
+
+    private fun pushRedoLocked(s: MutableSession, bytes: ByteArray) {
+        while (s.redoStack.size >= MAX_HISTORY_DEPTH) {
+            s.redoStack.removeFirst()
+        }
+        s.redoStack.addLast(bytes.copyOf())
+    }
+
+    private fun updateDimsFromBytesLocked(s: MutableSession, bytes: ByteArray) {
+        if (imageDimensionDecoder != null) {
+            imageDimensionDecoder.invoke(bytes)?.let { (w, h) ->
+                s.imageWidth = w; s.imageHeight = h
+            }
+            return
+        }
+        runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                s.imageWidth = opts.outWidth
+                s.imageHeight = opts.outHeight
+            }
+        }
+    }
+
+    private fun resolveSessionLocked(windowId: String?): MutableSession? {
+        val s = session ?: return null
+        val target = windowId?.trim().orEmpty()
+        if (target.isEmpty() || s.windowId == target) return s
+        return null
+    }
+
+    private fun noActiveWindowMessage(windowId: String?): String =
+        if (windowId.isNullOrBlank()) {
+            "No floating image canvas window is currently open. Call capture_image_window first."
+        } else {
+            "No active image canvas window matched '$windowId'."
+        }
+
+    private fun activeThemePrimaryArgb(): Int =
+        settingsStore?.current()?.hudColorTheme?.primaryArgb ?: HudColorTheme.JARVIS_AMBER.primaryArgb
+
+    internal fun resolveScreenMetrics(): ScreenMetricsSnapshot {
+        screenMetricsProvider?.invoke()?.let { return it }
+        val ctx = hostContext ?: appContext
+        val wm = hostWindowManager ?: (ctx?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+        if (ctx != null) {
+            val dm = ctx.resources.displayMetrics
+            val density = dm.density.coerceAtLeast(1f)
+            var w = dm.widthPixels
+            var h = dm.heightPixels
+            var topInset = (36f * density).roundToInt()
+            var bottomInset = (24f * density).roundToInt()
+            if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    val m = wm.currentWindowMetrics
+                    w = m.bounds.width().coerceAtLeast(320)
+                    h = m.bounds.height().coerceAtLeast(480)
+                    val ins = m.windowInsets
+                    val cutTop = ins.displayCutout?.safeInsetTop ?: 0
+                    val statusTop = ins.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+                    topInset = maxOf(cutTop, statusTop, (24f * density).roundToInt())
+                    val cutBot = ins.displayCutout?.safeInsetBottom ?: 0
+                    val navBot = ins.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+                    bottomInset = maxOf(cutBot, navBot, (12f * density).roundToInt())
+                }
+            }
+            return ScreenMetricsSnapshot(w, h, density, topInset, bottomInset)
+        }
+        return ScreenMetricsSnapshot(1080, 2400, 3f, 96, 72)
+    }
+
+    // -------------------------------------------------------------------------
+    // WindowManager Overlay Lifecycle
+    // -------------------------------------------------------------------------
+
+    private fun ensureUiScope(): CoroutineScope {
+        val existing = uiScope
+        if (existing != null) return existing
+        val created = CoroutineScope(SupervisorJob() + (uiDispatcher ?: Dispatchers.Main.immediate))
+        uiScope = created
+        return created
+    }
+
+    private fun startObserving(scope: CoroutineScope) {
+        renderJob?.cancel()
+        val themeFlow = settingsStore?.settings
+        renderJob = scope.launch {
+            if (themeFlow != null) {
+                combine(activeCanvas, themeFlow) { snap, settings ->
+                    snap to settings.hudColorTheme
+                }.collectLatest { (snap, theme) ->
+                    renderWindow(snap, theme)
+                }
+            } else {
+                activeCanvas.collectLatest { snap ->
+                    renderWindow(snap, HudColorTheme.JARVIS_AMBER)
+                }
+            }
+        }
+    }
+
+    private fun renderWindow(snap: ImageCanvasSnapshot?, theme: HudColorTheme) {
+        val ctx = hostContext ?: return
+        val wm = hostWindowManager ?: return
+        if (snap == null || !snap.visible) {
+            detachWindowView()
+            return
+        }
+
+        val view = ensureWindowAttached(ctx, wm, snap) ?: return
+        val params = windowParams
+        if (params != null && windowAttached) {
+            val targetW = if (snap.minimized) WindowManager.LayoutParams.WRAP_CONTENT else snap.widthPx
+            val targetH = if (snap.minimized) WindowManager.LayoutParams.WRAP_CONTENT else snap.heightPx
+            if (params.x != snap.xPx || params.y != snap.yPx || params.width != targetW || params.height != targetH) {
+                params.x = snap.xPx
+                params.y = snap.yPx
+                params.width = targetW
+                params.height = targetH
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+        }
+        if (!temporarilyHidden) {
+            view.alpha = 1f
+            view.visibility = View.VISIBLE
+        }
+        view.renderSnapshot(snap, theme)
+    }
+
+    private fun ensureWindowAttached(
+        ctx: Context,
+        wm: WindowManager,
+        snap: ImageCanvasSnapshot
+    ): JarvisImageCanvasWindowView? {
+        val existing = windowView
+        if (existing != null && windowAttached) return existing
+
+        val params = buildWindowLayoutParams(snap)
+        val view = existing ?: JarvisImageCanvasWindowView(
+            context = ctx,
+            manager = this,
+            windowManager = wm,
+            layoutParamsProvider = { windowParams },
+            onSaveRequested = {
+                workerScope.launch {
+                    val res = saveToGallery(ctx)
+                    if (!res.ok) flashStatusBanner(res.message.take(36))
+                }
+            },
+            onRotate90Requested = {
+                workerScope.launch {
+                    applyOperations(listOf(JSONObject().put("op", "rotate").put("degrees", 90)))
+                }
+            },
+            onRetakeRequested = { toggleLens ->
+                workerScope.launch { retakeActiveCapture(toggleCameraLens = toggleLens) }
+            }
+        ).also { windowView = it }
+
+        return runCatching {
+            wm.addView(view, params)
+            windowParams = params
+            windowAttached = true
+            Log.i(TAG, "Attached JarvisImageCanvasWindowView (type=${params.type}, ${params.width}x${params.height})")
+            view
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to attach floating image canvas window: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun detachWindowView() {
+        val view = windowView ?: return
+        if (windowAttached) {
+            runCatching { hostWindowManager?.removeViewImmediate(view) }
+            windowAttached = false
+        }
+        windowParams = null
+    }
+
+    private fun detachHostInternal() {
+        renderJob?.cancel()
+        renderJob = null
+        detachWindowView()
+        windowView?.releaseResources()
+        windowView = null
+        hostWindowManager = null
+        hostContext = null
+        hostIsAccessibility = false
+    }
+
+    private fun buildWindowLayoutParams(snap: ImageCanvasSnapshot): WindowManager.LayoutParams {
+        val overlayType = if (hostIsAccessibility) {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        }
+        return WindowManager.LayoutParams(
+            if (snap.minimized) WindowManager.LayoutParams.WRAP_CONTENT else snap.widthPx,
+            if (snap.minimized) WindowManager.LayoutParams.WRAP_CONTENT else snap.heightPx,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = snap.xPx
+            y = snap.yPx
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            title = "JarvisImageCanvas"
+        }
+    }
+
+    companion object {
+        private const val TAG = "JarvisImageCanvas"
+        const val MAX_HISTORY_DEPTH = 20
+        const val SELF_CAPTURE_HIDE_SETTLE_MS = 140L
+
+        fun sanitizeFilename(raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .trim('_', '.')
+            return clean.take(64)
+        }
+    }
+}
+
+/**
+ * Custom Stark dark-glass system-wide floating Image Canvas window:
+ * - Drag top header bar OR image (when Draw Mode is OFF) to move smoothly anywhere on screen
+ * - Drag tactile 32dp×32dp bottom-right corner handle to resize live
+ * - Toggle Draw Mode + 6 color swatch pills to draw directly onto the image with live preview
+ * - Compact toolbar: Draw, Rotate 90°, Undo, Redo, Retake, Front/Rear Lens switch, Save PNG, Minimize, Close
+ * - Minimizes cleanly to a tiny draggable thumbnail pill; tap pill to expand back!
+ */
+@SuppressLint("ViewConstructor")
+class JarvisImageCanvasWindowView(
+    context: Context,
+    private val manager: ImageCanvasManager,
+    private val windowManager: WindowManager,
+    private val layoutParamsProvider: () -> WindowManager.LayoutParams?,
+    private val onSaveRequested: () -> Unit,
+    private val onRotate90Requested: () -> Unit,
+    private val onRetakeRequested: (toggleLens: Boolean) -> Unit
+) : FrameLayout(context) {
+
+    private val density = resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+    private var currentSnapshot: ImageCanvasSnapshot? = null
+    private var currentTheme: HudColorTheme = HudColorTheme.JARVIS_AMBER
+    private var lastDecodedRevision: Int = -1
+    private var decodedBitmap: Bitmap? = null
+
+    private var drawModeEnabled: Boolean = false
+    private var selectedColorIndex: Int = 0
+
+    // Full card container
+    private val expandedCard: FrameLayout
+    private val expandedBg: GradientDrawable
+    private val headerBar: LinearLayout
+    private val headerDot: View
+    private val titleView: TextView
+    private val sourceBadgeView: TextView
+    private val sourceBadgeBg: GradientDrawable
+    private val canvasImageView: InteractiveCanvasImageView
+    private val statusPillView: TextView
+    private val swatchRow: LinearLayout
+    private val swatchViews = mutableListOf<View>()
+    private val drawToggleBtn: TextView
+    private val drawToggleBg: GradientDrawable
+    private val undoBtn: TextView
+    private val redoBtn: TextView
+    private val lensSwitchBtn: TextView
+    private val resizeGripView: ResizeGripView
+
+    // Minimized floating thumbnail pill
+    private val minimizedPill: LinearLayout
+    private val minimizedBg: GradientDrawable
+    private val miniThumbView: ImageView
+    private val miniTitleView: TextView
+
+    private val colorSwatches = listOf(
+        "#F0B44C" to "Amber",
+        "#EF4444" to "Red",
+        "#38BDF8" to "Cyan",
+        "#10B981" to "Emerald",
+        "#F8FAFC" to "White",
+        "#0F172A" to "Black"
+    )
+
+    init {
+        val pad = (2f * density).roundToInt()
+        setPadding(pad, pad, pad, pad)
+
+        // ----- EXPANDED CARD -----
+        expandedBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 15f * density
+            setColor(0xE8080B12.toInt())
+            setStroke((1.35f * density).roundToInt().coerceAtLeast(1), 0xB8F0B44C.toInt())
+        }
+        expandedCard = FrameLayout(context).apply {
+            background = expandedBg
+            elevation = 10f * density
+            clipToOutline = true
+        }
+
+        val contentCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+
+        // 1. Draggable Top Header Bar
+        headerBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x30FFFFFF)
+            setPadding((10f * density).roundToInt(), (6f * density).roundToInt(), (6f * density).roundToInt(), (6f * density).roundToInt())
+            setOnTouchListener(createWindowDragTouchListener(allowTapRestore = false))
+        }
+
+        headerDot = View(context).apply {
+            val sz = (7f * density).roundToInt()
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply { marginEnd = (6f * density).roundToInt() }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFFFFF3D6.toInt())
+            }
+        }
+
+        titleView = TextView(context).apply {
+            text = "Image Canvas"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFF4F7FB.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        sourceBadgeBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 7f * density
+            setColor(0x2EF0B44C)
+            setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x88F0B44C.toInt())
+        }
+        sourceBadgeView = TextView(context).apply {
+            text = "CAM"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(0xFFFFF3D6.toInt())
+            background = sourceBadgeBg
+            setPadding((5f * density).roundToInt(), (2f * density).roundToInt(), (5f * density).roundToInt(), (2f * density).roundToInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = (4f * density).roundToInt()
+                marginEnd = (4f * density).roundToInt()
+            }
+        }
+
+        val minBtn = createHeaderIconButton("—", "Minimize image canvas") {
+            manager.setMinimized(true)
+        }
+        val closeBtn = createHeaderIconButton("×", "Close image canvas") {
+            manager.close()
+        }
+
+        headerBar.addView(headerDot)
+        headerBar.addView(titleView)
+        headerBar.addView(sourceBadgeView)
+        headerBar.addView(minBtn)
+        headerBar.addView(closeBtn)
+        contentCol.addView(headerBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // 2. Center Interactive Image Canvas Frame
+        val imageStage = FrameLayout(context).apply {
+            setBackgroundColor(0xFF04060A.toInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        canvasImageView = InteractiveCanvasImageView(
+            context = context,
+            isDrawModeProvider = { drawModeEnabled },
+            activeColorProvider = { ImageCanvasEngine.parseColorArgb(colorSwatches[selectedColorIndex].first) },
+            onStrokeCompleted = { pts ->
+                manager.commitUserStroke(pts, colorSwatches[selectedColorIndex].first, DrawBrush.MARKER, 6.5f)
+            },
+            dragFallbackListener = createWindowDragTouchListener(allowTapRestore = false)
+        )
+        imageStage.addView(canvasImageView, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        statusPillView = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFF8FAFC.toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 12f * density
+                setColor(0xDD080C14.toInt())
+                setStroke((1f * density).roundToInt().coerceAtLeast(1), 0xCCF0B44C.toInt())
+            }
+            setPadding((10f * density).roundToInt(), (4f * density).roundToInt(), (10f * density).roundToInt(), (4f * density).roundToInt())
+            visibility = View.GONE
+            layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = (8f * density).roundToInt()
+            }
+        }
+        imageStage.addView(statusPillView)
+        contentCol.addView(imageStage)
+
+        // 3. Draw Mode Color Swatch Strip (shown only when Draw Mode is ON)
+        swatchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0x28000000)
+            setPadding((8f * density).roundToInt(), (4f * density).roundToInt(), (8f * density).roundToInt(), (4f * density).roundToInt())
+            visibility = View.GONE
+        }
+        val swatchSize = (20f * density).roundToInt()
+        val swatchGap = (7f * density).roundToInt()
+        colorSwatches.forEachIndexed { idx, (hex, label) ->
+            val v = View(context).apply {
+                contentDescription = "Ink color $label"
+                layoutParams = LinearLayout.LayoutParams(swatchSize, swatchSize).apply {
+                    marginStart = swatchGap / 2
+                    marginEnd = swatchGap / 2
+                }
+                setOnClickListener {
+                    selectedColorIndex = idx
+                    refreshSwatchSelection()
+                }
+            }
+            swatchViews.add(v)
+            swatchRow.addView(v)
+        }
+        refreshSwatchSelection()
+        contentCol.addView(swatchRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // 4. Compact Bottom Stark Toolbar (leaves 28dp right clearance for corner resize grip)
+        val toolbarScroller = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setBackgroundColor(0x22FFFFFF)
+        }
+        val toolbarRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((6f * density).roundToInt(), (5f * density).roundToInt(), (32f * density).roundToInt(), (5f * density).roundToInt())
+        }
+
+        drawToggleBg = createToolbarChipBg(active = false)
+        drawToggleBtn = createToolbarButton("Draw", "Toggle finger drawing", drawToggleBg) {
+            drawModeEnabled = !drawModeEnabled
+            swatchRow.visibility = if (drawModeEnabled) View.VISIBLE else View.GONE
+            refreshDrawToggleVisual()
+        }
+        val rotateBtn = createToolbarButton("↻", "Rotate 90 degrees") { onRotate90Requested() }
+        undoBtn = createToolbarButton("↶", "Undo") { manager.undo() }
+        redoBtn = createToolbarButton("↷", "Redo") { manager.redo() }
+        val retakeBtn = createToolbarButton("⟳", "Retake capture") { onRetakeRequested(false) }
+        lensSwitchBtn = createToolbarButton("⇄", "Switch front/rear camera") { onRetakeRequested(true) }
+        val saveBtn = createToolbarButton("Save", "Save PNG to Gallery") { onSaveRequested() }
+
+        toolbarRow.addView(drawToggleBtn)
+        toolbarRow.addView(rotateBtn)
+        toolbarRow.addView(undoBtn)
+        toolbarRow.addView(redoBtn)
+        toolbarRow.addView(retakeBtn)
+        toolbarRow.addView(lensSwitchBtn)
+        toolbarRow.addView(saveBtn)
+        toolbarScroller.addView(toolbarRow)
+        contentCol.addView(toolbarScroller, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        expandedCard.addView(contentCol)
+
+        // 5. Tactile 32dp x 32dp Bottom-Right Corner Resize Grip
+        val gripSize = (32f * density).roundToInt()
+        resizeGripView = ResizeGripView(context).apply {
+            contentDescription = "Drag to resize image window"
+            layoutParams = LayoutParams(gripSize, gripSize).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+            }
+            setOnTouchListener(createResizeTouchListener())
+        }
+        expandedCard.addView(resizeGripView)
+        addView(expandedCard, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // ----- MINIMIZED FLOATING THUMBNAIL PILL -----
+        minimizedBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 22f * density
+            setColor(0xE8080B12.toInt())
+            setStroke((1.35f * density).roundToInt().coerceAtLeast(1), 0xCCF0B44C.toInt())
+        }
+        minimizedPill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = minimizedBg
+            elevation = 8f * density
+            setPadding((6f * density).roundToInt(), (5f * density).roundToInt(), (8f * density).roundToInt(), (5f * density).roundToInt())
+            visibility = View.GONE
+            setOnTouchListener(createWindowDragTouchListener(allowTapRestore = true))
+        }
+
+        val thumbSz = (30f * density).roundToInt()
+        miniThumbView = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            clipToOutline = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 8f * density
+                setColor(0xFF111827.toInt())
+            }
+            layoutParams = LinearLayout.LayoutParams(thumbSz, thumbSz).apply { marginEnd = (7f * density).roundToInt() }
+        }
+        miniTitleView = TextView(context).apply {
+            text = "Canvas"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFF4F7FB.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = (104f * density).roundToInt()
+        }
+        val expandHint = TextView(context).apply {
+            text = "⤢"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(0xFFF0B44C.toInt())
+            setPadding((6f * density).roundToInt(), 0, (4f * density).roundToInt(), 0)
+        }
+        val miniClose = createHeaderIconButton("×", "Close image canvas") { manager.close() }
+
+        minimizedPill.addView(miniThumbView)
+        minimizedPill.addView(miniTitleView)
+        minimizedPill.addView(expandHint)
+        minimizedPill.addView(miniClose)
+        addView(minimizedPill, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+    fun renderSnapshot(snap: ImageCanvasSnapshot, theme: HudColorTheme) {
+        currentSnapshot = snap
+        currentTheme = theme
+
+        val accent = theme.primaryArgb
+        val highlight = theme.accentArgb
+        expandedBg.setStroke((1.35f * density).roundToInt().coerceAtLeast(1), ImageCanvasEngine.withAlpha(accent, 185))
+        minimizedBg.setStroke((1.35f * density).roundToInt().coerceAtLeast(1), ImageCanvasEngine.withAlpha(accent, 205))
+        (headerDot.background as? GradientDrawable)?.setColor(highlight)
+        sourceBadgeBg.setColor(ImageCanvasEngine.withAlpha(accent, 44))
+        sourceBadgeBg.setStroke((0.8f * density).roundToInt().coerceAtLeast(1), ImageCanvasEngine.withAlpha(accent, 140))
+        sourceBadgeView.setTextColor(highlight)
+        resizeGripView.setAccentColor(accent)
+        refreshDrawToggleVisual()
+
+        titleView.text = snap.title
+        miniTitleView.text = snap.title
+        sourceBadgeView.text = if (snap.source == "screen") {
+            "SCREEN"
+        } else if (snap.cameraLens == "front") {
+            "FRONT"
+        } else {
+            "BACK"
+        }
+        lensSwitchBtn.visibility = if (snap.source == "camera") View.VISIBLE else View.GONE
+
+        undoBtn.alpha = if (snap.canUndo) 1f else 0.36f
+        undoBtn.isEnabled = snap.canUndo
+        redoBtn.alpha = if (snap.canRedo) 1f else 0.36f
+        redoBtn.isEnabled = snap.canRedo
+
+        if (snap.statusBanner.isNotBlank()) {
+            statusPillView.text = snap.statusBanner
+            statusPillView.visibility = View.VISIBLE
+        } else {
+            statusPillView.visibility = View.GONE
+        }
+
+        if (snap.minimized) {
+            expandedCard.visibility = View.GONE
+            minimizedPill.visibility = View.VISIBLE
+        } else {
+            minimizedPill.visibility = View.GONE
+            expandedCard.visibility = View.VISIBLE
+        }
+
+        if (snap.revision != lastDecodedRevision) {
+            lastDecodedRevision = snap.revision
+            val nextBmp = runCatching {
+                BitmapFactory.decodeByteArray(snap.currentBytes, 0, snap.currentBytes.size)
+            }.getOrNull()
+            if (nextBmp != null) {
+                val old = decodedBitmap
+                decodedBitmap = nextBmp
+                canvasImageView.setDisplayBitmap(nextBmp)
+                miniThumbView.setImageBitmap(nextBmp)
+                if (old != null && old !== nextBmp && !old.isRecycled) {
+                    old.recycle()
+                }
+            }
+        }
+    }
+
+    fun releaseResources() {
+        canvasImageView.setDisplayBitmap(null)
+        miniThumbView.setImageBitmap(null)
+        decodedBitmap?.let { if (!it.isRecycled) it.recycle() }
+        decodedBitmap = null
+        lastDecodedRevision = -1
+    }
+
+    private fun refreshDrawToggleVisual() {
+        val accent = currentTheme.primaryArgb
+        if (drawModeEnabled) {
+            drawToggleBg.setColor(ImageCanvasEngine.withAlpha(accent, 195))
+            drawToggleBg.setStroke((1f * density).roundToInt().coerceAtLeast(1), currentTheme.accentArgb)
+            drawToggleBtn.setTextColor(0xFF080A0E.toInt())
+        } else {
+            drawToggleBg.setColor(0x28FFFFFF)
+            drawToggleBg.setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x44FFFFFF)
+            drawToggleBtn.setTextColor(0xFFF4F7FB.toInt())
+        }
+    }
+
+    private fun refreshSwatchSelection() {
+        swatchViews.forEachIndexed { idx, v ->
+            val argb = ImageCanvasEngine.parseColorArgb(colorSwatches[idx].first)
+            val selected = idx == selectedColorIndex
+            v.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(argb)
+                setStroke(
+                    ((if (selected) 2.2f else 1f) * density).roundToInt().coerceAtLeast(1),
+                    if (selected) 0xFFFFFFFF.toInt() else 0x80FFFFFF.toInt()
+                )
+            }
+            v.scaleX = if (selected) 1.18f else 1.0f
+            v.scaleY = if (selected) 1.18f else 1.0f
+        }
+    }
+
+    private fun createHeaderIconButton(label: String, desc: String, onClick: () -> Unit): TextView {
+        val sz = (24f * density).roundToInt()
+        return TextView(context).apply {
+            text = label
+            contentDescription = desc
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFE2E8F0.toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x28FFFFFF)
+            }
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                marginStart = (4f * density).roundToInt()
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun createToolbarChipBg(active: Boolean): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = 9f * density
+        setColor(if (active) 0xCCF0B44C.toInt() else 0x28FFFFFF)
+        setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x44FFFFFF)
+    }
+
+    private fun createToolbarButton(
+        label: String,
+        desc: String,
+        bg: GradientDrawable = createToolbarChipBg(false),
+        onClick: () -> Unit
+    ): TextView = TextView(context).apply {
+        text = label
+        contentDescription = desc
+        gravity = Gravity.CENTER
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setTextColor(0xFFF4F7FB.toInt())
+        background = bg
+        minWidth = (28f * density).roundToInt()
+        setPadding((7f * density).roundToInt(), (4f * density).roundToInt(), (7f * density).roundToInt(), (4f * density).roundToInt())
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = (4f * density).roundToInt()
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun createWindowDragTouchListener(allowTapRestore: Boolean): OnTouchListener {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        return OnTouchListener { _, ev ->
+            val params = layoutParamsProvider() ?: return@OnTouchListener false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    startX = params.x
+                    startY = params.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!moved && hypot(dx.toDouble(), dy.toDouble()) > touchSlop * 0.6) {
+                        moved = true
+                    }
+                    if (moved) {
+                        val metrics = manager.resolveScreenMetrics()
+                        val curW = if (params.width > 0) params.width else width.coerceAtLeast((120f * density).roundToInt())
+                        val curH = if (params.height > 0) params.height else height.coerceAtLeast((44f * density).roundToInt())
+                        val clamped = ImageCanvasEngine.clampWindowBounds(
+                            xPx = (startX + dx).roundToInt(),
+                            yPx = (startY + dy).roundToInt(),
+                            widthPx = curW,
+                            heightPx = curH,
+                            screenWidthPx = metrics.widthPx,
+                            screenHeightPx = metrics.heightPx,
+                            minWidthPx = curW,
+                            minHeightPx = curH,
+                            maxWidthPx = metrics.widthPx,
+                            maxHeightPx = metrics.heightPx,
+                            topInsetPx = metrics.topInsetPx,
+                            bottomInsetPx = metrics.bottomInsetPx,
+                            edgeMarginPx = (4f * density).roundToInt()
+                        )
+                        params.x = clamped.xPx
+                        params.y = clamped.yPx
+                        runCatching { windowManager.updateViewLayout(this@JarvisImageCanvasWindowView, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        manager.commitTouchBounds(params.x, params.y, params.width, params.height)
+                    } else if (allowTapRestore && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        manager.setMinimized(false)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun createResizeTouchListener(): OnTouchListener {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startW = 0
+        var startH = 0
+        return OnTouchListener { _, ev ->
+            val params = layoutParamsProvider() ?: return@OnTouchListener false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    startW = if (params.width > 0) params.width else width
+                    startH = if (params.height > 0) params.height else height
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val metrics = manager.resolveScreenMetrics()
+                    val minW = (ImageCanvasEngine.MIN_WINDOW_WIDTH_DP * density).roundToInt()
+                    val minH = (ImageCanvasEngine.MIN_WINDOW_HEIGHT_DP * density).roundToInt()
+                    val maxW = (metrics.widthPx - (16f * density).roundToInt()).coerceAtLeast(minW)
+                    val maxH = (metrics.heightPx * 0.80f).roundToInt().coerceAtLeast(minH)
+
+                    val desiredW = (startW + (ev.rawX - downRawX)).roundToInt()
+                    val desiredH = (startH + (ev.rawY - downRawY)).roundToInt()
+                    val clamped = ImageCanvasEngine.clampWindowBounds(
+                        xPx = params.x,
+                        yPx = params.y,
+                        widthPx = desiredW,
+                        heightPx = desiredH,
+                        screenWidthPx = metrics.widthPx,
+                        screenHeightPx = metrics.heightPx,
+                        minWidthPx = minW,
+                        minHeightPx = minH,
+                        maxWidthPx = maxW,
+                        maxHeightPx = maxH,
+                        topInsetPx = metrics.topInsetPx,
+                        bottomInsetPx = metrics.bottomInsetPx,
+                        edgeMarginPx = (8f * density).roundToInt()
+                    )
+                    if (params.width != clamped.widthPx || params.height != clamped.heightPx ||
+                        params.x != clamped.xPx || params.y != clamped.yPx
+                    ) {
+                        params.x = clamped.xPx
+                        params.y = clamped.yPx
+                        params.width = clamped.widthPx
+                        params.height = clamped.heightPx
+                        runCatching { windowManager.updateViewLayout(this@JarvisImageCanvasWindowView, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    manager.commitTouchBounds(params.x, params.y, params.width, params.height)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    /**
+     * Renders the active canvas bitmap with exact FIT_CENTER geometry, live finger drawing preview
+     * when Draw Mode is ON, and transparent window-drag forwarding when Draw Mode is OFF.
+     */
+    private class InteractiveCanvasImageView(
+        context: Context,
+        private val isDrawModeProvider: () -> Boolean,
+        private val activeColorProvider: () -> Int,
+        private val onStrokeCompleted: (List<Pair<Float, Float>>) -> Unit,
+        private val dragFallbackListener: OnTouchListener
+    ) : View(context) {
+
+        private val density = resources.displayMetrics.density
+        private var bitmap: Bitmap? = null
+        private val imageDestRect = RectF()
+        private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+        private val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = 5.5f * density
+        }
+        private val activeNormPoints = mutableListOf<Pair<Float, Float>>()
+        private val previewPath = Path()
+        private var drawingActive = false
+
+        fun setDisplayBitmap(bmp: Bitmap?) {
+            bitmap = bmp
+            computeImageDestRect()
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            computeImageDestRect()
+        }
+
+        private fun computeImageDestRect() {
+            val bmp = bitmap
+            if (bmp == null || bmp.isRecycled || width <= 0 || height <= 0) {
+                imageDestRect.setEmpty()
+                return
+            }
+            val bw = bmp.width.toFloat().coerceAtLeast(1f)
+            val bh = bmp.height.toFloat().coerceAtLeast(1f)
+            val scale = min(width.toFloat() / bw, height.toFloat() / bh)
+            val dw = bw * scale
+            val dh = bh * scale
+            val left = (width - dw) * 0.5f
+            val top = (height - dh) * 0.5f
+            imageDestRect.set(left, top, left + dw, top + dh)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val bmp = bitmap
+            if (bmp != null && !bmp.isRecycled && !imageDestRect.isEmpty) {
+                canvas.drawBitmap(bmp, null, imageDestRect, bitmapPaint)
+            }
+            if (drawingActive && activeNormPoints.isNotEmpty() && !imageDestRect.isEmpty) {
+                previewPath.reset()
+                val p0 = activeNormPoints[0]
+                previewPath.moveTo(
+                    imageDestRect.left + p0.first * imageDestRect.width(),
+                    imageDestRect.top + p0.second * imageDestRect.height()
+                )
+                for (i in 1 until activeNormPoints.size) {
+                    val p = activeNormPoints[i]
+                    previewPath.lineTo(
+                        imageDestRect.left + p.first * imageDestRect.width(),
+                        imageDestRect.top + p.second * imageDestRect.height()
+                    )
+                }
+                previewPaint.color = activeColorProvider()
+                canvas.drawPath(previewPath, previewPaint)
+            }
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!isDrawModeProvider()) {
+                return dragFallbackListener.onTouch(this, event)
+            }
+            if (imageDestRect.isEmpty) return true
+
+            val nx = ((event.x - imageDestRect.left) / imageDestRect.width()).coerceIn(0f, 1f)
+            val ny = ((event.y - imageDestRect.top) / imageDestRect.height()).coerceIn(0f, 1f)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    activeNormPoints.clear()
+                    activeNormPoints.add(nx to ny)
+                    drawingActive = true
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (drawingActive) {
+                        val last = activeNormPoints.lastOrNull()
+                        if (last == null || abs(last.first - nx) > 0.004f || abs(last.second - ny) > 0.004f) {
+                            if (activeNormPoints.size < ImageCanvasEngine.MAX_DRAW_POINTS) {
+                                activeNormPoints.add(nx to ny)
+                            }
+                        }
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (drawingActive) {
+                        activeNormPoints.add(nx to ny)
+                        val committed = activeNormPoints.toList()
+                        activeNormPoints.clear()
+                        drawingActive = false
+                        invalidate()
+                        onStrokeCompleted(committed)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    activeNormPoints.clear()
+                    drawingActive = false
+                    invalidate()
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
+    /**
+     * Crisp Stark corner resize chevron grip (32dp x 32dp touch target).
+     */
+    private class ResizeGripView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 1.9f * density
+            color = 0xCCF0B44C.toInt()
+        }
+
+        fun setAccentColor(argb: Int) {
+            linePaint.color = ImageCanvasEngine.withAlpha(argb, 215)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val pad = 5.5f * density
+            // Two crisp diagonal Stark resize ticks + corner L bracket
+            canvas.drawLine(w - pad - 11f * density, h - pad, w - pad, h - pad - 11f * density, linePaint)
+            canvas.drawLine(w - pad - 6f * density, h - pad, w - pad, h - pad - 6f * density, linePaint)
+        }
+    }
+}

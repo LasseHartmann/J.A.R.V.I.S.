@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   globalShortcut,
   ipcMain,
   Menu,
@@ -24,6 +25,10 @@ let overlayWindow: BrowserWindow | null = null;
 let visualOverlayWindow: BrowserWindow | null = null;
 let lastVisualVisible = false;
 let lastVisualMonitorIndex = 0;
+const imageCanvasWindows = new Map<string, BrowserWindow>();
+const imageCanvasBoundsSeq = new Map<string, number>();
+const imageCanvasTempHidden = new Set<string>();
+let isImageCanvasTempHidden = false;
 let tray: Tray | null = null;
 let backendProc: ChildProcess | null = null;
 let currentHotkey = "Alt+Space";
@@ -94,6 +99,52 @@ function httpPostEmpty(url: string): Promise<void> {
   });
 }
 
+function httpPostJson(url: string, body: unknown): Promise<void> {
+  return new Promise((resolve) => {
+    const raw = JSON.stringify(body);
+    const req = http.request(
+      url,
+      {
+        method: "POST",
+        timeout: 2500,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(raw),
+        },
+      },
+      (res) => {
+        res.resume();
+        resolve();
+      }
+    );
+    req.on("error", () => resolve());
+    req.write(raw);
+    req.end();
+  });
+}
+
+function httpGetBuffer(url: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { timeout: 4000 }, (res) => {
+      if ((res.statusCode || 500) >= 400) {
+        res.resume();
+        reject(new Error(`HTTP ${res.statusCode}`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer | string) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      res.on("end", () => resolve(Buffer.concat(chunks)));
+    });
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error("timeout"));
+    });
+  });
+}
+
 async function waitForBackend(timeoutMs = 18000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -146,12 +197,13 @@ async function ensureBackendRunning(): Promise<void> {
   await waitForBackend(18000);
 }
 
-function viewUrl(view: "hud" | "overlay" | "visual"): string {
+function viewUrl(view: "hud" | "overlay" | "visual" | "image-canvas", id?: string): string {
+  const qs = id ? `view=${view}&id=${encodeURIComponent(id)}` : `view=${view}`;
   if (DEV_VITE_URL) {
-    return `${DEV_VITE_URL}/?view=${view}`;
+    return `${DEV_VITE_URL}/?${qs}`;
   }
   const indexHtml = path.join(__dirname, "..", "dist", "index.html");
-  return `file://${indexHtml.replace(/\\/g, "/")}?view=${view}`;
+  return `file://${indexHtml.replace(/\\/g, "/")}?${qs}`;
 }
 
 function createHudWindow(): BrowserWindow {
@@ -301,6 +353,210 @@ function createVisualOverlayWindow(): BrowserWindow {
   win.setIgnoreMouseEvents(true, { forward: true });
   win.loadURL(viewUrl("visual"));
   return win;
+}
+
+interface ImageCanvasBoundsInput {
+  x?: number | null;
+  y?: number | null;
+  width?: number | null;
+  height?: number | null;
+  position?: string | null;
+  pinned?: boolean;
+  bounds_seq?: number;
+}
+
+interface ImageCanvasMetaInput {
+  window_id: string;
+  title?: string;
+  bounds?: ImageCanvasBoundsInput;
+}
+
+function clampNum(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function computeImageCanvasBounds(
+  bounds?: ImageCanvasBoundsInput,
+  existingWin?: BrowserWindow | null,
+  cascadeIndex = 0
+): Electron.Rectangle {
+  const display =
+    existingWin && !existingWin.isDestroyed()
+      ? screen.getDisplayMatching(existingWin.getBounds())
+      : screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) || screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const maxW = Math.max(280, Math.min(1400, area.width - 24));
+  const maxH = Math.max(230, Math.min(1000, area.height - 24));
+  const curBounds = existingWin && !existingWin.isDestroyed() ? existingWin.getBounds() : null;
+
+  const width = Math.round(
+    clampNum(
+      typeof bounds?.width === "number" && Number.isFinite(bounds.width)
+        ? bounds.width
+        : curBounds?.width || 460,
+      280,
+      maxW
+    )
+  );
+  const height = Math.round(
+    clampNum(
+      typeof bounds?.height === "number" && Number.isFinite(bounds.height)
+        ? bounds.height
+        : curBounds?.height || 360,
+      230,
+      maxH
+    )
+  );
+
+  let x: number;
+  let y: number;
+  if (
+    typeof bounds?.x === "number" &&
+    Number.isFinite(bounds.x) &&
+    typeof bounds?.y === "number" &&
+    Number.isFinite(bounds.y)
+  ) {
+    x = Math.round(bounds.x);
+    y = Math.round(bounds.y);
+  } else {
+    const pos = String(bounds?.position || "top_right").toLowerCase();
+    const margin = 24;
+    const cascade = (cascadeIndex % 4) * 28;
+    if (pos === "top_left") {
+      x = area.x + margin + cascade;
+      y = area.y + margin + cascade;
+    } else if (pos === "bottom_right") {
+      x = area.x + area.width - width - margin - cascade;
+      y = area.y + area.height - height - margin - cascade;
+    } else if (pos === "bottom_left") {
+      x = area.x + margin + cascade;
+      y = area.y + area.height - height - margin - cascade;
+    } else if (pos === "center") {
+      x = area.x + Math.round((area.width - width) / 2) + cascade;
+      y = area.y + Math.round((area.height - height) / 2) + cascade;
+    } else {
+      // top_right default
+      x = area.x + area.width - width - margin - cascade;
+      y = area.y + margin + cascade;
+    }
+  }
+
+  x = Math.round(clampNum(x, area.x, area.x + Math.max(0, area.width - width)));
+  y = Math.round(clampNum(y, area.y, area.y + Math.max(0, area.height - height)));
+  return { x, y, width, height };
+}
+
+function openOrUpdateImageCanvasWindow(meta: ImageCanvasMetaInput): void {
+  const windowId = String(meta?.window_id || "").trim();
+  if (!windowId) return;
+
+  const pinned = meta?.bounds?.pinned !== false;
+  const incomingSeq = Number(meta?.bounds?.bounds_seq || 1);
+  const existing = imageCanvasWindows.get(windowId);
+
+  if (existing && !existing.isDestroyed()) {
+    if (meta.title) {
+      existing.setTitle(meta.title);
+    }
+    existing.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+    const lastSeq = imageCanvasBoundsSeq.get(windowId) || 0;
+    if (incomingSeq > lastSeq) {
+      imageCanvasBoundsSeq.set(windowId, incomingSeq);
+      const nextBounds = computeImageCanvasBounds(meta.bounds, existing, 0);
+      existing.setBounds(nextBounds);
+    }
+    if (!isImageCanvasTempHidden && !existing.isVisible()) {
+      existing.showInactive();
+    }
+    return;
+  }
+
+  const cascadeIdx = imageCanvasWindows.size;
+  const initialBounds = computeImageCanvasBounds(meta.bounds, null, cascadeIdx);
+  const win = new BrowserWindow({
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    minWidth: 280,
+    minHeight: 230,
+    frame: false,
+    resizable: true,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: pinned,
+    skipTaskbar: false,
+    backgroundColor: "#07090d",
+    hasShadow: true,
+    show: false,
+    title: meta.title || "J.A.R.V.I.S. Image Canvas",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  win.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+  imageCanvasWindows.set(windowId, win);
+  imageCanvasBoundsSeq.set(windowId, incomingSeq);
+
+  let boundsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleBoundsSync = () => {
+    if (boundsSyncTimer) clearTimeout(boundsSyncTimer);
+    boundsSyncTimer = setTimeout(() => {
+      if (win.isDestroyed()) return;
+      const b = win.getBounds();
+      void httpPostJson(`${BASE_URL}/image-canvas/${encodeURIComponent(windowId)}/bounds`, {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        broadcast: false,
+      });
+    }, 320);
+  };
+  win.on("moved", scheduleBoundsSync);
+  win.on("resized", scheduleBoundsSync);
+
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed() && !isImageCanvasTempHidden) {
+      win.showInactive();
+    }
+  });
+
+  win.on("closed", () => {
+    if (boundsSyncTimer) clearTimeout(boundsSyncTimer);
+    imageCanvasWindows.delete(windowId);
+    imageCanvasBoundsSeq.delete(windowId);
+    imageCanvasTempHidden.delete(windowId);
+  });
+
+  win.loadURL(viewUrl("image-canvas", windowId));
+}
+
+function closeImageCanvasWindow(windowId?: string): void {
+  const cleanId = String(windowId || "").trim();
+  if (cleanId) {
+    const win = imageCanvasWindows.get(cleanId);
+    imageCanvasWindows.delete(cleanId);
+    imageCanvasBoundsSeq.delete(cleanId);
+    imageCanvasTempHidden.delete(cleanId);
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+    return;
+  }
+  for (const [wid, win] of Array.from(imageCanvasWindows.entries())) {
+    imageCanvasWindows.delete(wid);
+    imageCanvasBoundsSeq.delete(wid);
+    imageCanvasTempHidden.delete(wid);
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+  }
 }
 
 function showHudWindow(): void {
@@ -491,6 +747,91 @@ ipcMain.handle("desktop:openExternal", (_e, url: string) => {
   }
 });
 
+ipcMain.handle("imageCanvas:openOrUpdate", (_e, meta: ImageCanvasMetaInput) => {
+  openOrUpdateImageCanvasWindow(meta);
+});
+
+ipcMain.handle("imageCanvas:close", (_e, windowId?: string) => {
+  closeImageCanvasWindow(windowId);
+});
+
+ipcMain.handle(
+  "imageCanvas:setBounds",
+  (_e, payload: { windowId: string; bounds: ImageCanvasBoundsInput }) => {
+    const wid = String(payload?.windowId || "").trim();
+    const win = imageCanvasWindows.get(wid);
+    if (!win || win.isDestroyed()) return;
+    const next = computeImageCanvasBounds(payload?.bounds, win, 0);
+    win.setBounds(next);
+  }
+);
+
+ipcMain.handle(
+  "imageCanvas:setAlwaysOnTop",
+  (_e, payload: { windowId: string; pinned: boolean }) => {
+    const wid = String(payload?.windowId || "").trim();
+    const win = imageCanvasWindows.get(wid);
+    const pinned = Boolean(payload?.pinned);
+    if (!win || win.isDestroyed()) return pinned;
+    win.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+    return win.isAlwaysOnTop();
+  }
+);
+
+ipcMain.handle("imageCanvas:setTemporaryHidden", (_e, hidden: boolean) => {
+  const hide = Boolean(hidden);
+  isImageCanvasTempHidden = hide;
+  if (hide) {
+    for (const [wid, win] of imageCanvasWindows.entries()) {
+      if (win && !win.isDestroyed() && win.isVisible()) {
+        imageCanvasTempHidden.add(wid);
+        win.hide();
+      }
+    }
+  } else {
+    for (const wid of Array.from(imageCanvasTempHidden)) {
+      const win = imageCanvasWindows.get(wid);
+      if (win && !win.isDestroyed()) {
+        win.showInactive();
+      }
+    }
+    imageCanvasTempHidden.clear();
+  }
+});
+
+ipcMain.handle(
+  "imageCanvas:copyPng",
+  async (_e, payload: { windowId?: string; dataUrl?: string } | string) => {
+    try {
+      let buf: Buffer | null = null;
+      if (typeof payload === "string") {
+        if (payload.startsWith("data:")) {
+          const comma = payload.indexOf(",");
+          if (comma !== -1) {
+            buf = Buffer.from(payload.slice(comma + 1), "base64");
+          }
+        } else {
+          buf = Buffer.from(payload, "base64");
+        }
+      } else if (payload?.dataUrl) {
+        const comma = payload.dataUrl.indexOf(",");
+        buf = Buffer.from(comma !== -1 ? payload.dataUrl.slice(comma + 1) : payload.dataUrl, "base64");
+      } else if (payload?.windowId) {
+        buf = await httpGetBuffer(
+          `${BASE_URL}/image-canvas/${encodeURIComponent(payload.windowId)}/image.png?t=${Date.now()}`
+        );
+      }
+      if (!buf || buf.length === 0) return false;
+      const img = nativeImage.createFromBuffer(buf);
+      if (img.isEmpty()) return false;
+      clipboard.writeImage(img);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+);
+
 app.whenReady().then(async () => {
   await ensureBackendRunning();
   overlayWindow = createOverlayWindow();
@@ -524,6 +865,7 @@ app.whenReady().then(async () => {
 app.on("before-quit", () => {
   isQuitting = true;
   globalShortcut.unregisterAll();
+  closeImageCanvasWindow();
   if (backendProc && !backendProc.killed) {
     try {
       backendProc.kill();

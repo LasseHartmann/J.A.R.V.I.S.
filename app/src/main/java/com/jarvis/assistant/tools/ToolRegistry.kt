@@ -4,6 +4,7 @@ import android.content.Context
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.ToolCall
 import com.jarvis.assistant.agent.ToolResult
+import com.jarvis.assistant.assist.ImageCanvasManager
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
@@ -29,13 +30,15 @@ class ToolRegistry(
     private val getRemoteControlTarget: () -> Pair<String, String>? = { null },
     private val setRemoteControlTarget: (String, String) -> Unit = { _, _ -> },
     private val clearRemoteControlTarget: () -> Unit = {},
-    visualOverlayManager: JarvisVisualOverlayManager? = null
+    visualOverlayManager: JarvisVisualOverlayManager? = null,
+    imageCanvasManager: ImageCanvasManager? = null
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
 
     init {
         val resolvedVisualOverlayManager = visualOverlayManager ?: JarvisVisualOverlayManager()
+        val resolvedImageCanvasManager = imageCanvasManager ?: ImageCanvasManager(appContext = context)
         val list: List<JarvisTool> = listOf(
             // System Hardware & OS Controls
             EndConversationTool(),
@@ -55,6 +58,10 @@ class ToolRegistry(
             AddTextBoxTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             ProjectOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             DismissVisualOverlayTool(resolvedVisualOverlayManager),
+            // Floating Movable & Resizable Image Canvas Window (v5.9.0)
+            CaptureImageWindowTool(context, resolvedImageCanvasManager, settingsProvider, prepareScreenForPilot),
+            EditImageWindowTool(resolvedImageCanvasManager, settingsProvider),
+            ControlImageWindowTool(context, resolvedImageCanvasManager, settingsProvider),
             // Live Web Grounding, GPS, Weather & Public Transit
             LiveWebAnswerTool(settingsProvider),
             FetchWebpageTool(),

@@ -380,6 +380,7 @@ final class JarvisOrchestrator: ObservableObject {
     let liveClient: GeminiLiveClient
     let voiceCapture: VoiceCaptureEngine
     let visualOverlayStore: VisualOverlayStore
+    let imageCanvasStore: ImageCanvasStore
     private(set) var registry: ToolRegistry!
     private(set) var pcLink: PcLinkClient!
 
@@ -404,8 +405,12 @@ final class JarvisOrchestrator: ObservableObject {
     private var lastTokenSyncPushAt: Date = .distantPast
     private var pendingTokenSyncTask: Task<Void, Never>? = nil
 
-    static func makeDefaultTools(overlayStore: VisualOverlayStore) -> [any JarvisTool] {
-        [
+    static func makeDefaultTools(
+        overlayStore: VisualOverlayStore,
+        imageCanvasStore: ImageCanvasStore? = nil
+    ) -> [any JarvisTool] {
+        let canvasStore = imageCanvasStore ?? ImageCanvasStore()
+        return [
             GetDeviceDiagnosticsTool(),
             GetCalendarEventsTool(),
             CreateCalendarEventTool(),
@@ -445,6 +450,9 @@ final class JarvisOrchestrator: ObservableObject {
             AddTextBoxTool(store: overlayStore),
             ProjectOnScreenTool(store: overlayStore),
             DismissVisualOverlayTool(store: overlayStore),
+            CaptureImageWindowTool(store: canvasStore),
+            EditImageWindowTool(store: canvasStore),
+            ControlImageWindowTool(store: canvasStore),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
             MeshRemoteTool(),
@@ -474,6 +482,8 @@ final class JarvisOrchestrator: ObservableObject {
         self.voiceCapture = VoiceCaptureEngine()
         let overlayStore = VisualOverlayStore()
         self.visualOverlayStore = overlayStore
+        let canvasStore = ImageCanvasStore()
+        self.imageCanvasStore = canvasStore
 
         self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
             Task { @MainActor [weak self] in
@@ -491,7 +501,7 @@ final class JarvisOrchestrator: ObservableObject {
             }
         }
 
-        let allTools = Self.makeDefaultTools(overlayStore: overlayStore)
+        let allTools = Self.makeDefaultTools(overlayStore: overlayStore, imageCanvasStore: canvasStore)
         self.registry = ToolRegistry(list: allTools, keychain: keychain) { [keychain] in
             keychain.loadSettings()
         }
@@ -680,6 +690,49 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     // MARK: - Settings, Mesh State & Lifecycle
+
+    /// Retakes or imports an image directly into the floating movable & resizable image canvas window.
+    func retakeImageCanvas(source: String, cameraLens: String = "back") {
+        let lowerSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lens = (cameraLens.lowercased() == "front" || cameraLens.lowercased() == "selfie") ? "front" : "back"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            switch lowerSource {
+            case "camera":
+                guard let jpeg = await CameraCaptureHelper.captureJPEG(lens: lens),
+                      let img = UIImage(data: jpeg) else {
+                    self.showToast("Could not capture \(lens) camera frame. Allow Camera access in Settings.")
+                    return
+                }
+                let title = lens == "front" ? "Front Camera" : "Rear Camera"
+                self.imageCanvasStore.openImage(img, title: title, source: "camera", cameraLens: lens)
+
+            case "screen":
+                guard let snap = await self.imageCanvasStore.captureActiveWindowSnapshot() else {
+                    self.showToast("Could not capture current screen snapshot.")
+                    return
+                }
+                self.imageCanvasStore.openImage(snap, title: "Screen Capture", source: "screen", cameraLens: "back")
+
+            case "shared":
+                guard let data = self.pendingSharedImage, let img = UIImage(data: data) else {
+                    self.showToast("No shared image loaded yet.")
+                    return
+                }
+                self.imageCanvasStore.openImage(img, title: "Shared Image", source: "shared", cameraLens: "back")
+
+            case "clipboard":
+                guard let img = UIPasteboard.general.image else {
+                    self.showToast("Clipboard has no image.")
+                    return
+                }
+                self.imageCanvasStore.openImage(img, title: "Clipboard Image", source: "clipboard", cameraLens: "back")
+
+            default:
+                break
+            }
+        }
+    }
 
     func refreshMeshDevices() {
         let selfId = settings.deviceId

@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -53,6 +53,7 @@ from .link.arbitration import WakeArbitrator, WakeClaim
 from .link.phone_hub import PhoneLinkHub, detect_lan_ipv4
 from .link.sync_engine import SyncEngine
 from .tools.ecosystem import ecosystem_tools
+from .tools.image_canvas import ImageCanvasManager, image_canvas_tools, parse_operations_payload
 from .tools.phone_relay import (
     get_active_browser_url_sync,
     get_windows_clipboard_sync,
@@ -185,6 +186,34 @@ class VisualDismissRequest(BaseModel):
     overlay_id: str | None = None
 
 
+class ImageCanvasStrokeRequest(BaseModel):
+    points: list[Any]
+    color: str = "amber"
+    stroke_width: float = 7.0
+    brush: str = "marker"
+
+
+class ImageCanvasRetakeRequest(BaseModel):
+    source: str | None = None
+    camera: str | None = None
+    monitor: str | None = None
+
+
+class ImageCanvasSaveRequest(BaseModel):
+    filename: str | None = None
+
+
+class ImageCanvasBoundsRequest(BaseModel):
+    x: int | None = None
+    y: int | None = None
+    width: int | None = None
+    height: int | None = None
+    position: str | None = None
+    size: str | None = None
+    pinned: bool | None = None
+    broadcast: bool = False
+
+
 class JarvisRuntime:
     def __init__(self, settings_store: SettingsStore | None = None, db: JarvisDatabase | None = None) -> None:
         self.settings_store = settings_store or SettingsStore()
@@ -198,6 +227,7 @@ class JarvisRuntime:
         self.arbitrator = WakeArbitrator(window_ms=65)
         self.sync_engine = SyncEngine(self.db)
         self.visual_manager = VisualOverlayManager(emit_ui=self.broadcast_ui)
+        self.image_canvas_manager = ImageCanvasManager(emit_ui=self.broadcast_ui)
 
         self.registry = ToolRegistry()
         self.registry.register_many(core_windows_tools())
@@ -210,6 +240,7 @@ class JarvisRuntime:
         self.registry.register_many(ecosystem_tools())
         self.registry.register_many(phone_relay_tools())
         self.registry.register_many(visual_overlay_tools(self.visual_manager))
+        self.registry.register_many(image_canvas_tools(self.image_canvas_manager))
 
         self.phone_hub = PhoneLinkHub(
             settings_store=self.settings_store,
@@ -254,6 +285,7 @@ class JarvisRuntime:
         )
         self.phone_hub._orchestrator = self.orchestrator
         self.orchestrator.visual_manager = self.visual_manager
+        self.orchestrator.image_canvas_manager = self.image_canvas_manager
 
         self._telemetry_task: asyncio.Task | None = None
         self._clipboard_task: asyncio.Task | None = None
@@ -502,6 +534,7 @@ class JarvisRuntime:
             phone_hub=self.phone_hub,
             notify_ui=self.broadcast_ui,
             orchestrator=self.orchestrator,
+            image_canvas_manager=self.image_canvas_manager,
         )
         act = action.strip().lower()
 
@@ -699,6 +732,7 @@ class JarvisRuntime:
         if self._token_sync_task and not self._token_sync_task.done():
             self._token_sync_task.cancel()
         self.visual_manager.stop()
+        self.image_canvas_manager.stop()
         self.orchestrator.stop_background_tasks()
         self.cancel_monitor.stop()
         self.wake_service.stop()
@@ -886,6 +920,7 @@ def create_app(
                     "telemetry": await asyncio.to_thread(collect_telemetry),
                     "wake_word_running": runtime.wake_service.is_running,
                     "visual_overlays": runtime.visual_manager.active_items(),
+                    "image_canvases": runtime.image_canvas_manager.list_sessions(),
                     "token_usage": runtime.db.get_mesh_token_summary(cur_init.mesh_id, cur_init.cost_currency),
                 },
                 ensure_ascii=False,
@@ -944,6 +979,7 @@ def create_app(
             "audit_logs": runtime.db.list_audit_logs(50),
             "tools_count": len(runtime.registry.names()),
             "visual_overlays": runtime.visual_manager.active_items(),
+            "image_canvases": runtime.image_canvas_manager.list_sessions(),
             "token_usage": runtime.db.get_mesh_token_summary(cur.mesh_id, cur.cost_currency),
         }
 
@@ -1161,6 +1197,142 @@ def create_app(
         oid = body.overlay_id if body else None
         removed, remaining = await runtime.visual_manager.dismiss(oid)
         return {"ok": True, "removed": removed, "items": remaining}
+
+    # --- Floating Movable & Resizable Image Canvas Endpoints (v5.9.0) ---
+
+    @app.get("/image-canvas")
+    async def image_canvas_list(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return {"ok": True, "canvases": runtime.image_canvas_manager.list_sessions()}
+
+    @app.get("/image-canvas/{window_id}/image.png")
+    async def image_canvas_png(window_id: str, request: Request) -> Response:
+        _require_localhost(request)
+        png = runtime.image_canvas_manager.get_image_png(window_id)
+        if png is None:
+            raise HTTPException(status_code=404, detail=f"Image canvas '{window_id}' not found.")
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/image-canvas/{window_id}/edit")
+    async def image_canvas_edit(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Expected JSON operations payload.")
+        default_brush = "marker"
+        if isinstance(body, dict) and body.get("brush"):
+            default_brush = str(body.get("brush"))
+        ops = parse_operations_payload(body)
+        if not ops:
+            raise HTTPException(status_code=400, detail="No valid image operations provided.")
+        meta, applied, err = await runtime.image_canvas_manager.apply_operations(
+            window_id, ops, default_brush=default_brush
+        )
+        if err or meta is None:
+            status = 404 if runtime.image_canvas_manager.get_session(window_id) is None else 400
+            raise HTTPException(status_code=status, detail=err or "Edit failed.")
+        return {"ok": True, "canvas": meta, "applied": applied}
+
+    @app.post("/image-canvas/{window_id}/stroke")
+    async def image_canvas_stroke(
+        window_id: str, body: ImageCanvasStrokeRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        meta, err = await runtime.image_canvas_manager.apply_stroke(
+            window_id,
+            body.points,
+            color=body.color,
+            stroke_width=body.stroke_width,
+            brush=body.brush,
+        )
+        if err or meta is None:
+            status = 404 if runtime.image_canvas_manager.get_session(window_id) is None else 400
+            raise HTTPException(status_code=status, detail=err or "Stroke failed.")
+        return {"ok": True, "canvas": meta}
+
+    @app.post("/image-canvas/{window_id}/undo")
+    async def image_canvas_undo(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, meta, msg = await runtime.image_canvas_manager.undo(window_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": ok, "canvas": meta, "message": msg}
+
+    @app.post("/image-canvas/{window_id}/redo")
+    async def image_canvas_redo(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, meta, msg = await runtime.image_canvas_manager.redo(window_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": ok, "canvas": meta, "message": msg}
+
+    @app.post("/image-canvas/{window_id}/reset")
+    async def image_canvas_reset(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, meta, msg = await runtime.image_canvas_manager.reset(window_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": ok, "canvas": meta, "message": msg}
+
+    @app.post("/image-canvas/{window_id}/retake")
+    async def image_canvas_retake(
+        window_id: str, request: Request, body: ImageCanvasRetakeRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        meta, err = await runtime.image_canvas_manager.retake(
+            window_id,
+            source=body.source if body else None,
+            camera=body.camera if body else None,
+            monitor=body.monitor if body else None,
+        )
+        if err or meta is None:
+            status = 404 if runtime.image_canvas_manager.get_session(window_id) is None else 400
+            raise HTTPException(status_code=status, detail=err or "Retake failed.")
+        return {"ok": True, "canvas": meta}
+
+    @app.post("/image-canvas/{window_id}/save")
+    async def image_canvas_save(
+        window_id: str, request: Request, body: ImageCanvasSaveRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        saved_path, meta, err = await runtime.image_canvas_manager.save_image(
+            window_id, filename=body.filename if body else None
+        )
+        if err or saved_path is None:
+            status = 404 if runtime.image_canvas_manager.get_session(window_id) is None else 400
+            raise HTTPException(status_code=status, detail=err or "Save failed.")
+        return {"ok": True, "path": str(saved_path), "canvas": meta}
+
+    @app.post("/image-canvas/{window_id}/bounds")
+    async def image_canvas_bounds(
+        window_id: str, body: ImageCanvasBoundsRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        meta, err = await runtime.image_canvas_manager.update_bounds(
+            window_id,
+            x=body.x,
+            y=body.y,
+            width=body.width,
+            height=body.height,
+            position=body.position,
+            size=body.size,
+            pinned=body.pinned,
+            broadcast=body.broadcast,
+        )
+        if err or meta is None:
+            raise HTTPException(status_code=404, detail=err or "Image canvas not found.")
+        return {"ok": True, "canvas": meta}
+
+    @app.post("/image-canvas/{window_id}/close")
+    async def image_canvas_close(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        closed = await runtime.image_canvas_manager.close(window_id)
+        return {"ok": True, "closed": closed}
 
     @app.post("/ui/directive")
     async def ui_directive(body: DirectiveRequest, request: Request) -> dict[str, Any]:

@@ -400,6 +400,39 @@ export interface VisualOverlayEntry {
   duration_sec?: number;
 }
 
+export type ImageCanvasSource = "camera" | "screen";
+
+export interface ImageCanvasBounds {
+  x?: number | null;
+  y?: number | null;
+  width: number;
+  height: number;
+  position?: VisualPosition | string;
+  pinned?: boolean;
+  bounds_seq?: number;
+}
+
+export interface ImageCanvasMeta {
+  window_id: string;
+  title: string;
+  source: ImageCanvasSource | string;
+  source_detail: string;
+  width: number;
+  height: number;
+  original_width: number;
+  original_height: number;
+  revision: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  undo_depth: number;
+  redo_depth: number;
+  bounds: ImageCanvasBounds;
+  last_action?: string;
+  last_saved_path?: string | null;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+}
+
 declare global {
   interface Window {
     jarvisDesktop?: {
@@ -416,6 +449,15 @@ declare global {
       setAutostart: (enabled: boolean) => Promise<boolean>;
       getAutostart: () => Promise<boolean>;
       openExternal: (url: string) => Promise<void>;
+      imageCanvasOpenOrUpdate: (canvas: ImageCanvasMeta) => Promise<void>;
+      imageCanvasClose: (windowId?: string) => Promise<void>;
+      imageCanvasSetBounds: (
+        windowId: string,
+        bounds: Partial<ImageCanvasBounds>
+      ) => Promise<void>;
+      imageCanvasSetAlwaysOnTop: (windowId: string, pinned: boolean) => Promise<boolean>;
+      imageCanvasSetTemporaryHidden: (hidden: boolean) => Promise<void>;
+      imageCanvasCopyPng: (payload: { windowId?: string; dataUrl?: string } | string) => Promise<boolean>;
       onOpenQr: (cb: () => void) => () => void;
     };
   }

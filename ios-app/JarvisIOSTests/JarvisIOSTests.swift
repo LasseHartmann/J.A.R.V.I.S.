@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import Jarvis
 
@@ -3433,5 +3434,467 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(postResetA.costUsd, 0.0026, accuracy: 0.00001)
         XCTAssertEqual(postResetA.requestCount, 1)
         XCTAssertEqual(postResetA.resetEpochMs, resetEpoch)
+    }
+
+    // MARK: - v5.9.0 Floating Movable & Resizable Image Canvas Window Tests
+
+    private func makeSyntheticCanvasTestImage(width: Int = 200, height: Int = 120) -> UIImage {
+        let size = CGSize(width: CGFloat(width), height: CGFloat(height))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            let halfW = size.width * 0.5
+            let halfH = size.height * 0.5
+
+            // Top-left: vivid red
+            cg.setFillColor(UIColor(red: 0.88, green: 0.14, blue: 0.14, alpha: 1.0).cgColor)
+            cg.fill(CGRect(x: 0.0, y: 0.0, width: halfW, height: halfH))
+
+            // Top-right: vivid blue
+            cg.setFillColor(UIColor(red: 0.12, green: 0.30, blue: 0.90, alpha: 1.0).cgColor)
+            cg.fill(CGRect(x: halfW, y: 0.0, width: halfW, height: halfH))
+
+            // Bottom-left: vivid green
+            cg.setFillColor(UIColor(red: 0.14, green: 0.76, blue: 0.28, alpha: 1.0).cgColor)
+            cg.fill(CGRect(x: 0.0, y: halfH, width: halfW, height: halfH))
+
+            // Bottom-right: neutral mid-gray (ideal for warmth / brightness checks)
+            cg.setFillColor(UIColor(red: 0.50, green: 0.50, blue: 0.50, alpha: 1.0).cgColor)
+            cg.fill(CGRect(x: halfW, y: halfH, width: halfW, height: halfH))
+
+            // Center bright white square for edge/spotlight contrast
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(CGRect(x: halfW - 20.0, y: halfH - 15.0, width: 40.0, height: 30.0))
+        }
+    }
+
+    private func samplePixelRGBA(_ image: UIImage, x: Int, y: Int) -> (r: Int, g: Int, b: Int, a: Int) {
+        let px = ImageCanvasEngine.pixelSize(of: image)
+        let clampedX = max(0, min(px.width - 1, x))
+        let clampedY = max(0, min(px.height - 1, y))
+        var bytes = [UInt8](repeating: 0, count: px.width * px.height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: px.width,
+            height: px.height,
+            bitsPerComponent: 8,
+            bytesPerRow: px.width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ), let cg = image.cgImage else {
+            return (0, 0, 0, 0)
+        }
+        ctx.draw(cg, in: CGRect(x: 0.0, y: 0.0, width: CGFloat(px.width), height: CGFloat(px.height)))
+        let offset = (clampedY * px.width + clampedX) * 4
+        return (Int(bytes[offset]), Int(bytes[offset + 1]), Int(bytes[offset + 2]), Int(bytes[offset + 3]))
+    }
+
+    func testV590ImageCanvasEngineGeometryToneFiltersRegionsAndDrawing() throws {
+        let base = makeSyntheticCanvasTestImage(width: 200, height: 120)
+        let baseSize = ImageCanvasEngine.pixelSize(of: base)
+        XCTAssertEqual(baseSize.width, 200)
+        XCTAssertEqual(baseSize.height, 120)
+
+        // 1. Geometry: crop (box), crop (aspect 1:1 & 16:9), rotate 90°, flip H/V, resize, border
+        let cropBoxOp: [String: Any] = ["op": "crop", "box": [100, 100, 600, 600]]
+        let cropBoxRes = ImageCanvasEngine.applyOperations([cropBoxOp], to: base)
+        XCTAssertEqual(cropBoxRes.applied, ["crop"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: cropBoxRes.image).width, 100)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: cropBoxRes.image).height, 60)
+
+        let cropSquareOp: [String: Any] = ["op": "crop", "aspect": "1:1"]
+        let cropSquareRes = ImageCanvasEngine.applyOperations([cropSquareOp], to: base)
+        XCTAssertEqual(cropSquareRes.applied, ["crop"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: cropSquareRes.image).width, 120)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: cropSquareRes.image).height, 120)
+
+        let cropWideOp: [String: Any] = ["op": "crop", "aspect": "16:9"]
+        let cropWideRes = ImageCanvasEngine.applyOperations([cropWideOp], to: makeSyntheticCanvasTestImage(width: 200, height: 200))
+        XCTAssertEqual(cropWideRes.applied, ["crop"])
+        let widePx = ImageCanvasEngine.pixelSize(of: cropWideRes.image)
+        XCTAssertEqual(widePx.width, 200)
+        XCTAssertLessThan(widePx.height, 120)
+
+        let rotateOp: [String: Any] = ["op": "rotate", "degrees": 90]
+        let rotRes = ImageCanvasEngine.applyOperations([rotateOp], to: base)
+        XCTAssertEqual(rotRes.applied, ["rotate"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: rotRes.image).width, 120)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: rotRes.image).height, 200)
+
+        let flipHOp: [String: Any] = ["op": "flip", "direction": "horizontal"]
+        let flipHRes = ImageCanvasEngine.applyOperations([flipHOp], to: base)
+        XCTAssertEqual(flipHRes.applied, ["flip"])
+        let flippedTopLeft = samplePixelRGBA(flipHRes.image, x: 20, y: 20)
+        XCTAssertGreaterThan(flippedTopLeft.b, flippedTopLeft.r, "Horizontal flip moves blue quadrant to top-left")
+
+        let flipVOp: [String: Any] = ["op": "flip", "direction": "vertical"]
+        let flipVRes = ImageCanvasEngine.applyOperations([flipVOp], to: base)
+        XCTAssertEqual(flipVRes.applied, ["flip"])
+        let flippedVertTopLeft = samplePixelRGBA(flipVRes.image, x: 20, y: 20)
+        XCTAssertGreaterThan(flippedVertTopLeft.g, flippedVertTopLeft.r, "Vertical flip moves green quadrant to top-left")
+
+        let resizeOp: [String: Any] = ["op": "resize", "scale": 0.5]
+        let resizeRes = ImageCanvasEngine.applyOperations([resizeOp], to: base)
+        XCTAssertEqual(resizeRes.applied, ["resize"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: resizeRes.image).width, 100)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: resizeRes.image).height, 60)
+
+        let borderOp: [String: Any] = ["op": "border", "width": 10, "color": "amber"]
+        let borderRes = ImageCanvasEngine.applyOperations([borderOp], to: base)
+        XCTAssertEqual(borderRes.applied, ["border"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: borderRes.image).width, 220)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: borderRes.image).height, 140)
+        let borderPx = samplePixelRGBA(borderRes.image, x: 2, y: 2)
+        XCTAssertGreaterThan(borderPx.r, 200)
+        XCTAssertGreaterThan(borderPx.g, 150)
+
+        // 2. Color & Tone: brightness, contrast, saturation, warmth, sharpness, auto_enhance
+        let baseGray = samplePixelRGBA(base, x: 170, y: 95)
+        let brightOp: [String: Any] = ["op": "brightness", "value": 0.5]
+        let brightRes = ImageCanvasEngine.applyOperations([brightOp], to: base)
+        XCTAssertEqual(brightRes.applied, ["brightness"])
+        let brightGray = samplePixelRGBA(brightRes.image, x: 170, y: 95)
+        XCTAssertGreaterThan(brightGray.r, baseGray.r + 20)
+
+        let contrastOp: [String: Any] = ["op": "contrast", "value": 1.6]
+        let contrastRes = ImageCanvasEngine.applyOperations([contrastOp], to: base)
+        XCTAssertEqual(contrastRes.applied, ["contrast"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: contrastRes.image).width, 200)
+
+        let desatOp: [String: Any] = ["op": "saturation", "value": 0.0]
+        let desatRes = ImageCanvasEngine.applyOperations([desatOp], to: base)
+        XCTAssertEqual(desatRes.applied, ["saturation"])
+        let desatRed = samplePixelRGBA(desatRes.image, x: 25, y: 25)
+        XCTAssertLessThanOrEqual(abs(desatRed.r - desatRed.b), 6)
+
+        let warmOp: [String: Any] = ["op": "warmth", "value": 0.8]
+        let warmRes = ImageCanvasEngine.applyOperations([warmOp], to: base)
+        XCTAssertEqual(warmRes.applied, ["warmth"])
+        let warmGray = samplePixelRGBA(warmRes.image, x: 170, y: 95)
+        XCTAssertGreaterThan(warmGray.r, warmGray.b + 10, "Positive warmth adds warm red/amber tones to neutral gray")
+
+        let sharpOp: [String: Any] = ["op": "sharpness", "value": 1.2]
+        let sharpRes = ImageCanvasEngine.applyOperations([sharpOp], to: base)
+        XCTAssertEqual(sharpRes.applied, ["sharpness"])
+
+        let enhanceOp: [String: Any] = ["op": "auto_enhance"]
+        let enhanceRes = ImageCanvasEngine.applyOperations([enhanceOp], to: base)
+        XCTAssertEqual(enhanceRes.applied, ["auto_enhance"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: enhanceRes.image).width, 200)
+
+        // 3. Filters: grayscale, sepia, invert, blur, pixelate, posterize, vignette, sketch/edge_detect
+        let grayRes = ImageCanvasEngine.applyOperations([["op": "grayscale"] as [String: Any]], to: base)
+        XCTAssertEqual(grayRes.applied, ["grayscale"])
+        let grayPx = samplePixelRGBA(grayRes.image, x: 25, y: 25)
+        XCTAssertLessThanOrEqual(abs(grayPx.r - grayPx.g), 6)
+        XCTAssertLessThanOrEqual(abs(grayPx.g - grayPx.b), 6)
+
+        let sepiaRes = ImageCanvasEngine.applyOperations([["op": "sepia", "intensity": 0.9] as [String: Any]], to: base)
+        XCTAssertEqual(sepiaRes.applied, ["sepia"])
+        let sepiaPx = samplePixelRGBA(sepiaRes.image, x: 170, y: 95)
+        XCTAssertGreaterThan(sepiaPx.r, sepiaPx.b)
+
+        let invertRes = ImageCanvasEngine.applyOperations([["op": "invert"] as [String: Any]], to: base)
+        XCTAssertEqual(invertRes.applied, ["invert"])
+        let invRed = samplePixelRGBA(invertRes.image, x: 25, y: 25)
+        XCTAssertLessThan(invRed.r, 80)
+        XCTAssertGreaterThan(invRed.g, 180)
+        XCTAssertGreaterThan(invRed.b, 180)
+
+        let filterOps: [[String: Any]] = [
+            ["op": "blur", "radius": 8.0],
+            ["op": "pixelate", "scale": 12.0],
+            ["op": "posterize", "levels": 5.0],
+            ["op": "vignette", "intensity": 1.5],
+            ["op": "sketch", "intensity": 4.0],
+            ["op": "edge_detect", "intensity": 3.0]
+        ]
+        for op in filterOps {
+            let res = ImageCanvasEngine.applyOperations([op], to: base)
+            XCTAssertEqual(res.applied.count, 1)
+            XCTAssertEqual(ImageCanvasEngine.pixelSize(of: res.image).width, 200)
+            XCTAssertEqual(ImageCanvasEngine.pixelSize(of: res.image).height, 120)
+        }
+
+        // 4. Privacy & Focus Regions: blur_region, pixelate_region, redact_region, spotlight_region
+        let blurRegionOp: [String: Any] = ["op": "blur_region", "box": [100, 100, 500, 500], "radius": 16]
+        XCTAssertEqual(ImageCanvasEngine.applyOperations([blurRegionOp], to: base).applied, ["blur_region"])
+
+        let pixRegionOp: [String: Any] = ["op": "pixelate_region", "box": [500, 100, 900, 500], "scale": 14]
+        XCTAssertEqual(ImageCanvasEngine.applyOperations([pixRegionOp], to: base).applied, ["pixelate_region"])
+
+        let redactOp: [String: Any] = ["op": "redact_region", "box": [100, 100, 400, 400], "color": "black"]
+        let redactRes = ImageCanvasEngine.applyOperations([redactOp], to: base)
+        XCTAssertEqual(redactRes.applied, ["redact_region"])
+        let redactedCenter = samplePixelRGBA(redactRes.image, x: 50, y: 30)
+        XCTAssertLessThan(redactedCenter.r, 35)
+        XCTAssertLessThan(redactedCenter.g, 40)
+
+        let spotlightOp: [String: Any] = [
+            "op": "spotlight_region",
+            "box": [350, 300, 650, 700],
+            "shape": "circle",
+            "color": "amber",
+            "dim_alpha": 0.75
+        ]
+        let spotRes = ImageCanvasEngine.applyOperations([spotlightOp], to: base)
+        XCTAssertEqual(spotRes.applied, ["spotlight_region"])
+        let spotCorner = samplePixelRGBA(spotRes.image, x: 10, y: 10)
+        let baseCorner = samplePixelRGBA(base, x: 10, y: 10)
+        XCTAssertLessThan(spotCorner.r, baseCorner.r - 80, "Outside spotlight region should be dimmed")
+
+        // 5. Caption (overlay & extend) + Draw (all vector/freehand/textbox primitives & brushes)
+        let captionOverlayOp: [String: Any] = ["op": "caption", "position": "bottom", "text": "Stark Telemetry", "subtitle": "Nominal"]
+        let capOverlayRes = ImageCanvasEngine.applyOperations([captionOverlayOp], to: base)
+        XCTAssertEqual(capOverlayRes.applied, ["caption"])
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: capOverlayRes.image).height, 120)
+
+        let captionExtendOp: [String: Any] = ["op": "caption", "position": "top", "text": "Extended Header", "bar_mode": "extend"]
+        let capExtendRes = ImageCanvasEngine.applyOperations([captionExtendOp], to: base)
+        XCTAssertEqual(capExtendRes.applied, ["caption"])
+        XCTAssertGreaterThan(ImageCanvasEngine.pixelSize(of: capExtendRes.image).height, 120)
+
+        let drawOps: [[String: Any]] = [
+            ["op": "draw", "shape": "freehand", "points": [[100, 100], [300, 200], [500, 150]], "brush": "marker", "color": "amber"],
+            ["op": "draw", "shape": "line", "x1": 100, "y1": 800, "x2": 900, "y2": 800, "brush": "highlighter", "color": "yellow"],
+            ["op": "draw", "shape": "arrow", "x1": 150, "y1": 250, "x2": 750, "y2": 600, "curve": 0.2, "brush": "neon", "color": "cyan", "label": "Vector"],
+            ["op": "draw", "shape": "rect", "box": [120, 120, 420, 380], "brush": "pen", "color": "emerald"],
+            ["op": "draw", "shape": "rounded_rect", "box": [520, 120, 880, 380], "corner_radius": 16, "color": "pink"],
+            ["op": "draw", "shape": "circle", "cx": 500, "cy": 500, "r": 120, "color": "red"],
+            ["op": "draw", "shape": "ellipse", "cx": 500, "cy": 500, "rx": 180, "ry": 90, "color": "white"],
+            ["op": "draw", "shape": "text", "x": 500, "y": 140, "text": "Target", "badge": true, "color": "amber"],
+            ["op": "draw", "shape": "textbox", "x": 80, "y": 540, "width": 420, "title": "Glass", "text": "Line 1\nLine 2", "box_style": "glass", "color": "cyan"],
+            ["op": "draw", "shape": "textbox", "x": 520, "y": 540, "width": 400, "text": "Worksheet", "box_style": "paper", "color": "navy"],
+            ["op": "draw", "shape": "textbox", "x": 80, "y": 720, "width": 360, "text": "Sticky Note", "box_style": "sticky"],
+            ["op": "draw", "shape": "textbox", "x": 480, "y": 720, "width": 360, "text": "Bare Ink", "box_style": "transparent", "color": "black"],
+            ["op": "draw", "shape": "textbox", "x": 200, "y": 300, "width": 360, "text": "Framed", "box_style": "outline", "color": "amber"]
+        ]
+        let drawRes = ImageCanvasEngine.applyOperations(drawOps, to: base)
+        XCTAssertEqual(drawRes.applied.count, drawOps.count)
+        XCTAssertTrue(drawRes.skipped.isEmpty)
+    }
+
+    func testV590ImageCanvasStoreHistoryBoundsParserAndThreeTools() async throws {
+        // 1. JSON parser (fenced, wrapped, single dict, partial truncated recovery)
+        let fencedJson = """
+        ```json
+        {"operations":[{"op":"grayscale"},{"op":"rotate","degrees":90}]}
+        ```
+        """
+        let parsedFenced = ImageCanvasEngine.parseOperationsJson(fencedJson)
+        XCTAssertEqual(parsedFenced.count, 2)
+        XCTAssertEqual(parsedFenced[0]["op"] as? String, "grayscale")
+        XCTAssertEqual(parsedFenced[1]["op"] as? String, "rotate")
+
+        let extracted = ImageCanvasEngine.extractJsonArray(from: "Here you go: [{\"op\":\"sepia\"}] done")
+        XCTAssertEqual(extracted, "[{\"op\":\"sepia\"}]")
+
+        let truncatedJson = "[{\"op\":\"auto_enhance\"},{\"op\":\"flip\",\"direction\":\"horizontal\"},{\"op\":\"caption\",\"text\":\"Cut off"
+        let recovered = ImageCanvasEngine.parseOperationsJson(truncatedJson)
+        XCTAssertEqual(recovered.count, 2)
+        XCTAssertEqual(recovered[0]["op"] as? String, "auto_enhance")
+        XCTAssertEqual(recovered[1]["op"] as? String, "flip")
+
+        // 2. Bounds clamping & window presets
+        let clamped = ImageCanvasEngine.clampWindowBounds(
+            ImageCanvasBounds(x: -120.0, y: 1500.0, width: 900.0, height: 1200.0),
+            workspaceWidth: 400.0,
+            workspaceHeight: 800.0,
+            margin: 10.0
+        )
+        XCTAssertGreaterThanOrEqual(clamped.x, 10.0)
+        XCTAssertGreaterThanOrEqual(clamped.y, 10.0)
+        XCTAssertLessThanOrEqual(clamped.x + clamped.width, 390.0 + 0.01)
+        XCTAssertLessThanOrEqual(clamped.y + clamped.height, 790.0 + 0.01)
+
+        let tinyClamped = ImageCanvasEngine.clampWindowBounds(
+            ImageCanvasBounds(x: 50.0, y: 50.0, width: 80.0, height: 60.0),
+            workspaceWidth: 400.0,
+            workspaceHeight: 800.0
+        )
+        XCTAssertEqual(tinyClamped.width, ImageCanvasBounds.minWidth, accuracy: 0.01)
+        XCTAssertEqual(tinyClamped.height, ImageCanvasBounds.minHeight, accuracy: 0.01)
+
+        // 3. ImageCanvasStore 20-step Undo/Redo cap, user stroke commit, reset, move/resize/minimize
+        let canvasStore = await ImageCanvasStore()
+        await canvasStore.updateWorkspaceSize(CGSize(width: 820.0, height: 1080.0))
+
+        let sampleImg = makeSyntheticCanvasTestImage(width: 200, height: 120)
+        let opened = await canvasStore.openImage(sampleImg, title: "Lab Snap", source: "camera", cameraLens: "back")
+        XCTAssertEqual(opened.imagePixelWidth, 200)
+        XCTAssertEqual(opened.imagePixelHeight, 120)
+        XCTAssertFalse(opened.canUndo)
+        XCTAssertFalse(opened.canRedo)
+
+        // Push 24 sequential edits -> undo stack caps strictly at 20
+        for idx in 0..<24 {
+            let op: [String: Any]
+            if idx % 2 == 0 {
+                op = ["op": "brightness", "value": 0.02]
+            } else {
+                op = ["op": "contrast", "value": 1.02]
+            }
+            _ = await canvasStore.applyOperations([op])
+        }
+        var current = try XCTUnwrap(await canvasStore.session)
+        XCTAssertTrue(current.canUndo)
+        XCTAssertFalse(current.canRedo)
+        XCTAssertEqual(current.undoCount, ImageCanvasEngine.maxUndoSteps)
+
+        // Undo & Redo roundtrip
+        let didUndo = await canvasStore.undo()
+        XCTAssertTrue(didUndo)
+        current = try XCTUnwrap(await canvasStore.session)
+        XCTAssertEqual(current.undoCount, 19)
+        XCTAssertEqual(current.redoCount, 1)
+        XCTAssertTrue(current.canRedo)
+
+        let didRedo = await canvasStore.redo()
+        XCTAssertTrue(didRedo)
+        current = try XCTUnwrap(await canvasStore.session)
+        XCTAssertEqual(current.undoCount, 20)
+        XCTAssertEqual(current.redoCount, 0)
+
+        // User finger / Apple Pencil freehand stroke commits into undo stack
+        await canvasStore.commitUserStroke(
+            pointsNormalized01: [CGPoint(x: 0.1, y: 0.2), CGPoint(x: 0.4, y: 0.5), CGPoint(x: 0.8, y: 0.3)],
+            colorName: "cyan",
+            brush: .neon,
+            strokeWidth: 4.0
+        )
+        current = try XCTUnwrap(await canvasStore.session)
+        XCTAssertEqual(current.undoCount, 20)
+
+        // Rotate changes dimensions, then reset restores exact 200x120 original
+        _ = await canvasStore.applyOperations([["op": "rotate", "degrees": 90] as [String: Any]])
+        current = try XCTUnwrap(await canvasStore.session)
+        XCTAssertEqual(current.imagePixelWidth, 120)
+        XCTAssertEqual(current.imagePixelHeight, 200)
+
+        let didReset = await canvasStore.reset()
+        XCTAssertTrue(didReset)
+        current = try XCTUnwrap(await canvasStore.session)
+        XCTAssertEqual(current.imagePixelWidth, 200)
+        XCTAssertEqual(current.imagePixelHeight, 120)
+        XCTAssertFalse(current.canUndo)
+        XCTAssertFalse(current.canRedo)
+
+        await canvasStore.toggleMinimized()
+        XCTAssertEqual(await canvasStore.session?.isMinimized, true)
+        await canvasStore.close()
+        XCTAssertNil(await canvasStore.session)
+
+        // 4. End-to-end execution of CaptureImageWindowTool, EditImageWindowTool & ControlImageWindowTool
+        let suite = "com.jarvis.tests.v590img.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v590_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v590svc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let sharedJpeg = try XCTUnwrap(sampleImg.jpegData(compressionQuality: 0.90))
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { sharedJpeg },
+            onReminderChanged: {}
+        )
+
+        let captureTool = CaptureImageWindowTool(store: canvasStore)
+        let editTool = EditImageWindowTool(store: canvasStore)
+        let controlTool = ControlImageWindowTool(store: canvasStore)
+
+        XCTAssertEqual(captureTool.spec.name, "capture_image_window")
+        XCTAssertEqual(captureTool.spec.riskLevel, .safe)
+        XCTAssertEqual(editTool.spec.name, "edit_image_window")
+        XCTAssertEqual(editTool.spec.riskLevel, .safe)
+        XCTAssertEqual(controlTool.spec.name, "control_image_window")
+        XCTAssertEqual(controlTool.spec.riskLevel, .safe)
+
+        let captureArgs: [String: Any] = [
+            "source": "shared",
+            "region_box": "[0,0,500,1000]",
+            "title": "Half Crop",
+            "position": "top_left",
+            "width": 320,
+            "height": 340
+        ]
+        let capOut = await captureTool.execute(args: captureArgs, ctx: ctx)
+        XCTAssertTrue(capOut.success)
+        XCTAssertTrue(capOut.message.contains("Half Crop"))
+        let openAfterCapture = try XCTUnwrap(await canvasStore.session)
+        XCTAssertEqual(openAfterCapture.imagePixelWidth, 100)
+        XCTAssertEqual(openAfterCapture.imagePixelHeight, 120)
+
+        let editArgs: [String: Any] = [
+            "operations_json": "[{\"op\":\"grayscale\"},{\"op\":\"draw\",\"shape\":\"arrow\",\"x1\":100,\"y1\":200,\"x2\":800,\"y2\":700,\"color\":\"amber\"},{\"op\":\"caption\",\"text\":\"Marked\"}]",
+            "brush": "neon"
+        ]
+        let editOut = await editTool.execute(args: editArgs, ctx: ctx)
+        XCTAssertTrue(editOut.success)
+        XCTAssertTrue(editOut.message.contains("grayscale"))
+        XCTAssertEqual(await canvasStore.session?.undoCount, 1)
+
+        let moveOut = await controlTool.execute(args: ["action": "move", "position": "bottom_right"], ctx: ctx)
+        XCTAssertTrue(moveOut.success)
+
+        let resizeOut = await controlTool.execute(args: ["action": "resize", "size": "large"], ctx: ctx)
+        XCTAssertTrue(resizeOut.success)
+        let largeW = await canvasStore.session?.bounds.width ?? 0.0
+        XCTAssertGreaterThan(largeW, 400.0)
+
+        let undoOut = await controlTool.execute(args: ["action": "undo"], ctx: ctx)
+        XCTAssertTrue(undoOut.success)
+        XCTAssertEqual(await canvasStore.session?.undoCount, 0)
+        XCTAssertEqual(await canvasStore.session?.redoCount, 1)
+
+        let redoOut = await controlTool.execute(args: ["action": "redo"], ctx: ctx)
+        XCTAssertTrue(redoOut.success)
+        XCTAssertEqual(await canvasStore.session?.undoCount, 1)
+
+        let resetOut = await controlTool.execute(args: ["action": "reset"], ctx: ctx)
+        XCTAssertTrue(resetOut.success)
+
+        let closeOut = await controlTool.execute(args: ["action": "close"], ctx: ctx)
+        XCTAssertTrue(closeOut.success)
+        XCTAssertNil(await canvasStore.session)
+
+        // 5. Default tool registration, Live curation <= 32, Persona doctrine & v5.9.0 semver
+        let overlayStore = await VisualOverlayStore()
+        let defaultTools = await JarvisOrchestrator.makeDefaultTools(
+            overlayStore: overlayStore,
+            imageCanvasStore: canvasStore
+        )
+        let registry = ToolRegistry(list: defaultTools, keychain: keychain) { JarvisSettings() }
+        XCTAssertNotNil(registry.tool(named: "capture_image_window"))
+        XCTAssertNotNil(registry.tool(named: "edit_image_window"))
+        XCTAssertNotNil(registry.tool(named: "control_image_window"))
+
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertTrue(curatedNames.contains("capture_image_window"))
+        XCTAssertTrue(curatedNames.contains("edit_image_window"))
+        XCTAssertTrue(curatedNames.contains("control_image_window"))
+
+        let personaPrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: false
+        )
+        XCTAssertTrue(personaPrompt.contains("capture_image_window"))
+        XCTAssertTrue(personaPrompt.contains("edit_image_window"))
+        XCTAssertTrue(personaPrompt.contains("control_image_window"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.9.0", currentVersion: "5.8.0"))
     }
 }

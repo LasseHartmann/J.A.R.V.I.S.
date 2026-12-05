@@ -49,6 +49,14 @@ struct JarvisMainView: View {
                 sharedImageData: orchestrator.pendingSharedImage
             )
 
+            ImageCanvasWindowView(
+                store: orchestrator.imageCanvasStore,
+                theme: theme,
+                onRetake: { source, lens in
+                    orchestrator.retakeImageCanvas(source: source, cameraLens: lens)
+                }
+            )
+
             if !orchestrator.toastMessage.isEmpty {
                 VStack {
                     Text(orchestrator.toastMessage)
@@ -362,6 +370,17 @@ struct JarvisMainView: View {
                     Text("Image attached for Vision")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.85))
+                    Button {
+                        orchestrator.retakeImageCanvas(source: "shared")
+                    } label: {
+                        Text("Edit")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                     Button {
                         orchestrator.pendingSharedImage = nil
                     } label: {

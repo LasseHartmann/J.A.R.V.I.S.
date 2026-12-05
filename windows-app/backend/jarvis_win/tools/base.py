@@ -69,6 +69,7 @@ class ToolContext:
     notify_ui: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     orchestrator: Any = None
     is_live_voice: bool = False
+    image_canvas_manager: Any = None
 
 
 class JarvisTool:
