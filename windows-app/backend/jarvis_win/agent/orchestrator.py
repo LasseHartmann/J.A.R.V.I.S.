@@ -949,6 +949,7 @@ class JarvisOrchestrator:
         )
 
         live_lang = "de" if (s.language_mode or "BILINGUAL_EN_DE").upper() == "GERMAN_ONLY" else "en"
+        live_lang_code = "de-DE" if live_lang == "de" else "en-GB"
         session = await self._live_client.open_session(
             api_key=s.gemini_api_key,
             preferred_model=s.live_voice_model,
@@ -958,6 +959,7 @@ class JarvisOrchestrator:
             dsp_enabled=s.intercom_dsp_enabled,
             on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
             setup_timeout_sec=3.5,
+            language_code=live_lang_code,
         )
         if session is None:
             log.info("Gemini Live unavailable (%s) — falling back to Tier 1B", self._live_client.last_error)

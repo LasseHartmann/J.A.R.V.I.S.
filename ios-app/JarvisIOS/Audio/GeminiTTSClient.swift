@@ -1208,30 +1208,42 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
 
     // MARK: - Payload, WAV & SSE Parsing Helpers
 
+    /// Gemini 3.x / 4.x TTS models accept `speechConfig.languageCode` (`en-GB` / `de-DE`); omit on 2.5 fallbacks.
+    static func supportsTtsLanguageCode(model: String) -> Bool {
+        let raw = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bare = raw.hasPrefix("models/") ? String(raw.dropFirst(7)) : raw
+        return bare.hasPrefix("gemini-3") || bare.hasPrefix("gemini-4")
+    }
+
     static func buildPayload(model: String, text: String, voiceName: String, language: SpokenLanguage) -> [String: Any] {
-        let lower = model.lowercased()
+        let rawLower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = rawLower.hasPrefix("models/") ? String(rawLower.dropFirst(7)) : rawLower
         let isGen38 = lower.hasPrefix("gemini-3.8") || lower.hasPrefix("gemini-4")
         let part: [String: Any]
         if isGen38 {
             let style = language == .german
-                ? "kultiviert, ruhig, vornehmer deutscher KI-Butler in klarem Hochdeutsch im Stil eines Kino-Butlers, präzise Betonung, natürliche Aussprache moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad sowie natürlicher deutscher Uhrzeiten und Zahlen"
-                : "refined British RP male AI butler, calm, articulate, crisp pacing"
+                ? "kultiviertes, klares Standard-Hochdeutsch eines vornehmen deutschen KI-Butlers im Kinostil; ruhige souveräne Betonung ohne amerikanischen Akzent, präzise Artikulation, natürliche Aussprache moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad sowie natürlicher deutscher Uhrzeiten und Zahlen"
+                : "refined London British English Received Pronunciation male AI butler, crisp non-rhotic diction, calm, articulate, composed cinematic pacing, strictly UK British accent"
             part = ["text": text, "speechMetadata": ["style": style]]
         } else {
             let prefix = language == .german
-                ? "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.) in klarem Hochdeutsch mit natürlicher Aussprache moderner Lehnwörter (YouTube, Spotify, WhatsApp, iPad) und deutscher Uhrzeiten und Zahlen. Lies nur:\n"
-                : "Refined British RP male AI butler (J.A.R.V.I.S.), calm and crisp. Read only:\n"
+                ? "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.) in klarem Standard-Hochdeutsch ohne amerikanischen Akzent, mit natürlicher Aussprache moderner Lehnwörter (YouTube, Spotify, WhatsApp, iPad) und deutscher Uhrzeiten und Zahlen. Lies nur:\n"
+                : "Refined London British English (Received Pronunciation) male AI butler (J.A.R.V.I.S.), calm, crisp, strictly UK British accent. Read only:\n"
             part = ["text": prefix + text]
+        }
+        var speechConfig: [String: Any] = [
+            "voiceConfig": [
+                "prebuiltVoiceConfig": ["voiceName": voiceName]
+            ]
+        ]
+        if supportsTtsLanguageCode(model: lower) {
+            speechConfig["languageCode"] = language == .german ? "de-DE" : "en-GB"
         }
         return [
             "contents": [["role": "user", "parts": [part]]],
             "generationConfig": [
                 "responseModalities": ["AUDIO"],
-                "speechConfig": [
-                    "voiceConfig": [
-                        "prebuiltVoiceConfig": ["voiceName": voiceName]
-                    ]
-                ]
+                "speechConfig": speechConfig
             ]
         ]
     }

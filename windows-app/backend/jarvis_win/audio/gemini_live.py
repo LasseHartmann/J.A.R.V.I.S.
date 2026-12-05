@@ -666,27 +666,43 @@ class GeminiLiveClient:
         return f"{GEMINI_LIVE_WS_URL}?key={api_key.strip()}"
 
     @staticmethod
+    def supports_live_language_code(model: str) -> bool:
+        """
+        Gemini 3.8 / 4 Live models accept speechConfig.languageCode (en-GB / de-DE), locking authentic
+        British RP instead of the default American/Southern accent while keeping bilingual German fluent.
+        Gemini 2.5 native-audio previews reject languageCode with WS 1007, so omit it on 2.5 fallbacks.
+        """
+        low = (model or "").strip().lower().removeprefix("models/")
+        return low.startswith(("gemini-3.8", "gemini-4"))
+
+    @staticmethod
     def build_setup_payload(
         model: str,
         system_prompt: str,
         voice_name: str = "Charon",
         tools: list[ToolSpec] | None = None,
+        language_code: str = "en-GB",
     ) -> dict[str, Any]:
         clean_model = (model or "gemini-4-live").strip().removeprefix("models/") or "gemini-4-live"
         resolved_voice = VOICE_NAME_MAP.get((voice_name or "CHARON").upper(), voice_name or "Charon")
         clean_prompt = sanitize_prompt_for_live_audio(system_prompt)
+        clean_lang = (language_code or "").strip()
+
+        speech_cfg: dict[str, Any] = {
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": resolved_voice,
+                }
+            }
+        }
+        if clean_lang and GeminiLiveClient.supports_live_language_code(clean_model):
+            speech_cfg["languageCode"] = clean_lang
 
         setup: dict[str, Any] = {
             "model": f"models/{clean_model}",
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": resolved_voice,
-                        }
-                    }
-                },
+                "speechConfig": speech_cfg,
             },
             "systemInstruction": {
                 "parts": [{"text": clean_prompt}],
@@ -852,6 +868,7 @@ class GeminiLiveClient:
         dsp_enabled: bool = True,
         on_rms: Callable[[float], None] | None = None,
         setup_timeout_sec: float = 3.5,
+        language_code: str = "en-GB",
     ) -> GeminiLiveSession | None:
         """
         Attempts to connect and complete BidiGenerateContent `setup` across the model cascade.
@@ -875,6 +892,7 @@ class GeminiLiveClient:
                     system_prompt=system_prompt,
                     voice_name=voice_name,
                     tools=tools,
+                    language_code=language_code,
                 )
                 await ws.send(json.dumps(setup_payload, ensure_ascii=False))
                 raw_reply = await asyncio.wait_for(ws.recv(), timeout=setup_timeout_sec)

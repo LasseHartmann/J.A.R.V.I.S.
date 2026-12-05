@@ -157,16 +157,18 @@ class GeminiTtsClient(
         voiceName: String,
         language: SpokenLanguage
     ): JSONObject {
-        val isGen38Plus = model.startsWith("gemini-3.8", ignoreCase = true) ||
-            model.startsWith("gemini-4", ignoreCase = true)
+        val cleanModel = model.trim().removePrefix("models/")
+        val isGen38Plus = cleanModel.startsWith("gemini-3.8", ignoreCase = true) ||
+            cleanModel.startsWith("gemini-4", ignoreCase = true)
+        val supportsLangCode = supportsTtsLanguageCode(cleanModel)
 
         val partObj = if (isGen38Plus) {
             // Gemini 3.8 TTS reads inline text prefixes aloud verbatim; pass style via structured speechMetadata
             val style = when (language) {
                 SpokenLanguage.GERMAN ->
-                    "natürliches, kultiviertes Hochdeutsch, ruhiger vornehmer Kino-KI-Butler (J.A.R.V.I.S.), präzise Artikulation, natürliche deutsche Aussprache von Zahlen und Uhrzeiten, saubere Aussprache moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad"
+                    "kultiviertes, klares Standard-Hochdeutsch eines vornehmen Kino-KI-Butlers (J.A.R.V.I.S.); ruhige souveräne Betonung ohne amerikanischen Akzent, präzise Artikulation, natürliche deutsche Aussprache von Zahlen und Uhrzeiten, saubere Aussprache moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad"
                 SpokenLanguage.ENGLISH ->
-                    "refined British RP male AI butler, calm, articulate, crisp pacing"
+                    "refined London British English Received Pronunciation male AI butler, crisp non-rhotic diction, calm, articulate, composed cinematic pacing, strictly UK British accent"
             }
             JSONObject()
                 .put("text", cleanText)
@@ -174,11 +176,22 @@ class GeminiTtsClient(
         } else {
             val steeredPrompt = when (language) {
                 SpokenLanguage.GERMAN ->
-                    "Natürliches, kultiviertes Hochdeutsch, ruhiger vornehmer Kino-KI-Butler (J.A.R.V.I.S.), natürliche deutsche Zahlen/Uhrzeiten und saubere Aussprache von Lehnwörtern wie YouTube, Spotify, WhatsApp, iPad. Lies nur:\n$cleanText"
+                    "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.) in klarem Standard-Hochdeutsch ohne amerikanischen Akzent, natürliche deutsche Zahlen/Uhrzeiten und saubere Aussprache von Lehnwörtern wie YouTube, Spotify, WhatsApp, iPad. Lies nur:\n$cleanText"
                 SpokenLanguage.ENGLISH ->
-                    "Refined British RP male AI butler (J.A.R.V.I.S.), calm and crisp. Read only:\n$cleanText"
+                    "Refined London British English (Received Pronunciation) male AI butler (J.A.R.V.I.S.), calm, crisp, strictly UK British accent. Read only:\n$cleanText"
             }
             JSONObject().put("text", steeredPrompt)
+        }
+
+        val speechConfig = JSONObject().put(
+            "voiceConfig",
+            JSONObject().put(
+                "prebuiltVoiceConfig",
+                JSONObject().put("voiceName", voiceName)
+            )
+        )
+        if (supportsLangCode) {
+            speechConfig.put("languageCode", if (language == SpokenLanguage.GERMAN) "de-DE" else "en-GB")
         }
 
         return JSONObject().apply {
@@ -194,16 +207,7 @@ class GeminiTtsClient(
                 "generationConfig",
                 JSONObject()
                     .put("responseModalities", JSONArray().put("AUDIO"))
-                    .put(
-                        "speechConfig",
-                        JSONObject().put(
-                            "voiceConfig",
-                            JSONObject().put(
-                                "prebuiltVoiceConfig",
-                                JSONObject().put("voiceName", voiceName)
-                            )
-                        )
-                    )
+                    .put("speechConfig", speechConfig)
             )
         }
     }
@@ -270,6 +274,11 @@ class GeminiTtsClient(
             "gemini-3.1-flash-tts-preview",
             "gemini-2.5-flash-preview-tts"
         )
+
+        fun supportsTtsLanguageCode(model: String): Boolean {
+            val low = model.trim().removePrefix("models/").lowercase()
+            return low.startsWith("gemini-3") || low.startsWith("gemini-4")
+        }
 
         fun defaultTtsHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)

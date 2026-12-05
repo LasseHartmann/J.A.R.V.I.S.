@@ -1443,13 +1443,14 @@ final class JarvisOrchestrator: ObservableObject {
         let activeSpecs = registry.activeSpecs()
         let linkRef = pcLink!
 
-        let liveVoiceProfile = turnSettings.resolveVoice(
-            for: turnSettings.languageMode == .germanOnly ? .german : .english
-        )
+        let liveVoiceLang: SpokenLanguage = turnSettings.languageMode == .germanOnly ? .german : .english
+        let liveVoiceProfile = turnSettings.resolveVoice(for: liveVoiceLang)
+        let liveLangCode = liveVoiceLang == .german ? "de-DE" : "en-GB"
         let result = await liveClient.runLiveTurn(
             apiKey: apiKey,
             preferredModel: turnSettings.liveVoiceModel,
             voiceProfile: liveVoiceProfile,
+            languageCode: liveLangCode,
             dspEnabled: turnSettings.intercomDspEnabled,
             systemPrompt: livePrompt,
             tools: activeSpecs,

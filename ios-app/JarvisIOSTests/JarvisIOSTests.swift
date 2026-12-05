@@ -2007,10 +2007,109 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(applied.voiceProfileDe, .enceladus)
         XCTAssertTrue(applied.hasDistinctBilingualVoices)
 
-        // Semver checks for v5.3.1
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.3.1"))
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.2", currentVersion: "5.3.1"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.1", currentVersion: "5.3.1"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.3.1"))
+        // Semver checks for v5.3.1 / v5.3.2
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.3.2"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.3", currentVersion: "5.3.2"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.2", currentVersion: "5.3.2"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.1", currentVersion: "5.3.2"))
+    }
+
+    // MARK: - v5.3.2 British RP & Hochdeutsch Accent LanguageCode Locks
+
+    func testV532BritishRpAndHochdeutschLanguageCodeLocks() throws {
+        // 1. Gemini Live: gemini-4-live / gemini-3.8-live include languageCode; gemini-2.5-* omits it (avoids WS 1007)
+        let liveEnPayload = GeminiLiveClient.buildSetupPayload(
+            model: "gemini-4-live",
+            systemPrompt: "Hi",
+            voiceName: "Alnilam",
+            tools: [],
+            languageCode: "en-GB"
+        )
+        let liveEnSetup = try XCTUnwrap(liveEnPayload["setup"] as? [String: Any])
+        let liveEnGen = try XCTUnwrap(liveEnSetup["generationConfig"] as? [String: Any])
+        let liveEnSpeech = try XCTUnwrap(liveEnGen["speechConfig"] as? [String: Any])
+        XCTAssertEqual(liveEnSpeech["languageCode"] as? String, "en-GB")
+
+        let liveDePayload = GeminiLiveClient.buildSetupPayload(
+            model: "gemini-3.8-live",
+            systemPrompt: "Hallo",
+            voiceName: "Puck",
+            tools: [],
+            languageCode: "de-DE"
+        )
+        let liveDeSetup = try XCTUnwrap(liveDePayload["setup"] as? [String: Any])
+        let liveDeGen = try XCTUnwrap(liveDeSetup["generationConfig"] as? [String: Any])
+        let liveDeSpeech = try XCTUnwrap(liveDeGen["speechConfig"] as? [String: Any])
+        XCTAssertEqual(liveDeSpeech["languageCode"] as? String, "de-DE")
+
+        let live25Payload = GeminiLiveClient.buildSetupPayload(
+            model: "gemini-2.5-flash-native-audio-preview-12-2025",
+            systemPrompt: "Hi",
+            voiceName: "Charon",
+            tools: [],
+            languageCode: "en-GB"
+        )
+        let live25Setup = try XCTUnwrap(live25Payload["setup"] as? [String: Any])
+        let live25Gen = try XCTUnwrap(live25Setup["generationConfig"] as? [String: Any])
+        let live25Speech = try XCTUnwrap(live25Gen["speechConfig"] as? [String: Any])
+        XCTAssertNil(live25Speech["languageCode"])
+
+        // 2. Gemini TTS: gemini-3.8 / 3.1 / 4 include languageCode + RP/Hochdeutsch style; 2.5 omits languageCode
+        let ttsEn = GeminiTTSClient.buildPayload(
+            model: "gemini-3.8-flash-lite-tts",
+            text: "All systems nominal, Sir.",
+            voiceName: "Charon",
+            language: .english
+        )
+        let ttsEnGen = try XCTUnwrap(ttsEn["generationConfig"] as? [String: Any])
+        let ttsEnSpeech = try XCTUnwrap(ttsEnGen["speechConfig"] as? [String: Any])
+        XCTAssertEqual(ttsEnSpeech["languageCode"] as? String, "en-GB")
+        let ttsEnContents = try XCTUnwrap(ttsEn["contents"] as? [[String: Any]])
+        let ttsEnParts = try XCTUnwrap(ttsEnContents.first?["parts"] as? [[String: Any]])
+        let ttsEnMeta = try XCTUnwrap(ttsEnParts.first?["speechMetadata"] as? [String: Any])
+        let ttsEnStyle = try XCTUnwrap(ttsEnMeta["style"] as? String)
+        XCTAssertTrue(ttsEnStyle.contains("British") && ttsEnStyle.contains("Received Pronunciation"))
+
+        let ttsDe = GeminiTTSClient.buildPayload(
+            model: "gemini-3.8-flash-tts",
+            text: "Alle Systeme online, Sir.",
+            voiceName: "Puck",
+            language: .german
+        )
+        let ttsDeGen = try XCTUnwrap(ttsDe["generationConfig"] as? [String: Any])
+        let ttsDeSpeech = try XCTUnwrap(ttsDeGen["speechConfig"] as? [String: Any])
+        XCTAssertEqual(ttsDeSpeech["languageCode"] as? String, "de-DE")
+
+        let tts31 = GeminiTTSClient.buildPayload(
+            model: "gemini-3.1-flash-tts-preview",
+            text: "Right away, Sir.",
+            voiceName: "Alnilam",
+            language: .english
+        )
+        let tts31Gen = try XCTUnwrap(tts31["generationConfig"] as? [String: Any])
+        let tts31Speech = try XCTUnwrap(tts31Gen["speechConfig"] as? [String: Any])
+        XCTAssertEqual(tts31Speech["languageCode"] as? String, "en-GB")
+
+        let tts25 = GeminiTTSClient.buildPayload(
+            model: "gemini-2.5-flash-preview-tts",
+            text: "Right away, Sir.",
+            voiceName: "Charon",
+            language: .english
+        )
+        let tts25Gen = try XCTUnwrap(tts25["generationConfig"] as? [String: Any])
+        let tts25Speech = try XCTUnwrap(tts25Gen["speechConfig"] as? [String: Any])
+        XCTAssertNil(tts25Speech["languageCode"])
+
+        // 3. Persona prompt includes explicit London British RP & Hochdeutsch vocal accent rules
+        var enCfg = JarvisSettings()
+        enCfg.languageMode = .englishOnly
+        let enPrompt = JarvisPersona.buildSystemPrompt(
+            settings: enCfg,
+            deviceContext: "iPad · 90%",
+            memories: [],
+            protocols: [],
+            forLiveAudio: true
+        )
+        XCTAssertTrue(enPrompt.contains("Received Pronunciation") && enPrompt.contains("British"))
     }
 }

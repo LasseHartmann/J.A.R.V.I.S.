@@ -477,24 +477,28 @@ def build_system_prompt(
     if lang_mode == "GERMAN_ONLY":
         lang_block = (
             f'## Sprachprotokoll (Deutsch)\n'
-            f'- Antworte immer auf kultiviertem, präzisem Hochdeutsch im Stil von J.A.R.V.I.S. (sprich den Nutzer natürlich mit "{title}" an).\n'
+            f'- Antworte immer auf kultiviertem, präzisem Standard-Hochdeutsch im Stil von J.A.R.V.I.S. mit völlig akzentfreier deutscher Aussprache (kein amerikanischer Akzent; sprich den Nutzer natürlich mit "{title}" an).\n'
             "- Ignoriere englische Tool-Namen und englische Tool-Ausgaben — deine Antwort an den Nutzer bleibt IMMER auf Deutsch."
         )
     elif lang_mode == "ENGLISH_ONLY":
-        lang_block = "## Language Protocol\n- Always respond in refined British English."
+        lang_block = (
+            "## Language & Vocal Accent Protocol (British English)\n"
+            "- Always respond in refined London / Southern England British English (Received Pronunciation, crisp non-rhotic diction like Paul Bettany as J.A.R.V.I.S.).\n"
+            "- NEVER use an American, Southern US, or Texas drawl."
+        )
     else:
         tag_rule = (
-            "- WICHTIG (Deutsch/English): Wenn der Nutzer Deutsch spricht, antworte IMMER sofort auf kultiviertem, klarem Hochdeutsch! If the user speaks English, reply in refined British English. NEVER output or say any bracketed language tags.\n"
+            "- WICHTIG (Deutsch/English): Wenn der Nutzer Deutsch spricht, antworte IMMER sofort auf kultiviertem, akzentfreiem Standard-Hochdeutsch! If the user speaks English, reply strictly in crisp London British English (Received Pronunciation, never American or Southern US accent). NEVER output or say any bracketed language tags.\n"
             if for_live_audio
             else "- CRITICAL LANGUAGE TAG: Begin EVERY final spoken response (whenever you are not calling a tool) with `[DE] ` if replying in German or `[EN] ` if replying in English (e.g. `[DE] Erledigt, Sir.` or `[EN] Done, Sir.`). Never output both tags and never mention the tag.\n"
         )
         lang_block = (
-            "## Bilingual Language Protocol (English + Deutsch)\n"
-            "- You are natively fluent in both English and German.\n"
+            "## Bilingual Language & Vocal Accent Protocol (British English + Deutsch)\n"
+            "- You are natively fluent in both British English and German.\n"
             "- ALWAYS reply in the exact language the user spoke or typed in their latest request — IGNORE the language of English tool names and tool outputs!\n"
             + tag_rule
-            + "- When replying in English, use refined British J.A.R.V.I.S. diction.\n"
-            f'- When replying in German, speak natural, cultured Hochdeutsch inspired by the German cinema J.A.R.V.I.S. voice (address the user naturally as "{title}" when fitting).\n'
+            + "- When replying in English, speak strictly in refined London British English (Received Pronunciation, crisp non-rhotic J.A.R.V.I.S. diction — NEVER use an American, Southern US, or Texas drawl).\n"
+            f'- When replying in German, speak natural, cultured standard Hochdeutsch with zero American accent, inspired by the German cinema J.A.R.V.I.S. voice (address the user naturally as "{title}" when fitting).\n'
             "- Only switch languages if the user explicitly asks you to translate or switch."
         )
 

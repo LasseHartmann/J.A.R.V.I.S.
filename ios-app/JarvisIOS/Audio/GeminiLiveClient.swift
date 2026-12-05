@@ -216,6 +216,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         apiKey: String,
         preferredModel: String,
         voiceProfile: VoiceProfile,
+        languageCode: String = "en-GB",
         dspEnabled: Bool,
         systemPrompt: String,
         tools: [ToolSpec],
@@ -285,6 +286,7 @@ final class GeminiLiveClient: @unchecked Sendable {
             apiKey: cleanKey,
             preferredModel: preferredModel,
             voiceName: voiceProfile.geminiVoiceName,
+            languageCode: languageCode,
             systemPrompt: systemPrompt,
             tools: tools
         )
@@ -538,6 +540,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         apiKey: String,
         preferredModel: String,
         voiceName: String,
+        languageCode: String,
         systemPrompt: String,
         tools: [ToolSpec]
     ) async -> (wsTask: URLSessionWebSocketTask?, modelUsed: String?, lastError: String) {
@@ -555,7 +558,8 @@ final class GeminiLiveClient: @unchecked Sendable {
                 model: model,
                 systemPrompt: systemPrompt,
                 voiceName: voiceName,
-                tools: tools
+                tools: tools,
+                languageCode: languageCode
             )
             guard let setupJson = Self.serializeJson(payload) else {
                 lastError = "Failed to encode Live setup payload for \(model)."
@@ -992,29 +996,45 @@ final class GeminiLiveClient: @unchecked Sendable {
         return filtered.joined(separator: "\n")
     }
 
+    /// Gemini 3.8 / 4 Live models accept `speechConfig.languageCode` (`en-GB` / `de-DE`), locking authentic
+    /// British RP instead of the default American/Southern accent while preserving bilingual German fluency.
+    /// Gemini 2.5 native-audio previews reject `languageCode` with WS 1007, so omit it on 2.5 fallbacks.
+    static func supportsLiveLanguageCode(model: String) -> Bool {
+        let raw = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bare = raw.hasPrefix("models/") ? String(raw.dropFirst(7)) : raw
+        return bare.hasPrefix("gemini-3.8") || bare.hasPrefix("gemini-4")
+    }
+
     /// Builds the first-frame `BidiGenerateContent` `setup` payload.
     static func buildSetupPayload(
         model: String,
         systemPrompt: String,
         voiceName: String,
-        tools: [ToolSpec]
+        tools: [ToolSpec],
+        languageCode: String = "en-GB"
     ) -> [String: Any] {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let bareModel = trimmed.hasPrefix("models/") ? String(trimmed.dropFirst(7)) : trimmed
         let cleanPrompt = sanitizeSystemPromptForLive(systemPrompt)
         let curated = curateToolsForLive(tools, limit: 30)
+        let cleanLang = languageCode.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var speechConfig: [String: Any] = [
+            "voiceConfig": [
+                "prebuiltVoiceConfig": [
+                    "voiceName": voiceName
+                ]
+            ]
+        ]
+        if !cleanLang.isEmpty && supportsLiveLanguageCode(model: bareModel) {
+            speechConfig["languageCode"] = cleanLang
+        }
 
         var setup: [String: Any] = [
             "model": "models/\(bareModel)",
             "generationConfig": [
                 "responseModalities": ["AUDIO"],
-                "speechConfig": [
-                    "voiceConfig": [
-                        "prebuiltVoiceConfig": [
-                            "voiceName": voiceName
-                        ]
-                    ]
-                ]
+                "speechConfig": speechConfig
             ],
             "systemInstruction": [
                 "parts": [

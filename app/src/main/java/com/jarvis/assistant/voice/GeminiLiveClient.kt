@@ -65,6 +65,7 @@ data class LiveSessionConfig(
     val apiKey: String,
     val preferredModel: String = DEFAULT_LIVE_MODELS.first(),
     val voiceName: String = "Charon",
+    val languageCode: String = "en-GB",
     val systemPrompt: String,
     val tools: List<ToolSpec>,
     val intercomDspEnabled: Boolean = true,
@@ -205,7 +206,8 @@ class GeminiLiveClient(
                             model = candidate,
                             systemPrompt = config.systemPrompt,
                             voiceName = config.voiceName,
-                            tools = curatedTools
+                            tools = curatedTools,
+                            languageCode = config.languageCode
                         )
                         val sent = webSocket.send(setupFrame.toString())
                         openDeferred.complete(sent)
@@ -904,6 +906,11 @@ class GeminiLiveClient(
             return selected.values.toList()
         }
 
+        fun supportsLiveLanguageCode(model: String): Boolean {
+            val low = model.trim().removePrefix("models/").lowercase()
+            return low.startsWith("gemini-3.8") || low.startsWith("gemini-4")
+        }
+
         /**
          * Builds the initial `BidiGenerateContent` `setup` JSON frame.
          */
@@ -911,10 +918,23 @@ class GeminiLiveClient(
             model: String,
             systemPrompt: String,
             voiceName: String = "Charon",
-            tools: List<ToolSpec> = emptyList()
+            tools: List<ToolSpec> = emptyList(),
+            languageCode: String = "en-GB"
         ): JSONObject {
             val cleanModel = model.trim().removePrefix("models/").ifBlank { DEFAULT_LIVE_MODELS.first() }
             val fullModel = "models/$cleanModel"
+            val cleanLang = languageCode.trim()
+
+            val speechConfig = JSONObject().put(
+                "voiceConfig",
+                JSONObject().put(
+                    "prebuiltVoiceConfig",
+                    JSONObject().put("voiceName", voiceName.ifBlank { "Charon" })
+                )
+            )
+            if (cleanLang.isNotEmpty() && supportsLiveLanguageCode(cleanModel)) {
+                speechConfig.put("languageCode", cleanLang)
+            }
 
             val setup = JSONObject()
                 .put("model", fullModel)
@@ -922,16 +942,7 @@ class GeminiLiveClient(
                     "generationConfig",
                     JSONObject()
                         .put("responseModalities", JSONArray().put("AUDIO"))
-                        .put(
-                            "speechConfig",
-                            JSONObject().put(
-                                "voiceConfig",
-                                JSONObject().put(
-                                    "prebuiltVoiceConfig",
-                                    JSONObject().put("voiceName", voiceName.ifBlank { "Charon" })
-                                )
-                            )
-                        )
+                        .put("speechConfig", speechConfig)
                 )
                 .put(
                     "systemInstruction",

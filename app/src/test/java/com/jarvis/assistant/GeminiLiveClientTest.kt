@@ -22,6 +22,7 @@ import com.jarvis.assistant.tools.ToolExecutor
 import com.jarvis.assistant.tools.ToolParam
 import com.jarvis.assistant.tools.ToolSpec
 import com.jarvis.assistant.voice.GeminiLiveClient
+import com.jarvis.assistant.voice.GeminiTtsClient
 import com.jarvis.assistant.voice.LiveServerEvent
 import com.jarvis.assistant.voice.LiveSessionConfig
 import com.jarvis.assistant.voice.StarkVoiceDsp
@@ -373,5 +374,64 @@ class GeminiLiveClientTest {
         assertTrue("mesh_remote_session" in names)
         assertTrue("deep_think_specialist" in names)
         assertTrue("mesh_device_action" in names)
+    }
+
+    @Test
+    fun britishRpAndHochdeutschLanguageCodeLocksAnd25FallbackSafety() {
+        // 1. Gemini Live: gemini-4-live / gemini-3.8-live emit en-GB / de-DE; gemini-2.5-* omits languageCode (avoids WS 1007)
+        val liveEn = GeminiLiveClient.buildSetupPayload(
+            model = "gemini-4-live",
+            systemPrompt = "Hi",
+            voiceName = "Alnilam",
+            languageCode = "en-GB"
+        ).getJSONObject("setup").getJSONObject("generationConfig").getJSONObject("speechConfig")
+        assertEquals("en-GB", liveEn.getString("languageCode"))
+        assertEquals("Alnilam", liveEn.getJSONObject("voiceConfig").getJSONObject("prebuiltVoiceConfig").getString("voiceName"))
+
+        val liveDe = GeminiLiveClient.buildSetupPayload(
+            model = "gemini-3.8-live",
+            systemPrompt = "Hallo",
+            voiceName = "Puck",
+            languageCode = "de-DE"
+        ).getJSONObject("setup").getJSONObject("generationConfig").getJSONObject("speechConfig")
+        assertEquals("de-DE", liveDe.getString("languageCode"))
+
+        val live25 = GeminiLiveClient.buildSetupPayload(
+            model = "gemini-2.5-flash-native-audio-preview-12-2025",
+            systemPrompt = "Hi",
+            voiceName = "Charon",
+            languageCode = "en-GB"
+        ).getJSONObject("setup").getJSONObject("generationConfig").getJSONObject("speechConfig")
+        assertFalse(live25.has("languageCode"))
+
+        // 2. Gemini TTS: gemini-3.8 / 3.1 / 4 emit en-GB / de-DE + RP/Hochdeutsch style; 2.5 omits languageCode
+        val ttsClient = GeminiTtsClient()
+        val ttsEn = ttsClient.buildTtsPayload("gemini-3.8-flash-lite-tts", "All systems nominal, Sir.", "Charon", SpokenLanguage.ENGLISH)
+        val ttsEnSpeech = ttsEn.getJSONObject("generationConfig").getJSONObject("speechConfig")
+        assertEquals("en-GB", ttsEnSpeech.getString("languageCode"))
+        val enStyle = ttsEn.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").getJSONObject(0)
+            .getJSONObject("speechMetadata").getString("style")
+        assertTrue(enStyle.contains("British") && enStyle.contains("Received Pronunciation"))
+
+        val ttsDe = ttsClient.buildTtsPayload("gemini-3.8-flash-tts", "Alle Systeme bereit, Sir.", "Puck", SpokenLanguage.GERMAN)
+        assertEquals("de-DE", ttsDe.getJSONObject("generationConfig").getJSONObject("speechConfig").getString("languageCode"))
+        val deStyle = ttsDe.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").getJSONObject(0)
+            .getJSONObject("speechMetadata").getString("style")
+        assertTrue(deStyle.contains("Hochdeutsch"))
+
+        val tts31 = ttsClient.buildTtsPayload("gemini-3.1-flash-tts-preview", "Done, Sir.", "Alnilam", SpokenLanguage.ENGLISH)
+        assertEquals("en-GB", tts31.getJSONObject("generationConfig").getJSONObject("speechConfig").getString("languageCode"))
+
+        val tts25 = ttsClient.buildTtsPayload("gemini-2.5-flash-preview-tts", "Done, Sir.", "Charon", SpokenLanguage.ENGLISH)
+        assertFalse(tts25.getJSONObject("generationConfig").getJSONObject("speechConfig").has("languageCode"))
+
+        // 3. Persona prompt includes explicit London British RP & Hochdeutsch vocal accent rules
+        val enPrompt = JarvisPersona.buildSystemPrompt(
+            settings = JarvisSettings(languageMode = JarvisLanguageMode.ENGLISH_ONLY),
+            telemetryContext = "Battery 90%",
+            memories = emptyList(),
+            forLiveAudio = true
+        )
+        assertTrue(enPrompt.contains("Received Pronunciation") && enPrompt.contains("British"))
     }
 }

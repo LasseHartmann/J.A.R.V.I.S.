@@ -338,10 +338,12 @@ class JarvisTaskCoordinator(
                 } else {
                     SpokenLanguage.ENGLISH
                 }
+                val liveLangCode = if (liveVoiceLang == SpokenLanguage.GERMAN) "de-DE" else "en-GB"
                 val liveConfig = LiveSessionConfig(
                     apiKey = settingsSnapshot.geminiApiKey,
                     preferredModel = settingsSnapshot.liveVoiceModel,
                     voiceName = settingsSnapshot.resolveVoiceForLanguage(liveVoiceLang).geminiVoiceName,
+                    languageCode = liveLangCode,
                     systemPrompt = orchestrator.buildLiveSystemPrompt(settingsSnapshot),
                     tools = orchestrator.allToolSpecs(),
                     intercomDspEnabled = settingsSnapshot.intercomDspEnabled

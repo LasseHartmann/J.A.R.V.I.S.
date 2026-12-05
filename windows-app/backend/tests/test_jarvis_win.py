@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.3.1"
-    assert is_newer_version("5.4.0", "5.3.1") is True
-    assert is_newer_version("5.10.0", "5.3.1") is True
-    assert is_newer_version("5.3.1", "5.3.1") is False
-    assert is_newer_version("5.3.0", "5.3.1") is False
+    assert __version__ == "5.3.2"
+    assert is_newer_version("5.4.0", "5.3.2") is True
+    assert is_newer_version("5.10.0", "5.3.2") is True
+    assert is_newer_version("5.3.2", "5.3.2") is False
+    assert is_newer_version("5.3.1", "5.3.2") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.3.1"
-        assert body["build"] == 30
+        assert body["version"] == "5.3.2"
+        assert body["build"] == 31
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -3522,6 +3522,63 @@ async def test_v531_independent_bilingual_voices_routing_and_mesh_sync(
             await app_peer.state.runtime.stop()
     finally:
         await rt2.stop()
+
+
+def test_v532_british_rp_and_hochdeutsch_language_code_locks(tmp_path: Path) -> None:
+    """Verifies speechConfig.languageCode (en-GB / de-DE) locking on Gemini 3/4 Live & TTS while omitting on 2.5 fallbacks."""
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import GeminiLiveClient
+    from jarvis_win.audio.tts_dsp import GeminiTtsClient
+
+    # 1) Gemini Live: gemini-4-live and gemini-3.8-live include languageCode; gemini-2.5-* omits it (avoids WS 1007)
+    live_en = GeminiLiveClient.build_setup_payload(
+        model="gemini-4-live", system_prompt="Hi", voice_name="ALNILAM", language_code="en-GB"
+    )["setup"]["generationConfig"]["speechConfig"]
+    assert live_en["languageCode"] == "en-GB"
+    assert live_en["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Alnilam"
+
+    live_de = GeminiLiveClient.build_setup_payload(
+        model="gemini-3.8-live", system_prompt="Hallo", voice_name="PUCK", language_code="de-DE"
+    )["setup"]["generationConfig"]["speechConfig"]
+    assert live_de["languageCode"] == "de-DE"
+    assert live_de["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"
+
+    live_25 = GeminiLiveClient.build_setup_payload(
+        model="gemini-2.5-flash-native-audio-preview-12-2025",
+        system_prompt="Hi",
+        voice_name="CHARON",
+        language_code="en-GB",
+    )["setup"]["generationConfig"]["speechConfig"]
+    assert "languageCode" not in live_25
+    assert live_25["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Charon"
+
+    # 2) Gemini TTS: gemini-3.8 / 3.1 / 4 include languageCode (en-GB / de-DE) + RP/Hochdeutsch style; 2.5 omits languageCode
+    tts_en = GeminiTtsClient.build_payload("gemini-3.8-flash-lite-tts", "All systems nominal, Sir.", "Charon", "en")
+    assert tts_en["generationConfig"]["speechConfig"]["languageCode"] == "en-GB"
+    en_style = tts_en["contents"][0]["parts"][0]["speechMetadata"]["style"]
+    assert "British" in en_style and "Received Pronunciation" in en_style
+
+    tts_de = GeminiTtsClient.build_payload("gemini-3.8-flash-tts", "Alle Systeme online, Sir.", "Puck", "de")
+    assert tts_de["generationConfig"]["speechConfig"]["languageCode"] == "de-DE"
+    de_style = tts_de["contents"][0]["parts"][0]["speechMetadata"]["style"]
+    assert "Hochdeutsch" in de_style
+
+    tts_31 = GeminiTtsClient.build_payload("gemini-3.1-flash-tts-preview", "Right away, Sir.", "Alnilam", "en")
+    assert tts_31["generationConfig"]["speechConfig"]["languageCode"] == "en-GB"
+
+    tts_25 = GeminiTtsClient.build_payload("gemini-2.5-flash-preview-tts", "Right away, Sir.", "Charon", "en")
+    assert "languageCode" not in tts_25["generationConfig"]["speechConfig"]
+
+    # 3) Persona prompt includes explicit British RP & anti-American/Texas guard across English & Bilingual modes
+    store = SettingsStore(tmp_path / "v532_accent_settings.json")
+    store.update({"language_mode": "ENGLISH_ONLY"})
+    en_prompt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [], for_live_audio=True)
+    assert "Received Pronunciation" in en_prompt and "British" in en_prompt
+
+    store.update({"language_mode": "BILINGUAL_EN_DE"})
+    bi_prompt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [], for_live_audio=True)
+    assert "Received Pronunciation" in bi_prompt and "Hochdeutsch" in bi_prompt
+
 
 
 

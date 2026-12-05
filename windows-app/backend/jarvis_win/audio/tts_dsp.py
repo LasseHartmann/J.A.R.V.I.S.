@@ -217,38 +217,50 @@ class GeminiTtsClient:
         return self._cached_model
 
     @staticmethod
+    def supports_tts_language_code(model: str) -> bool:
+        """Gemini 3.x / 4.x TTS models accept speechConfig.languageCode (en-GB / de-DE); omit on 2.5 fallbacks."""
+        low = (model or "").strip().lower().removeprefix("models/")
+        return low.startswith(("gemini-3", "gemini-4"))
+
+    @staticmethod
     def build_payload(model: str, text: str, voice_name: str = "Charon", language: str = "en") -> dict:
-        is_gen38 = model.lower().startswith(("gemini-3.8", "gemini-4"))
+        clean_model = (model or "").strip().lower().removeprefix("models/")
+        is_gen38 = clean_model.startswith(("gemini-3.8", "gemini-4"))
+        is_de = (language or "").strip().lower().startswith("de")
         if is_gen38:
             style = (
-                "kultiviertes, ruhiges Hochdeutsch eines vornehmen KI-Butlers im Kinostil; "
-                "souveräne, klare Betonung, flüssiges natürliches Tempo, saubere Aussprache "
-                "moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad sowie "
-                "natürlicher deutscher Zahlen und Uhrzeiten"
-                if language == "de"
-                else "refined British RP male AI butler, calm, articulate, crisp cinematic pacing"
+                "kultiviertes, klares Standard-Hochdeutsch eines vornehmen KI-Butlers im Kinostil; "
+                "ruhige souveräne Betonung ohne amerikanischen Akzent, flüssiges natürliches Tempo, "
+                "saubere Aussprache moderner englischer Lehnwörter wie YouTube, Spotify, WhatsApp und iPad "
+                "sowie natürlicher deutscher Zahlen und Uhrzeiten"
+                if is_de
+                else "refined London British English Received Pronunciation male AI butler, crisp non-rhotic diction, calm, articulate, composed cinematic pacing, strictly UK British accent"
             )
             part = {"text": text, "speechMetadata": {"style": style}}
         else:
             prefix = (
-                "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.) in klarem Hochdeutsch im Kinostil, "
+                "Kultivierter, ruhiger deutscher KI-Butler (J.A.R.V.I.S.) in klarem Standard-Hochdeutsch ohne amerikanischen Akzent, "
                 "mit natürlicher Aussprache englischer Namen (YouTube, Spotify, WhatsApp, iPad) sowie deutscher Zahlen und Uhrzeiten. Lies nur:\n"
-                if language == "de"
-                else "Refined British RP male AI butler (J.A.R.V.I.S.), calm and crisp. Read only:\n"
+                if is_de
+                else "Refined London British English (Received Pronunciation) male AI butler (J.A.R.V.I.S.), calm, crisp, strictly UK British accent. Read only:\n"
             )
             part = {"text": prefix + text}
+
+        speech_config: dict = {
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": VOICE_NAME_MAP.get(voice_name.upper(), voice_name or "Charon")
+                }
+            }
+        }
+        if GeminiTtsClient.supports_tts_language_code(clean_model):
+            speech_config["languageCode"] = "de-DE" if is_de else "en-GB"
 
         return {
             "contents": [{"role": "user", "parts": [part]}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": VOICE_NAME_MAP.get(voice_name.upper(), voice_name or "Charon")
-                        }
-                    }
-                },
+                "speechConfig": speech_config,
             },
         }
 
