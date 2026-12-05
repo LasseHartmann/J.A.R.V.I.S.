@@ -41,6 +41,7 @@ from . import (
     __version__,
 )
 from .agent.orchestrator import JarvisOrchestrator
+from .agent.token_usage import register_token_usage_sink, unregister_token_usage_sink
 from .audio.cancel_monitor import VoiceCancelMonitor
 from .audio.gemini_live import GeminiLiveClient
 from .audio.sound_cues import StarkCue, StarkSoundEffects
@@ -256,6 +257,69 @@ class JarvisRuntime:
 
         self._telemetry_task: asyncio.Task | None = None
         self._clipboard_task: asyncio.Task | None = None
+        self._token_sync_task: asyncio.Task | None = None
+        self._last_token_sync_mono: float = -100.0
+        register_token_usage_sink(self._on_token_usage_event)
+
+    def _on_token_usage_event(self, event: dict[str, Any]) -> None:
+        """Global token usage sink: persists per-mesh device spend, notifies UI, and schedules throttled mesh sync."""
+        try:
+            s = self.settings_store.current
+            self.db.record_token_usage(
+                mesh_id=s.mesh_id,
+                device_id=s.device_id,
+                device_name=s.device_name or socket.gethostname(),
+                platform="windows",
+                model=str(event.get("model") or "unknown"),
+                prompt_tokens=int(event.get("prompt_tokens") or 0),
+                output_tokens=int(event.get("output_tokens") or 0),
+                thought_tokens=int(event.get("thought_tokens") or 0),
+                cached_tokens=int(event.get("cached_tokens") or 0),
+                cost_usd=float(event.get("cost_usd") or 0.0),
+            )
+            summary = self.db.get_mesh_token_summary(s.mesh_id, s.cost_currency)
+        except Exception:
+            return
+        if self.loop is not None and not self.loop.is_closed():
+            try:
+                self.loop.call_soon_threadsafe(self._schedule_token_usage_broadcast, summary)
+            except Exception:
+                pass
+
+    def _schedule_token_usage_broadcast(self, summary: dict[str, Any]) -> None:
+        if self.loop is None or self.loop.is_closed():
+            return
+        asyncio.create_task(self.broadcast_ui({"type": "token_usage_updated", "token_usage": summary}))
+        self._schedule_throttled_token_sync()
+
+    def _schedule_throttled_token_sync(self) -> None:
+        if not self.phone_hub.is_phone_connected:
+            return
+        now = time.monotonic()
+        elapsed = now - self._last_token_sync_mono
+        if elapsed >= 15.0:
+            self._last_token_sync_mono = now
+            asyncio.create_task(self._push_token_sync_now())
+        elif self._token_sync_task is None or self._token_sync_task.done():
+            delay = max(0.5, 15.0 - elapsed)
+            self._token_sync_task = asyncio.create_task(self._delayed_token_sync(delay))
+
+    async def _push_token_sync_now(self) -> None:
+        try:
+            await self.phone_hub.push_sync_snapshot()
+        except Exception:
+            pass
+
+    async def _delayed_token_sync(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            self._last_token_sync_mono = time.monotonic()
+            if self.phone_hub.is_phone_connected:
+                await self.phone_hub.push_sync_snapshot()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
     async def broadcast_ui(self, payload: dict[str, Any]) -> None:
         if not self.ui_clients:
@@ -615,6 +679,7 @@ class JarvisRuntime:
 
     async def start(self, enable_hardware: bool = True) -> None:
         self.loop = asyncio.get_running_loop()
+        register_token_usage_sink(self._on_token_usage_event)
         self.phone_hub.publish_self_device(bump_updated_at=False)
         self.orchestrator.start_background_tasks()
         if enable_hardware:
@@ -626,10 +691,13 @@ class JarvisRuntime:
             self._clipboard_task = asyncio.create_task(self._clipboard_watcher_loop())
 
     async def stop(self) -> None:
+        unregister_token_usage_sink(self._on_token_usage_event)
         if self._telemetry_task and not self._telemetry_task.done():
             self._telemetry_task.cancel()
         if self._clipboard_task and not self._clipboard_task.done():
             self._clipboard_task.cancel()
+        if self._token_sync_task and not self._token_sync_task.done():
+            self._token_sync_task.cancel()
         self.visual_manager.stop()
         self.orchestrator.stop_background_tasks()
         self.cancel_monitor.stop()
@@ -803,6 +871,7 @@ def create_app(
             await ws.close(code=4403)
             return
         await ws.accept()
+        cur_init = runtime.settings_store.current
         # Push initial snapshot BEFORE registering in broadcast set so 'init' is ALWAYS the first frame
         await ws.send_text(
             json.dumps(
@@ -810,13 +879,14 @@ def create_app(
                     "type": "init",
                     "state": runtime.orchestrator.state,
                     "pendingConfirmation": runtime.orchestrator.pending_confirmation_payload,
-                    "settings": runtime.settings_store.current.public_dict(),
+                    "settings": cur_init.public_dict(),
                     "phone": runtime.phone_hub.phone_status,
                     "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
                     "remote_session": runtime.orchestrator.get_remote_session_state(),
                     "telemetry": await asyncio.to_thread(collect_telemetry),
                     "wake_word_running": runtime.wake_service.is_running,
                     "visual_overlays": runtime.visual_manager.active_items(),
+                    "token_usage": runtime.db.get_mesh_token_summary(cur_init.mesh_id, cur_init.cost_currency),
                 },
                 ensure_ascii=False,
             )
@@ -855,12 +925,13 @@ def create_app(
     @app.get("/ui/bootstrap")
     async def ui_bootstrap(request: Request) -> dict[str, Any]:
         _require_localhost(request)
+        cur = runtime.settings_store.current
         return {
             "version": __version__,
             "hostname": socket.gethostname(),
             "lan_ip": detect_lan_ipv4(),
             "state": runtime.orchestrator.state,
-            "settings": runtime.settings_store.current.public_dict(),
+            "settings": cur.public_dict(),
             "telemetry": await asyncio.to_thread(collect_telemetry),
             "phone": runtime.phone_hub.phone_status,
             "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
@@ -873,11 +944,10 @@ def create_app(
             "audit_logs": runtime.db.list_audit_logs(50),
             "tools_count": len(runtime.registry.names()),
             "visual_overlays": runtime.visual_manager.active_items(),
+            "token_usage": runtime.db.get_mesh_token_summary(cur.mesh_id, cur.cost_currency),
         }
 
-    @app.get("/ui/about")
-    async def ui_about(request: Request) -> dict[str, Any]:
-        _require_localhost(request)
+    async def _build_about_payload() -> dict[str, Any]:
         cur = runtime.settings_store.current
         mesh_devices = runtime.phone_hub.list_mesh_devices_with_status()
         online_count = sum(1 for d in mesh_devices if d.get("online"))
@@ -929,10 +999,46 @@ def create_app(
             "strong_model": cur.strong_model,
             "live_voice_mode_enabled": bool(cur.live_voice_mode_enabled),
             "live_voice_model": runtime.live_client.cached_model or cur.live_voice_model,
+            "max_agent_steps": cur.max_agent_steps,
+            "cost_currency": cur.cost_currency,
             "voice_engine": voice_engine,
             "tools_count": len(runtime.registry.names()),
             "desktop_interactive": await asyncio.to_thread(_windows_vision.is_desktop_interactive),
+            "token_usage": runtime.db.get_mesh_token_summary(cur.mesh_id, cur.cost_currency),
         }
+
+    @app.get("/ui/about")
+    async def ui_about(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return await _build_about_payload()
+
+    @app.get("/about")
+    async def about(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return await _build_about_payload()
+
+    async def _reset_mesh_tokens() -> dict[str, Any]:
+        cur = runtime.settings_store.current
+        summary = runtime.db.reset_mesh_token_usage(
+            mesh_id=cur.mesh_id,
+            self_device_id=cur.device_id,
+            self_device_name=cur.device_name or socket.gethostname(),
+            platform="windows",
+            currency=cur.cost_currency,
+        )
+        await runtime.broadcast_ui({"type": "token_usage_updated", "token_usage": summary})
+        await runtime.phone_hub.push_sync_snapshot()
+        return {"ok": True, "token_usage": summary}
+
+    @app.post("/token-usage/reset")
+    async def token_usage_reset(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return await _reset_mesh_tokens()
+
+    @app.post("/ui/token-usage/reset")
+    async def ui_token_usage_reset(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return await _reset_mesh_tokens()
 
     @app.get("/ui/check-update")
     async def ui_check_update(request: Request) -> dict[str, Any]:
@@ -1014,7 +1120,12 @@ def create_app(
 
         pub = updated.public_dict()
         await runtime.broadcast_ui({"type": "settings", "settings": pub})
-        return {"ok": True, "settings": pub}
+        resp_body: dict[str, Any] = {"ok": True, "settings": pub}
+        if "cost_currency" in patch:
+            summary = runtime.db.get_mesh_token_summary(updated.mesh_id, updated.cost_currency)
+            await runtime.broadcast_ui({"type": "token_usage_updated", "token_usage": summary})
+            resp_body["token_usage"] = summary
+        return resp_body
 
     @app.post("/ui/wake")
     async def ui_wake(request: Request) -> dict[str, Any]:

@@ -33,6 +33,7 @@ import androidx.core.app.NotificationCompat
 import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.ConversationTurn
+import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisOrchestrator
@@ -414,6 +415,7 @@ class JarvisPcLinkClient(
     fun start() {
         val port = runCatching { hostServer.start() }.getOrDefault(0)
         _state.value = _state.value.copy(hostPort = port)
+        repository.setActiveMeshId(settingsStore.current().meshId)
         ensureSelfDeviceRegistered(triggerSync = false)
         loadPersistedConversationTail()
         publishLiveMeshDevices()
@@ -494,11 +496,29 @@ class JarvisPcLinkClient(
         if (allActiveLinks().isEmpty()) return
         scope.launch {
             ensureSelfDeviceRegistered(triggerSync = false)
-            val snap = repository.exportSyncSnapshot()
+            val snap = repository.exportSyncSnapshot(meshId = settingsStore.current().meshId)
             val msg = wrapEnvelope("sync_delta", toDeviceId = "*") {
                 put("payload", snap)
             }
             broadcastToAllLinks(msg)
+        }
+    }
+
+    fun pushSyncSnapshotDelayed(delayMs: Long, onFired: () -> Unit = {}) {
+        scope.launch {
+            delay(delayMs.coerceAtLeast(250L))
+            try {
+                if (allActiveLinks().isNotEmpty()) {
+                    ensureSelfDeviceRegistered(triggerSync = false)
+                    val snap = repository.exportSyncSnapshot(meshId = settingsStore.current().meshId)
+                    val msg = wrapEnvelope("sync_delta", toDeviceId = "*") {
+                        put("payload", snap)
+                    }
+                    broadcastToAllLinks(msg)
+                }
+            } finally {
+                onFired()
+            }
         }
     }
 
@@ -1205,8 +1225,10 @@ class JarvisPcLinkClient(
                     if (s.alexaDefaultDevice.isNotBlank()) put("alexa_default_device", s.alexaDefaultDevice)
                     if (s.alexaWebhookUrl.isNotBlank()) put("alexa_webhook_url", s.alexaWebhookUrl)
                     if (s.customSystemNotes.isNotBlank()) put("custom_system_notes", s.customSystemNotes)
+                    put("max_agent_steps", s.maxAgentSteps.coerceIn(2, 50))
+                    put("cost_currency", s.costCurrency.code)
                 }
-                put("sync_snapshot", repository.exportSyncSnapshot())
+                put("sync_snapshot", repository.exportSyncSnapshot(meshId = parsed.meshId.ifBlank { s.meshId }))
             }
 
             val encrypted = encryptBootstrapBundle(parsed.ephemeralKeyB64, bundle)
@@ -1407,6 +1429,12 @@ class JarvisPcLinkClient(
                         remoteBundle.optString("custom_system_notes").takeIf { it.isNotBlank() && next.customSystemNotes.isBlank() }?.let {
                             next = next.copy(customSystemNotes = it)
                         }
+                        if (remoteBundle.has("max_agent_steps") && !remoteBundle.isNull("max_agent_steps")) {
+                            next = next.copy(maxAgentSteps = remoteBundle.optInt("max_agent_steps", next.maxAgentSteps).coerceIn(2, 50))
+                        }
+                        remoteBundle.optString("cost_currency").trim().takeIf { it.isNotEmpty() }?.let { raw ->
+                            next = next.copy(costCurrency = CostCurrency.fromCode(raw))
+                        }
                     }
                     next
                 }
@@ -1436,9 +1464,15 @@ class JarvisPcLinkClient(
             repository.upsertMeshDevice(peerRec, triggerSync = false)
         }
 
+        val currentMeshId = settingsStore.current().meshId
+        repository.setActiveMeshId(currentMeshId)
         val snap = remoteBundle.optJSONObject("sync_snapshot")
         if (snap != null) {
-            val changed = repository.mergeSyncSnapshot(snap, selfDeviceId = settingsStore.current().deviceId)
+            val changed = repository.mergeSyncSnapshot(
+                payload = snap,
+                selfDeviceId = settingsStore.current().deviceId,
+                activeMeshId = currentMeshId
+            )
             if (changed > 0) {
                 runCatching { ReminderScheduler.rescheduleAllActive(context, repository) }
             }
@@ -1485,7 +1519,7 @@ class JarvisPcLinkClient(
             if (s.enrolledVoiceprintsJson.isNotBlank()) {
                 put("enrolled_voiceprints_json", s.enrolledVoiceprintsJson)
             }
-            put("sync_snapshot", repository.exportSyncSnapshot())
+            put("sync_snapshot", repository.exportSyncSnapshot(meshId = s.meshId))
         }
 
         scope.launch {
@@ -1695,7 +1729,7 @@ class JarvisPcLinkClient(
         }
         link.send(hello.toString())
         sendHeartbeatToLink(link)
-        val snap = repository.exportSyncSnapshot()
+        val snap = repository.exportSyncSnapshot(meshId = settingsStore.current().meshId)
         val syncMsg = wrapEnvelope("sync_delta", toDeviceId = "*") {
             put("payload", snap)
         }
@@ -1942,7 +1976,11 @@ class JarvisPcLinkClient(
 
             "sync_delta" -> {
                 val payload = msg.optJSONObject("payload") ?: return
-                val changed = repository.mergeSyncSnapshot(payload, selfDeviceId = selfId)
+                val changed = repository.mergeSyncSnapshot(
+                    payload = payload,
+                    selfDeviceId = selfId,
+                    activeMeshId = settingsStore.current().meshId
+                )
                 if (changed > 0) {
                     runCatching { ReminderScheduler.rescheduleAllActive(context, repository) }
                     publishLiveMeshDevices()
@@ -2180,6 +2218,7 @@ class JarvisPcLinkClient(
                 applyingRemoteSettings.set(false)
             }
         }
+        repository.setActiveMeshId(settingsStore.current().meshId)
         ensureSelfDeviceRegistered(triggerSync = false)
         _state.value = PcLinkState(hostPort = hostServer.listeningPort)
         publishLiveMeshDevices()

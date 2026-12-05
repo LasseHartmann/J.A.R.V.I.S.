@@ -11,6 +11,7 @@ enum GeminiLiveServerEvent: Sendable {
     case toolCalls([ToolCallItem])
     case interrupted
     case turnComplete
+    case usageMetadata(ExtractedTokenUsage)
     case error(String)
     case unknown
 }
@@ -376,6 +377,31 @@ final class GeminiLiveClient: @unchecked Sendable {
         var inputTranscript = ""
         var outputTranscript = ""
         var failureReason = ""
+        var prevUsagePrompt: Int64 = 0
+        var prevUsageOutput: Int64 = 0
+        var prevUsageThought: Int64 = 0
+        var prevUsageCached: Int64 = 0
+        var pendingTurnPrompt: Int64 = 0
+        var pendingTurnOutput: Int64 = 0
+        var pendingTurnThought: Int64 = 0
+        var pendingTurnCached: Int64 = 0
+
+        func flushPendingLiveUsage() {
+            guard pendingTurnPrompt > 0 || pendingTurnOutput > 0 || pendingTurnThought > 0 || pendingTurnCached > 0 else {
+                return
+            }
+            TokenUsageTracker.emit(
+                model: activeModel,
+                promptTokens: pendingTurnPrompt,
+                outputTokens: pendingTurnOutput,
+                thoughtTokens: pendingTurnThought,
+                cachedTokens: pendingTurnCached
+            )
+            pendingTurnPrompt = 0
+            pendingTurnOutput = 0
+            pendingTurnThought = 0
+            pendingTurnCached = 0
+        }
 
         while !isStopped() && !turnCompleted {
             // If mic timed out with zero speech and model hasn't spoken, exit quietly
@@ -480,7 +506,22 @@ final class GeminiLiveClient: @unchecked Sendable {
                         }
                     }
 
+                case .usageMetadata(let usage):
+                    let deltaPrompt = usage.promptTokens >= prevUsagePrompt ? (usage.promptTokens - prevUsagePrompt) : usage.promptTokens
+                    let deltaOutput = usage.outputTokens >= prevUsageOutput ? (usage.outputTokens - prevUsageOutput) : usage.outputTokens
+                    let deltaThought = usage.thoughtTokens >= prevUsageThought ? (usage.thoughtTokens - prevUsageThought) : usage.thoughtTokens
+                    let deltaCached = usage.cachedTokens >= prevUsageCached ? (usage.cachedTokens - prevUsageCached) : usage.cachedTokens
+                    prevUsagePrompt = usage.promptTokens
+                    prevUsageOutput = usage.outputTokens
+                    prevUsageThought = usage.thoughtTokens
+                    prevUsageCached = usage.cachedTokens
+                    pendingTurnPrompt += max(Int64(0), deltaPrompt)
+                    pendingTurnOutput += max(Int64(0), deltaOutput)
+                    pendingTurnThought += max(Int64(0), deltaThought)
+                    pendingTurnCached += max(Int64(0), deltaCached)
+
                 case .turnComplete:
+                    flushPendingLiveUsage()
                     // Gemini 4 Live emits an in-flight turnComplete right after toolCall before
                     // generating the post-tool spoken reply; skip that stale frame once.
                     if pendingPostToolAudio {
@@ -491,6 +532,8 @@ final class GeminiLiveClient: @unchecked Sendable {
                 }
             }
         }
+
+        flushPendingLiveUsage()
 
         // Stop mic capture and drain any remaining buffered neural audio cleanly
         stopMicCaptureOnly()
@@ -1114,6 +1157,10 @@ final class GeminiLiveClient: @unchecked Sendable {
 
         if root["setupComplete"] != nil {
             events.append(.setupComplete)
+        }
+
+        if let usage = TokenUsageTracker.extractGeminiUsage(from: root) {
+            events.append(.usageMetadata(usage))
         }
 
         if let errObj = root["error"] as? [String: Any] {

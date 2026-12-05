@@ -326,6 +326,8 @@ object MeshCrypto {
         put("alexa_default_device", settings.alexaDefaultDevice)
         put("alexa_webhook_url", settings.alexaWebhookUrl)
         put("custom_system_notes", settings.customSystemNotes)
+        put("max_agent_steps", settings.maxAgentSteps.coerceIn(2, 50))
+        put("cost_currency", settings.costCurrency.code)
     }
 
     fun applyGlobalConfigPlaintext(
@@ -394,6 +396,14 @@ object MeshCrypto {
         }
         val liveVoiceModel = optKey("live_voice_model", current.liveVoiceModel)
             .ifBlank { LiveVoiceModel.GEMINI_4_LIVE.apiId }
+        val maxAgentSteps = if (plaintext.has("max_agent_steps") && !plaintext.isNull("max_agent_steps")) {
+            plaintext.optInt("max_agent_steps", current.maxAgentSteps).coerceIn(2, 50)
+        } else {
+            current.maxAgentSteps.coerceIn(2, 50)
+        }
+        val costCurrency = plaintext.optString("cost_currency").trim().takeIf { it.isNotEmpty() }?.let {
+            CostCurrency.fromCode(it)
+        } ?: current.costCurrency
 
         return current.copy(
             provider = provider,
@@ -420,6 +430,8 @@ object MeshCrypto {
             alexaDefaultDevice = optKey("alexa_default_device", current.alexaDefaultDevice),
             alexaWebhookUrl = optKey("alexa_webhook_url", current.alexaWebhookUrl),
             customSystemNotes = optKey("custom_system_notes", current.customSystemNotes),
+            maxAgentSteps = maxAgentSteps,
+            costCurrency = costCurrency,
             meshGlobalConfigUpdatedAtMs = maxOf(current.meshGlobalConfigUpdatedAtMs, updatedAtMs)
         )
     }
@@ -448,7 +460,9 @@ object MeshCrypto {
             prev.alexaVoiceMonkeyToken != next.alexaVoiceMonkeyToken ||
             prev.alexaDefaultDevice != next.alexaDefaultDevice ||
             prev.alexaWebhookUrl != next.alexaWebhookUrl ||
-            prev.customSystemNotes != next.customSystemNotes
+            prev.customSystemNotes != next.customSystemNotes ||
+            prev.maxAgentSteps != next.maxAgentSteps ||
+            prev.costCurrency != next.costCurrency
 
     fun hasPerDeviceSettingsDifference(prev: JarvisSettings, next: JarvisSettings): Boolean =
         prev.deviceName != next.deviceName ||

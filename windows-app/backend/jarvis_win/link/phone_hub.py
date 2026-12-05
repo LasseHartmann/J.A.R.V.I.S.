@@ -742,6 +742,13 @@ class PhoneLinkHub:
         await self._emit_ui({"type": "phone_status", "status": self.phone_status})
         await self._emit_ui({"type": "settings", "settings": self._settings_store.current.public_dict()})
         await self._emit_ui({"type": "mesh_devices_updated", "devices": self.list_mesh_devices_with_status()})
+        cur = self._settings_store.current
+        await self._emit_ui(
+            {
+                "type": "token_usage_updated",
+                "token_usage": self._sync.db.get_mesh_token_summary(cur.mesh_id, cur.cost_currency),
+            }
+        )
 
     async def unlink_phone(self) -> None:
         """Unlinks all paired companion devices and returns Windows to pure standalone mode."""
@@ -1725,7 +1732,14 @@ class PhoneLinkHub:
                 }
             )
 
-        merged_counts = {"memories": 0, "protocols": 0, "reminders": 0, "devices": 0, "global_config": 0}
+        merged_counts = {
+            "memories": 0,
+            "protocols": 0,
+            "reminders": 0,
+            "devices": 0,
+            "global_config": 0,
+            "token_usage": 0,
+        }
         if isinstance(adopted.get("sync_snapshot"), dict):
             merged_counts = await self._apply_remote_sync_payload(adopted["sync_snapshot"], emit_ui=False)
 
@@ -1741,8 +1755,15 @@ class PhoneLinkHub:
             )
 
         devices = self.list_mesh_devices_with_status()
-        await self._emit_ui({"type": "settings", "settings": self._settings_store.current.public_dict()})
+        cur_after = self._settings_store.current
+        await self._emit_ui({"type": "settings", "settings": cur_after.public_dict()})
         await self._emit_ui({"type": "mesh_devices_updated", "devices": devices})
+        await self._emit_ui(
+            {
+                "type": "token_usage_updated",
+                "token_usage": self._sync.db.get_mesh_token_summary(cur_after.mesh_id, cur_after.cost_currency),
+            }
+        )
         return {
             "mesh_id": self._settings_store.current.mesh_id,
             "host": chosen_host,
@@ -2229,11 +2250,19 @@ class PhoneLinkHub:
 
     async def _apply_remote_sync_payload(self, payload: dict[str, Any], emit_ui: bool = True) -> dict[str, int]:
         if not isinstance(payload, dict):
-            return {"memories": 0, "protocols": 0, "reminders": 0, "devices": 0, "global_config": 0}
+            return {
+                "memories": 0,
+                "protocols": 0,
+                "reminders": 0,
+                "devices": 0,
+                "global_config": 0,
+                "token_usage": 0,
+            }
 
         self_id = self.self_device_id
         self_before = self._sync.db.get_mesh_device(self_id)
         self_ts_before = int(self_before["updated_at_ms"]) if self_before else 0
+        prev_currency = self._settings_store.current.cost_currency
 
         counts = self._sync.apply_remote_snapshot(payload)
         settings_changed = False
@@ -2291,6 +2320,7 @@ class PhoneLinkHub:
                 except Exception as exc:
                     log.warning("Could not decrypt incoming mesh_global_config: %s", exc)
 
+        currency_changed = self._settings_store.current.cost_currency != prev_currency
         if emit_ui:
             if settings_changed:
                 await self._emit_ui({"type": "settings", "settings": self._settings_store.current.public_dict()})
@@ -2299,6 +2329,14 @@ class PhoneLinkHub:
                 await self._emit_ui({"type": "mesh_devices_updated", "devices": self.list_mesh_devices_with_status()})
             if counts.get("reminders", 0) > 0:
                 await self._emit_ui({"type": "reminders_updated"})
+            if counts.get("token_usage", 0) > 0 or currency_changed:
+                cur_s = self._settings_store.current
+                await self._emit_ui(
+                    {
+                        "type": "token_usage_updated",
+                        "token_usage": self._sync.db.get_mesh_token_summary(cur_s.mesh_id, cur_s.cost_currency),
+                    }
+                )
             if sum(counts.values()) > 0:
                 await self._emit_ui({"type": "sync_updated", "merged": counts})
         return counts

@@ -10,6 +10,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .agent.token_usage import (
+    CURRENCY_META,
+    convert_usd,
+    format_currency_amount,
+    normalize_currency,
+)
 from .config import app_data_dir
 
 BUILT_IN_PROTOCOLS = [
@@ -133,6 +139,23 @@ class JarvisDatabase:
                     updated_at_ms INTEGER NOT NULL DEFAULT 0,
                     iv TEXT NOT NULL DEFAULT '',
                     ciphertext TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS mesh_token_usage (
+                    mesh_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT 'unknown',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thought_tokens INTEGER NOT NULL DEFAULT 0,
+                    request_count INTEGER NOT NULL DEFAULT 0,
+                    total_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    by_model_json TEXT NOT NULL DEFAULT '{}',
+                    reset_epoch_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (mesh_id, device_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -739,6 +762,362 @@ class JarvisDatabase:
             self._conn.commit()
             return True
 
+    # --- Per-Mesh CRDT Token Usage Ledger (v5.8.0) ---
+
+    @classmethod
+    def _normalize_by_model_map(cls, raw: Any) -> dict[str, dict[str, Any]]:
+        decoded = cls._decode_json_dict(raw)
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in decoded.items():
+            m_name = str(k or "").strip().removeprefix("models/")
+            if not m_name or not isinstance(v, dict):
+                continue
+            req_raw = v.get("request_count")
+            if req_raw is None:
+                req_raw = v.get("requests")
+            out[m_name] = {
+                "prompt_tokens": max(0, int(v.get("prompt_tokens") or 0)),
+                "cached_tokens": max(0, int(v.get("cached_tokens") or 0)),
+                "output_tokens": max(0, int(v.get("output_tokens") or 0)),
+                "thought_tokens": max(0, int(v.get("thought_tokens") or 0)),
+                "request_count": max(0, int(req_raw or 0)),
+                "cost_usd": max(0.0, float(v.get("cost_usd") or 0.0)),
+            }
+        return out
+
+    def record_token_usage(
+        self,
+        mesh_id: str,
+        device_id: str,
+        device_name: str,
+        platform: str,
+        model: str,
+        prompt_tokens: int,
+        output_tokens: int,
+        thought_tokens: int = 0,
+        cached_tokens: int = 0,
+        cost_usd: float = 0.0,
+    ) -> dict[str, Any]:
+        """Increments only this device's (mesh_id, device_id) row and updates per-model totals."""
+        mid = str(mesh_id or "").strip()
+        did = str(device_id or "").strip()
+        if not mid or not did:
+            return {}
+        dname = str(device_name or did).strip() or did
+        plat = str(platform or "unknown").strip() or "unknown"
+        clean_model = str(model or "unknown").strip().removeprefix("models/") or "unknown"
+
+        p = max(0, int(prompt_tokens or 0))
+        c = max(0, int(cached_tokens or 0))
+        o = max(0, int(output_tokens or 0))
+        th = max(0, int(thought_tokens or 0))
+        cost = max(0.0, float(cost_usd or 0.0))
+
+        with self._lock:
+            max_reset_row = self._conn.execute(
+                "SELECT COALESCE(MAX(reset_epoch_ms), 0) AS max_reset FROM mesh_token_usage WHERE mesh_id = ?",
+                (mid,),
+            ).fetchone()
+            mesh_reset_epoch = int(max_reset_row["max_reset"] or 0) if max_reset_row else 0
+
+            existing = self._conn.execute(
+                "SELECT * FROM mesh_token_usage WHERE mesh_id = ? AND device_id = ?",
+                (mid, did),
+            ).fetchone()
+
+            if existing is not None and int(existing["reset_epoch_ms"] or 0) >= mesh_reset_epoch:
+                base_p = int(existing["prompt_tokens"] or 0)
+                base_c = int(existing["cached_tokens"] or 0)
+                base_o = int(existing["output_tokens"] or 0)
+                base_th = int(existing["thought_tokens"] or 0)
+                base_req = int(existing["request_count"] or 0)
+                base_cost = float(existing["total_cost_usd"] or 0.0)
+                by_model = self._normalize_by_model_map(existing["by_model_json"])
+                reset_epoch = max(int(existing["reset_epoch_ms"] or 0), mesh_reset_epoch)
+                prev_upd = int(existing["updated_at_ms"] or 0)
+            else:
+                base_p = base_c = base_o = base_th = base_req = 0
+                base_cost = 0.0
+                by_model = {}
+                reset_epoch = mesh_reset_epoch
+                prev_upd = int(existing["updated_at_ms"] or 0) if existing is not None else 0
+
+            m_slot = by_model.get(
+                clean_model,
+                {
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "output_tokens": 0,
+                    "thought_tokens": 0,
+                    "request_count": 0,
+                    "cost_usd": 0.0,
+                },
+            )
+            m_slot["prompt_tokens"] = int(m_slot["prompt_tokens"]) + p
+            m_slot["cached_tokens"] = int(m_slot["cached_tokens"]) + c
+            m_slot["output_tokens"] = int(m_slot["output_tokens"]) + o
+            m_slot["thought_tokens"] = int(m_slot["thought_tokens"]) + th
+            m_slot["request_count"] = int(m_slot["request_count"]) + 1
+            m_slot["cost_usd"] = round(float(m_slot["cost_usd"]) + cost, 10)
+            by_model[clean_model] = m_slot
+
+            new_p = base_p + p
+            new_c = base_c + c
+            new_o = base_o + o
+            new_th = base_th + th
+            new_req = base_req + 1
+            new_cost = round(base_cost + cost, 10)
+            updated_at = max(_now_ms(), prev_upd + 1, reset_epoch)
+
+            self._conn.execute(
+                """
+                INSERT INTO mesh_token_usage (
+                    mesh_id, device_id, device_name, platform,
+                    prompt_tokens, cached_tokens, output_tokens, thought_tokens,
+                    request_count, total_cost_usd, by_model_json,
+                    reset_epoch_ms, updated_at_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mesh_id, device_id) DO UPDATE SET
+                    device_name = excluded.device_name,
+                    platform = excluded.platform,
+                    prompt_tokens = excluded.prompt_tokens,
+                    cached_tokens = excluded.cached_tokens,
+                    output_tokens = excluded.output_tokens,
+                    thought_tokens = excluded.thought_tokens,
+                    request_count = excluded.request_count,
+                    total_cost_usd = excluded.total_cost_usd,
+                    by_model_json = excluded.by_model_json,
+                    reset_epoch_ms = excluded.reset_epoch_ms,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (
+                    mid,
+                    did,
+                    dname,
+                    plat,
+                    new_p,
+                    new_c,
+                    new_o,
+                    new_th,
+                    new_req,
+                    new_cost,
+                    json.dumps(by_model, ensure_ascii=False),
+                    reset_epoch,
+                    updated_at,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM mesh_token_usage WHERE mesh_id = ? AND device_id = ?",
+                (mid, did),
+            ).fetchone()
+            return dict(row) if row else {}
+
+    def get_mesh_token_summary(self, mesh_id: str, currency: str = "EUR") -> dict[str, Any]:
+        """Aggregates token usage and spend across all devices in `mesh_id` in the requested currency."""
+        mid = str(mesh_id or "").strip()
+        cur_code = normalize_currency(currency)
+        meta = CURRENCY_META[cur_code]
+
+        with self._lock:
+            rows = (
+                self._conn.execute(
+                    "SELECT * FROM mesh_token_usage WHERE mesh_id = ?",
+                    (mid,),
+                ).fetchall()
+                if mid
+                else []
+            )
+
+        max_reset_epoch = max((int(r["reset_epoch_ms"] or 0) for r in rows), default=0)
+        total_prompt = 0
+        total_cached = 0
+        total_output = 0
+        total_thought = 0
+        total_requests = 0
+        total_cost_usd = 0.0
+
+        devices: list[dict[str, Any]] = []
+        models_acc: dict[str, dict[str, Any]] = {}
+
+        for r in rows:
+            if int(r["reset_epoch_ms"] or 0) < max_reset_epoch:
+                continue
+            d_prompt = max(0, int(r["prompt_tokens"] or 0))
+            d_cached = max(0, int(r["cached_tokens"] or 0))
+            d_output = max(0, int(r["output_tokens"] or 0))
+            d_thought = max(0, int(r["thought_tokens"] or 0))
+            d_req = max(0, int(r["request_count"] or 0))
+            d_cost_usd = max(0.0, float(r["total_cost_usd"] or 0.0))
+            d_total_tokens = d_prompt + d_output + d_thought
+
+            total_prompt += d_prompt
+            total_cached += d_cached
+            total_output += d_output
+            total_thought += d_thought
+            total_requests += d_req
+            total_cost_usd += d_cost_usd
+
+            if d_req > 0 or d_total_tokens > 0 or d_cost_usd > 0.0:
+                devices.append(
+                    {
+                        "device_id": str(r["device_id"]),
+                        "device_name": str(r["device_name"] or r["device_id"]),
+                        "platform": str(r["platform"] or "unknown"),
+                        "prompt_tokens": d_prompt,
+                        "cached_tokens": d_cached,
+                        "output_tokens": d_output,
+                        "thought_tokens": d_thought,
+                        "total_tokens": d_total_tokens,
+                        "request_count": d_req,
+                        "total_cost_usd": round(d_cost_usd, 8),
+                        "total_cost_converted": round(convert_usd(d_cost_usd, cur_code), 8),
+                        "formatted_cost": format_currency_amount(d_cost_usd, cur_code),
+                        "updated_at_ms": int(r["updated_at_ms"] or 0),
+                    }
+                )
+
+            by_model = self._normalize_by_model_map(r["by_model_json"])
+            for m_name, m_stats in by_model.items():
+                slot = models_acc.setdefault(
+                    m_name,
+                    {
+                        "prompt_tokens": 0,
+                        "cached_tokens": 0,
+                        "output_tokens": 0,
+                        "thought_tokens": 0,
+                        "request_count": 0,
+                        "cost_usd": 0.0,
+                    },
+                )
+                slot["prompt_tokens"] += int(m_stats["prompt_tokens"])
+                slot["cached_tokens"] += int(m_stats["cached_tokens"])
+                slot["output_tokens"] += int(m_stats["output_tokens"])
+                slot["thought_tokens"] += int(m_stats["thought_tokens"])
+                slot["request_count"] += int(m_stats["request_count"])
+                slot["cost_usd"] += float(m_stats["cost_usd"])
+
+        devices.sort(key=lambda d: (-d["total_cost_usd"], -d["total_tokens"], d["device_name"].lower()))
+
+        models: list[dict[str, Any]] = []
+        for m_name, m_stats in models_acc.items():
+            m_prompt = int(m_stats["prompt_tokens"])
+            m_cached = int(m_stats["cached_tokens"])
+            m_output = int(m_stats["output_tokens"])
+            m_thought = int(m_stats["thought_tokens"])
+            m_req = int(m_stats["request_count"])
+            m_cost_usd = float(m_stats["cost_usd"])
+            m_total = m_prompt + m_output + m_thought
+            if m_req <= 0 and m_total <= 0 and m_cost_usd <= 0.0:
+                continue
+            models.append(
+                {
+                    "model": m_name,
+                    "prompt_tokens": m_prompt,
+                    "cached_tokens": m_cached,
+                    "output_tokens": m_output,
+                    "thought_tokens": m_thought,
+                    "total_tokens": m_total,
+                    "request_count": m_req,
+                    "cost_usd": round(m_cost_usd, 8),
+                    "cost_converted": round(convert_usd(m_cost_usd, cur_code), 8),
+                    "formatted_cost": format_currency_amount(m_cost_usd, cur_code),
+                }
+            )
+        models.sort(key=lambda m: (-m["cost_usd"], -m["total_tokens"], m["model"]))
+
+        total_tokens = total_prompt + total_output + total_thought
+        return {
+            "mesh_id": mid,
+            "currency": cur_code,
+            "currency_symbol": str(meta["symbol"]),
+            "currency_name": str(meta["name"]),
+            "exchange_rate": float(meta["rate"]),
+            "total_cost_usd": round(total_cost_usd, 8),
+            "total_cost_converted": round(convert_usd(total_cost_usd, cur_code), 8),
+            "formatted_total": format_currency_amount(total_cost_usd, cur_code),
+            "prompt_tokens": total_prompt,
+            "cached_tokens": total_cached,
+            "output_tokens": total_output,
+            "thought_tokens": total_thought,
+            "total_tokens": total_tokens,
+            "request_count": total_requests,
+            "reset_epoch_ms": max_reset_epoch,
+            "devices": devices,
+            "models": models,
+        }
+
+    def reset_mesh_token_usage(
+        self,
+        mesh_id: str,
+        self_device_id: str,
+        self_device_name: str,
+        platform: str = "windows",
+        currency: str = "EUR",
+    ) -> dict[str, Any]:
+        """Zeroes all token usage for `mesh_id` and bumps `reset_epoch_ms` so reset propagates to all mesh peers."""
+        mid = str(mesh_id or "").strip()
+        did = str(self_device_id or "").strip()
+        dname = str(self_device_name or did or "Windows PC").strip()
+        plat = str(platform or "windows").strip() or "windows"
+        if not mid:
+            return self.get_mesh_token_summary("", currency=currency)
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(reset_epoch_ms), 0) AS max_r, COALESCE(MAX(updated_at_ms), 0) AS max_u "
+                "FROM mesh_token_usage WHERE mesh_id = ?",
+                (mid,),
+            ).fetchone()
+            prev_r = int(row["max_r"] or 0) if row else 0
+            prev_u = int(row["max_u"] or 0) if row else 0
+            reset_ts = max(_now_ms(), prev_r + 1, prev_u + 1)
+
+            self._conn.execute(
+                """
+                UPDATE mesh_token_usage
+                SET prompt_tokens = 0,
+                    cached_tokens = 0,
+                    output_tokens = 0,
+                    thought_tokens = 0,
+                    request_count = 0,
+                    total_cost_usd = 0.0,
+                    by_model_json = '{}',
+                    reset_epoch_ms = ?,
+                    updated_at_ms = ?
+                WHERE mesh_id = ?
+                """,
+                (reset_ts, reset_ts, mid),
+            )
+            if did:
+                self._conn.execute(
+                    """
+                    INSERT INTO mesh_token_usage (
+                        mesh_id, device_id, device_name, platform,
+                        prompt_tokens, cached_tokens, output_tokens, thought_tokens,
+                        request_count, total_cost_usd, by_model_json,
+                        reset_epoch_ms, updated_at_ms
+                    )
+                    VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0.0, '{}', ?, ?)
+                    ON CONFLICT(mesh_id, device_id) DO UPDATE SET
+                        device_name = excluded.device_name,
+                        platform = excluded.platform,
+                        prompt_tokens = 0,
+                        cached_tokens = 0,
+                        output_tokens = 0,
+                        thought_tokens = 0,
+                        request_count = 0,
+                        total_cost_usd = 0.0,
+                        by_model_json = '{}',
+                        reset_epoch_ms = excluded.reset_epoch_ms,
+                        updated_at_ms = excluded.updated_at_ms
+                    """,
+                    (mid, did, dname, plat, reset_ts, reset_ts),
+                )
+            self._conn.commit()
+        return self.get_mesh_token_summary(mid, currency=currency)
+
     # --- CRDT Sync Export / Merge ---
 
     def export_sync_snapshot(self) -> dict[str, Any]:
@@ -776,6 +1155,18 @@ class JarvisDatabase:
                 "devices": self.list_mesh_devices(include_revoked=True),
                 "global_config": gc_payload,
                 "conversation_tail": ct_payload,
+                "token_usage": [
+                    dict(r)
+                    for r in self._conn.execute(
+                        """
+                        SELECT mesh_id, device_id, device_name, platform,
+                               prompt_tokens, cached_tokens, output_tokens, thought_tokens,
+                               request_count, total_cost_usd, by_model_json,
+                               reset_epoch_ms, updated_at_ms
+                        FROM mesh_token_usage
+                        """
+                    ).fetchall()
+                ],
             }
 
     def merge_sync_snapshot(self, payload: dict[str, Any]) -> dict[str, int]:
@@ -786,6 +1177,7 @@ class JarvisDatabase:
             "devices": 0,
             "global_config": 0,
             "conversation_tail": 0,
+            "token_usage": 0,
         }
         with self._lock:
             for m in payload.get("memories", []) or []:
@@ -996,6 +1388,181 @@ class JarvisDatabase:
                             (ct_ts, ct_iv, ct_data),
                         )
                         merged["conversation_tail"] = 1
+
+            for tu in payload.get("token_usage", []) or []:
+                if not isinstance(tu, dict):
+                    continue
+                mid = str(tu.get("mesh_id") or "").strip()
+                did = str(tu.get("device_id") or "").strip()
+                if not mid or not did:
+                    continue
+                r_name = str(tu.get("device_name") or did).strip() or did
+                r_plat = str(tu.get("platform") or "unknown").strip() or "unknown"
+                r_prompt = max(0, int(tu.get("prompt_tokens") or 0))
+                r_cached = max(0, int(tu.get("cached_tokens") or 0))
+                r_output = max(0, int(tu.get("output_tokens") or 0))
+                r_thought = max(0, int(tu.get("thought_tokens") or 0))
+                r_req = max(0, int(tu.get("request_count") or 0))
+                r_cost = max(0.0, float(tu.get("total_cost_usd") or 0.0))
+                raw_models = tu.get("by_model_json") if tu.get("by_model_json") is not None else tu.get("by_model")
+                r_models = self._normalize_by_model_map(raw_models)
+                r_reset = max(0, int(tu.get("reset_epoch_ms") or 0))
+                r_updated = max(0, int(tu.get("updated_at_ms") or 0))
+
+                max_r_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(reset_epoch_ms), 0) AS max_reset FROM mesh_token_usage WHERE mesh_id = ?",
+                    (mid,),
+                ).fetchone()
+                local_max_reset = int(max_r_row["max_reset"] or 0) if max_r_row else 0
+
+                if r_reset < local_max_reset:
+                    # Stale pre-reset peer record: never resurrect wiped spend
+                    continue
+
+                row_changed = False
+                if r_reset > local_max_reset:
+                    cur_reset = self._conn.execute(
+                        """
+                        UPDATE mesh_token_usage
+                        SET prompt_tokens = 0,
+                            cached_tokens = 0,
+                            output_tokens = 0,
+                            thought_tokens = 0,
+                            request_count = 0,
+                            total_cost_usd = 0.0,
+                            by_model_json = '{}',
+                            reset_epoch_ms = ?,
+                            updated_at_ms = MAX(updated_at_ms, ?)
+                        WHERE mesh_id = ? AND reset_epoch_ms < ?
+                        """,
+                        (r_reset, r_reset, mid, r_reset),
+                    )
+                    if cur_reset.rowcount > 0:
+                        row_changed = True
+
+                existing_tu = self._conn.execute(
+                    "SELECT * FROM mesh_token_usage WHERE mesh_id = ? AND device_id = ?",
+                    (mid, did),
+                ).fetchone()
+                if existing_tu is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO mesh_token_usage (
+                            mesh_id, device_id, device_name, platform,
+                            prompt_tokens, cached_tokens, output_tokens, thought_tokens,
+                            request_count, total_cost_usd, by_model_json,
+                            reset_epoch_ms, updated_at_ms
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mid,
+                            did,
+                            r_name,
+                            r_plat,
+                            r_prompt,
+                            r_cached,
+                            r_output,
+                            r_thought,
+                            r_req,
+                            round(r_cost, 10),
+                            json.dumps(r_models, ensure_ascii=False),
+                            r_reset,
+                            r_updated,
+                        ),
+                    )
+                    row_changed = True
+                else:
+                    ex_name = str(existing_tu["device_name"] or "")
+                    ex_plat = str(existing_tu["platform"] or "unknown")
+                    ex_prompt = max(0, int(existing_tu["prompt_tokens"] or 0))
+                    ex_cached = max(0, int(existing_tu["cached_tokens"] or 0))
+                    ex_output = max(0, int(existing_tu["output_tokens"] or 0))
+                    ex_thought = max(0, int(existing_tu["thought_tokens"] or 0))
+                    ex_req = max(0, int(existing_tu["request_count"] or 0))
+                    ex_cost = max(0.0, float(existing_tu["total_cost_usd"] or 0.0))
+                    ex_models = self._normalize_by_model_map(existing_tu["by_model_json"])
+                    ex_reset = max(0, int(existing_tu["reset_epoch_ms"] or 0))
+                    ex_updated = max(0, int(existing_tu["updated_at_ms"] or 0))
+
+                    new_prompt = max(ex_prompt, r_prompt)
+                    new_cached = max(ex_cached, r_cached)
+                    new_output = max(ex_output, r_output)
+                    new_thought = max(ex_thought, r_thought)
+                    new_req = max(ex_req, r_req)
+                    new_cost = round(max(ex_cost, r_cost), 10)
+                    new_reset = max(ex_reset, r_reset)
+                    new_updated = max(ex_updated, r_updated)
+                    new_name = r_name if (r_updated >= ex_updated and r_name) else (ex_name or r_name)
+                    new_plat = r_plat if (r_updated >= ex_updated and r_plat and r_plat != "unknown") else (ex_plat or r_plat)
+
+                    merged_models: dict[str, dict[str, Any]] = {}
+                    for m_key in set(ex_models.keys()) | set(r_models.keys()):
+                        em = ex_models.get(m_key)
+                        rm = r_models.get(m_key)
+                        if em is None and rm is not None:
+                            merged_models[m_key] = dict(rm)
+                        elif rm is None and em is not None:
+                            merged_models[m_key] = dict(em)
+                        elif em is not None and rm is not None:
+                            merged_models[m_key] = {
+                                "prompt_tokens": max(int(em["prompt_tokens"]), int(rm["prompt_tokens"])),
+                                "cached_tokens": max(int(em["cached_tokens"]), int(rm["cached_tokens"])),
+                                "output_tokens": max(int(em["output_tokens"]), int(rm["output_tokens"])),
+                                "thought_tokens": max(int(em["thought_tokens"]), int(rm["thought_tokens"])),
+                                "request_count": max(int(em["request_count"]), int(rm["request_count"])),
+                                "cost_usd": round(max(float(em["cost_usd"]), float(rm["cost_usd"])), 10),
+                            }
+
+                    if (
+                        new_prompt != ex_prompt
+                        or new_cached != ex_cached
+                        or new_output != ex_output
+                        or new_thought != ex_thought
+                        or new_req != ex_req
+                        or abs(new_cost - ex_cost) > 1e-12
+                        or new_reset != ex_reset
+                        or new_updated != ex_updated
+                        or new_name != ex_name
+                        or new_plat != ex_plat
+                        or merged_models != ex_models
+                    ):
+                        self._conn.execute(
+                            """
+                            UPDATE mesh_token_usage
+                            SET device_name = ?,
+                                platform = ?,
+                                prompt_tokens = ?,
+                                cached_tokens = ?,
+                                output_tokens = ?,
+                                thought_tokens = ?,
+                                request_count = ?,
+                                total_cost_usd = ?,
+                                by_model_json = ?,
+                                reset_epoch_ms = ?,
+                                updated_at_ms = ?
+                            WHERE mesh_id = ? AND device_id = ?
+                            """,
+                            (
+                                new_name,
+                                new_plat,
+                                new_prompt,
+                                new_cached,
+                                new_output,
+                                new_thought,
+                                new_req,
+                                new_cost,
+                                json.dumps(merged_models, ensure_ascii=False),
+                                new_reset,
+                                new_updated,
+                                mid,
+                                did,
+                            ),
+                        )
+                        row_changed = True
+
+                if row_changed:
+                    merged["token_usage"] += 1
 
             self._conn.commit()
         return merged

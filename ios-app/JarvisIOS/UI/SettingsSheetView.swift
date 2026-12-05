@@ -321,6 +321,28 @@ struct SettingsSheetView: View {
                             .foregroundStyle(accent)
                         }
                     }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Stepper(value: maxAgentStepsBinding, in: JarvisSettings.minAgentSteps...JarvisSettings.maxAgentStepsLimit, step: 1) {
+                            HStack {
+                                Text("Max Autonomous Actions")
+                                Spacer()
+                                Text("\(orchestrator.settings.maxAgentSteps)")
+                                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        Slider(
+                            value: maxAgentStepsSliderBinding,
+                            in: Double(JarvisSettings.minAgentSteps)...Double(JarvisSettings.maxAgentStepsLimit),
+                            step: 1.0
+                        )
+                        .tint(accent)
+                        Text("Maximum tool-calling steps per autonomous turn (default 14, up to 50). Synced across your mesh.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
                 }
 
                 // 3. Voice, Language & HUD Finish
@@ -574,7 +596,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.7.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.8.0"
     }
 
     private var activeVoiceEngineLabel: String {
@@ -647,6 +669,29 @@ struct SettingsSheetView: View {
                     if cfg.languageMode == .germanOnly {
                         cfg.voiceProfile = newVal
                     }
+                }
+            }
+        )
+    }
+
+    private var maxAgentStepsBinding: Binding<Int> {
+        Binding(
+            get: { orchestrator.settings.maxAgentSteps },
+            set: { (newVal: Int) in
+                orchestrator.updateSettings { cfg in
+                    cfg.maxAgentSteps = JarvisSettings.clampAgentSteps(newVal)
+                }
+            }
+        )
+    }
+
+    private var maxAgentStepsSliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(orchestrator.settings.maxAgentSteps) },
+            set: { (newVal: Double) in
+                let rounded = Int(newVal.rounded())
+                orchestrator.updateSettings { cfg in
+                    cfg.maxAgentSteps = JarvisSettings.clampAgentSteps(rounded)
                 }
             }
         )
@@ -1089,11 +1134,22 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.7.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.8.0"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "36"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "37"
+    }
+
+    private var costCurrencyBinding: Binding<CostCurrency> {
+        Binding(
+            get: { orchestrator.settings.costCurrency },
+            set: { (newCurrency: CostCurrency) in
+                orchestrator.updateSettings { cfg in
+                    cfg.costCurrency = newCurrency
+                }
+            }
+        )
     }
 
     private var platformLabel: String {
@@ -1172,9 +1228,13 @@ struct AboutJarvisSheetView: View {
         NavigationStack {
             List {
                 headerSection
+                tokenSpendSection
                 diagnosticsSection
                 architectureSection
                 updatesSection
+            }
+            .onAppear {
+                orchestrator.refreshMeshTokenUsage()
             }
             .navigationTitle("About J.A.R.V.I.S.")
             .navigationBarTitleDisplayMode(.inline)
@@ -1220,6 +1280,162 @@ struct AboutJarvisSheetView: View {
         }
     }
 
+    private var tokenSpendSection: some View {
+        let summary = orchestrator.meshTokenUsage
+        let currency = orchestrator.settings.costCurrency
+        let meshLabel = summary.meshId == "standalone" ? "Standalone" : summary.meshId
+        let topModels = Array(summary.models.prefix(5))
+
+        return Section {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Estimated Mesh Spend")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(TokenUsageTracker.formatCost(usd: summary.costUsd, currency: currency))
+                            .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(accent)
+                    }
+                    Spacer()
+                    Text(meshLabel)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+                }
+
+                Picker("Display Currency", selection: costCurrencyBinding) {
+                    ForEach(CostCurrency.allCases) { (c: CostCurrency) in
+                        Text(c.shortLabel).tag(c)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 12) {
+                    tokenMetricPill(
+                        title: "Total Tokens",
+                        value: TokenUsageTracker.formatTokenCount(summary.totalTokens)
+                    )
+                    tokenMetricPill(
+                        title: "API Requests",
+                        value: "\(summary.requestCount)"
+                    )
+                }
+
+                Text(tokenBreakdownLine(summary: summary))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+
+            if !summary.devices.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Per-Device Breakdown")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(summary.devices) { (dev: DeviceTokenUsageRow) in
+                        deviceUsageRow(dev, currency: currency)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            if !topModels.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Top Models")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(topModels) { (model: ModelTokenUsageRow) in
+                        modelUsageRow(model, currency: currency)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            Button(role: .destructive) {
+                orchestrator.resetMeshTokenUsage()
+                orchestrator.showToast("Mesh token counter reset.")
+            } label: {
+                Label("Reset Counter", systemImage: "arrow.counterclockwise")
+            }
+        } header: {
+            Text("Mesh Token Spend")
+        } footer: {
+            Text("Synced per mesh across Windows, Android, iOS & iPadOS. Local Ollama requests count as \(TokenUsageTracker.formatCost(usd: 0.0, currency: currency)).")
+        }
+    }
+
+    private func tokenMetricPill(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func tokenBreakdownLine(summary: MeshTokenUsageSummary) -> String {
+        let inStr = TokenUsageTracker.formatTokenCount(summary.promptTokens)
+        let outStr = TokenUsageTracker.formatTokenCount(summary.outputTokens)
+        let thinkStr = TokenUsageTracker.formatTokenCount(summary.thoughtTokens)
+        if summary.cachedTokens > 0 {
+            let cachedStr = TokenUsageTracker.formatTokenCount(summary.cachedTokens)
+            return "In: \(inStr) · Out: \(outStr) · Think: \(thinkStr) · Cached: \(cachedStr)"
+        }
+        return "In: \(inStr) · Out: \(outStr) · Think: \(thinkStr)"
+    }
+
+    private func deviceUsageRow(_ dev: DeviceTokenUsageRow, currency: CostCurrency) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(dev.deviceName)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(dev.platformDisplayName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(accent.opacity(0.9))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
+                Text("\(TokenUsageTracker.formatTokenCount(dev.totalTokens)) tok · \(dev.requestCount) req")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(TokenUsageTracker.formatCost(usd: dev.costUsd, currency: currency))
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+    }
+
+    private func modelUsageRow(_ model: ModelTokenUsageRow, currency: CostCurrency) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.model)
+                    .font(.caption.monospaced().weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("\(TokenUsageTracker.formatTokenCount(model.totalTokens)) tok · \(model.requestCount) req")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(TokenUsageTracker.formatCost(usd: model.costUsd, currency: currency))
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var diagnosticsSection: some View {
         Section("Live System Diagnostics") {
             diagRow("Version", value: "\(appVersion) (\(appBuild))")
@@ -1230,6 +1446,7 @@ struct AboutJarvisSheetView: View {
             )
             diagRow("Mesh Status", value: meshStatusSummary)
             diagRow("Active AI Model", value: activeModelLabel)
+            diagRow("Max Autonomous Actions", value: "\(orchestrator.settings.maxAgentSteps)")
             if orchestrator.settings.provider == .gemini {
                 diagRow("Thinking Speed", value: orchestrator.settings.thinkingLevel.displayName)
                 diagRow(

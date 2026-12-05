@@ -45,6 +45,7 @@ class GeminiLlmClient(
                 val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${response.code}" }
                 throw IOException("Gemini API error (${response.code}): $errMsg")
             }
+            TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
             parseResponseBody(bodyStr)
         }
     }
@@ -110,6 +111,16 @@ class GeminiLlmClient(
                     }
                 }
                 val built = acc.toResponse()
+                acc.lastUsage?.let { usage ->
+                    TokenUsageTracker.emit(
+                        model = cleanModel,
+                        promptTokens = usage.promptTokens,
+                        outputTokens = usage.outputTokens,
+                        thoughtTokens = usage.thoughtTokens,
+                        cachedTokens = usage.cachedTokens,
+                        baseUrl = baseUrl
+                    )
+                }
                 if (attempt == 0 &&
                     built.text.isBlank() &&
                     built.toolCalls.isEmpty() &&
@@ -181,6 +192,7 @@ class GeminiLlmClient(
                 val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
                 throw IOException("Gemini Vision error (${resp.code}): $errMsg")
             }
+            TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
             parseResponseBody(bodyStr).text.ifBlank { "No visual details returned." }
         }
     }
@@ -220,6 +232,7 @@ class GeminiLlmClient(
                     val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
                     throw IOException("Gemini Deep Think error (${resp.code}): $errMsg")
                 }
+                TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
                 val root = runCatching { JSONObject(bodyStr) }.getOrNull()
                 val candidates = root?.optJSONArray("candidates")
                 val hasCandidates = candidates != null && candidates.length() > 0
@@ -387,6 +400,7 @@ class GeminiLlmClient(
                 val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
                 throw IOException("Gemini Search Grounding error (${resp.code}): $errMsg")
             }
+            TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
             val parsedText = parseResponseBody(bodyStr).text
             val sources = extractGroundingSources(bodyStr)
             if (sources.isNotEmpty()) {
@@ -417,6 +431,7 @@ class GeminiLlmClient(
         val rawParts = JSONArray()
         var blockReason: String = ""
         var finishReason: String = ""
+        var lastUsage: ExtractedTokenUsage? = null
 
         fun toResponse(): LlmResponse {
             val text = spokenText.toString().trim()
@@ -433,6 +448,7 @@ class GeminiLlmClient(
 
     internal fun consumeSseChunk(dataJson: String, acc: StreamAccumulator): String {
         val root = runCatching { JSONObject(dataJson) }.getOrNull() ?: return ""
+        TokenUsageTracker.extractGeminiUsage(root)?.let { acc.lastUsage = it }
         val candidates = root.optJSONArray("candidates")
         if (candidates == null || candidates.length() == 0) {
             val br = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()

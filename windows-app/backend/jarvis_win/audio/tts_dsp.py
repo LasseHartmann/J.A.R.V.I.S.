@@ -21,6 +21,8 @@ from typing import AsyncIterator, Callable
 import httpx
 import numpy as np
 
+from ..agent.token_usage import emit_token_usage, extract_gemini_usage
+
 try:
     import sounddevice as sd
 except Exception:  # pragma: no cover
@@ -322,6 +324,7 @@ class GeminiTtsClient:
                 url = f"{GEMINI_BASE_URL}/models/{model}:streamGenerateContent?alt=sse&key={clean_key}"
                 carry = b""
                 emitted = False
+                last_usage_payload: dict | None = None
                 try:
                     async with client.stream(
                         "POST", url, json=payload, headers={"Accept": "text/event-stream"}
@@ -335,6 +338,14 @@ class GeminiTtsClient:
                             data_str = line[5:].strip()
                             if not data_str or data_str == "[DONE]":
                                 continue
+                            try:
+                                parsed_chunk = json.loads(data_str)
+                                if isinstance(parsed_chunk, dict) and isinstance(
+                                    parsed_chunk.get("usageMetadata"), dict
+                                ):
+                                    last_usage_payload = parsed_chunk
+                            except Exception:
+                                pass
                             chunks, carry = self.extract_audio_chunks(data_str, carry)
                             for pcm in chunks:
                                 if pcm.samples.size > 0:
@@ -347,6 +358,17 @@ class GeminiTtsClient:
                     raise
                 except Exception as exc:
                     log.warning("Gemini TTS stream failed on %s: %s", model, exc)
+                finally:
+                    if last_usage_payload is not None:
+                        u = extract_gemini_usage(last_usage_payload)
+                        if u is not None:
+                            emit_token_usage(
+                                model,
+                                prompt_tokens=u[0],
+                                output_tokens=u[2],
+                                thought_tokens=u[3],
+                                cached_tokens=u[1],
+                            )
 
 
 class SpeechStreamSession:

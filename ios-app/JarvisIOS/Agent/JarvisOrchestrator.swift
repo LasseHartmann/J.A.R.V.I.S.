@@ -343,6 +343,7 @@ final class JarvisOrchestrator: ObservableObject {
     @Published var settings: JarvisSettings
     @Published var pcLinkStatus: PcLinkStatus = PcLinkStatus()
     @Published var meshDevices: [MeshDeviceRecord] = []
+    @Published var meshTokenUsage: MeshTokenUsageSummary = .empty
     @Published var toastMessage: String = ""
     @Published var isWakeMonitorActive: Bool = false
     @Published var wakeStatusText: String = ""
@@ -400,6 +401,8 @@ final class JarvisOrchestrator: ObservableObject {
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var isFromPcRelay = false
     private var isLiveTurnActive = false
+    private var lastTokenSyncPushAt: Date = .distantPast
+    private var pendingTokenSyncTask: Task<Void, Never>? = nil
 
     static func makeDefaultTools(overlayStore: VisualOverlayStore) -> [any JarvisTool] {
         [
@@ -506,6 +509,7 @@ final class JarvisOrchestrator: ObservableObject {
                 self?.settings = updated
                 self?.refreshForegroundWakeMonitor()
                 self?.refreshMeshDevices()
+                self?.refreshMeshTokenUsage()
             }
         }
         self.store.onMutation = {
@@ -515,17 +519,20 @@ final class JarvisOrchestrator: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.pcLinkStatus = st
                 self?.refreshMeshDevices()
+                self?.refreshMeshTokenUsage()
             }
         }
         link.onSyncMerged = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.refreshMeshDevices()
+                self?.refreshMeshTokenUsage()
             }
         }
         link.onMeshEvent = { [weak self] msg in
             Task { @MainActor [weak self] in
                 self?.showToast(msg)
                 self?.refreshMeshDevices()
+                self?.refreshMeshTokenUsage()
             }
         }
         link.onIntercomReceived = { [weak self] sender, message, language, speak in
@@ -635,7 +642,37 @@ final class JarvisOrchestrator: ObservableObject {
             }
         }
 
+        TokenUsageTracker.registerSink { [weak self, store, keychain, weak link] event in
+            let curSettings = keychain.loadSettings()
+            let meshId = JarvisStore.normalizeMeshId(curSettings.meshId)
+            let rawDevId = curSettings.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let devId = rawDevId.isEmpty ? "dev_local" : rawDevId
+            let rawDevName = curSettings.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let devName = rawDevName.isEmpty
+                ? (curSettings.deviceType == .tablet ? "Apple Tablet" : "Apple Phone")
+                : rawDevName
+            let platform = link?.currentSelfPlatform() ?? DeviceType.detectApplePlatformNonIsolated()
+            store.recordTokenUsage(
+                meshId: meshId,
+                deviceId: devId,
+                deviceName: devName,
+                platform: platform,
+                model: event.model,
+                promptTokens: event.promptTokens,
+                outputTokens: event.outputTokens,
+                thoughtTokens: event.thoughtTokens,
+                cachedTokens: event.cachedTokens,
+                costUsd: event.costUsd
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshMeshTokenUsage()
+                self.scheduleThrottledTokenSyncPush()
+            }
+        }
+
         self.refreshMeshDevices()
+        self.refreshMeshTokenUsage()
         LocalReminderScheduler.syncAll(store.listReminders(activeOnly: true))
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             link.start()
@@ -669,6 +706,51 @@ final class JarvisOrchestrator: ObservableObject {
         meshDevices = list
     }
 
+    func refreshMeshTokenUsage() {
+        let meshId = JarvisStore.normalizeMeshId(settings.meshId)
+        meshTokenUsage = store.meshTokenUsageSummary(meshId: meshId)
+    }
+
+    func resetMeshTokenUsage() {
+        let meshId = JarvisStore.normalizeMeshId(settings.meshId)
+        let devId = settings.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let devName = settings.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = devName.isEmpty
+            ? (settings.deviceType == .tablet ? "Apple Tablet" : "Apple Phone")
+            : devName
+        store.resetMeshTokenUsage(
+            meshId: meshId,
+            selfDeviceId: devId.isEmpty ? "dev_local" : devId,
+            selfDeviceName: resolvedName,
+            platform: pcLink.currentSelfPlatform()
+        )
+        refreshMeshTokenUsage()
+        pendingTokenSyncTask?.cancel()
+        pendingTokenSyncTask = nil
+        lastTokenSyncPushAt = Date()
+        pcLink.pushSyncSnapshot()
+    }
+
+    private func scheduleThrottledTokenSyncPush() {
+        let elapsed = Date().timeIntervalSince(lastTokenSyncPushAt)
+        if elapsed >= 15.0 {
+            pendingTokenSyncTask?.cancel()
+            pendingTokenSyncTask = nil
+            lastTokenSyncPushAt = Date()
+            pcLink.pushSyncSnapshot()
+            return
+        }
+        guard pendingTokenSyncTask == nil else { return }
+        let delaySec = max(0.5, 15.0 - elapsed)
+        pendingTokenSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000.0))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingTokenSyncTask = nil
+            self.lastTokenSyncPushAt = Date()
+            self.pcLink.pushSyncSnapshot()
+        }
+    }
+
     func notifyGlobalSecretUpdated() {
         pcLink.publishLocalGlobalConfig(settings: settings)
     }
@@ -678,6 +760,7 @@ final class JarvisOrchestrator: ObservableObject {
         let wasWakeEnabled = prev.foregroundWakeEnabled
         var next = prev
         mutate(&next)
+        next.maxAgentSteps = JarvisSettings.clampAgentSteps(next.maxAgentSteps)
         settings = next
         keychain.saveSettings(next)
 
@@ -701,6 +784,8 @@ final class JarvisOrchestrator: ObservableObject {
             || prev.alexaDefaultDevice != next.alexaDefaultDevice
             || prev.alexaWebhookUrl != next.alexaWebhookUrl
             || prev.customSystemNotes != next.customSystemNotes
+            || prev.maxAgentSteps != next.maxAgentSteps
+            || prev.costCurrency != next.costCurrency
 
         let selfProfileChanged = prev.deviceName != next.deviceName
             || prev.deviceType != next.deviceType
@@ -714,6 +799,9 @@ final class JarvisOrchestrator: ObservableObject {
 
         if globalChanged {
             pcLink.publishLocalGlobalConfig(settings: next)
+        }
+        if prev.meshId != next.meshId {
+            refreshMeshTokenUsage()
         }
         if selfProfileChanged {
             let linkRef = pcLink!
@@ -2082,7 +2170,7 @@ final class JarvisOrchestrator: ObservableObject {
         var encounteredError = false
         var executedTraces: [String] = []
 
-        let maxSteps = 14
+        let maxSteps = min(50, max(2, settings.maxAgentSteps))
         var appendedAssistantThisTurn = false
         do {
             for stepNumber in 1...maxSteps {

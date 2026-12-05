@@ -344,7 +344,7 @@ class JarvisOrchestrator(
                 )
             )
 
-            val maxSteps = settings.maxAgentSteps.coerceIn(2, 20)
+            val maxSteps = settings.maxAgentSteps.coerceIn(2, 50)
             for (step in 1..maxSteps) {
                 if (abortFlag.get()) {
                     transition(JarvisState.IDLE, "Aborted")
@@ -620,9 +620,9 @@ class JarvisOrchestrator(
             messages.add(LlmMessage.User(effectiveInput))
 
             val maxSteps = if (isRemoteDirective) {
-                maxOf(12, settings.maxAgentSteps).coerceIn(2, 20)
+                maxOf(12, settings.maxAgentSteps).coerceIn(2, 50)
             } else {
-                settings.maxAgentSteps.coerceIn(2, 20)
+                settings.maxAgentSteps.coerceIn(2, 50)
             }
 
             for (step in 1..maxSteps) {

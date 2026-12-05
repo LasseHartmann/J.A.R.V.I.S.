@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.JarvisApplication
 import com.jarvis.assistant.agent.AuditLogEntry
+import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisMemory
 import com.jarvis.assistant.agent.JarvisProtocol
@@ -14,6 +15,7 @@ import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
+import com.jarvis.assistant.agent.MeshTokenUsageSummary
 import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.assist.ActiveRemoteTarget
@@ -91,6 +93,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val reminders: StateFlow<List<JarvisReminder>> = container.repository.reminders
     val pcLinkState: StateFlow<PcLinkState> = container.pcLinkClient.state
     val meshDevices: StateFlow<List<MeshDeviceRecord>> = container.pcLinkClient.meshDevices
+    val meshTokenUsage: StateFlow<MeshTokenUsageSummary> = container.repository.meshTokenUsageFlow
     val activeRemoteTarget: StateFlow<ActiveRemoteTarget?> = container.taskCoordinator.activeRemoteTarget
     val activeRemoteProgress: StateFlow<String> = container.pcLinkClient.activeRemoteProgress
     val remoteConfirmBanner: StateFlow<RemoteConfirmationBanner?> = container.taskCoordinator.remoteConfirmBanner
@@ -189,6 +192,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshTelemetry() {
         container.telemetryMonitor.refresh()
+        container.repository.reloadMeshTokenUsage(container.settingsStore.current().meshId)
         syncWakeWordService()
         JarvisHudWidgetProvider.requestUpdate(getApplication())
     }
@@ -476,5 +480,23 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun clearAuditLogs() {
         container.repository.clearAuditLogs()
+    }
+
+    fun setCostCurrency(currency: CostCurrency) {
+        updateSettings { it.copy(costCurrency = currency) }
+    }
+
+    fun resetMeshTokenUsage() {
+        val s = container.settingsStore.current()
+        val meshId = s.meshId.trim()
+        val deviceId = s.deviceId.trim()
+        if (meshId.isBlank() || deviceId.isBlank()) return
+        container.repository.resetMeshTokenUsage(
+            meshId = meshId,
+            selfDeviceId = deviceId,
+            selfDeviceName = s.effectiveDeviceName(),
+            platform = "android"
+        )
+        container.pcLinkClient.pushSyncSnapshotAsync()
     }
 }

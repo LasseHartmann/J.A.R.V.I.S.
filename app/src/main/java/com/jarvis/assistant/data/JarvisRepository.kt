@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
 import com.jarvis.assistant.agent.AuditLogEntry
 import com.jarvis.assistant.agent.ChatMessage
+import com.jarvis.assistant.agent.DeviceTokenUsageRow
 import com.jarvis.assistant.agent.JarvisMemory
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
@@ -11,6 +12,8 @@ import com.jarvis.assistant.agent.MeshCrdtMerge
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.MeshGlobalConfigRecord
+import com.jarvis.assistant.agent.MeshTokenUsageCrdt
+import com.jarvis.assistant.agent.MeshTokenUsageSummary
 import com.jarvis.assistant.agent.MessageRole
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.ToolExecutionTrace
@@ -98,6 +101,100 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
 
     private val _meshDevices = MutableStateFlow(loadAllMeshDevices())
     val meshDevices: StateFlow<List<MeshDeviceRecord>> = _meshDevices.asStateFlow()
+
+    @Volatile
+    private var activeMeshId: String = ""
+
+    private val _meshTokenUsage = MutableStateFlow(MeshTokenUsageSummary())
+    val meshTokenUsageFlow: StateFlow<MeshTokenUsageSummary> = _meshTokenUsage.asStateFlow()
+
+    fun setActiveMeshId(meshId: String) {
+        val clean = meshId.trim()
+        activeMeshId = clean
+        reloadMeshTokenUsage(clean)
+    }
+
+    fun reloadMeshTokenUsage(meshId: String = activeMeshId): MeshTokenUsageSummary = synchronized(lock) {
+        val clean = meshId.trim().ifBlank { activeMeshId.trim() }
+        val summary = if (clean.isBlank()) {
+            MeshTokenUsageSummary()
+        } else {
+            MeshTokenUsageCrdt.summarizeMesh(clean, loadTokenUsageRowsForMeshLocked(clean))
+        }
+        _meshTokenUsage.value = summary
+        summary
+    }
+
+    fun recordLocalTokenUsage(
+        meshId: String,
+        deviceId: String,
+        deviceName: String,
+        platform: String = "android",
+        model: String,
+        promptTokens: Long,
+        outputTokens: Long,
+        thoughtTokens: Long = 0L,
+        cachedTokens: Long = 0L,
+        costUsd: Double
+    ): DeviceTokenUsageRow? = synchronized(lock) {
+        val cleanMesh = meshId.trim()
+        val cleanDev = deviceId.trim()
+        if (cleanMesh.isBlank() || cleanDev.isBlank()) return null
+        val existingForMesh = loadTokenUsageRowsForMeshLocked(cleanMesh)
+        val updatedRow = MeshTokenUsageCrdt.recordLocalUsage(
+            existingForMesh = existingForMesh,
+            meshId = cleanMesh,
+            deviceId = cleanDev,
+            deviceName = deviceName,
+            platform = platform,
+            model = model,
+            promptTokens = promptTokens,
+            outputTokens = outputTokens,
+            thoughtTokens = thoughtTokens,
+            cachedTokens = cachedTokens,
+            costUsd = costUsd
+        )
+        writeTokenUsageRowLocked(updatedRow)
+        if (activeMeshId.isBlank() || activeMeshId == cleanMesh) {
+            activeMeshId = cleanMesh
+            _meshTokenUsage.value = MeshTokenUsageCrdt.summarizeMesh(
+                cleanMesh,
+                loadTokenUsageRowsForMeshLocked(cleanMesh)
+            )
+        }
+        updatedRow
+    }
+
+    fun getMeshTokenUsageSummary(meshId: String): MeshTokenUsageSummary = synchronized(lock) {
+        val clean = meshId.trim()
+        if (clean.isBlank()) return MeshTokenUsageSummary()
+        MeshTokenUsageCrdt.summarizeMesh(clean, loadTokenUsageRowsForMeshLocked(clean))
+    }
+
+    fun resetMeshTokenUsage(
+        meshId: String,
+        selfDeviceId: String,
+        selfDeviceName: String,
+        platform: String = "android"
+    ): MeshTokenUsageSummary = synchronized(lock) {
+        val cleanMesh = meshId.trim()
+        if (cleanMesh.isBlank()) return MeshTokenUsageSummary()
+        val existingForMesh = loadTokenUsageRowsForMeshLocked(cleanMesh)
+        val resetRows = MeshTokenUsageCrdt.resetMesh(
+            existingForMesh = existingForMesh,
+            meshId = cleanMesh,
+            selfDeviceId = selfDeviceId,
+            selfDeviceName = selfDeviceName,
+            platform = platform
+        )
+        resetRows.forEach { writeTokenUsageRowLocked(it) }
+        val summary = MeshTokenUsageCrdt.summarizeMesh(cleanMesh, loadTokenUsageRowsForMeshLocked(cleanMesh))
+        if (activeMeshId.isBlank() || activeMeshId == cleanMesh) {
+            activeMeshId = cleanMesh
+            _meshTokenUsage.value = summary
+        }
+        summary
+    }
 
     fun addMessage(message: ChatMessage): Long = synchronized(lock) {
         val db = dbHelper.writableDatabase
@@ -469,8 +566,8 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         return changed
     }
 
-    /** Exports memories, custom protocols, reminders (active + recent dismissals), mesh devices, global_config, and conversation_tail for N-device CRDT sync. */
-    fun exportSyncSnapshot(): JSONObject = synchronized(lock) {
+    /** Exports memories, custom protocols, reminders (active + recent dismissals), mesh devices, token usage ledger, global_config, and conversation_tail for N-device CRDT sync. */
+    fun exportSyncSnapshot(meshId: String? = null): JSONObject = synchronized(lock) {
         val now = System.currentTimeMillis()
         val memArr = JSONArray()
         loadAllMemories().forEach { m ->
@@ -516,11 +613,19 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         loadAllMeshDevices().forEach { d ->
             devicesArr.put(d.toWireJson())
         }
+        val scopedMeshId = meshId?.trim()?.takeIf { it.isNotEmpty() } ?: activeMeshId.trim()
+        val tokenUsageRows = if (scopedMeshId.isNotEmpty()) {
+            loadTokenUsageRowsForMeshLocked(scopedMeshId)
+        } else {
+            loadAllTokenUsageRowsLocked()
+        }
+        val tokenUsageArr = MeshTokenUsageCrdt.exportToJsonArray(tokenUsageRows)
         val obj = JSONObject()
             .put("memories", memArr)
             .put("protocols", protoArr)
             .put("reminders", remArr)
             .put("devices", devicesArr)
+            .put("token_usage", tokenUsageArr)
         loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.DEFAULT_CONFIG_ID)?.takeIf { it.isValid() }?.let { gc ->
             obj.put("global_config", gc.toWireJson())
         }
@@ -530,8 +635,8 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         obj
     }
 
-    /** Merges incoming CRDT snapshot (memories, protocols, reminders, devices, global_config, conversation_tail) without firing sync echo. */
-    fun mergeSyncSnapshot(payload: JSONObject, selfDeviceId: String = ""): Int {
+    /** Merges incoming CRDT snapshot (memories, protocols, reminders, devices, token_usage, global_config, conversation_tail) without firing sync echo. */
+    fun mergeSyncSnapshot(payload: JSONObject, selfDeviceId: String = "", activeMeshId: String? = null): Int {
         var changes = 0
         var updatedSelf: MeshDeviceRecord? = null
         var updatedGlobal: MeshGlobalConfigRecord? = null
@@ -695,11 +800,40 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
                 }
             }
 
+            val tokenArr = payload.optJSONArray("token_usage")
+            var tokenUsageChanged = false
+            if (tokenArr != null && tokenArr.length() > 0) {
+                val fallbackMesh = activeMeshId?.trim()?.takeIf { it.isNotEmpty() } ?: this.activeMeshId.trim()
+                val remoteUsage = MeshTokenUsageCrdt.parseFromJsonArray(tokenArr, fallbackMeshId = fallbackMesh)
+                if (remoteUsage.isNotEmpty()) {
+                    val localUsage = loadAllTokenUsageRowsLocked()
+                    val mergedUsage = MeshTokenUsageCrdt.mergeRows(
+                        localRows = localUsage,
+                        remoteRows = remoteUsage,
+                        selfDeviceId = selfDeviceId
+                    )
+                    for (row in mergedUsage.changedRows) {
+                        writeTokenUsageRowLocked(row)
+                        changes++
+                        tokenUsageChanged = true
+                    }
+                }
+            }
+
             if (changes > 0) {
                 _memories.value = loadAllMemories()
                 _protocols.value = loadAllProtocols()
                 _reminders.value = loadActiveReminders()
                 _meshDevices.value = loadAllMeshDevices()
+                if (tokenUsageChanged) {
+                    val targetMesh = activeMeshId?.trim()?.takeIf { it.isNotEmpty() } ?: this.activeMeshId.trim()
+                    if (targetMesh.isNotEmpty()) {
+                        _meshTokenUsage.value = MeshTokenUsageCrdt.summarizeMesh(
+                            targetMesh,
+                            loadTokenUsageRowsForMeshLocked(targetMesh)
+                        )
+                    }
+                }
             }
         }
 
@@ -958,6 +1092,91 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             SQLiteDatabase.CONFLICT_REPLACE
         )
     }
+
+    private fun writeTokenUsageRowLocked(row: DeviceTokenUsageRow) {
+        val values = ContentValues().apply {
+            put("mesh_id", row.meshId)
+            put("device_id", row.deviceId)
+            put("device_name", row.deviceName)
+            put("platform", row.platform.trim().lowercase().ifBlank { "android" })
+            put("prompt_tokens", row.promptTokens)
+            put("cached_tokens", row.cachedTokens)
+            put("output_tokens", row.outputTokens)
+            put("thought_tokens", row.thoughtTokens)
+            put("request_count", row.requestCount)
+            put("total_cost_usd", row.totalCostUsd)
+            put("by_model_json", row.byModelJson.ifBlank { "{}" })
+            put("reset_epoch_ms", row.resetEpochMs)
+            put("updated_at_ms", row.updatedAtMs)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict(
+            JarvisDatabaseHelper.TABLE_MESH_TOKEN_USAGE,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    private fun loadTokenUsageRowsForMeshLocked(meshId: String): List<DeviceTokenUsageRow> {
+        val list = mutableListOf<DeviceTokenUsageRow>()
+        val db = dbHelper.readableDatabase
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT mesh_id, device_id, device_name, platform, prompt_tokens, cached_tokens,
+                       output_tokens, thought_tokens, request_count, total_cost_usd,
+                       by_model_json, reset_epoch_ms, updated_at_ms
+                FROM ${JarvisDatabaseHelper.TABLE_MESH_TOKEN_USAGE}
+                WHERE mesh_id = ?
+                ORDER BY total_cost_usd DESC, device_name COLLATE NOCASE ASC
+                """.trimIndent(),
+                arrayOf(meshId)
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(readTokenUsageRow(cursor))
+                }
+            }
+        }
+        return list
+    }
+
+    private fun loadAllTokenUsageRowsLocked(): List<DeviceTokenUsageRow> {
+        val list = mutableListOf<DeviceTokenUsageRow>()
+        val db = dbHelper.readableDatabase
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT mesh_id, device_id, device_name, platform, prompt_tokens, cached_tokens,
+                       output_tokens, thought_tokens, request_count, total_cost_usd,
+                       by_model_json, reset_epoch_ms, updated_at_ms
+                FROM ${JarvisDatabaseHelper.TABLE_MESH_TOKEN_USAGE}
+                ORDER BY mesh_id ASC, total_cost_usd DESC
+                """.trimIndent(),
+                null
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(readTokenUsageRow(cursor))
+                }
+            }
+        }
+        return list
+    }
+
+    private fun readTokenUsageRow(cursor: android.database.Cursor): DeviceTokenUsageRow = DeviceTokenUsageRow(
+        meshId = cursor.getString(0),
+        deviceId = cursor.getString(1),
+        deviceName = cursor.getString(2).orEmpty(),
+        platform = cursor.getString(3).orEmpty().ifBlank { "android" },
+        promptTokens = cursor.getLong(4),
+        cachedTokens = cursor.getLong(5),
+        outputTokens = cursor.getLong(6),
+        thoughtTokens = cursor.getLong(7),
+        requestCount = cursor.getLong(8),
+        totalCostUsd = cursor.getDouble(9),
+        byModelJson = cursor.getString(10).orEmpty().ifBlank { "{}" },
+        resetEpochMs = cursor.getLong(11),
+        updatedAtMs = cursor.getLong(12)
+    )
 
     private fun serializeTraces(traces: List<ToolExecutionTrace>): String {
         if (traces.isEmpty()) return "[]"

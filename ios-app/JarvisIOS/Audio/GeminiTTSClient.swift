@@ -923,9 +923,13 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
                 var sawSsePrefix = false
                 var streamErrorDetail = ""
                 var streamSampleRate = 24_000
+                var lastUsage: ExtractedTokenUsage? = nil
 
                 for try await line in bytes.lines {
                     if isClientOrCallCancelled(checkCancelled) {
+                        if let usage = lastUsage {
+                            TokenUsageTracker.emit(model: model, usage: usage)
+                        }
                         return (emittedAny, emittedAny ? model : nil)
                     }
 
@@ -947,6 +951,9 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
                         if extracted.validJSON {
                             pendingData = ""
                             carryByte = extracted.carryByte
+                            if let u = extracted.usage {
+                                lastUsage = u
+                            }
                             if extracted.chunks.isEmpty, let apiErr = extracted.apiError {
                                 streamErrorDetail = apiErr
                             }
@@ -980,6 +987,9 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
                         carryByte: carryByte,
                         defaultSampleRate: streamSampleRate
                     )
+                    if let u = extracted.usage {
+                        lastUsage = u
+                    }
                     for chunk in extracted.chunks where !chunk.samples.isEmpty {
                         streamSampleRate = chunk.sampleRate
                         if !emittedAny {
@@ -1001,6 +1011,9 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
                         carryByte: nil,
                         defaultSampleRate: streamSampleRate
                     )
+                    if let u = extracted.usage {
+                        lastUsage = u
+                    }
                     for chunk in extracted.chunks where !chunk.samples.isEmpty {
                         if !emittedAny {
                             emittedAny = true
@@ -1012,6 +1025,10 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
                     if !emittedAny, let apiErr = extracted.apiError {
                         streamErrorDetail = apiErr
                     }
+                }
+
+                if let usage = lastUsage {
+                    TokenUsageTracker.emit(model: model, usage: usage)
                 }
 
                 if emittedAny {
@@ -1114,7 +1131,14 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
                     continue
                 }
 
-                let extracted = Self.extractAudioChunks(from: bodyStr, carryByte: nil)
+                let extracted = Self.extractAudioChunksSinglePass(
+                    from: bodyStr,
+                    carryByte: nil,
+                    defaultSampleRate: 24_000
+                )
+                if let usage = extracted.usage {
+                    TokenUsageTracker.emit(model: model, usage: usage)
+                }
                 let nonEmpty = extracted.chunks.filter { !$0.samples.isEmpty }
                 if !nonEmpty.isEmpty {
                     return (nonEmpty, model, "")
@@ -1374,10 +1398,10 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
         from jsonStr: String,
         carryByte: UInt8?,
         defaultSampleRate: Int
-    ) -> (validJSON: Bool, chunks: [DecodedAudioChunk], carryByte: UInt8?, apiError: String?) {
+    ) -> (validJSON: Bool, chunks: [DecodedAudioChunk], carryByte: UInt8?, apiError: String?, usage: ExtractedTokenUsage?) {
         guard let data = jsonStr.data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: data) else {
-            return (false, [], carryByte, nil)
+            return (false, [], carryByte, nil, nil)
         }
 
         let roots: [[String: Any]]
@@ -1386,15 +1410,19 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
         } else if let array = parsed as? [[String: Any]] {
             roots = array
         } else {
-            return (true, [], carryByte, nil)
+            return (true, [], carryByte, nil, nil)
         }
 
         var out: [DecodedAudioChunk] = []
         var carry = carryByte
         var apiError: String? = nil
         var activeDefaultRate = defaultSampleRate
+        var latestUsage: ExtractedTokenUsage? = nil
 
         for root in roots {
+            if let u = TokenUsageTracker.extractGeminiUsage(from: root) {
+                latestUsage = u
+            }
             if apiError == nil,
                let err = root["error"] as? [String: Any],
                let msg = err["message"] as? String,
@@ -1456,7 +1484,7 @@ final class GeminiTTSClient: NSObject, AVSpeechSynthesizerDelegate, @unchecked S
             }
         }
 
-        return (true, out, carry, apiError)
+        return (true, out, carry, apiError, latestUsage)
     }
 
     /// Backward-compatible helper returning raw little-endian PCM16 bytes with any RIFF/WAV header stripped.

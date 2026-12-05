@@ -197,6 +197,57 @@ enum SafetyMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum CostCurrency: String, Codable, CaseIterable, Identifiable, Sendable {
+    case eur = "EUR"
+    case usd = "USD"
+    case gbp = "GBP"
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .eur: return "€"
+        case .usd: return "$"
+        case .gbp: return "£"
+        }
+    }
+
+    var usdRate: Double {
+        switch self {
+        case .eur: return 0.92
+        case .usd: return 1.00
+        case .gbp: return 0.79
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .eur: return "Euro (€)"
+        case .usd: return "US Dollar ($)"
+        case .gbp: return "British Pound (£)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .eur: return "EUR €"
+        case .usd: return "USD $"
+        case .gbp: return "GBP £"
+        }
+    }
+
+    static func fromCode(_ raw: String?) -> CostCurrency {
+        guard let raw else { return .eur }
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch cleaned {
+        case "USD", "$": return .usd
+        case "GBP", "£": return .gbp
+        case "EUR", "€": return .eur
+        default: return .eur
+        }
+    }
+}
+
 enum VoiceProfile: String, Codable, CaseIterable, Identifiable, Sendable {
     case charon = "CHARON"
     case fenrir = "FENRIR"
@@ -591,7 +642,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
     var batteryPct: Int = -1
     var charging: Bool = false
     var online: Bool = false
-    var appVersion: String = "5.7.0"
+    var appVersion: String = "5.8.0"
     var lastSeenMs: Int64 = 0
     var updatedAtMs: Int64 = 0
     var revoked: Bool = false
@@ -626,7 +677,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct: Int = -1,
         charging: Bool = false,
         online: Bool = false,
-        appVersion: String = "5.7.0",
+        appVersion: String = "5.8.0",
         lastSeenMs: Int64 = 0,
         updatedAtMs: Int64 = 0,
         revoked: Bool = false
@@ -667,7 +718,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
         charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
-        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.7.0"
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "5.8.0"
         lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
         updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         if let b = try? c.decode(Bool.self, forKey: .revoked) {
@@ -748,7 +799,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
             batteryPct: batt,
             charging: boolVal("charging"),
             online: boolVal("online"),
-            appVersion: (dict["app_version"] as? String) ?? "5.7.0",
+            appVersion: (dict["app_version"] as? String) ?? "5.8.0",
             lastSeenMs: int64Val("last_seen_ms"),
             updatedAtMs: int64Val("updated_at_ms"),
             revoked: boolVal("revoked")
@@ -917,6 +968,18 @@ struct JarvisSettings: Codable, Equatable, Sendable {
     var conversationContinuityEnabled: Bool = true
     var meshGlobalConfigUpdatedAtMs: Int64 = 0
 
+    // Autonomous Action Limit & Per-Mesh Cost Currency (v5.8.0)
+    static let minAgentSteps: Int = 2
+    static let maxAgentStepsLimit: Int = 50
+    static let defaultAgentSteps: Int = 14
+
+    static func clampAgentSteps(_ value: Int) -> Int {
+        min(maxAgentStepsLimit, max(minAgentSteps, value))
+    }
+
+    var maxAgentSteps: Int = 14
+    var costCurrency: CostCurrency = .eur
+
     enum CodingKeys: String, CodingKey {
         case provider, geminiModel, thinkingLevel, autoEscalateStrongModel, strongModel
         case liveVoiceModeEnabled, liveVoiceModel
@@ -926,6 +989,7 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         case foregroundWakeEnabled, wakePhrase, pcBridgeUrl, homeAssistantUrl, alexaDefaultDevice
         case alexaWebhookUrl, deviceId, deviceName, deviceType, meshId
         case liveClipboardAutoSync, conversationContinuityEnabled, meshGlobalConfigUpdatedAtMs
+        case maxAgentSteps, costCurrency
     }
 
     init() {}
@@ -976,6 +1040,15 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         liveClipboardAutoSync = try c.decodeIfPresent(Bool.self, forKey: .liveClipboardAutoSync) ?? false
         conversationContinuityEnabled = try c.decodeIfPresent(Bool.self, forKey: .conversationContinuityEnabled) ?? true
         meshGlobalConfigUpdatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .meshGlobalConfigUpdatedAtMs) ?? 0
+        let decodedSteps = try c.decodeIfPresent(Int.self, forKey: .maxAgentSteps) ?? Self.defaultAgentSteps
+        maxAgentSteps = Self.clampAgentSteps(decodedSteps)
+        if let decodedCurrency = try? c.decode(CostCurrency.self, forKey: .costCurrency) {
+            costCurrency = decodedCurrency
+        } else if let currencyStr = try c.decodeIfPresent(String.self, forKey: .costCurrency) {
+            costCurrency = CostCurrency.fromCode(currencyStr)
+        } else {
+            costCurrency = .eur
+        }
     }
 
     func resolveVoice(for language: SpokenLanguage) -> VoiceProfile {

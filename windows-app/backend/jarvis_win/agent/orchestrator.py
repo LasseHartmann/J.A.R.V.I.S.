@@ -1335,7 +1335,7 @@ class JarvisOrchestrator:
         detected_lang = turn_lang or "en"
 
         executed_traces: list[str] = []
-        max_steps = 14
+        max_steps = max(2, min(50, int(getattr(s, "max_agent_steps", 14) or 14)))
         parked_confirm_reply: str | None = None
         appended_assistant_reply = False
         try:

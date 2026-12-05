@@ -69,6 +69,10 @@ LIVE_VOICE_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 
+VALID_COST_CURRENCIES: tuple[str, ...] = ("EUR", "USD", "GBP")
+MIN_AGENT_STEPS = 2
+MAX_AGENT_STEPS = 50
+
 GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "provider",
     "gemini_api_key",
@@ -78,6 +82,8 @@ GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "strong_model",
     "live_voice_mode_enabled",
     "live_voice_model",
+    "max_agent_steps",
+    "cost_currency",
     "open_ai_api_key",
     "open_ai_base_url",
     "open_ai_model",
@@ -125,6 +131,21 @@ def sanitize_device_name(raw: str | None) -> str:
     if not text:
         return "Windows PC"
     return text[:48]
+
+
+def clamp_agent_steps(raw: Any, default: int = 14) -> int:
+    """Clamps max_agent_steps cleanly within MIN_AGENT_STEPS..MAX_AGENT_STEPS (2..50)."""
+    try:
+        val = int(raw)
+    except Exception:
+        val = default
+    return max(MIN_AGENT_STEPS, min(MAX_AGENT_STEPS, val))
+
+
+def normalize_cost_currency(raw: Any) -> str:
+    """Normalizes cost_currency to 'EUR' | 'USD' | 'GBP' with 'EUR' as the default."""
+    norm = str(raw or "").strip().upper()
+    return norm if norm in VALID_COST_CURRENCIES else "EUR"
 
 
 def detect_default_device_type() -> str:
@@ -261,6 +282,8 @@ class JarvisWinSettings:
     strong_model: str = "gemini-4-neon"
     live_voice_mode_enabled: bool = True
     live_voice_model: str = "gemini-4-live"
+    max_agent_steps: int = 14
+    cost_currency: str = "EUR"
     open_ai_api_key: str = ""
     open_ai_base_url: str = "https://api.openai.com/v1"
     open_ai_model: str = "gpt-4o-mini"
@@ -425,6 +448,10 @@ class SettingsStore:
                     v = bool(v)
                 elif k == "live_voice_model":
                     v = str(v).strip() or "gemini-4-live"
+                elif k == "max_agent_steps":
+                    v = clamp_agent_steps(v)
+                elif k == "cost_currency":
+                    v = normalize_cost_currency(v)
                 elif k in ("voice_profile", "voice_profile_en", "voice_profile_de"):
                     v = str(v).strip().upper() or "CHARON"
                 setattr(self._settings, k, v)
@@ -450,6 +477,10 @@ class SettingsStore:
                     kwargs[k] = _dpapi_decrypt(v)
                 else:
                     kwargs[k] = v
+            if "max_agent_steps" in kwargs:
+                kwargs["max_agent_steps"] = clamp_agent_steps(kwargs["max_agent_steps"])
+            if "cost_currency" in kwargs:
+                kwargs["cost_currency"] = normalize_cost_currency(kwargs["cost_currency"])
             legacy_vp = str(kwargs.get("voice_profile") or "").strip().upper()
             if legacy_vp:
                 if not str(kwargs.get("voice_profile_en") or "").strip():

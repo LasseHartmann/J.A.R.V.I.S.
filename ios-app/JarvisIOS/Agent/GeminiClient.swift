@@ -289,6 +289,7 @@ final class GeminiClient: @unchecked Sendable {
             var rawParts: [[String: Any]] = []
             var blockReason = ""
             var finishReason = ""
+            var lastUsage: ExtractedTokenUsage? = nil
 
             for try await line in bytes.lines {
                 guard line.hasPrefix("data:") else { continue }
@@ -297,6 +298,9 @@ final class GeminiClient: @unchecked Sendable {
                 guard let data = jsonStr.data(using: .utf8),
                       let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     continue
+                }
+                if let usage = TokenUsageTracker.extractGeminiUsage(from: root) {
+                    lastUsage = usage
                 }
                 guard let candidates = root["candidates"] as? [[String: Any]],
                       let first = candidates.first else {
@@ -335,6 +339,10 @@ final class GeminiClient: @unchecked Sendable {
                 if !chunkDelta.isEmpty && calls.isEmpty {
                     onTextDelta(chunkDelta)
                 }
+            }
+
+            if let usage = lastUsage {
+                TokenUsageTracker.emit(model: model, usage: usage)
             }
 
             let trimmedText = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -556,8 +564,13 @@ final class GeminiClient: @unchecked Sendable {
                 NSLocalizedDescriptionKey: "OpenAI/Ollama HTTP \(http.statusCode): \(String(txt.prefix(200)))"
             ])
         }
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = root["choices"] as? [[String: Any]],
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return LlmTurnResponse(text: "", toolCalls: [], rawGeminiParts: nil)
+        }
+        if let usage = TokenUsageTracker.extractOpenAiUsage(from: root) {
+            TokenUsageTracker.emit(model: model, usage: usage, baseUrl: openAiBaseUrl)
+        }
+        guard let choices = root["choices"] as? [[String: Any]],
               let msg = choices.first?["message"] as? [String: Any] else {
             return LlmTurnResponse(text: "", toolCalls: [], rawGeminiParts: nil)
         }
@@ -631,6 +644,7 @@ final class GeminiClient: @unchecked Sendable {
                     NSLocalizedDescriptionKey: "Gemini Specialist HTTP \(http.statusCode): \(String(errBody.prefix(240)))"
                 ])
             }
+            emitGeminiUsageIfPresent(from: data)
             if let text = Self.extractFirstText(from: data) {
                 return text
             }
@@ -672,6 +686,7 @@ final class GeminiClient: @unchecked Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, _) = try await session.data(for: req)
+        emitGeminiUsageIfPresent(from: data)
         return Self.extractFirstText(from: data) ?? "I could not interpret the image."
     }
 
@@ -694,6 +709,7 @@ final class GeminiClient: @unchecked Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, _) = try await session.data(for: req)
+        emitGeminiUsageIfPresent(from: data)
         return Self.extractFirstText(from: data) ?? "No live web results found."
     }
 
@@ -731,8 +747,11 @@ final class GeminiClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, _) = try? await session.data(for: req),
-              let raw = Self.extractFirstText(from: data) else {
+        guard let (data, _) = try? await session.data(for: req) else {
+            return ""
+        }
+        emitGeminiUsageIfPresent(from: data)
+        guard let raw = Self.extractFirstText(from: data) else {
             return ""
         }
         return raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
@@ -763,13 +782,24 @@ final class GeminiClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, _) = try? await session.data(for: req),
-              let raw = Self.extractFirstText(from: data)?.uppercased() else {
+        guard let (data, _) = try? await session.data(for: req) else {
+            return "UNCLEAR"
+        }
+        emitGeminiUsageIfPresent(from: data)
+        guard let raw = Self.extractFirstText(from: data)?.uppercased() else {
             return "UNCLEAR"
         }
         if raw.contains("APPROVE") { return "APPROVE" }
         if raw.contains("REJECT") { return "REJECT" }
         return "UNCLEAR"
+    }
+
+    private func emitGeminiUsageIfPresent(from data: Data) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let usage = TokenUsageTracker.extractGeminiUsage(from: root) else {
+            return
+        }
+        TokenUsageTracker.emit(model: model, usage: usage)
     }
 
     private static func extractFirstText(from data: Data) -> String? {

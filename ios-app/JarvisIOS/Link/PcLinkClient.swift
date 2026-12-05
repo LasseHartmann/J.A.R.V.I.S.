@@ -321,7 +321,7 @@ final class PcLinkClient: @unchecked Sendable {
         let lanUrls = hostPort.map { p in addrs.lanIps.map { "http://\($0):\(p)" } } ?? []
         let vpnUrls = hostPort.map { p in addrs.vpnIps.map { "http://\($0):\(p)" } } ?? []
         let nowMs = Self.nowMs()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.7.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.8.0"
         let plat = currentSelfPlatform()
         let existing = store.getMeshDevice(s.deviceId)
         let updatedTs: Int64
@@ -436,6 +436,13 @@ final class PcLinkClient: @unchecked Sendable {
             if let ad = dict["alexa_default_device"] as? String { cfg.alexaDefaultDevice = ad }
             if let aw = dict["alexa_webhook_url"] as? String { cfg.alexaWebhookUrl = aw }
             if let notes = dict["custom_system_notes"] as? String { cfg.customSystemNotes = notes }
+            if dict["max_agent_steps"] != nil {
+                let rawSteps = Self.intFromAny(dict["max_agent_steps"], fallback: cfg.maxAgentSteps)
+                cfg.maxAgentSteps = JarvisSettings.clampAgentSteps(rawSteps)
+            }
+            if let cur = dict["cost_currency"] as? String, !cur.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                cfg.costCurrency = CostCurrency.fromCode(cur)
+            }
             cfg.meshGlobalConfigUpdatedAtMs = config.updatedAtMs
         }
     }
@@ -608,7 +615,7 @@ final class PcLinkClient: @unchecked Sendable {
                 "device_type": s.deviceType.rawValue,
                 "platform": currentSelfPlatform(),
                 "capabilities": MeshCapabilities.appleDefault,
-                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.7.0",
+                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.8.0",
                 "provider": s.provider.rawValue,
                 "gemini_model": s.geminiModel,
                 "thinking_level": s.thinkingLevel.rawValue,
@@ -627,6 +634,8 @@ final class PcLinkClient: @unchecked Sendable {
                 "user_title": s.userTitle,
                 "wake_word_model": s.wakePhrase.rawValue,
                 "custom_system_notes": s.customSystemNotes,
+                "max_agent_steps": JarvisSettings.clampAgentSteps(s.maxAgentSteps),
+                "cost_currency": s.costCurrency.rawValue,
                 "sync_snapshot": store.exportSyncSnapshot()
             ]
             let gem = keychain.getSecret(.geminiApiKey)
@@ -760,6 +769,13 @@ final class PcLinkClient: @unchecked Sendable {
                         if let l = pcBundle["language_mode"] as? String, let lm = LanguageMode(rawValue: l) { cfg.languageMode = lm }
                         if let u = pcBundle["user_title"] as? String, !u.isEmpty { cfg.userTitle = u }
                         if let n = pcBundle["custom_system_notes"] as? String, !n.isEmpty { cfg.customSystemNotes = n }
+                        if pcBundle["max_agent_steps"] != nil {
+                            let rawSteps = Self.intFromAny(pcBundle["max_agent_steps"], fallback: cfg.maxAgentSteps)
+                            cfg.maxAgentSteps = JarvisSettings.clampAgentSteps(rawSteps)
+                        }
+                        if let cur = pcBundle["cost_currency"] as? String, !cur.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            cfg.costCurrency = CostCurrency.fromCode(cur)
+                        }
                         if cfg.homeAssistantUrl.isEmpty, let ha = pcBundle["home_assistant_url"] as? String, !ha.isEmpty {
                             cfg.homeAssistantUrl = ha
                         }
@@ -797,7 +813,7 @@ final class PcLinkClient: @unchecked Sendable {
                         lanUrls: lanList,
                         vpnUrls: vpnList,
                         online: true,
-                        appVersion: parsed.schemeVersion == "v2" ? "5.7.0" : "4.1.0",
+                        appVersion: parsed.schemeVersion == "v2" ? "5.8.0" : "4.1.0",
                         lastSeenMs: nowMs,
                         updatedAtMs: nowMs,
                         revoked: false
@@ -1419,6 +1435,10 @@ final class PcLinkClient: @unchecked Sendable {
 
     // MARK: - Outbound Link Signals
 
+    func pushSyncSnapshot() {
+        pushSyncSnapshotAsync()
+    }
+
     func pushSyncSnapshotAsync() {
         let payload: [String: Any] = [
             "type": "sync_delta",
@@ -1673,7 +1693,7 @@ final class PcLinkClient: @unchecked Sendable {
     private func sendHelloAndHeartbeat(to sock: PeerSocket) async {
         let s = keychain.ensureSelfIdentity()
         let dev = await AppleDeviceTelemetry.snapshot()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.7.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.8.0"
         let plat = currentSelfPlatform()
         let toolNames = localToolNamesProvider?() ?? []
         let hello: [String: Any] = [
@@ -1695,7 +1715,7 @@ final class PcLinkClient: @unchecked Sendable {
         let s = settingsProvider()
         let dev = await AppleDeviceTelemetry.snapshot()
         let activeRems = store.listReminders(activeOnly: true).count
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.7.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.8.0"
         let plat = currentSelfPlatform()
         if !s.deviceId.isEmpty {
             store.updateMeshDeviceRuntimeStatus(

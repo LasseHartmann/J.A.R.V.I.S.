@@ -3,6 +3,7 @@ import {
   Activity,
   Bell,
   ChevronDown,
+  Coins,
   Copy,
   Cpu,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   Pencil,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings,
   Shield,
@@ -35,11 +37,13 @@ import { HudThemeKey, resolveFinish, STARK_FINISHES } from "../theme/starkTheme"
 import {
   AboutInfo,
   AuditLogItem,
+  CostCurrency,
   DeviceType,
   JarvisSettings,
   JarvisState,
   MemoryItem,
   MeshDevice,
+  MeshTokenUsageSummary,
   PairingQrPayload,
   PendingConfirmation,
   PerDeviceSettings,
@@ -51,6 +55,33 @@ import {
   TelemetryData,
   UpdateCheckResult,
 } from "../types";
+
+const CURRENCY_OPTIONS: { code: CostCurrency; symbol: string; rate: number; label: string }[] = [
+  { code: "EUR", symbol: "€", rate: 0.92, label: "EUR €" },
+  { code: "USD", symbol: "$", rate: 1.0, label: "USD $" },
+  { code: "GBP", symbol: "£", rate: 0.79, label: "GBP £" },
+];
+
+function normalizeCurrencyCode(raw?: string | null): CostCurrency {
+  const norm = String(raw || "").trim().toUpperCase();
+  if (norm === "USD" || norm === "GBP" || norm === "EUR") return norm;
+  return "EUR";
+}
+
+function formatSpendFromUsd(costUsd: number, currency: CostCurrency): string {
+  const meta = CURRENCY_OPTIONS.find((c) => c.code === currency) || CURRENCY_OPTIONS[0];
+  const amt = Math.max(0, Number(costUsd || 0)) * meta.rate;
+  if (amt < 0.01) return `${meta.symbol}${amt.toFixed(4)}`;
+  if (amt < 1.0) return `${meta.symbol}${amt.toFixed(3)}`;
+  return `${meta.symbol}${amt.toFixed(2)}`;
+}
+
+function formatTokenCount(n: number): string {
+  const v = Math.max(0, Math.round(Number(n || 0)));
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
+  return v.toLocaleString();
+}
 
 const DEVICE_TYPE_OPTIONS: { value: DeviceType; label: string }[] = [
   { value: "desktop", label: "Desktop" },
@@ -151,7 +182,11 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("5.7.0");
+  const [appVersion, setAppVersion] = useState("5.8.0");
+  const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
+  const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
+  const [resettingTokens, setResettingTokens] = useState(false);
+  const maxStepsTimerRef = useRef<number | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [oaiKeyDraft, setOaiKeyDraft] = useState("");
   const [oaiBaseUrlDraft, setOaiBaseUrlDraft] = useState("https://api.openai.com/v1");
@@ -201,6 +236,12 @@ export const HudView: React.FC = () => {
       }
       setSelfNameDraft(data.settings?.device_name || "");
       setSelfTypeDraft(data.settings?.device_type || "desktop");
+      if (data.settings?.max_agent_steps != null) {
+        setMaxStepsDraft(Math.max(2, Math.min(50, Number(data.settings.max_agent_steps) || 14)));
+      }
+      if (data.token_usage) {
+        setTokenUsage(data.token_usage);
+      }
       setWakeRunning(Boolean(data.wake_word_running));
       setWakeError(data.wake_word_error || "");
       setMemories(data.memories || []);
@@ -226,6 +267,7 @@ export const HudView: React.FC = () => {
       const info = await api<AboutInfo>("/ui/about");
       setAboutInfo(info);
       if (info.version) setAppVersion(info.version);
+      if (info.token_usage) setTokenUsage(info.token_usage);
     } catch {
       // ignore if backend not ready
     }
@@ -329,7 +371,11 @@ export const HudView: React.FC = () => {
               setSettings(msg.settings);
               setSelfNameDraft(msg.settings.device_name || "");
               setSelfTypeDraft(msg.settings.device_type || "desktop");
+              if (msg.settings.max_agent_steps != null) {
+                setMaxStepsDraft(Math.max(2, Math.min(50, Number(msg.settings.max_agent_steps) || 14)));
+              }
             }
+            if (msg.token_usage) setTokenUsage(msg.token_usage);
             if (msg.phone) setPhone(msg.phone);
             if (Array.isArray(msg.mesh_devices)) setMeshDevices(msg.mesh_devices);
             if (msg.remote_session) {
@@ -388,6 +434,11 @@ export const HudView: React.FC = () => {
             setSettings(msg.settings);
             if (msg.settings?.device_name) setSelfNameDraft(msg.settings.device_name);
             if (msg.settings?.device_type) setSelfTypeDraft(msg.settings.device_type);
+            if (msg.settings?.max_agent_steps != null) {
+              setMaxStepsDraft(Math.max(2, Math.min(50, Number(msg.settings.max_agent_steps) || 14)));
+            }
+          } else if (msg.type === "token_usage_updated") {
+            if (msg.token_usage) setTokenUsage(msg.token_usage);
           } else if (msg.type === "transcript") {
             if (msg.assistant) setLastReply(msg.assistant);
             void refreshBootstrap();
@@ -418,9 +469,49 @@ export const HudView: React.FC = () => {
     };
   }, [refreshBootstrap, showToast]);
 
+  useEffect(() => {
+    return () => {
+      if (maxStepsTimerRef.current) window.clearTimeout(maxStepsTimerRef.current);
+    };
+  }, []);
+
   const patchSettings = async (patch: Partial<JarvisSettings>) => {
     const res = await api("/ui/settings", { method: "PATCH", body: JSON.stringify(patch) });
     if (res.settings) setSettings(res.settings);
+    if (res.token_usage) setTokenUsage(res.token_usage);
+  };
+
+  const handleMaxStepsChange = (nextVal: number) => {
+    const clamped = Math.max(2, Math.min(50, Math.round(nextVal)));
+    setMaxStepsDraft(clamped);
+    if (maxStepsTimerRef.current) window.clearTimeout(maxStepsTimerRef.current);
+    maxStepsTimerRef.current = window.setTimeout(() => {
+      void patchSettings({ max_agent_steps: clamped });
+    }, 150);
+  };
+
+  const handleCurrencyChange = (currency: CostCurrency) => {
+    setSettings((prev) => (prev ? { ...prev, cost_currency: currency } : prev));
+    void patchSettings({ cost_currency: currency });
+  };
+
+  const handleResetTokenUsage = async () => {
+    if (resettingTokens) return;
+    setResettingTokens(true);
+    try {
+      const res = await api<{ ok?: boolean; token_usage?: MeshTokenUsageSummary }>("/token-usage/reset", {
+        method: "POST",
+      });
+      if (res.token_usage) {
+        setTokenUsage(res.token_usage);
+        setAboutInfo((prev) => (prev ? { ...prev, token_usage: res.token_usage } : prev));
+      }
+      showToast("Mesh token spend counter reset across mesh.");
+    } catch {
+      showToast("Could not reset token spend counter.");
+    } finally {
+      setResettingTokens(false);
+    }
   };
 
   const handleDirectiveSubmit = async (e: React.FormEvent) => {
@@ -1571,6 +1662,34 @@ export const HudView: React.FC = () => {
                   />
                 </div>
 
+                <div className="slider-setting">
+                  <div className="slider-header">
+                    <div>
+                      <div className="setting-label">Max autonomous actions per turn</div>
+                      <div className="setting-desc">
+                        Maximum tool actions J.A.R.V.I.S. can chain in one turn (2–50, default 14). Syncs across your mesh.
+                      </div>
+                    </div>
+                    <span className="slider-value-pill">{maxStepsDraft} steps</span>
+                  </div>
+                  <input
+                    type="range"
+                    className="range-slider"
+                    min={2}
+                    max={50}
+                    step={1}
+                    value={maxStepsDraft}
+                    aria-label="Max autonomous actions per turn"
+                    onChange={(e) => handleMaxStepsChange(Number(e.target.value))}
+                  />
+                  <div className="slider-ticks">
+                    <span>2</span>
+                    <span>14 (default)</span>
+                    <span>30</span>
+                    <span>50 max</span>
+                  </div>
+                </div>
+
                 <div className="field-col">
                   <label className="field-label">
                     Gemini API Key {settings.has_gemini_key ? "(leave blank to keep existing encrypted key)" : ""}
@@ -2298,7 +2417,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 36}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 37}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">
@@ -2308,6 +2427,137 @@ export const HudView: React.FC = () => {
                   </span>
                 </div>
               </section>
+
+              {(() => {
+                const activeUsage = tokenUsage || aboutInfo?.token_usage || null;
+                const activeCurrency = normalizeCurrencyCode(
+                  settings?.cost_currency || aboutInfo?.cost_currency || activeUsage?.currency || "EUR"
+                );
+                const totalUsd = activeUsage?.total_cost_usd ?? 0;
+                const activeMeshId = activeUsage?.mesh_id || aboutInfo?.mesh_id || settings?.mesh_id || "—";
+                const devicesList = activeUsage?.devices || [];
+                const modelsList = activeUsage?.models || [];
+
+                return (
+                  <section className="card">
+                    <div className="card-header" style={{ flexWrap: "wrap" }}>
+                      <div className="card-title">
+                        <Coins size={16} color="var(--accent)" /> Mesh Token Spend
+                        <span className="mesh-chip" style={{ fontFamily: "monospace", fontSize: 10.5 }}>
+                          {activeMeshId}
+                        </span>
+                      </div>
+                      <button
+                        className="btn"
+                        style={{ padding: "5px 10px", fontSize: 11.5 }}
+                        disabled={resettingTokens}
+                        onClick={() => void handleResetTokenUsage()}
+                        title="Reset spend counter across this mesh"
+                      >
+                        <RotateCcw size={12} /> {resettingTokens ? "Resetting..." : "Reset"}
+                      </button>
+                    </div>
+
+                    <div className="token-spend-hero">
+                      <div>
+                        <div className="token-spend-amount">
+                          {formatSpendFromUsd(totalUsd, activeCurrency)}
+                        </div>
+                        <div className="token-spend-sub">
+                          {(activeUsage?.request_count ?? 0).toLocaleString()} API{" "}
+                          {(activeUsage?.request_count ?? 0) === 1 ? "request" : "requests"} ·{" "}
+                          {formatTokenCount(activeUsage?.total_tokens ?? 0)} total tokens · per-mesh ledger
+                        </div>
+                      </div>
+                      <div className="currency-segmented" role="group" aria-label="Spend display currency">
+                        {CURRENCY_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.code}
+                            type="button"
+                            className={`currency-seg-btn ${activeCurrency === opt.code ? "active" : ""}`}
+                            onClick={() => handleCurrencyChange(opt.code)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="token-stats-row">
+                      <div className="stat-tile">
+                        <div className="stat-label">Total Tokens</div>
+                        <div className="stat-value">{formatTokenCount(activeUsage?.total_tokens ?? 0)}</div>
+                      </div>
+                      <div className="stat-tile">
+                        <div className="stat-label">Input</div>
+                        <div className="stat-value">
+                          {formatTokenCount(activeUsage?.prompt_tokens ?? 0)}
+                          {(activeUsage?.cached_tokens ?? 0) > 0 && (
+                            <span style={{ fontSize: 10.5, color: "var(--text-secondary)", fontWeight: 400 }}>
+                              {" "}({formatTokenCount(activeUsage?.cached_tokens ?? 0)} cached)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="stat-tile">
+                        <div className="stat-label">Output</div>
+                        <div className="stat-value">{formatTokenCount(activeUsage?.output_tokens ?? 0)}</div>
+                      </div>
+                      <div className="stat-tile">
+                        <div className="stat-label">Thinking</div>
+                        <div className="stat-value">{formatTokenCount(activeUsage?.thought_tokens ?? 0)}</div>
+                      </div>
+                    </div>
+
+                    {devicesList.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div className="field-label">Spend by Mesh Device</div>
+                        <div className="token-device-pills">
+                          {devicesList.map((dev) => (
+                            <span key={dev.device_id} className="token-device-pill">
+                              <span>{dev.device_name}</span>
+                              <span className="mesh-chip" style={{ fontSize: 9.5, padding: "1px 6px" }}>
+                                {dev.platform}
+                              </span>
+                              <span className="token-device-pill-cost">
+                                {formatSpendFromUsd(dev.total_cost_usd, activeCurrency)}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {modelsList.length > 0 ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div className="field-label">Top Models</div>
+                        <div className="token-model-list">
+                          {modelsList.slice(0, 6).map((m) => (
+                            <div key={m.model} className="token-model-row">
+                              <span className="token-model-name" title={m.model}>
+                                {m.model}
+                              </span>
+                              <span className="token-model-meta">
+                                <span>{formatTokenCount(m.total_tokens)} tok</span>
+                                <span>·</span>
+                                <span>{m.request_count} req</span>
+                                <span className="token-model-cost">
+                                  {formatSpendFromUsd(m.cost_usd, activeCurrency)}
+                                </span>
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        No billed API usage recorded for this mesh yet. Every Gemini, Live Voice, TTS, and cloud LLM call
+                        across your linked devices updates here live.
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
 
               <section className="card">
                 <div className="card-header">
@@ -2323,7 +2573,7 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Version &amp; Build</div>
                     <div className="stat-value">
-                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 36})
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 37})
                     </div>
                   </div>
                   <div className="stat-tile">
@@ -2367,6 +2617,12 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Registered Tools</div>
                     <div className="stat-value">{aboutInfo?.tools_count ?? "—"} native &amp; mesh tools</div>
+                  </div>
+                  <div className="stat-tile">
+                    <div className="stat-label">Max Actions / Turn</div>
+                    <div className="stat-value">
+                      {aboutInfo?.max_agent_steps ?? settings?.max_agent_steps ?? 14} autonomous steps
+                    </div>
                   </div>
                   <div className="stat-tile">
                     <div className="stat-label">Mesh Status</div>

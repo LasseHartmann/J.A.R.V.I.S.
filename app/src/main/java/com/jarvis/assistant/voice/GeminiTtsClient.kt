@@ -3,7 +3,9 @@ package com.jarvis.assistant.voice
 import android.util.Base64
 import android.util.Log
 import com.jarvis.assistant.agent.AiProvider
+import com.jarvis.assistant.agent.ExtractedTokenUsage
 import com.jarvis.assistant.agent.SpokenLanguage
+import com.jarvis.assistant.agent.TokenUsageTracker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -62,6 +64,7 @@ class GeminiTtsClient(
 
             var emittedAny = false
             var carryByte: Byte? = null
+            var lastUsage: ExtractedTokenUsage? = null
 
             val succeeded = runCatching {
                 val call = httpClient.newCall(req)
@@ -78,6 +81,10 @@ class GeminiTtsClient(
                         val dataJson = line.removePrefix("data:").trim()
                         if (dataJson.isEmpty() || dataJson == "[DONE]") continue
 
+                        runCatching { JSONObject(dataJson) }.getOrNull()
+                            ?.let { TokenUsageTracker.extractGeminiUsage(it) }
+                            ?.let { lastUsage = it }
+
                         val chunks = extractAudioChunksFromJson(dataJson, carryByte)
                         carryByte = chunks.second
                         for (pcm in chunks.first) {
@@ -90,6 +97,15 @@ class GeminiTtsClient(
                                 onPcmChunk(pcm)
                             }
                         }
+                    }
+                    lastUsage?.let { u ->
+                        TokenUsageTracker.emit(
+                            model = model,
+                            promptTokens = u.promptTokens,
+                            outputTokens = u.outputTokens,
+                            thoughtTokens = u.thoughtTokens,
+                            cachedTokens = u.cachedTokens
+                        )
                     }
                     emittedAny
                 }
@@ -139,6 +155,7 @@ class GeminiTtsClient(
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     val bodyStr = resp.body?.string().orEmpty()
+                    TokenUsageTracker.emitFromGeminiResponse(model, bodyStr)
                     extractAudioChunksFromJson(bodyStr, null).first.firstOrNull()
                 }
             }.getOrNull()

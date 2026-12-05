@@ -3009,4 +3009,429 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("add_text_box"))
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.7.0", currentVersion: "5.6.1"))
     }
+
+    // MARK: - v5.8.0 Max Action Limit (2...50), Cost Currency & Per-Mesh CRDT Token Spend Tests
+
+    func testV580MaxAgentStepsClampingCostCurrencyAndGlobalConfigSync() throws {
+        // 1. Defaults & clamping (2...50, default 14; default currency EUR)
+        let defaults = JarvisSettings()
+        XCTAssertEqual(defaults.maxAgentSteps, 14)
+        XCTAssertEqual(defaults.costCurrency, .eur)
+
+        XCTAssertEqual(JarvisSettings.clampAgentSteps(-5), 2)
+        XCTAssertEqual(JarvisSettings.clampAgentSteps(1), 2)
+        XCTAssertEqual(JarvisSettings.clampAgentSteps(2), 2)
+        XCTAssertEqual(JarvisSettings.clampAgentSteps(14), 14)
+        XCTAssertEqual(JarvisSettings.clampAgentSteps(50), 50)
+        XCTAssertEqual(JarvisSettings.clampAgentSteps(75), 50)
+
+        // 2. Backward-compatible Codable decoding + out-of-range clamping
+        let legacyJson = Data("{\"provider\":\"GEMINI\",\"userTitle\":\"Boss\"}".utf8)
+        let legacyDecoded = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertEqual(legacyDecoded.maxAgentSteps, 14)
+        XCTAssertEqual(legacyDecoded.costCurrency, .eur)
+
+        let overLimitJson = Data("{\"maxAgentSteps\":99,\"costCurrency\":\"GBP\"}".utf8)
+        let overDecoded = try JSONDecoder().decode(JarvisSettings.self, from: overLimitJson)
+        XCTAssertEqual(overDecoded.maxAgentSteps, 50)
+        XCTAssertEqual(overDecoded.costCurrency, .gbp)
+
+        let underLimitJson = Data("{\"maxAgentSteps\":0,\"costCurrency\":\"USD\"}".utf8)
+        let underDecoded = try JSONDecoder().decode(JarvisSettings.self, from: underLimitJson)
+        XCTAssertEqual(underDecoded.maxAgentSteps, 2)
+        XCTAssertEqual(underDecoded.costCurrency, .usd)
+
+        // 3. CostCurrency metadata, fromCode fallback to EUR, conversion & precision formatting
+        XCTAssertEqual(CostCurrency.eur.symbol, "€")
+        XCTAssertEqual(CostCurrency.usd.symbol, "$")
+        XCTAssertEqual(CostCurrency.gbp.symbol, "£")
+        XCTAssertEqual(CostCurrency.eur.usdRate, 0.92, accuracy: 0.0001)
+        XCTAssertEqual(CostCurrency.usd.usdRate, 1.00, accuracy: 0.0001)
+        XCTAssertEqual(CostCurrency.gbp.usdRate, 0.79, accuracy: 0.0001)
+        XCTAssertEqual(CostCurrency.fromCode(nil), .eur)
+        XCTAssertEqual(CostCurrency.fromCode(""), .eur)
+        XCTAssertEqual(CostCurrency.fromCode("JPY"), .eur)
+        XCTAssertEqual(CostCurrency.fromCode("usd"), .usd)
+        XCTAssertEqual(CostCurrency.fromCode("gbp"), .gbp)
+        XCTAssertEqual(CostCurrency.fromCode("eur"), .eur)
+
+        // < 0.01 -> 4 decimals; < 1.00 -> 3 decimals; >= 1.00 -> 2 decimals
+        XCTAssertEqual(TokenUsageTracker.formatCost(usd: 0.005, currency: .usd), "$0.0050")
+        XCTAssertEqual(TokenUsageTracker.formatCost(usd: 0.005, currency: .eur), "€0.0046")
+        XCTAssertEqual(TokenUsageTracker.formatCost(usd: 0.50, currency: .eur), "€0.460")
+        XCTAssertEqual(TokenUsageTracker.formatCost(usd: 0.50, currency: .gbp), "£0.395")
+        XCTAssertEqual(TokenUsageTracker.formatCost(usd: 2.00, currency: .usd), "$2.00")
+        XCTAssertEqual(TokenUsageTracker.formatCost(usd: 2.00, currency: .eur), "€1.84")
+        XCTAssertEqual(TokenUsageTracker.formatCost(usd: 2.00, currency: .gbp), "£1.58")
+
+        // 4. Encrypted global config sync includes max_agent_steps & cost_currency
+        let suite = "com.jarvis.tests.v580cfg.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v580svc.\(UUID().uuidString)")
+        let meshSecret = KeychainStore.randomBase64Url(byteCount: 32)
+
+        var syncedSettings = JarvisSettings()
+        syncedSettings.maxAgentSteps = 42
+        syncedSettings.costCurrency = .gbp
+        let enc = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: meshSecret,
+            settings: syncedSettings,
+            keychain: keychain,
+            updatedAtMs: 1_765_000_000_000
+        )
+        let dec = try CryptoBootstrap.decryptGlobalConfig(meshSecret: meshSecret, config: enc)
+        XCTAssertEqual(dec["max_agent_steps"] as? Int, 42)
+        XCTAssertEqual(dec["cost_currency"] as? String, "GBP")
+
+        // Apply remote global config via PcLinkClient
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v580_cfg_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = JarvisStore(fileURL: tmp)
+        keychain.setSecret(.meshSecret, value: meshSecret)
+        let soundFX = StarkSoundEffects { false }
+        let link = PcLinkClient(keychain: keychain, store: store, soundFX: soundFX)
+        link.applyRemoteGlobalConfig(enc)
+        let applied = keychain.loadSettings()
+        XCTAssertEqual(applied.maxAgentSteps, 42)
+        XCTAssertEqual(applied.costCurrency, .gbp)
+
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.8.0", currentVersion: "5.7.0"))
+    }
+
+    func testV580TokenUsageTrackerPricingExtractionAndZeroDoubleCount() throws {
+        // 1. Exact per-1M-token USD pricing table parity
+        let carbon = TokenUsageTracker.pricingFor(model: "gemini-4-carbon")
+        XCTAssertEqual(carbon.inputPerMillionUsd, 4.00, accuracy: 0.0001)
+        XCTAssertEqual(carbon.outputPerMillionUsd, 20.00, accuracy: 0.0001)
+        XCTAssertEqual(carbon.cachedInputPerMillionUsd, 0.40, accuracy: 0.0001)
+
+        let neon = TokenUsageTracker.pricingFor(model: "gemini-4-neon")
+        XCTAssertEqual(neon.inputPerMillionUsd, 3.00, accuracy: 0.0001)
+        XCTAssertEqual(neon.outputPerMillionUsd, 15.00, accuracy: 0.0001)
+        XCTAssertEqual(neon.cachedInputPerMillionUsd, 0.30, accuracy: 0.0001)
+
+        let hydrogen = TokenUsageTracker.pricingFor(model: "gemini-4-hydrogen")
+        XCTAssertEqual(hydrogen.inputPerMillionUsd, 1.50, accuracy: 0.0001)
+        XCTAssertEqual(hydrogen.outputPerMillionUsd, 7.50, accuracy: 0.0001)
+        XCTAssertEqual(hydrogen.cachedInputPerMillionUsd, 0.15, accuracy: 0.0001)
+
+        let live4 = TokenUsageTracker.pricingFor(model: "gemini-4-live")
+        XCTAssertEqual(live4.inputPerMillionUsd, 1.50, accuracy: 0.0001)
+        XCTAssertEqual(live4.outputPerMillionUsd, 7.50, accuracy: 0.0001)
+        XCTAssertEqual(live4.cachedInputPerMillionUsd, 0.15, accuracy: 0.0001)
+
+        let live38 = TokenUsageTracker.pricingFor(model: "gemini-3.8-live")
+        XCTAssertEqual(live38.inputPerMillionUsd, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(live38.outputPerMillionUsd, 3.75, accuracy: 0.0001)
+        XCTAssertEqual(live38.cachedInputPerMillionUsd, 0.075, accuracy: 0.0001)
+
+        let nativeAudio = TokenUsageTracker.pricingFor(model: "gemini-2.5-flash-native-audio-preview-12-2025")
+        XCTAssertEqual(nativeAudio.inputPerMillionUsd, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(nativeAudio.outputPerMillionUsd, 3.75, accuracy: 0.0001)
+
+        // TTS must match tts (NOT flash-lite!)
+        let tts = TokenUsageTracker.pricingFor(model: "gemini-3.8-flash-lite-tts")
+        XCTAssertEqual(tts.inputPerMillionUsd, 0.50, accuracy: 0.0001)
+        XCTAssertEqual(tts.outputPerMillionUsd, 10.00, accuracy: 0.0001)
+        XCTAssertEqual(tts.cachedInputPerMillionUsd, 0.05, accuracy: 0.0001)
+
+        let flashLite = TokenUsageTracker.pricingFor(model: "gemini-3.5-flash-lite")
+        XCTAssertEqual(flashLite.inputPerMillionUsd, 0.30, accuracy: 0.0001)
+        XCTAssertEqual(flashLite.outputPerMillionUsd, 2.50, accuracy: 0.0001)
+        XCTAssertEqual(flashLite.cachedInputPerMillionUsd, 0.03, accuracy: 0.0001)
+
+        let flash = TokenUsageTracker.pricingFor(model: "gemini-2.5-flash")
+        XCTAssertEqual(flash.inputPerMillionUsd, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(flash.outputPerMillionUsd, 3.75, accuracy: 0.0001)
+
+        let pro = TokenUsageTracker.pricingFor(model: "gemini-2.5-pro")
+        XCTAssertEqual(pro.inputPerMillionUsd, 2.00, accuracy: 0.0001)
+        XCTAssertEqual(pro.outputPerMillionUsd, 12.00, accuracy: 0.0001)
+
+        let gpt4oMini = TokenUsageTracker.pricingFor(model: "gpt-4o-mini")
+        XCTAssertEqual(gpt4oMini.inputPerMillionUsd, 0.15, accuracy: 0.0001)
+        XCTAssertEqual(gpt4oMini.outputPerMillionUsd, 0.60, accuracy: 0.0001)
+
+        let gpt4o = TokenUsageTracker.pricingFor(model: "gpt-4o")
+        XCTAssertEqual(gpt4o.inputPerMillionUsd, 2.50, accuracy: 0.0001)
+        XCTAssertEqual(gpt4o.outputPerMillionUsd, 10.00, accuracy: 0.0001)
+
+        // Local Ollama ($0.00)
+        let ollamaLocal = TokenUsageTracker.pricingFor(model: "llama3.2", baseUrl: "http://127.0.0.1:11434/v1")
+        XCTAssertEqual(ollamaLocal.inputPerMillionUsd, 0.0, accuracy: 0.000001)
+        XCTAssertEqual(ollamaLocal.outputPerMillionUsd, 0.0, accuracy: 0.000001)
+        XCTAssertEqual(
+            TokenUsageTracker.calculateCostUsd(
+                model: "gpt-4o",
+                promptTokens: 500_000,
+                outputTokens: 250_000,
+                baseUrl: "http://localhost:11434/v1"
+            ),
+            0.0,
+            accuracy: 0.000001
+        )
+
+        // Fallback pricing
+        let fallback = TokenUsageTracker.pricingFor(model: "custom-model-x")
+        XCTAssertEqual(fallback.inputPerMillionUsd, 1.00, accuracy: 0.0001)
+        XCTAssertEqual(fallback.outputPerMillionUsd, 5.00, accuracy: 0.0001)
+        XCTAssertEqual(fallback.cachedInputPerMillionUsd, 0.10, accuracy: 0.0001)
+
+        // 2. Non-double-counted thinking tokens (both separate and combined payload variants)
+        let separateMeta: [String: Any] = [
+            "usageMetadata": [
+                "promptTokenCount": 1_000_000,
+                "cachedContentTokenCount": 500_000,
+                "candidatesTokenCount": 200_000,
+                "thoughtsTokenCount": 300_000,
+                "totalTokenCount": 1_500_000
+            ] as [String: Any]
+        ]
+        let sepUsage = try XCTUnwrap(TokenUsageTracker.extractGeminiUsage(from: separateMeta))
+        XCTAssertEqual(sepUsage.promptTokens, 1_000_000)
+        XCTAssertEqual(sepUsage.cachedTokens, 500_000)
+        XCTAssertEqual(sepUsage.outputTokens, 200_000)
+        XCTAssertEqual(sepUsage.thoughtTokens, 300_000)
+        XCTAssertEqual(sepUsage.totalTokens, 1_500_000)
+
+        // Hydrogen cost: 0.5M uncached * $1.50 ($0.75) + 0.5M cached * $0.15 ($0.075) + (0.2M + 0.3M) * $7.50 ($3.75) = $4.575
+        let hydrogenCost = TokenUsageTracker.calculateCostUsd(
+            model: "gemini-4-hydrogen",
+            promptTokens: sepUsage.promptTokens,
+            outputTokens: sepUsage.outputTokens,
+            thoughtTokens: sepUsage.thoughtTokens,
+            cachedTokens: sepUsage.cachedTokens
+        )
+        XCTAssertEqual(hydrogenCost, 4.575, accuracy: 0.0001)
+
+        // Combined variant where candidatesTokenCount already includes thoughtsTokenCount
+        let combinedMeta: [String: Any] = [
+            "usageMetadata": [
+                "promptTokenCount": 1_000,
+                "candidatesTokenCount": 700,
+                "thoughtsTokenCount": 400,
+                "totalTokenCount": 1_700
+            ] as [String: Any]
+        ]
+        let combUsage = try XCTUnwrap(TokenUsageTracker.extractGeminiUsage(from: combinedMeta))
+        XCTAssertEqual(combUsage.outputTokens, 300, "Must subtract overlapping thoughtsTokenCount to prevent double-counting")
+        XCTAssertEqual(combUsage.thoughtTokens, 400)
+        XCTAssertEqual(combUsage.totalTokens, 1_700)
+
+        // Gemini Live responseTokenCount parsing in GeminiLiveClient.parseServerMessage
+        let liveFrame = "{\"usageMetadata\":{\"promptTokenCount\":600,\"responseTokenCount\":400,\"totalTokenCount\":1000}}"
+        let liveEvents = GeminiLiveClient.parseServerMessage(liveFrame)
+        var parsedLiveUsage: ExtractedTokenUsage? = nil
+        for ev in liveEvents {
+            if case .usageMetadata(let u) = ev {
+                parsedLiveUsage = u
+            }
+        }
+        let unwrappedLive = try XCTUnwrap(parsedLiveUsage)
+        XCTAssertEqual(unwrappedLive.promptTokens, 600)
+        XCTAssertEqual(unwrappedLive.outputTokens, 400)
+        XCTAssertEqual(unwrappedLive.totalTokens, 1_000)
+
+        // 3. Thread-safe synchronous sink delivery
+        final class EventCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [TokenUsageEvent] = []
+            func append(_ e: TokenUsageEvent) {
+                lock.lock()
+                items.append(e)
+                lock.unlock()
+            }
+            func snapshot() -> [TokenUsageEvent] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+        let collector = EventCollector()
+        defer { TokenUsageTracker.registerSink(nil) }
+        TokenUsageTracker.registerSink { event in
+            collector.append(event)
+        }
+        TokenUsageTracker.emit(model: "gemini-4-neon", promptTokens: 100_000, outputTokens: 50_000, thoughtTokens: 10_000)
+        let received = collector.snapshot()
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received[0].model, "gemini-4-neon")
+        // Neon: 0.1M * $3.00 ($0.30) + 0.06M * $15.00 ($0.90) = $1.20
+        XCTAssertEqual(received[0].costUsd, 1.20, accuracy: 0.0001)
+    }
+
+    func testV580JarvisStoreCrdtTokenUsageSyncIsolationAndResetPropagation() throws {
+        let tmpA = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_tok_a_\(UUID().uuidString).json")
+        let tmpB = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_tok_b_\(UUID().uuidString).json")
+        let tmpC = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_tok_c_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tmpA)
+            try? FileManager.default.removeItem(at: tmpB)
+            try? FileManager.default.removeItem(at: tmpC)
+        }
+
+        let storeA = JarvisStore(fileURL: tmpA)
+        let storeB = JarvisStore(fileURL: tmpB)
+        let storeC = JarvisStore(fileURL: tmpC)
+
+        // Device A (iPadOS) & Device B (Windows) in mesh_alpha; Device A also records in mesh_beta
+        storeA.recordTokenUsage(
+            meshId: "mesh_alpha",
+            deviceId: "dev_ipad",
+            deviceName: "Studio Tablet",
+            platform: "ipados",
+            model: "gemini-4-hydrogen",
+            promptTokens: 2_000,
+            outputTokens: 500,
+            thoughtTokens: 300,
+            cachedTokens: 200,
+            costUsd: 0.015
+        )
+        storeA.recordTokenUsage(
+            meshId: "mesh_beta",
+            deviceId: "dev_ipad",
+            deviceName: "Studio Tablet",
+            platform: "ipados",
+            model: "gemini-4-carbon",
+            promptTokens: 9_000,
+            outputTokens: 1_000,
+            thoughtTokens: 0,
+            cachedTokens: 0,
+            costUsd: 0.250
+        )
+        storeB.recordTokenUsage(
+            meshId: "mesh_alpha",
+            deviceId: "dev_win",
+            deviceName: "Main Desktop",
+            platform: "windows",
+            model: "gemini-4-neon",
+            promptTokens: 4_000,
+            outputTokens: 1_200,
+            thoughtTokens: 800,
+            cachedTokens: 0,
+            costUsd: 0.042
+        )
+        storeC.recordTokenUsage(
+            meshId: "mesh_alpha",
+            deviceId: "dev_android",
+            deviceName: "Pocket Phone",
+            platform: "android",
+            model: "gemini-3.5-flash-lite",
+            promptTokens: 1_500,
+            outputTokens: 500,
+            thoughtTokens: 0,
+            cachedTokens: 0,
+            costUsd: 0.002
+        )
+        let staleOfflineCSnapshot = storeC.exportSyncSnapshot()
+
+        // Bidirectional sync A <-> B + exact Windows/Android wire key verification (`total_cost_usd`, `by_model_json`)
+        let snapA = storeA.exportSyncSnapshot()
+        let tokenRowsA = try XCTUnwrap(snapA["token_usage"] as? [[String: Any]])
+        XCTAssertEqual(tokenRowsA.count, 2)
+        let alphaWireRow = try XCTUnwrap(tokenRowsA.first(where: { ($0["mesh_id"] as? String) == "mesh_alpha" }))
+        XCTAssertEqual((alphaWireRow["total_cost_usd"] as? Double) ?? -1.0, 0.015, accuracy: 0.00001)
+        XCTAssertTrue(((alphaWireRow["by_model_json"] as? String) ?? "").contains("gemini-4-hydrogen"))
+
+        // Verify inbound Windows/Android wire format (`total_cost_usd` + string `by_model_json`) parses cleanly
+        let winAndroidWireSnap: [String: Any] = [
+            "token_usage": [
+                [
+                    "mesh_id": "mesh_gamma",
+                    "device_id": "dev_win_peer",
+                    "device_name": "Workstation",
+                    "platform": "windows",
+                    "prompt_tokens": 1000,
+                    "cached_tokens": 200,
+                    "output_tokens": 400,
+                    "thought_tokens": 100,
+                    "request_count": 3,
+                    "total_cost_usd": 0.0125,
+                    "by_model_json": "{\"gemini-4-hydrogen\":{\"prompt_tokens\":1000,\"cached_tokens\":200,\"output_tokens\":400,\"thought_tokens\":100,\"request_count\":3,\"cost_usd\":0.0125}}",
+                    "reset_epoch_ms": 0,
+                    "updated_at_ms": 1_765_000_000_000
+                ] as [String: Any]
+            ]
+        ]
+        XCTAssertEqual(storeA.mergeSyncSnapshot(winAndroidWireSnap, selfDeviceId: "dev_ipad"), 1)
+        let gammaSummary = storeA.meshTokenUsageSummary(meshId: "mesh_gamma")
+        XCTAssertEqual(gammaSummary.totalTokens, 1_500)
+        XCTAssertEqual(gammaSummary.costUsd, 0.0125, accuracy: 0.00001)
+        XCTAssertEqual(gammaSummary.requestCount, 3)
+        XCTAssertEqual(gammaSummary.models.first?.model, "gemini-4-hydrogen")
+
+        let mergedIntoB = storeB.mergeSyncSnapshot(snapA, selfDeviceId: "dev_win")
+        XCTAssertGreaterThan(mergedIntoB, 0)
+        let mergedIntoA = storeA.mergeSyncSnapshot(storeB.exportSyncSnapshot(), selfDeviceId: "dev_ipad")
+        XCTAssertGreaterThan(mergedIntoA, 0)
+
+        // Idempotency: re-merging the exact same snapshot multiple times must NOT double-count
+        XCTAssertEqual(storeA.mergeSyncSnapshot(storeB.exportSyncSnapshot(), selfDeviceId: "dev_ipad"), 0)
+        XCTAssertEqual(storeB.mergeSyncSnapshot(storeA.exportSyncSnapshot(), selfDeviceId: "dev_win"), 0)
+
+        // Verify mesh_alpha totals across both devices & strict isolation from mesh_beta
+        let alphaSummary = storeA.meshTokenUsageSummary(meshId: "mesh_alpha")
+        XCTAssertEqual(alphaSummary.promptTokens, 6_000)
+        XCTAssertEqual(alphaSummary.outputTokens, 1_700)
+        XCTAssertEqual(alphaSummary.thoughtTokens, 1_100)
+        XCTAssertEqual(alphaSummary.totalTokens, 8_800)
+        XCTAssertEqual(alphaSummary.requestCount, 2)
+        XCTAssertEqual(alphaSummary.costUsd, 0.057, accuracy: 0.00001)
+        XCTAssertEqual(alphaSummary.devices.count, 2)
+        XCTAssertEqual(alphaSummary.models.count, 2)
+
+        let betaSummary = storeA.meshTokenUsageSummary(meshId: "mesh_beta")
+        XCTAssertEqual(betaSummary.totalTokens, 10_000)
+        XCTAssertEqual(betaSummary.costUsd, 0.250, accuracy: 0.00001)
+
+        // Reset mesh_alpha on Device A -> zeroes mesh_alpha on A, leaves mesh_beta untouched, propagates to B
+        let resetEpoch = storeA.resetMeshTokenUsage(
+            meshId: "mesh_alpha",
+            selfDeviceId: "dev_ipad",
+            selfDeviceName: "Studio Tablet",
+            platform: "ipados"
+        )
+        XCTAssertGreaterThan(resetEpoch, 0)
+
+        let afterResetA = storeA.meshTokenUsageSummary(meshId: "mesh_alpha")
+        XCTAssertEqual(afterResetA.totalTokens, 0)
+        XCTAssertEqual(afterResetA.costUsd, 0.0, accuracy: 0.000001)
+        XCTAssertEqual(afterResetA.requestCount, 0)
+        XCTAssertEqual(afterResetA.resetEpochMs, resetEpoch)
+        XCTAssertEqual(storeA.meshTokenUsageSummary(meshId: "mesh_beta").totalTokens, 10_000)
+
+        // Propagate reset snapshot from A -> B
+        let resetOutcomeB = storeB.mergeSyncSnapshotDetailed(storeA.exportSyncSnapshot(), selfDeviceId: "dev_win")
+        XCTAssertTrue(resetOutcomeB.tokenUsageChanged)
+        let afterResetB = storeB.meshTokenUsageSummary(meshId: "mesh_alpha")
+        XCTAssertEqual(afterResetB.totalTokens, 0)
+        XCTAssertEqual(afterResetB.costUsd, 0.0, accuracy: 0.000001)
+        XCTAssertEqual(afterResetB.resetEpochMs, resetEpoch)
+
+        // Late-reconnecting offline Device C sending stale pre-reset snapshot must NOT resurrect old counts
+        _ = storeA.mergeSyncSnapshot(staleOfflineCSnapshot, selfDeviceId: "dev_ipad")
+        XCTAssertEqual(storeA.meshTokenUsageSummary(meshId: "mesh_alpha").totalTokens, 0)
+        XCTAssertEqual(storeA.meshTokenUsageSummary(meshId: "mesh_alpha").costUsd, 0.0, accuracy: 0.000001)
+
+        // Post-reset new usage on Device B syncs cleanly to Device A at the new reset epoch
+        storeB.recordTokenUsage(
+            meshId: "mesh_alpha",
+            deviceId: "dev_win",
+            deviceName: "Main Desktop",
+            platform: "windows",
+            model: "gemini-4-hydrogen",
+            promptTokens: 500,
+            outputTokens: 250,
+            thoughtTokens: 0,
+            cachedTokens: 0,
+            costUsd: 0.0026
+        )
+        _ = storeA.mergeSyncSnapshot(storeB.exportSyncSnapshot(), selfDeviceId: "dev_ipad")
+        let postResetA = storeA.meshTokenUsageSummary(meshId: "mesh_alpha")
+        XCTAssertEqual(postResetA.totalTokens, 750)
+        XCTAssertEqual(postResetA.costUsd, 0.0026, accuracy: 0.00001)
+        XCTAssertEqual(postResetA.requestCount, 1)
+        XCTAssertEqual(postResetA.resetEpochMs, resetEpoch)
+    }
 }

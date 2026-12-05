@@ -9,6 +9,7 @@ import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.JarvisState
 import com.jarvis.assistant.agent.LlmClient
 import com.jarvis.assistant.agent.OpenAiCompatibleLlmClient
+import com.jarvis.assistant.agent.TokenUsageTracker
 import com.jarvis.assistant.assist.JarvisAmbientIndicator
 import com.jarvis.assistant.assist.JarvisTaskCoordinator
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
@@ -24,6 +25,8 @@ import com.jarvis.assistant.voice.GeminiLiveClient
 import com.jarvis.assistant.voice.JarvisVoiceEngine
 import com.jarvis.assistant.voice.StarkCue
 import com.jarvis.assistant.voice.StarkSoundEffects
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class JarvisAppContainer(context: Context) {
     val appContext: Context = context.applicationContext
@@ -203,6 +206,44 @@ class JarvisAppContainer(context: Context) {
             com.jarvis.assistant.widget.JarvisHudWidgetProvider.requestUpdate(appContext)
         }
         repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
+        repository.setActiveMeshId(settingsStore.current().meshId)
+
+        val lastTokenSyncPushMs = AtomicLong(0L)
+        val pendingTokenSyncScheduled = AtomicBoolean(false)
+        TokenUsageTracker.registerSink { event ->
+            val s = settingsStore.current()
+            val meshId = s.meshId.trim()
+            val devId = s.deviceId.trim()
+            if (meshId.isBlank() || devId.isBlank()) return@registerSink
+            repository.recordLocalTokenUsage(
+                meshId = meshId,
+                deviceId = devId,
+                deviceName = s.effectiveDeviceName(),
+                platform = "android",
+                model = event.model,
+                promptTokens = event.promptTokens,
+                outputTokens = event.outputTokens,
+                thoughtTokens = event.thoughtTokens,
+                cachedTokens = event.cachedTokens,
+                costUsd = event.costUsd
+            )
+            val now = System.currentTimeMillis()
+            val elapsed = now - lastTokenSyncPushMs.get()
+            if (elapsed >= TOKEN_SYNC_THROTTLE_MS) {
+                lastTokenSyncPushMs.set(now)
+                pcLinkClient.pushSyncSnapshotAsync()
+            } else if (pendingTokenSyncScheduled.compareAndSet(false, true)) {
+                val waitMs = (TOKEN_SYNC_THROTTLE_MS - elapsed).coerceAtLeast(1_000L)
+                pcLinkClient.pushSyncSnapshotDelayed(waitMs) {
+                    pendingTokenSyncScheduled.set(false)
+                    lastTokenSyncPushMs.set(System.currentTimeMillis())
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val TOKEN_SYNC_THROTTLE_MS = 15_000L
     }
 
     private fun createLlmClient(settings: JarvisSettings): LlmClient? = when (settings.provider) {

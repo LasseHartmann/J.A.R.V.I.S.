@@ -24,6 +24,7 @@ from typing import Any, Awaitable, Callable
 import numpy as np
 
 from ..agent.gemini_client import _to_gemini_schema
+from ..agent.token_usage import emit_token_usage, extract_gemini_usage
 from ..tools.base import ToolSpec
 from .capture import BLOCK_SAMPLES, SAMPLE_RATE_HZ, pcm16_to_wav_bytes
 from .tts_dsp import VOICE_NAME_MAP, DecodedPcm, StarkVoiceDsp, decode_wav_bytes
@@ -148,6 +149,7 @@ class LiveServerEvent:
     turn_complete: bool = False
     tool_calls: list[LiveToolCallItem] = field(default_factory=list)
     tool_call_cancellation_ids: list[str] = field(default_factory=list)
+    usage_metadata: dict[str, Any] | None = None
     error: str = ""
 
 
@@ -312,6 +314,10 @@ class GeminiLiveSession:
         self._cancel_evt = threading.Event()
         self._closed = False
         self._send_lock = asyncio.Lock()
+        self._reported_prompt_tokens = 0
+        self._reported_cached_tokens = 0
+        self._reported_output_tokens = 0
+        self._reported_thought_tokens = 0
 
     def cancel(self) -> None:
         self._cancel_evt.set()
@@ -359,6 +365,10 @@ class GeminiLiveSession:
         stop_mic_evt = threading.Event()
         user_parts: list[str] = []
         assistant_parts: list[str] = []
+        turn_prompt_delta = 0
+        turn_cached_delta = 0
+        turn_output_delta = 0
+        turn_thought_delta = 0
 
         buffered_chunks: list[np.ndarray] = []
         speech_started = False
@@ -487,6 +497,7 @@ class GeminiLiveSession:
 
         async def _receiver_loop() -> None:
             nonlocal emitted_audio, speech_started, ws_failed, ws_error, executed_any_tool
+            nonlocal turn_prompt_delta, turn_cached_delta, turn_output_delta, turn_thought_delta
             pending_post_tool_audio = False
             try:
                 while not self._cancel_evt.is_set() and not turn_done_evt.is_set():
@@ -504,6 +515,30 @@ class GeminiLiveSession:
                         break
 
                     ev = GeminiLiveClient.parse_server_message(raw)
+                    if ev.usage_metadata is not None:
+                        u = extract_gemini_usage({"usageMetadata": ev.usage_metadata})
+                        if u is not None:
+                            p_tok, c_tok, o_tok, th_tok = u
+                            if (
+                                p_tok >= self._reported_prompt_tokens
+                                and c_tok >= self._reported_cached_tokens
+                                and o_tok >= self._reported_output_tokens
+                                and th_tok >= self._reported_thought_tokens
+                            ):
+                                turn_prompt_delta += p_tok - self._reported_prompt_tokens
+                                turn_cached_delta += c_tok - self._reported_cached_tokens
+                                turn_output_delta += o_tok - self._reported_output_tokens
+                                turn_thought_delta += th_tok - self._reported_thought_tokens
+                            else:
+                                turn_prompt_delta += p_tok
+                                turn_cached_delta += c_tok
+                                turn_output_delta += o_tok
+                                turn_thought_delta += th_tok
+                            self._reported_prompt_tokens = p_tok
+                            self._reported_cached_tokens = c_tok
+                            self._reported_output_tokens = o_tok
+                            self._reported_thought_tokens = th_tok
+
                     if ev.error:
                         ws_failed = True
                         ws_error = ev.error
@@ -603,6 +638,14 @@ class GeminiLiveSession:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(cap_task, send_task, recv_task, return_exceptions=True)
+            if (turn_prompt_delta + turn_cached_delta + turn_output_delta + turn_thought_delta) > 0:
+                emit_token_usage(
+                    self.model,
+                    prompt_tokens=turn_prompt_delta,
+                    output_tokens=turn_output_delta,
+                    thought_tokens=turn_thought_delta,
+                    cached_tokens=turn_cached_delta,
+                )
 
         fallback_wav: bytes | None = None
         if not emitted_audio and buffered_chunks:
@@ -847,6 +890,10 @@ class GeminiLiveClient:
         cancel = data.get("toolCallCancellation")
         if isinstance(cancel, dict) and isinstance(cancel.get("ids"), list):
             ev.tool_call_cancellation_ids = [str(x) for x in cancel["ids"]]
+
+        um = data.get("usageMetadata")
+        if isinstance(um, dict):
+            ev.usage_metadata = um
 
         return ev
 

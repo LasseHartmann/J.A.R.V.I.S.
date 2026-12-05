@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.7.0"
-    assert is_newer_version("5.8.0", "5.7.0") is True
-    assert is_newer_version("5.10.0", "5.7.0") is True
-    assert is_newer_version("5.7.0", "5.7.0") is False
-    assert is_newer_version("5.6.1", "5.7.0") is False
+    assert __version__ == "5.8.0"
+    assert is_newer_version("5.9.0", "5.8.0") is True
+    assert is_newer_version("5.10.0", "5.8.0") is True
+    assert is_newer_version("5.8.0", "5.8.0") is False
+    assert is_newer_version("5.7.1", "5.8.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.7.0"
-        assert body["build"] == 36
+        assert body["version"] == "5.8.0"
+        assert body["build"] == 37
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -5153,6 +5153,419 @@ async def test_v570_first_class_on_screen_text_boxes(
         prompt_txt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [])
         assert "add_text_box" in prompt_txt
     db.close()
+
+
+def test_v580_max_agent_steps_and_cost_currency_settings_and_global_sync(tmp_path: Path) -> None:
+    """Tests max_agent_steps clamping (2..50), cost_currency EUR default + USD/GBP switching, and GLOBAL_CONFIG_KEYS."""
+    from jarvis_win.config import (
+        GLOBAL_CONFIG_KEYS,
+        MAX_AGENT_STEPS,
+        MIN_AGENT_STEPS,
+        VALID_COST_CURRENCIES,
+    )
+
+    assert MIN_AGENT_STEPS == 2
+    assert MAX_AGENT_STEPS == 50
+    assert VALID_COST_CURRENCIES == ("EUR", "USD", "GBP")
+    assert "max_agent_steps" in GLOBAL_CONFIG_KEYS
+    assert "cost_currency" in GLOBAL_CONFIG_KEYS
+
+    cfg_path = tmp_path / "v580_settings.json"
+    store = SettingsStore(cfg_path)
+    assert store.current.max_agent_steps == 14
+    assert store.current.cost_currency == "EUR"
+
+    # Setting up to 50 succeeds; out-of-range values clamp cleanly to 2..50
+    store.update({"max_agent_steps": 50, "cost_currency": "usd"})
+    assert store.current.max_agent_steps == 50
+    assert store.current.cost_currency == "USD"
+
+    store.update({"max_agent_steps": 120, "cost_currency": "gbp"})
+    assert store.current.max_agent_steps == 50
+    assert store.current.cost_currency == "GBP"
+
+    store.update({"max_agent_steps": 0, "cost_currency": "JPY"})
+    assert store.current.max_agent_steps == 2
+    assert store.current.cost_currency == "EUR"  # Invalid currency falls back to EUR
+
+    # Both keys are exported in global_config_dict() for encrypted mesh sync
+    store.update({"max_agent_steps": 38, "cost_currency": "GBP"})
+    gcfg = store.current.global_config_dict()
+    assert gcfg["max_agent_steps"] == 38
+    assert gcfg["cost_currency"] == "GBP"
+
+    # Clamping & normalization also enforced in _load() on tampered disk settings.json
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw["max_agent_steps"] = 999
+    raw["cost_currency"] = "chf"
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = SettingsStore(cfg_path)
+    assert reloaded.current.max_agent_steps == 50
+    assert reloaded.current.cost_currency == "EUR"
+
+    raw["max_agent_steps"] = -5
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded_low = SettingsStore(cfg_path)
+    assert reloaded_low.current.max_agent_steps == 2
+
+
+def test_v580_token_pricing_currency_formatting_and_thinking_non_double_count() -> None:
+    """Tests token_usage.py pricing across all model families, local $0, EUR/USD/GBP formatting, and non-double-counted thinking tokens."""
+    from jarvis_win.agent.token_usage import (
+        CURRENCY_META,
+        calculate_cost_usd,
+        convert_usd,
+        extract_gemini_usage,
+        extract_openai_usage,
+        format_currency_amount,
+        is_local_openai_endpoint,
+        normalize_currency,
+        resolve_model_pricing_usd,
+    )
+
+    assert CURRENCY_META["EUR"]["rate"] == pytest.approx(0.92)
+    assert CURRENCY_META["USD"]["rate"] == pytest.approx(1.00)
+    assert CURRENCY_META["GBP"]["rate"] == pytest.approx(0.79)
+    assert normalize_currency(None) == "EUR"
+    assert normalize_currency("invalid") == "EUR"
+    assert normalize_currency("usd") == "USD"
+    assert normalize_currency("gbp") == "GBP"
+
+    # Pricing table across all required families
+    assert resolve_model_pricing_usd("gemini-4-carbon") == (4.00, 20.00, 0.40)
+    assert resolve_model_pricing_usd("gemini-4-neon") == (3.00, 15.00, 0.30)
+    assert resolve_model_pricing_usd("gemini-4-hydrogen") == (1.50, 7.50, 0.15)
+    assert resolve_model_pricing_usd("gemini-4-live") == (1.50, 7.50, 0.15)
+    assert resolve_model_pricing_usd("gemini-3.8-live") == (0.75, 3.75, 0.075)
+    assert resolve_model_pricing_usd("gemini-2.5-flash-native-audio-preview-12-2025") == (0.75, 3.75, 0.075)
+    assert resolve_model_pricing_usd("gemini-3.8-flash-lite-tts") == (0.50, 10.00, 0.05)
+    assert resolve_model_pricing_usd("gemini-3.5-flash-lite") == (0.30, 2.50, 0.03)
+    assert resolve_model_pricing_usd("gemini-2.5-flash") == (0.75, 3.75, 0.075)
+    assert resolve_model_pricing_usd("gemini-2.5-pro") == (2.00, 12.00, 0.20)
+    assert resolve_model_pricing_usd("gpt-4o-mini") == (0.15, 0.60, 0.075)
+    assert resolve_model_pricing_usd("gpt-4o") == (2.50, 10.00, 1.25)
+    assert resolve_model_pricing_usd("custom-unknown-model") == (1.00, 5.00, 0.10)
+
+    # Local Ollama / localhost endpoint always $0.00
+    assert resolve_model_pricing_usd("llama3.2", is_local_endpoint=True) == (0.0, 0.0, 0.0)
+    assert calculate_cost_usd("gemini-4-carbon", 1_000_000, 500_000, is_local_endpoint=True) == 0.0
+    assert is_local_openai_endpoint("http://127.0.0.1:11434/v1") is True
+    assert is_local_openai_endpoint("http://localhost:1234/v1") is True
+    assert is_local_openai_endpoint("https://api.openai.com/v1") is False
+
+    # Cost calculation with cached input tokens
+    # gemini-4-hydrogen: 600k uncached * 1.50 + 400k cached * 0.15 + (200k out + 100k thought) * 7.50 = 0.90 + 0.06 + 2.25 = $3.21
+    cost_h = calculate_cost_usd(
+        "gemini-4-hydrogen",
+        prompt_tokens=1_000_000,
+        output_tokens=200_000,
+        thought_tokens=100_000,
+        cached_tokens=400_000,
+    )
+    assert cost_h == pytest.approx(3.21)
+
+    # Currency conversion & dynamic decimal formatting (<0.01 -> 4 dec, <1.00 -> 3 dec, >=1.00 -> 2 dec)
+    assert convert_usd(10.0, "EUR") == pytest.approx(9.20)
+    assert convert_usd(10.0, "USD") == pytest.approx(10.00)
+    assert convert_usd(10.0, "GBP") == pytest.approx(7.90)
+    assert format_currency_amount(0.0, "EUR") == "€0.0000"
+    assert format_currency_amount(0.005, "USD") == "$0.0050"
+    assert format_currency_amount(0.005, "EUR") == "€0.0046"
+    assert format_currency_amount(0.20, "EUR") == "€0.184"
+    assert format_currency_amount(0.20, "GBP") == "£0.158"
+    assert format_currency_amount(2.50, "USD") == "$2.50"
+    assert format_currency_amount(2.50, "EUR") == "€2.30"
+    assert format_currency_amount(2.50, "GBP") == "£1.98"
+
+    # Thinking token non-double-counting:
+    # Case 1: candidatesTokenCount (500) ALREADY includes thoughtsTokenCount (200) -> prompt+cand == total (1500)
+    u_incl = extract_gemini_usage(
+        {
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 250,
+                "candidatesTokenCount": 500,
+                "thoughtsTokenCount": 200,
+                "totalTokenCount": 1500,
+            }
+        }
+    )
+    assert u_incl == (1000, 250, 300, 200)
+    assert (u_incl[2] + u_incl[3]) == 500
+
+    # Case 2: candidatesTokenCount (300) EXCLUDES thoughtsTokenCount (200) -> prompt+cand (1300) < total (1500)
+    u_excl = extract_gemini_usage(
+        {
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "candidatesTokenCount": 300,
+                "thoughtsTokenCount": 200,
+                "totalTokenCount": 1500,
+            }
+        }
+    )
+    assert u_excl == (1000, 0, 300, 200)
+    assert (u_excl[2] + u_excl[3]) == 500
+
+    # OpenAI usage extraction including cached & reasoning tokens
+    u_oai = extract_openai_usage(
+        {
+            "usage": {
+                "prompt_tokens": 800,
+                "completion_tokens": 400,
+                "prompt_tokens_details": {"cached_tokens": 300},
+                "completion_tokens_details": {"reasoning_tokens": 150},
+            }
+        }
+    )
+    assert u_oai == (800, 300, 250, 150)
+
+
+def test_v580_crdt_mesh_token_usage_sync_isolation_and_reset_propagation(tmp_path: Path) -> None:
+    """Tests mesh_token_usage CRDT recording, idempotent multi-device sync without double counting, mesh isolation, and reset_epoch_ms propagation."""
+    db_pc = JarvisDatabase(tmp_path / "pc_tok.db")
+    db_phone = JarvisDatabase(tmp_path / "phone_tok.db")
+
+    # Record usage on PC and Phone inside mesh_alpha
+    db_pc.record_token_usage(
+        mesh_id="mesh_alpha",
+        device_id="dev_pc",
+        device_name="Workstation",
+        platform="windows",
+        model="gemini-4-hydrogen",
+        prompt_tokens=2000,
+        output_tokens=600,
+        thought_tokens=200,
+        cached_tokens=400,
+        cost_usd=0.010,
+    )
+    db_pc.record_token_usage(
+        mesh_id="mesh_alpha",
+        device_id="dev_pc",
+        device_name="Workstation",
+        platform="windows",
+        model="gemini-3.8-flash-lite-tts",
+        prompt_tokens=500,
+        output_tokens=100,
+        cost_usd=0.002,
+    )
+    db_phone.record_token_usage(
+        mesh_id="mesh_alpha",
+        device_id="dev_phone",
+        device_name="Pocket Phone",
+        platform="android",
+        model="gemini-4-live",
+        prompt_tokens=1500,
+        output_tokens=400,
+        cost_usd=0.006,
+    )
+    # Record unrelated usage in a DIFFERENT mesh_id -> must stay completely isolated!
+    db_pc.record_token_usage(
+        mesh_id="mesh_beta",
+        device_id="dev_pc",
+        device_name="Workstation",
+        platform="windows",
+        model="gemini-4-carbon",
+        prompt_tokens=9000,
+        output_tokens=3000,
+        cost_usd=0.990,
+    )
+
+    # Bidirectional CRDT merge (repeated 3x to prove idempotency & zero double counting!)
+    for _ in range(3):
+        db_pc.merge_sync_snapshot(db_phone.export_sync_snapshot())
+        db_phone.merge_sync_snapshot(db_pc.export_sync_snapshot())
+
+    # Second identical merge must report 0 changes
+    noop = db_pc.merge_sync_snapshot(db_phone.export_sync_snapshot())
+    assert noop["token_usage"] == 0
+
+    sum_pc_eur = db_pc.get_mesh_token_summary("mesh_alpha", currency="EUR")
+    sum_ph_eur = db_phone.get_mesh_token_summary("mesh_alpha", currency="EUR")
+    assert sum_pc_eur["total_cost_usd"] == pytest.approx(0.018)
+    assert sum_ph_eur["total_cost_usd"] == pytest.approx(0.018)
+    assert sum_pc_eur["currency"] == "EUR"
+    assert sum_pc_eur["currency_symbol"] == "€"
+    assert sum_pc_eur["formatted_total"] == "€0.017"  # 0.018 * 0.92 = 0.01656 -> €0.017
+    assert sum_pc_eur["prompt_tokens"] == 4000
+    assert sum_pc_eur["output_tokens"] == 1100
+    assert sum_pc_eur["thought_tokens"] == 200
+    assert sum_pc_eur["total_tokens"] == 5300
+    assert sum_pc_eur["request_count"] == 3
+    assert [d["device_id"] for d in sum_pc_eur["devices"]] == ["dev_pc", "dev_phone"]
+    assert [m["model"] for m in sum_pc_eur["models"]] == [
+        "gemini-4-hydrogen",
+        "gemini-4-live",
+        "gemini-3.8-flash-lite-tts",
+    ]
+
+    # Switching currency view formats identically from stored USD
+    sum_usd = db_pc.get_mesh_token_summary("mesh_alpha", currency="USD")
+    sum_gbp = db_pc.get_mesh_token_summary("mesh_alpha", currency="GBP")
+    assert sum_usd["formatted_total"] == "$0.018"
+    assert sum_gbp["formatted_total"] == "£0.014"
+
+    # mesh_beta stayed 100% isolated from mesh_alpha
+    sum_beta = db_pc.get_mesh_token_summary("mesh_beta", currency="USD")
+    assert sum_beta["total_cost_usd"] == pytest.approx(0.990)
+    assert sum_beta["request_count"] == 1
+
+    # Capture stale pre-reset phone snapshot before resetting on PC
+    stale_phone_snap = db_phone.export_sync_snapshot()
+
+    # Reset mesh_alpha on PC -> propagates to phone via reset_epoch_ms without affecting mesh_beta!
+    reset_summary = db_pc.reset_mesh_token_usage("mesh_alpha", "dev_pc", "Workstation", "windows", currency="EUR")
+    assert reset_summary["total_cost_usd"] == 0.0
+    assert reset_summary["total_tokens"] == 0
+    assert reset_summary["request_count"] == 0
+    assert reset_summary["reset_epoch_ms"] > 0
+
+    # Sync reset to phone -> phone zeroes its mesh_alpha rows!
+    merged_reset = db_phone.merge_sync_snapshot(db_pc.export_sync_snapshot())
+    assert merged_reset["token_usage"] >= 1
+    phone_after_reset = db_phone.get_mesh_token_summary("mesh_alpha", currency="EUR")
+    assert phone_after_reset["total_cost_usd"] == 0.0
+    assert phone_after_reset["total_tokens"] == 0
+    assert phone_after_reset["reset_epoch_ms"] == reset_summary["reset_epoch_ms"]
+
+    # Stale pre-reset snapshot arriving later MUST be ignored (never resurrect wiped spend!)
+    stale_merge = db_pc.merge_sync_snapshot(stale_phone_snap)
+    assert stale_merge["token_usage"] == 0
+    assert db_pc.get_mesh_token_summary("mesh_alpha")["total_cost_usd"] == 0.0
+
+    # New post-reset usage on phone inherits new reset_epoch_ms and syncs cleanly to PC!
+    db_phone.record_token_usage(
+        mesh_id="mesh_alpha",
+        device_id="dev_phone",
+        device_name="Pocket Phone",
+        platform="android",
+        model="gemini-4-hydrogen",
+        prompt_tokens=1000,
+        output_tokens=200,
+        cost_usd=0.003,
+    )
+    db_pc.merge_sync_snapshot(db_phone.export_sync_snapshot())
+    after_new = db_pc.get_mesh_token_summary("mesh_alpha", currency="USD")
+    assert after_new["total_cost_usd"] == pytest.approx(0.003)
+    assert after_new["request_count"] == 1
+
+    # mesh_beta is still completely untouched by mesh_alpha's reset!
+    assert db_pc.get_mesh_token_summary("mesh_beta", currency="USD")["total_cost_usd"] == pytest.approx(0.990)
+
+    db_pc.close()
+    db_phone.close()
+
+
+@pytest.mark.asyncio
+async def test_v580_orchestrator_dynamic_max_steps_live_usage_and_rest_ws_endpoints(tmp_path: Path) -> None:
+    """Tests dynamic max_agent_steps up to 50 in orchestrator, Live usageMetadata parsing, /about + /ui/bootstrap + POST /token-usage/reset + WS events."""
+    from jarvis_win.agent.gemini_client import LlmResponse, ToolCall
+    from jarvis_win.agent.token_usage import emit_token_usage
+    from jarvis_win.audio.gemini_live import GeminiLiveClient, GeminiLiveSession
+
+    # 1) Orchestrator honors max_agent_steps > 14 (e.g. 20 steps) cleanly
+    store = SettingsStore(tmp_path / "v580_rt_settings.json")
+    store.update(
+        {
+            "gemini_api_key": "fake-key",
+            "max_agent_steps": 20,
+            "cost_currency": "EUR",
+            "tts_enabled": False,
+            "sound_effects_enabled": False,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "v580_rt.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+
+    call_count = 0
+
+    class _TwentyStepClient:
+        async def complete_streaming(self, _sys, _msgs, _tools, _on_delta=None):
+            nonlocal call_count
+            call_count += 1
+            if call_count < 18:
+                return LlmResponse(
+                    text="",
+                    tool_calls=[ToolCall(id=f"tc_{call_count}", name="pc_get_telemetry", arguments={})],
+                )
+            return LlmResponse(text="Completed 18 autonomous steps cleanly.")
+
+    app.state.runtime.orchestrator.build_llm_client = lambda **_kw: _TwentyStepClient()  # type: ignore[assignment]
+    reply = await app.state.runtime.orchestrator.run_text_directive(
+        "Perform a deep 18-step hardware audit sequence", speak=False
+    )
+    assert "18 autonomous steps" in reply
+    assert call_count == 18
+
+    # 2) Live usageMetadata parsing & delta emission without double counting
+    ev = GeminiLiveClient.parse_server_message(
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {
+                    "promptTokenCount": 1200,
+                    "responseTokenCount": 400,
+                    "thoughtsTokenCount": 100,
+                    "totalTokenCount": 1600,
+                },
+            }
+        )
+    )
+    assert ev.turn_complete is True
+    assert ev.usage_metadata is not None
+    assert ev.usage_metadata["promptTokenCount"] == 1200
+
+    # 3) REST endpoints (/ui/about, /about, /ui/bootstrap, PATCH /ui/settings currency switch, POST /token-usage/reset) + /ws/ui live updates
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/ui") as ui_ws:
+            init_ev = json.loads(ui_ws.receive_text())
+            assert init_ev["type"] == "init"
+            assert init_ev["token_usage"]["currency"] == "EUR"
+            assert init_ev["token_usage"]["total_cost_usd"] == 0.0
+
+            # Emit token usage via global sink -> persisted in DB + broadcast to /ws/ui!
+            emit_token_usage(
+                "gemini-4-neon",
+                prompt_tokens=100_000,
+                output_tokens=20_000,
+                thought_tokens=10_000,
+                cached_tokens=0,
+            )
+            ws_ev = json.loads(ui_ws.receive_text())
+            assert ws_ev["type"] == "token_usage_updated"
+            # neon: 0.1M * 3.00 + 0.03M * 15.00 = 0.30 + 0.45 = $0.75 USD -> €0.690
+            assert ws_ev["token_usage"]["total_cost_usd"] == pytest.approx(0.75)
+            assert ws_ev["token_usage"]["formatted_total"] == "€0.690"
+
+            about_ui = client.get("/ui/about").json()
+            about_alias = client.get("/about").json()
+            boot = client.get("/ui/bootstrap").json()
+            for payload in (about_ui, about_alias, boot):
+                assert payload["token_usage"]["total_cost_usd"] == pytest.approx(0.75)
+                assert payload["token_usage"]["formatted_total"] == "€0.690"
+            assert about_ui["max_agent_steps"] == 20
+            assert about_ui["cost_currency"] == "EUR"
+
+            # Switch currency to USD via PATCH /ui/settings
+            patch_res = client.patch("/ui/settings", json={"cost_currency": "USD"}).json()
+            assert patch_res["ok"] is True
+            assert patch_res["settings"]["cost_currency"] == "USD"
+            assert patch_res["token_usage"]["formatted_total"] == "$0.750"
+
+            # Switch currency to GBP and verify /about reflects £
+            client.patch("/ui/settings", json={"cost_currency": "GBP"})
+            about_gbp = client.get("/about").json()
+            assert about_gbp["token_usage"]["currency"] == "GBP"
+            assert about_gbp["token_usage"]["formatted_total"] == "£0.593"  # 0.75 * 0.79 = 0.5925 -> £0.593
+
+            # Reset via POST /token-usage/reset -> zeroes spend & broadcasts token_usage_updated
+            reset_res = client.post("/token-usage/reset").json()
+            assert reset_res["ok"] is True
+            assert reset_res["token_usage"]["total_cost_usd"] == 0.0
+            assert reset_res["token_usage"]["total_tokens"] == 0
+            assert reset_res["token_usage"]["formatted_total"] == "£0.0000"
+            assert client.get("/about").json()["token_usage"]["request_count"] == 0
+
 
 
 

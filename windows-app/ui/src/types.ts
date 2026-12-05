@@ -58,6 +58,57 @@ export interface RelayProgressEvent {
 
 export type DeviceType = "desktop" | "laptop" | "phone" | "tablet" | "tv_hub" | "other";
 
+export type CostCurrency = "EUR" | "USD" | "GBP";
+
+export interface MeshTokenDeviceEntry {
+  device_id: string;
+  device_name: string;
+  platform: string;
+  prompt_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  request_count: number;
+  total_cost_usd: number;
+  total_cost_converted: number;
+  formatted_cost: string;
+  updated_at_ms: number;
+}
+
+export interface MeshTokenModelEntry {
+  model: string;
+  prompt_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  request_count: number;
+  cost_usd: number;
+  cost_converted: number;
+  formatted_cost: string;
+}
+
+export interface MeshTokenUsageSummary {
+  mesh_id: string;
+  currency: CostCurrency;
+  currency_symbol: string;
+  currency_name?: string;
+  exchange_rate?: number;
+  total_cost_usd: number;
+  total_cost_converted: number;
+  formatted_total: string;
+  prompt_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  request_count: number;
+  reset_epoch_ms: number;
+  devices: MeshTokenDeviceEntry[];
+  models: MeshTokenModelEntry[];
+}
+
 export interface PerDeviceSettings {
   wake_word_enabled?: boolean;
   wake_word_model?: string;
@@ -108,6 +159,8 @@ export interface JarvisSettings {
   strong_model: string;
   live_voice_mode_enabled: boolean;
   live_voice_model: string;
+  max_agent_steps: number;
+  cost_currency: CostCurrency;
   open_ai_api_key: string;
   open_ai_base_url: string;
   open_ai_model: string;
@@ -175,9 +228,12 @@ export interface AboutInfo {
   strong_model: string;
   live_voice_mode_enabled?: boolean;
   live_voice_model?: string;
+  max_agent_steps?: number;
+  cost_currency?: CostCurrency;
   voice_engine: string;
   tools_count: number;
   desktop_interactive?: boolean;
+  token_usage?: MeshTokenUsageSummary;
 }
 
 export interface UpdateCheckResult {

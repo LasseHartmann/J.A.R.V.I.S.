@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.AuditLogEntry
+import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisMemory
@@ -84,11 +85,13 @@ import com.jarvis.assistant.agent.LiveVoiceModel
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
+import com.jarvis.assistant.agent.MeshTokenUsageSummary
 import com.jarvis.assistant.agent.PersonaStyle
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.SafetyMode
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.agent.ThinkingLevel
+import com.jarvis.assistant.agent.TokenUsageTracker
 import com.jarvis.assistant.agent.VoiceprintSensitivity
 import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.device.DeviceTelemetry
@@ -141,9 +144,12 @@ fun JarvisSheetHost(
     meshStatusMessage: String = "",
     registeredToolsCount: Int = 0,
     updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
+    meshTokenUsage: MeshTokenUsageSummary = MeshTokenUsageSummary(),
     accent: Color,
     onDismiss: () -> Unit,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onChangeCurrency: (CostCurrency) -> Unit = { c -> onUpdateSettings { it.copy(costCurrency = c) } },
+    onResetTokenUsage: () -> Unit = {},
     onTestVoice: (SpokenLanguage?) -> Unit,
     onRequestRuntimePermissions: () -> Unit,
     onRecordVoiceprintSample: () -> Unit = {},
@@ -245,7 +251,10 @@ fun JarvisSheetHost(
                     meshDevices = meshDevices,
                     registeredToolsCount = registeredToolsCount,
                     updateCheckUi = updateCheckUi,
+                    meshTokenUsage = meshTokenUsage,
                     accent = accent,
+                    onChangeCurrency = onChangeCurrency,
+                    onResetTokenUsage = onResetTokenUsage,
                     onCheckForUpdates = onCheckForUpdates
                 )
             }
@@ -584,7 +593,10 @@ private fun AboutJarvisSheetContent(
     meshDevices: List<MeshDeviceRecord>,
     registeredToolsCount: Int,
     updateCheckUi: UpdateCheckUiState,
+    meshTokenUsage: MeshTokenUsageSummary = MeshTokenUsageSummary(),
     accent: Color,
+    onChangeCurrency: (CostCurrency) -> Unit = {},
+    onResetTokenUsage: () -> Unit = {},
     onCheckForUpdates: () -> Unit
 ) {
     val context = LocalContext.current
@@ -659,6 +671,15 @@ private fun AboutJarvisSheetContent(
             color = JarvisPalette.TextSecondary
         )
     }
+
+    Spacer(Modifier.height(18.dp))
+    MeshTokenSpendCard(
+        settings = settings,
+        summary = meshTokenUsage,
+        accent = accent,
+        onChangeCurrency = onChangeCurrency,
+        onReset = onResetTokenUsage
+    )
 
     Spacer(Modifier.height(18.dp))
     Text("System Diagnostics", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
@@ -787,6 +808,207 @@ private fun AboutJarvisSheetContent(
         fontSize = 11.5.sp,
         color = JarvisPalette.TextTertiary
     )
+}
+
+@Composable
+private fun MeshTokenSpendCard(
+    settings: JarvisSettings,
+    summary: MeshTokenUsageSummary,
+    accent: Color,
+    onChangeCurrency: (CostCurrency) -> Unit,
+    onReset: () -> Unit
+) {
+    val currency = settings.costCurrency
+    val formattedTotal = TokenUsageTracker.formatCost(summary.totalCostUsd, currency)
+    val hasUsage = summary.totalTokens > 0L || summary.requestCount > 0L || summary.totalCostUsd > 0.0
+    val meshLabel = settings.meshId.trim().takeIf { it.isNotBlank() }?.let { id ->
+        if (id.length > 14) id.take(14) else id
+    } ?: "Active Mesh"
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = "Mesh Token Spend",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = JarvisPalette.TextSecondary
+        )
+        Text(
+            text = meshLabel,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            color = JarvisPalette.TextTertiary
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+
+    SheetGroupBox {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = formattedTotal,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = (-0.5).sp,
+                        color = accent
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "${TokenUsageTracker.formatTokenCount(summary.totalTokens)} tokens · ${summary.requestCount} requests",
+                        fontSize = 12.5.sp,
+                        color = JarvisPalette.TextSecondary
+                    )
+                }
+                TextButton(
+                    onClick = onReset,
+                    enabled = hasUsage,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "Reset",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (hasUsage) JarvisPalette.Danger else JarvisPalette.TextTertiary
+                    )
+                }
+            }
+
+            if (hasUsage) {
+                Spacer(Modifier.height(4.dp))
+                val breakdownParts = buildList {
+                    add("In ${TokenUsageTracker.formatTokenCount(summary.promptTokens)}")
+                    add("Out ${TokenUsageTracker.formatTokenCount(summary.outputTokens)}")
+                    if (summary.thoughtTokens > 0L) {
+                        add("Think ${TokenUsageTracker.formatTokenCount(summary.thoughtTokens)}")
+                    }
+                    if (summary.cachedTokens > 0L) {
+                        add("Cached ${TokenUsageTracker.formatTokenCount(summary.cachedTokens)}")
+                    }
+                }
+                Text(
+                    text = breakdownParts.joinToString(" · "),
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = JarvisPalette.TextTertiary
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            SegmentedRow(
+                options = CostCurrency.entries,
+                selected = currency,
+                labelOf = { "${it.code} ${it.symbol}" },
+                accent = accent,
+                onSelect = onChangeCurrency
+            )
+        }
+
+        val activeDevices = summary.devices.filter {
+            it.totalTokens > 0L || it.requestCount > 0L || it.totalCostUsd > 0.0
+        }
+        if (activeDevices.isNotEmpty()) {
+            SheetDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "By device",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = JarvisPalette.TextTertiary
+                )
+                activeDevices.forEach { dev ->
+                    val isSelf = dev.deviceId == settings.deviceId
+                    val label = dev.deviceName.ifBlank { dev.deviceId } + if (isSelf) " (this)" else ""
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 13.sp,
+                            color = JarvisPalette.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${TokenUsageTracker.formatTokenCount(dev.totalTokens)} tok · ${TokenUsageTracker.formatCost(dev.totalCostUsd, currency)}",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = JarvisPalette.TextSecondary
+                        )
+                    }
+                }
+            }
+        }
+
+        if (summary.models.isNotEmpty()) {
+            SheetDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Top models",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = JarvisPalette.TextTertiary
+                )
+                summary.models.take(5).forEach { m ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = m.model,
+                            fontSize = 12.5.sp,
+                            color = JarvisPalette.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${TokenUsageTracker.formatTokenCount(m.totalTokens)} · ${TokenUsageTracker.formatCost(m.costUsd, currency)}",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = JarvisPalette.TextSecondary
+                        )
+                    }
+                }
+            }
+        } else if (!hasUsage) {
+            SheetDivider()
+            Text(
+                text = "Tracks Gemini LLM, Live Voice, Neural TTS & OpenAI calls across all paired devices in this mesh.",
+                fontSize = 12.sp,
+                color = JarvisPalette.TextTertiary,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
+            )
+        }
+    }
 }
 
 @Composable
@@ -1342,17 +1564,30 @@ private fun SafetySheetContent(
     }
 
     Spacer(Modifier.height(14.dp))
-    Text(
-        text = "Max autonomous screen steps  ${settings.maxAgentSteps}",
-        fontSize = 12.5.sp,
-        color = JarvisPalette.TextSecondary
-    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = "Max autonomous screen steps",
+            fontSize = 12.5.sp,
+            color = JarvisPalette.TextSecondary
+        )
+        Text(
+            text = "${settings.maxAgentSteps.coerceIn(2, 50)} / 50",
+            fontSize = 12.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            color = accent
+        )
+    }
     @Suppress("DEPRECATION")
     Slider(
-        value = settings.maxAgentSteps.toFloat(),
-        onValueChange = { v -> onUpdateSettings { it.copy(maxAgentSteps = v.roundToInt()) } },
-        valueRange = 2f..20f,
-        steps = 17,
+        value = settings.maxAgentSteps.coerceIn(2, 50).toFloat(),
+        onValueChange = { v -> onUpdateSettings { it.copy(maxAgentSteps = v.roundToInt().coerceIn(2, 50)) } },
+        valueRange = 2f..50f,
+        steps = 47,
         colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent, inactiveTrackColor = JarvisPalette.Elevated)
     )
 

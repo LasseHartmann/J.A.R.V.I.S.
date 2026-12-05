@@ -8,8 +8,11 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.util.Log
+import com.jarvis.assistant.agent.ExtractedTokenUsage
 import com.jarvis.assistant.agent.JarvisLanguageDetector
 import com.jarvis.assistant.agent.JarvisState
+import com.jarvis.assistant.agent.LiveTokenDeltaTracker
+import com.jarvis.assistant.agent.TokenUsageTracker
 import com.jarvis.assistant.agent.ToolCall
 import com.jarvis.assistant.agent.ToolExecutionTrace
 import com.jarvis.assistant.agent.ToolResult
@@ -54,6 +57,7 @@ sealed class LiveServerEvent {
     data class OutputTranscript(val text: String) : LiveServerEvent()
     data class InputTranscript(val text: String) : LiveServerEvent()
     data class ToolCalls(val calls: List<ToolCall>) : LiveServerEvent()
+    data class UsageMetadata(val usage: ExtractedTokenUsage) : LiveServerEvent()
     data object Interrupted : LiveServerEvent()
     data object TurnComplete : LiveServerEvent()
     data class GoAway(val timeLeft: String) : LiveServerEvent()
@@ -305,6 +309,18 @@ class GeminiLiveClient(
 
             val playbackQueue = Channel<LiveServerEvent.AudioChunk>(Channel.UNLIMITED)
             val playbackPaused = AtomicBoolean(false)
+            val usageDeltaTracker = LiveTokenDeltaTracker()
+            val emitLiveUsageDelta: () -> Unit = {
+                usageDeltaTracker.flushDelta()?.let { delta ->
+                    TokenUsageTracker.emit(
+                        model = connectedModel,
+                        promptTokens = delta.promptTokens,
+                        outputTokens = delta.outputTokens,
+                        thoughtTokens = delta.thoughtTokens,
+                        cachedTokens = delta.cachedTokens
+                    )
+                }
+            }
             var turnCompleted = false
             var sessionError: String? = null
 
@@ -550,7 +566,12 @@ class GeminiLiveClient(
                                 }
                             }
 
+                            is LiveServerEvent.UsageMetadata -> {
+                                usageDeltaTracker.observe(ev.usage)
+                            }
+
                             is LiveServerEvent.ToolCalls -> {
+                                emitLiveUsageDelta()
                                 hasExecutedTool.set(true)
                                 pendingPostToolAudio = true
                                 pauseMicForTool.set(true)
@@ -573,6 +594,7 @@ class GeminiLiveClient(
                             }
 
                             LiveServerEvent.TurnComplete -> {
+                                emitLiveUsageDelta()
                                 // Gemini 4 Live emits an in-flight turnComplete right after toolCall before
                                 // generating the spoken post-tool reply; skip that stale frame once.
                                 if (pendingPostToolAudio) {
@@ -605,6 +627,7 @@ class GeminiLiveClient(
                         }
                     }
                 } finally {
+                    emitLiveUsageDelta()
                     idleWatchdogJob.cancel()
                     micJob.cancel()
                     playbackQueue.close()
@@ -1042,6 +1065,10 @@ class GeminiLiveClient(
 
             root.optJSONObject("goAway")?.let { ga ->
                 out.add(LiveServerEvent.GoAway(ga.optString("timeLeft", "")))
+            }
+
+            TokenUsageTracker.extractGeminiUsage(root)?.let { usage ->
+                out.add(LiveServerEvent.UsageMetadata(usage))
             }
 
             root.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { fcArr ->

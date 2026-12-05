@@ -42,6 +42,8 @@ class OpenAiCompatibleLlmClient(
                 }.getOrDefault(bodyStr.take(200))
                 throw IOException("LLM API error (${response.code}): ${err.ifBlank { "HTTP ${response.code}" }}")
             }
+            val effectiveModel = model.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultModel }
+            TokenUsageTracker.emitFromOpenAiResponse(effectiveModel, bodyStr, baseUrl)
             parseResponseBody(bodyStr)
         }
     }

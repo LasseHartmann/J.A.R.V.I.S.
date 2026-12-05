@@ -255,6 +255,24 @@ enum class VoiceprintSensitivity(
     STRICT("Strict", "High-security biometric match", 0.58f)
 }
 
+enum class CostCurrency(
+    val code: String,
+    val symbol: String,
+    val usdRate: Double,
+    val displayName: String
+) {
+    EUR("EUR", "€", 0.92, "Euro (€)"),
+    USD("USD", "$", 1.00, "US Dollar ($)"),
+    GBP("GBP", "£", 0.79, "British Pound (£)");
+
+    companion object {
+        fun fromCode(raw: String?): CostCurrency {
+            val norm = raw?.trim()?.uppercase().orEmpty()
+            return entries.firstOrNull { it.code == norm || it.name == norm } ?: EUR
+        }
+    }
+}
+
 enum class RiskLevel {
     SAFE,
     SENSITIVE,
@@ -376,6 +394,7 @@ data class JarvisSettings(
     val soundEffectsEnabled: Boolean = true,
     val localReflexFirst: Boolean = true,
     val maxAgentSteps: Int = 10,
+    val costCurrency: CostCurrency = CostCurrency.EUR,
     val continuousConversation: Boolean = true,
     val autoDismissAfterReply: Boolean = true,
     val showOverlayCaptions: Boolean = false,

@@ -15,6 +15,12 @@ from typing import Any, Callable
 import httpx
 
 from ..tools.base import ToolSpec
+from .token_usage import (
+    emit_token_usage,
+    extract_gemini_usage,
+    extract_openai_usage,
+    is_local_openai_endpoint,
+)
 
 log = logging.getLogger("jarvis.llm")
 
@@ -310,6 +316,7 @@ class GeminiClient:
                 raw_parts = []
                 block_reason = ""
                 finish_reason = ""
+                last_usage_chunk: dict[str, Any] | None = None
                 async with client.stream(
                     "POST", url, json=payload, headers={"Accept": "text/event-stream"}
                 ) as resp:
@@ -343,6 +350,8 @@ class GeminiClient:
                             chunk = json.loads(data_str)
                         except Exception:
                             continue
+                        if isinstance(chunk.get("usageMetadata"), dict):
+                            last_usage_chunk = chunk
                         cands = chunk.get("candidates") or []
                         if not cands:
                             br = (chunk.get("promptFeedback") or {}).get("blockReason") or ""
@@ -374,6 +383,17 @@ class GeminiClient:
                                 )
                         if delta_text and not tool_calls and on_text_delta is not None:
                             on_text_delta("".join(delta_text))
+
+                    if last_usage_chunk is not None:
+                        u = extract_gemini_usage(last_usage_chunk)
+                        if u is not None:
+                            emit_token_usage(
+                                self.model,
+                                prompt_tokens=u[0],
+                                output_tokens=u[2],
+                                thought_tokens=u[3],
+                                cached_tokens=u[1],
+                            )
 
                     full_text_attempt = "".join(spoken_parts).strip()
                     if (
@@ -459,6 +479,15 @@ class GeminiClient:
                 if resp.status_code >= 400:
                     raise RuntimeError(f"Gemini Vision error ({resp.status_code}): {_extract_error(resp.text)}")
                 data = resp.json()
+                u = extract_gemini_usage(data)
+                if u is not None:
+                    emit_token_usage(
+                        self.model,
+                        prompt_tokens=u[0],
+                        output_tokens=u[2],
+                        thought_tokens=u[3],
+                        cached_tokens=u[1],
+                    )
                 text = _parse_text_response(data)
                 if text:
                     return text
@@ -505,6 +534,15 @@ class GeminiClient:
             if resp.status_code >= 400:
                 raise RuntimeError(f"Gemini Search Grounding error ({resp.status_code}): {_extract_error(resp.text)}")
             data = resp.json()
+            u = extract_gemini_usage(data)
+            if u is not None:
+                emit_token_usage(
+                    self.model,
+                    prompt_tokens=u[0],
+                    output_tokens=u[2],
+                    thought_tokens=u[3],
+                    cached_tokens=u[1],
+                )
             text = _parse_text_response(data)
             sources = _extract_grounding_sources(data)
             if sources:
@@ -553,6 +591,15 @@ class GeminiClient:
                 if resp.status_code >= 400:
                     raise RuntimeError(f"Gemini Deep Think error ({resp.status_code}): {_extract_error(resp.text)}")
                 data = resp.json()
+                u = extract_gemini_usage(data)
+                if u is not None:
+                    emit_token_usage(
+                        self.model,
+                        prompt_tokens=u[0],
+                        output_tokens=u[2],
+                        thought_tokens=u[3],
+                        cached_tokens=u[1],
+                    )
                 text = _parse_text_response(data)
                 if text:
                     return text
@@ -603,7 +650,17 @@ class GeminiClient:
                 resp = await client.post(url, json=body)
                 if resp.status_code >= 400:
                     return "UNKNOWN"
-                txt = _parse_text_response(resp.json()).strip().upper()
+                data = resp.json()
+                u = extract_gemini_usage(data)
+                if u is not None:
+                    emit_token_usage(
+                        self.model,
+                        prompt_tokens=u[0],
+                        output_tokens=u[2],
+                        thought_tokens=u[3],
+                        cached_tokens=u[1],
+                    )
+                txt = _parse_text_response(data).strip().upper()
                 if "APPROVE" in txt:
                     return "APPROVE"
                 if "REJECT" in txt:
@@ -729,6 +786,7 @@ class OpenAICompatibleClient:
 
         spoken_parts: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
+        last_usage_chunk: dict[str, Any] | None = None
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
             async with client.stream("POST", url, json=payload, headers=headers) as resp:
@@ -746,6 +804,8 @@ class OpenAICompatibleClient:
                         chunk = json.loads(data_str)
                     except Exception:
                         continue
+                    if isinstance(chunk.get("usage"), dict):
+                        last_usage_chunk = chunk
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
@@ -765,6 +825,18 @@ class OpenAICompatibleClient:
                             slot["name"] += str(fn["name"])
                         if fn.get("arguments"):
                             slot["arguments"] += str(fn["arguments"])
+
+        if last_usage_chunk is not None:
+            u = extract_openai_usage(last_usage_chunk)
+            if u is not None:
+                emit_token_usage(
+                    self.model,
+                    prompt_tokens=u[0],
+                    output_tokens=u[2],
+                    thought_tokens=u[3],
+                    cached_tokens=u[1],
+                    is_local_endpoint=is_local_openai_endpoint(self.base_url),
+                )
 
         tool_calls: list[ToolCall] = []
         for idx in sorted(tc_acc):

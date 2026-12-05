@@ -1,7 +1,7 @@
 """J.A.R.V.I.S. for Windows — Local AI Core & Unified N-Device Mesh Sidecar."""
 
-__version__ = "5.7.0"
-APP_BUILD = 36
+__version__ = "5.8.0"
+APP_BUILD = 37
 APP_NAME = "J.A.R.V.I.S."
 APP_ACRONYM = "Just A Really Versatile Intelligent System"
 REPO_URL = "https://github.com/LasseHartmann/J.A.R.V.I.S."

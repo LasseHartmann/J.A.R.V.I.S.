@@ -8,6 +8,268 @@ struct SyncMergeOutcome: Equatable, Sendable {
     var dismissedReminderUids: [String] = []
     var devicesChanged: Bool = false
     var remindersChanged: Bool = false
+    var tokenUsageChanged: Bool = false
+}
+
+struct MeshTokenModelBreakdown: Codable, Equatable, Sendable {
+    var promptTokens: Int64 = 0
+    var outputTokens: Int64 = 0
+    var thoughtTokens: Int64 = 0
+    var cachedTokens: Int64 = 0
+    var requestCount: Int64 = 0
+    var costUsd: Double = 0.0
+
+    enum CodingKeys: String, CodingKey {
+        case promptTokens = "prompt_tokens"
+        case outputTokens = "output_tokens"
+        case thoughtTokens = "thought_tokens"
+        case cachedTokens = "cached_tokens"
+        case requestCount = "request_count"
+        case costUsd = "cost_usd"
+    }
+
+    init(
+        promptTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        thoughtTokens: Int64 = 0,
+        cachedTokens: Int64 = 0,
+        requestCount: Int64 = 0,
+        costUsd: Double = 0.0
+    ) {
+        self.promptTokens = promptTokens
+        self.outputTokens = outputTokens
+        self.thoughtTokens = thoughtTokens
+        self.cachedTokens = cachedTokens
+        self.requestCount = requestCount
+        self.costUsd = costUsd
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        promptTokens = try c.decodeIfPresent(Int64.self, forKey: .promptTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        thoughtTokens = try c.decodeIfPresent(Int64.self, forKey: .thoughtTokens) ?? 0
+        cachedTokens = try c.decodeIfPresent(Int64.self, forKey: .cachedTokens) ?? 0
+        requestCount = try c.decodeIfPresent(Int64.self, forKey: .requestCount) ?? 0
+        costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd) ?? 0.0
+    }
+
+    func toWireDict() -> [String: Any] {
+        let out: [String: Any] = [
+            "prompt_tokens": promptTokens,
+            "output_tokens": outputTokens,
+            "thought_tokens": thoughtTokens,
+            "cached_tokens": cachedTokens,
+            "request_count": requestCount,
+            "cost_usd": costUsd
+        ]
+        return out
+    }
+}
+
+/// Persisted CRDT per-(mesh_id, device_id) token ledger row matching Windows & Android `mesh_token_usage`.
+struct MeshTokenUsageRecord: Codable, Equatable, Sendable {
+    var meshId: String
+    var deviceId: String
+    var deviceName: String
+    var platform: String
+    var promptTokens: Int64 = 0
+    var outputTokens: Int64 = 0
+    var thoughtTokens: Int64 = 0
+    var cachedTokens: Int64 = 0
+    var requestCount: Int64 = 0
+    var costUsd: Double = 0.0
+    var byModel: [String: MeshTokenModelBreakdown] = [:]
+    var resetEpochMs: Int64 = 0
+    var updatedAtMs: Int64 = 0
+
+    var totalTokens: Int64 {
+        promptTokens + outputTokens + thoughtTokens
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case meshId = "mesh_id"
+        case deviceId = "device_id"
+        case deviceName = "device_name"
+        case platform
+        case promptTokens = "prompt_tokens"
+        case outputTokens = "output_tokens"
+        case thoughtTokens = "thought_tokens"
+        case cachedTokens = "cached_tokens"
+        case requestCount = "request_count"
+        case costUsd = "cost_usd"
+        case byModel = "by_model"
+        case resetEpochMs = "reset_epoch_ms"
+        case updatedAtMs = "updated_at_ms"
+    }
+
+    init(
+        meshId: String,
+        deviceId: String,
+        deviceName: String,
+        platform: String,
+        promptTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        thoughtTokens: Int64 = 0,
+        cachedTokens: Int64 = 0,
+        requestCount: Int64 = 0,
+        costUsd: Double = 0.0,
+        byModel: [String: MeshTokenModelBreakdown] = [:],
+        resetEpochMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.meshId = meshId
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.platform = platform
+        self.promptTokens = promptTokens
+        self.outputTokens = outputTokens
+        self.thoughtTokens = thoughtTokens
+        self.cachedTokens = cachedTokens
+        self.requestCount = requestCount
+        self.costUsd = costUsd
+        self.byModel = byModel
+        self.resetEpochMs = resetEpochMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        meshId = try c.decodeIfPresent(String.self, forKey: .meshId) ?? "standalone"
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? deviceId
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? "unknown"
+        promptTokens = try c.decodeIfPresent(Int64.self, forKey: .promptTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        thoughtTokens = try c.decodeIfPresent(Int64.self, forKey: .thoughtTokens) ?? 0
+        cachedTokens = try c.decodeIfPresent(Int64.self, forKey: .cachedTokens) ?? 0
+        requestCount = try c.decodeIfPresent(Int64.self, forKey: .requestCount) ?? 0
+        costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd) ?? 0.0
+        byModel = try c.decodeIfPresent([String: MeshTokenModelBreakdown].self, forKey: .byModel) ?? [:]
+        resetEpochMs = try c.decodeIfPresent(Int64.self, forKey: .resetEpochMs) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+    }
+
+    func toWireDict() -> [String: Any] {
+        var modelDict: [String: Any] = [:]
+        for (modelName, breakdown) in byModel {
+            modelDict[modelName] = breakdown.toWireDict()
+        }
+        let byModelJson: String
+        if let jsonData = try? JSONSerialization.data(withJSONObject: modelDict, options: []),
+           let jsonStr = String(data: jsonData, encoding: .utf8) {
+            byModelJson = jsonStr
+        } else {
+            byModelJson = "{}"
+        }
+        let out: [String: Any] = [
+            "mesh_id": meshId,
+            "device_id": deviceId,
+            "device_name": deviceName,
+            "platform": platform,
+            "prompt_tokens": promptTokens,
+            "cached_tokens": cachedTokens,
+            "output_tokens": outputTokens,
+            "thought_tokens": thoughtTokens,
+            "request_count": requestCount,
+            "total_cost_usd": costUsd,
+            "by_model": modelDict,
+            "by_model_json": byModelJson,
+            "reset_epoch_ms": resetEpochMs,
+            "updated_at_ms": updatedAtMs
+        ]
+        return out
+    }
+
+    static func fromWireDict(_ dict: [String: Any]) -> MeshTokenUsageRecord? {
+        guard let rawDevId = dict["device_id"] as? String else { return nil }
+        let devId = rawDevId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !devId.isEmpty else { return nil }
+
+        let rawMeshId: String
+        if let m = dict["mesh_id"] as? String {
+            rawMeshId = m
+        } else {
+            rawMeshId = ""
+        }
+        let meshId = JarvisStore.normalizeMeshId(rawMeshId)
+
+        let rawName: String
+        if let n = dict["device_name"] as? String, !n.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawName = n.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let n = dict["display_name"] as? String, !n.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawName = n.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            rawName = devId
+        }
+
+        let rawPlatform: String
+        if let p = dict["platform"] as? String, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawPlatform = p.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            rawPlatform = "unknown"
+        }
+
+        let prompt = max(Int64(0), JarvisStore.int64InDict(dict, keys: ["prompt_tokens", "promptTokens"]))
+        let output = max(Int64(0), JarvisStore.int64InDict(dict, keys: ["output_tokens", "outputTokens"]))
+        let thought = max(Int64(0), JarvisStore.int64InDict(dict, keys: ["thought_tokens", "thinking_tokens", "thoughtTokens"]))
+        let cached = min(prompt, max(Int64(0), JarvisStore.int64InDict(dict, keys: ["cached_tokens", "cachedTokens"])))
+        let reqCount = max(Int64(0), JarvisStore.int64InDict(dict, keys: ["request_count", "requests", "requestCount"]))
+        let cost = max(0.0, JarvisStore.doubleInDict(dict, keys: ["total_cost_usd", "cost_usd", "totalCostUsd", "costUsd"]))
+        let resetEpoch = max(Int64(0), JarvisStore.int64InDict(dict, keys: ["reset_epoch_ms", "resetEpochMs"]))
+        let updatedAt = max(Int64(0), JarvisStore.int64InDict(dict, keys: ["updated_at_ms", "updatedAtMs"]))
+
+        var parsedModels: [String: MeshTokenModelBreakdown] = [:]
+        var rawModelsDict: [String: Any]? = nil
+        let modelKeys = ["by_model", "by_model_json", "models", "models_json", "model_breakdown", "model_breakdown_json"]
+        for key in modelKeys {
+            if let d = dict[key] as? [String: Any] {
+                rawModelsDict = d
+                break
+            } else if let s = dict[key] as? String,
+                      let data = s.data(using: .utf8),
+                      let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                rawModelsDict = d
+                break
+            }
+        }
+        if let rawModelsDict {
+            for (modelKey, val) in rawModelsDict {
+                let cleanKey = modelKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanKey.isEmpty, let entry = val as? [String: Any] else { continue }
+                let mPrompt = max(Int64(0), JarvisStore.int64InDict(entry, keys: ["prompt_tokens", "promptTokens"]))
+                let mOutput = max(Int64(0), JarvisStore.int64InDict(entry, keys: ["output_tokens", "outputTokens"]))
+                let mThought = max(Int64(0), JarvisStore.int64InDict(entry, keys: ["thought_tokens", "thinking_tokens", "thoughtTokens"]))
+                let mCached = min(mPrompt, max(Int64(0), JarvisStore.int64InDict(entry, keys: ["cached_tokens", "cachedTokens"])))
+                let mReqs = max(Int64(0), JarvisStore.int64InDict(entry, keys: ["request_count", "requests", "requestCount"]))
+                let mCost = max(0.0, JarvisStore.doubleInDict(entry, keys: ["cost_usd", "costUsd"]))
+                parsedModels[cleanKey] = MeshTokenModelBreakdown(
+                    promptTokens: mPrompt,
+                    outputTokens: mOutput,
+                    thoughtTokens: mThought,
+                    cachedTokens: mCached,
+                    requestCount: mReqs,
+                    costUsd: mCost
+                )
+            }
+        }
+
+        return MeshTokenUsageRecord(
+            meshId: meshId,
+            deviceId: devId,
+            deviceName: rawName,
+            platform: rawPlatform,
+            promptTokens: prompt,
+            outputTokens: output,
+            thoughtTokens: thought,
+            cachedTokens: cached,
+            requestCount: reqCount,
+            costUsd: cost,
+            byModel: parsedModels,
+            resetEpochMs: resetEpoch,
+            updatedAtMs: updatedAt
+        )
+    }
 }
 
 /// Thread-safe local persistence & Last-Write-Wins CRDT sync store
@@ -21,9 +283,10 @@ final class JarvisStore: @unchecked Sendable {
         var devices: [String: MeshDeviceRecord] = [:]
         var globalConfig: EncryptedGlobalConfig? = nil
         var conversationTail: EncryptedConversationTail? = nil
+        var tokenUsage: [String: MeshTokenUsageRecord] = [:]
 
         enum CodingKeys: String, CodingKey {
-            case memories, protocols, reminders, audits, devices, globalConfig, conversationTail
+            case memories, protocols, reminders, audits, devices, globalConfig, conversationTail, tokenUsage
         }
 
         init() {}
@@ -37,6 +300,7 @@ final class JarvisStore: @unchecked Sendable {
             devices = try c.decodeIfPresent([String: MeshDeviceRecord].self, forKey: .devices) ?? [:]
             globalConfig = try c.decodeIfPresent(EncryptedGlobalConfig.self, forKey: .globalConfig)
             conversationTail = try c.decodeIfPresent(EncryptedConversationTail.self, forKey: .conversationTail)
+            tokenUsage = try c.decodeIfPresent([String: MeshTokenUsageRecord].self, forKey: .tokenUsage) ?? [:]
         }
     }
 
@@ -501,6 +765,270 @@ final class JarvisStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    // MARK: - CRDT Per-Mesh Token Usage Ledger (`PRIMARY KEY (mesh_id, device_id)`)
+
+    static func normalizeMeshId(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "standalone" : trimmed
+    }
+
+    private static func tokenUsageCompositeKey(meshId: String, deviceId: String) -> String {
+        "\(normalizeMeshId(meshId))::\(deviceId)"
+    }
+
+    func recordTokenUsage(
+        meshId: String,
+        deviceId: String,
+        deviceName: String,
+        platform: String,
+        model: String,
+        promptTokens: Int64,
+        outputTokens: Int64,
+        thoughtTokens: Int64 = 0,
+        cachedTokens: Int64 = 0,
+        costUsd: Double
+    ) {
+        let normMesh = Self.normalizeMeshId(meshId)
+        let normDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normDev.isEmpty else { return }
+
+        let safePrompt = max(Int64(0), promptTokens)
+        let safeOutput = max(Int64(0), outputTokens)
+        let safeThought = max(Int64(0), thoughtTokens)
+        let safeCached = min(safePrompt, max(Int64(0), cachedTokens))
+        let safeCost = max(0.0, costUsd)
+        guard safePrompt > 0 || safeOutput > 0 || safeThought > 0 || safeCached > 0 || safeCost > 0.0 else {
+            return
+        }
+
+        let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPlat = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = rawModel.isEmpty ? "unknown" : rawModel
+        let key = Self.tokenUsageCompositeKey(meshId: normMesh, deviceId: normDev)
+
+        lock.lock()
+        var meshResetEpoch: Int64 = 0
+        for existingRow in state.tokenUsage.values where existingRow.meshId == normMesh {
+            if existingRow.resetEpochMs > meshResetEpoch {
+                meshResetEpoch = existingRow.resetEpochMs
+            }
+        }
+
+        var rec: MeshTokenUsageRecord
+        if let existing = state.tokenUsage[key] {
+            rec = existing
+            if rec.resetEpochMs < meshResetEpoch {
+                rec.promptTokens = 0
+                rec.outputTokens = 0
+                rec.thoughtTokens = 0
+                rec.cachedTokens = 0
+                rec.requestCount = 0
+                rec.costUsd = 0.0
+                rec.byModel = [:]
+                rec.resetEpochMs = meshResetEpoch
+            }
+        } else {
+            rec = MeshTokenUsageRecord(
+                meshId: normMesh,
+                deviceId: normDev,
+                deviceName: cleanName.isEmpty ? normDev : cleanName,
+                platform: cleanPlat.isEmpty ? "unknown" : cleanPlat,
+                resetEpochMs: meshResetEpoch,
+                updatedAtMs: 0
+            )
+        }
+
+        if !cleanName.isEmpty {
+            rec.deviceName = cleanName
+        }
+        if !cleanPlat.isEmpty {
+            rec.platform = cleanPlat
+        }
+        rec.promptTokens += safePrompt
+        rec.outputTokens += safeOutput
+        rec.thoughtTokens += safeThought
+        rec.cachedTokens += safeCached
+        rec.requestCount += 1
+        rec.costUsd += safeCost
+
+        var modelEntry = rec.byModel[cleanModel] ?? MeshTokenModelBreakdown()
+        modelEntry.promptTokens += safePrompt
+        modelEntry.outputTokens += safeOutput
+        modelEntry.thoughtTokens += safeThought
+        modelEntry.cachedTokens += safeCached
+        modelEntry.requestCount += 1
+        modelEntry.costUsd += safeCost
+        rec.byModel[cleanModel] = modelEntry
+
+        rec.updatedAtMs = max(rec.updatedAtMs + 1, nowMs())
+        state.tokenUsage[key] = rec
+        persistLocked()
+        lock.unlock()
+    }
+
+    func meshTokenUsageSummary(meshId: String) -> MeshTokenUsageSummary {
+        let normMesh = Self.normalizeMeshId(meshId)
+        lock.lock()
+        let matchingRows = state.tokenUsage.values.filter { $0.meshId == normMesh }
+        lock.unlock()
+
+        var maxResetEpoch: Int64 = 0
+        for row in matchingRows {
+            if row.resetEpochMs > maxResetEpoch {
+                maxResetEpoch = row.resetEpochMs
+            }
+        }
+
+        var totalPrompt: Int64 = 0
+        var totalOutput: Int64 = 0
+        var totalThought: Int64 = 0
+        var totalCached: Int64 = 0
+        var totalRequests: Int64 = 0
+        var totalCostUsd: Double = 0.0
+        var deviceRows: [DeviceTokenUsageRow] = []
+        var aggregatedModels: [String: MeshTokenModelBreakdown] = [:]
+
+        for row in matchingRows where row.resetEpochMs >= maxResetEpoch {
+            totalPrompt += row.promptTokens
+            totalOutput += row.outputTokens
+            totalThought += row.thoughtTokens
+            totalCached += row.cachedTokens
+            totalRequests += row.requestCount
+            totalCostUsd += row.costUsd
+
+            if row.requestCount > 0 || row.totalTokens > 0 || row.costUsd > 0.0 {
+                deviceRows.append(
+                    DeviceTokenUsageRow(
+                        deviceId: row.deviceId,
+                        deviceName: row.deviceName,
+                        platform: row.platform,
+                        promptTokens: row.promptTokens,
+                        outputTokens: row.outputTokens,
+                        thoughtTokens: row.thoughtTokens,
+                        cachedTokens: row.cachedTokens,
+                        requestCount: row.requestCount,
+                        costUsd: row.costUsd,
+                        updatedAtMs: row.updatedAtMs
+                    )
+                )
+            }
+
+            for (modelName, m) in row.byModel {
+                var acc = aggregatedModels[modelName] ?? MeshTokenModelBreakdown()
+                acc.promptTokens += m.promptTokens
+                acc.outputTokens += m.outputTokens
+                acc.thoughtTokens += m.thoughtTokens
+                acc.cachedTokens += m.cachedTokens
+                acc.requestCount += m.requestCount
+                acc.costUsd += m.costUsd
+                aggregatedModels[modelName] = acc
+            }
+        }
+
+        deviceRows.sort { a, b in
+            if a.costUsd != b.costUsd { return a.costUsd > b.costUsd }
+            if a.totalTokens != b.totalTokens { return a.totalTokens > b.totalTokens }
+            return a.deviceName.localizedCaseInsensitiveCompare(b.deviceName) == .orderedAscending
+        }
+
+        let modelRows: [ModelTokenUsageRow] = aggregatedModels.compactMap { (modelName, m) -> ModelTokenUsageRow? in
+            let tot = m.promptTokens + m.outputTokens + m.thoughtTokens
+            guard m.requestCount > 0 || tot > 0 || m.costUsd > 0.0 else { return nil }
+            return ModelTokenUsageRow(
+                model: modelName,
+                promptTokens: m.promptTokens,
+                outputTokens: m.outputTokens,
+                thoughtTokens: m.thoughtTokens,
+                cachedTokens: m.cachedTokens,
+                requestCount: m.requestCount,
+                costUsd: m.costUsd
+            )
+        }.sorted { a, b in
+            if a.costUsd != b.costUsd { return a.costUsd > b.costUsd }
+            if a.totalTokens != b.totalTokens { return a.totalTokens > b.totalTokens }
+            return a.model.localizedCaseInsensitiveCompare(b.model) == .orderedAscending
+        }
+
+        return MeshTokenUsageSummary(
+            meshId: normMesh,
+            promptTokens: totalPrompt,
+            outputTokens: totalOutput,
+            thoughtTokens: totalThought,
+            cachedTokens: totalCached,
+            requestCount: totalRequests,
+            costUsd: totalCostUsd,
+            resetEpochMs: maxResetEpoch,
+            devices: deviceRows,
+            models: modelRows
+        )
+    }
+
+    /// Resets all token counters for `meshId` by bumping `reset_epoch_ms` and retaining a zeroed self row
+    /// so the reset propagates cleanly to every peer in the mesh on sync.
+    @discardableResult
+    func resetMeshTokenUsage(
+        meshId: String,
+        selfDeviceId: String,
+        selfDeviceName: String,
+        platform: String
+    ) -> Int64 {
+        let normMesh = Self.normalizeMeshId(meshId)
+        let normSelfId = selfDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSelfName = selfDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPlat = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        lock.lock()
+        var maxEpoch: Int64 = 0
+        var maxUpdated: Int64 = 0
+        for row in state.tokenUsage.values where row.meshId == normMesh {
+            if row.resetEpochMs > maxEpoch { maxEpoch = row.resetEpochMs }
+            if row.updatedAtMs > maxUpdated { maxUpdated = row.updatedAtMs }
+        }
+        let resetTs = max(nowMs(), max(maxEpoch + 1, maxUpdated + 1))
+
+        let keysToZero: [String] = state.tokenUsage.compactMap { (entry: (key: String, value: MeshTokenUsageRecord)) -> String? in
+            entry.value.meshId == normMesh ? entry.key : nil
+        }
+        for key in keysToZero {
+            if var row = state.tokenUsage[key] {
+                row.promptTokens = 0
+                row.outputTokens = 0
+                row.thoughtTokens = 0
+                row.cachedTokens = 0
+                row.requestCount = 0
+                row.costUsd = 0.0
+                row.byModel = [:]
+                row.resetEpochMs = resetTs
+                row.updatedAtMs = resetTs
+                state.tokenUsage[key] = row
+            }
+        }
+
+        if !normSelfId.isEmpty {
+            let selfKey = Self.tokenUsageCompositeKey(meshId: normMesh, deviceId: normSelfId)
+            state.tokenUsage[selfKey] = MeshTokenUsageRecord(
+                meshId: normMesh,
+                deviceId: normSelfId,
+                deviceName: cleanSelfName.isEmpty ? normSelfId : cleanSelfName,
+                platform: cleanPlat.isEmpty ? "unknown" : cleanPlat,
+                promptTokens: 0,
+                outputTokens: 0,
+                thoughtTokens: 0,
+                cachedTokens: 0,
+                requestCount: 0,
+                costUsd: 0.0,
+                byModel: [:],
+                resetEpochMs: resetTs,
+                updatedAtMs: resetTs
+            )
+        }
+
+        persistLocked()
+        lock.unlock()
+        return resetTs
+    }
+
     // MARK: - CRDT Snapshot Export & Merge (Wire-compatible with Windows & Android)
 
     func exportSyncSnapshot() -> [String: Any] {
@@ -541,11 +1069,13 @@ final class JarvisStore: @unchecked Sendable {
             ]
         }
         let devs: [[String: Any]] = state.devices.values.map { $0.toWireDict() }
+        let tokenRows: [[String: Any]] = state.tokenUsage.values.map { $0.toWireDict() }
         var out: [String: Any] = [
             "memories": mems,
             "protocols": protos,
             "reminders": rems,
-            "devices": devs
+            "devices": devs,
+            "token_usage": tokenRows
         ]
         if let gc = state.globalConfig {
             out["global_config"] = gc.toWireDict()
@@ -557,8 +1087,8 @@ final class JarvisStore: @unchecked Sendable {
     }
 
     @discardableResult
-    func mergeSyncSnapshot(_ snapshot: [String: Any]) -> Int {
-        mergeSyncSnapshotDetailed(snapshot, selfDeviceId: nil).changedCount
+    func mergeSyncSnapshot(_ snapshot: [String: Any], selfDeviceId: String? = nil) -> Int {
+        mergeSyncSnapshotDetailed(snapshot, selfDeviceId: selfDeviceId).changedCount
     }
 
     @discardableResult
@@ -699,6 +1229,93 @@ final class JarvisStore: @unchecked Sendable {
             }
         }
 
+        if let rawUsageList = snapshot["token_usage"] as? [[String: Any]] {
+            var incomingByMesh: [String: [MeshTokenUsageRecord]] = [:]
+            for item in rawUsageList {
+                guard let parsed = MeshTokenUsageRecord.fromWireDict(item) else { continue }
+                incomingByMesh[parsed.meshId, default: []].append(parsed)
+            }
+
+            for (meshId, remoteRows) in incomingByMesh {
+                var localMaxReset: Int64 = 0
+                for localRow in state.tokenUsage.values where localRow.meshId == meshId {
+                    if localRow.resetEpochMs > localMaxReset {
+                        localMaxReset = localRow.resetEpochMs
+                    }
+                }
+                var remoteMaxReset: Int64 = 0
+                for r in remoteRows {
+                    if r.resetEpochMs > remoteMaxReset {
+                        remoteMaxReset = r.resetEpochMs
+                    }
+                }
+
+                // Reset-epoch dominance: a newer remote reset zeroes all local rows for this mesh_id
+                if remoteMaxReset > localMaxReset {
+                    let localKeys: [String] = state.tokenUsage.compactMap { (entry: (key: String, value: MeshTokenUsageRecord)) -> String? in
+                        entry.value.meshId == meshId ? entry.key : nil
+                    }
+                    for key in localKeys {
+                        if var row = state.tokenUsage[key] {
+                            row.promptTokens = 0
+                            row.outputTokens = 0
+                            row.thoughtTokens = 0
+                            row.cachedTokens = 0
+                            row.requestCount = 0
+                            row.costUsd = 0.0
+                            row.byModel = [:]
+                            row.resetEpochMs = remoteMaxReset
+                            row.updatedAtMs = remoteMaxReset
+                            state.tokenUsage[key] = row
+                        }
+                    }
+                    outcome.changedCount += 1
+                    outcome.tokenUsageChanged = true
+                }
+
+                let effectiveReset = max(localMaxReset, remoteMaxReset)
+
+                for var remote in remoteRows {
+                    // Reject stale pre-reset records so old counts never resurrect
+                    if remote.resetEpochMs < effectiveReset {
+                        continue
+                    }
+                    remote.resetEpochMs = effectiveReset
+                    let key = Self.tokenUsageCompositeKey(meshId: meshId, deviceId: remote.deviceId)
+
+                    if let local = state.tokenUsage[key] {
+                        // Identical record -> idempotent no-op
+                        if local == remote {
+                            continue
+                        }
+                        if let selfId = selfDeviceId, !selfId.isEmpty, remote.deviceId == selfId {
+                            // Never let a peer echo shrink or double-count our own live counters within the same epoch
+                            let strictlyAhead = remote.updatedAtMs > local.updatedAtMs
+                                && (remote.totalTokens > local.totalTokens || remote.requestCount > local.requestCount)
+                            if strictlyAhead {
+                                state.tokenUsage[key] = remote
+                                outcome.changedCount += 1
+                                outcome.tokenUsageChanged = true
+                            }
+                            continue
+                        }
+
+                        let remoteNewer = remote.updatedAtMs > local.updatedAtMs
+                            || (remote.updatedAtMs == local.updatedAtMs && (remote.requestCount > local.requestCount || remote.totalTokens > local.totalTokens))
+                        if remoteNewer {
+                            state.tokenUsage[key] = remote
+                            outcome.changedCount += 1
+                            outcome.tokenUsageChanged = true
+                        }
+                    } else {
+                        state.tokenUsage[key] = remote
+                        outcome.changedCount += 1
+                        outcome.tokenUsageChanged = true
+                    }
+                }
+            }
+        }
+
         if outcome.changedCount > 0 { persistLocked() }
         let selfCb = onSelfDeviceMerged
         let gcCb = onGlobalConfigMerged
@@ -715,6 +1332,31 @@ final class JarvisStore: @unchecked Sendable {
             tailCb?(updatedTail)
         }
         return outcome
+    }
+
+    fileprivate static func int64InDict(_ dict: [String: Any], keys: [String]) -> Int64 {
+        for key in keys {
+            if let raw = dict[key] {
+                return int64Value(raw)
+            }
+        }
+        return 0
+    }
+
+    fileprivate static func doubleInDict(_ dict: [String: Any], keys: [String]) -> Double {
+        for key in keys {
+            if let raw = dict[key] {
+                if let d = raw as? Double { return d }
+                if let f = raw as? Float { return Double(f) }
+                if let i = raw as? Int { return Double(i) }
+                if let i64 = raw as? Int64 { return Double(i64) }
+                if let n = raw as? NSNumber { return n.doubleValue }
+                if let s = raw as? String, let v = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    return v
+                }
+            }
+        }
+        return 0.0
     }
 
     private static func int64Value(_ raw: Any?) -> Int64 {

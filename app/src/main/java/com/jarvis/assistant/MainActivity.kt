@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
             val remoteConfirmBanner by viewModel.remoteConfirmBanner.collectAsState()
             val pendingConfirmation by viewModel.pendingConfirmation.collectAsState()
             val updateCheckUi by viewModel.updateCheckUi.collectAsState()
+            val meshTokenUsage by viewModel.meshTokenUsage.collectAsState()
 
             StarkTheme(finish = settings.hudColorTheme) {
                 Scaffold(
@@ -72,7 +73,10 @@ class MainActivity : ComponentActivity() {
                         pendingConfirmation = pendingConfirmation,
                         registeredToolsCount = viewModel.registeredToolsCount(),
                         updateCheckUi = updateCheckUi,
+                        meshTokenUsage = meshTokenUsage,
                         onUpdateSettings = viewModel::updateSettings,
+                        onChangeCurrency = viewModel::setCostCurrency,
+                        onResetTokenUsage = viewModel::resetMeshTokenUsage,
                         onTestVoice = viewModel::testVoiceSample,
                         onPermissionsUpdated = viewModel::refreshTelemetry,
                         onRecordVoiceprintSample = viewModel::recordVoiceprintSample,

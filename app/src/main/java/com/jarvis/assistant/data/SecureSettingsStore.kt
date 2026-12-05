@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.jarvis.assistant.agent.AiProvider
+import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.agent.JarvisLanguageMode
@@ -176,7 +177,8 @@ class SecureSettingsStore(context: Context) {
             ttsPitch = prefs.getFloat(KEY_TTS_PITCH, 0.88f),
             soundEffectsEnabled = prefs.getBoolean(KEY_SFX_ENABLED, true),
             localReflexFirst = prefs.getBoolean(KEY_LOCAL_REFLEX, true),
-            maxAgentSteps = prefs.getInt(KEY_MAX_STEPS, 10).coerceIn(2, 20),
+            maxAgentSteps = prefs.getInt(KEY_MAX_STEPS, 10).coerceIn(2, 50),
+            costCurrency = CostCurrency.fromCode(prefs.getString(KEY_COST_CURRENCY, CostCurrency.EUR.code)),
             continuousConversation = prefs.getBoolean(KEY_CONTINUOUS_CONV, true),
             autoDismissAfterReply = prefs.getBoolean(KEY_AUTO_DISMISS, true),
             showOverlayCaptions = prefs.getBoolean(KEY_SHOW_OVERLAY_CAPTIONS, false),
@@ -240,7 +242,8 @@ class SecureSettingsStore(context: Context) {
             .putFloat(KEY_TTS_PITCH, s.ttsPitch.coerceIn(0.6f, 1.4f))
             .putBoolean(KEY_SFX_ENABLED, s.soundEffectsEnabled)
             .putBoolean(KEY_LOCAL_REFLEX, s.localReflexFirst)
-            .putInt(KEY_MAX_STEPS, s.maxAgentSteps.coerceIn(2, 20))
+            .putInt(KEY_MAX_STEPS, s.maxAgentSteps.coerceIn(2, 50))
+            .putString(KEY_COST_CURRENCY, s.costCurrency.code)
             .putBoolean(KEY_CONTINUOUS_CONV, s.continuousConversation)
             .putBoolean(KEY_AUTO_DISMISS, s.autoDismissAfterReply)
             .putBoolean(KEY_SHOW_OVERLAY_CAPTIONS, s.showOverlayCaptions)
@@ -361,6 +364,7 @@ class SecureSettingsStore(context: Context) {
         private const val KEY_SFX_ENABLED = "sfx_enabled"
         private const val KEY_LOCAL_REFLEX = "local_reflex_first"
         private const val KEY_MAX_STEPS = "max_agent_steps"
+        private const val KEY_COST_CURRENCY = "cost_currency"
         private const val KEY_CONTINUOUS_CONV = "continuous_conversation"
         private const val KEY_AUTO_DISMISS = "auto_dismiss_after_reply"
         private const val KEY_SHOW_OVERLAY_CAPTIONS = "show_overlay_captions"

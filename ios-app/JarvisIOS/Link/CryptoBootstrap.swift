@@ -143,7 +143,9 @@ enum CryptoBootstrap {
             "alexa_voice_monkey_token": keychain.getSecret(.alexaVoiceMonkeyToken),
             "alexa_default_device": settings.alexaDefaultDevice,
             "alexa_webhook_url": settings.alexaWebhookUrl,
-            "custom_system_notes": settings.customSystemNotes
+            "custom_system_notes": settings.customSystemNotes,
+            "max_agent_steps": JarvisSettings.clampAgentSteps(settings.maxAgentSteps),
+            "cost_currency": settings.costCurrency.rawValue
         ]
     }
 

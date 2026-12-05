@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.AuditLogEntry
+import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.agent.JarvisMemory
@@ -64,6 +65,7 @@ import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.MeshPerDeviceSettings
+import com.jarvis.assistant.agent.MeshTokenUsageSummary
 import com.jarvis.assistant.agent.PendingConfirmation
 import com.jarvis.assistant.agent.SpokenLanguage
 import com.jarvis.assistant.agent.ThinkingLevel
@@ -99,7 +101,10 @@ fun JarvisSettingsScreen(
     pendingConfirmation: PendingConfirmation? = null,
     registeredToolsCount: Int = 0,
     updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
+    meshTokenUsage: MeshTokenUsageSummary = MeshTokenUsageSummary(),
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onChangeCurrency: (CostCurrency) -> Unit = { c -> onUpdateSettings { it.copy(costCurrency = c) } },
+    onResetTokenUsage: () -> Unit = {},
     onTestVoice: (SpokenLanguage?) -> Unit,
     onPermissionsUpdated: () -> Unit,
     onRecordVoiceprintSample: () -> Unit = {},
@@ -720,9 +725,12 @@ fun JarvisSettingsScreen(
             meshStatusMessage = meshStatusMessage,
             registeredToolsCount = registeredToolsCount,
             updateCheckUi = updateCheckUi,
+            meshTokenUsage = meshTokenUsage,
             accent = accent,
             onDismiss = { activeSheet = null },
             onUpdateSettings = onUpdateSettings,
+            onChangeCurrency = onChangeCurrency,
+            onResetTokenUsage = onResetTokenUsage,
             onTestVoice = onTestVoice,
             onRequestRuntimePermissions = { permLauncher.launch(runtimePermissions) },
             onRecordVoiceprintSample = onRecordVoiceprintSample,
