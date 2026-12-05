@@ -63,6 +63,37 @@ enum DrawBrush: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Visual theme for first-class on-screen `textbox` shapes and `add_text_box` notes.
+enum TextBoxStyle: String, Codable, CaseIterable, Sendable {
+    case glass
+    case paper
+    case sticky
+    case transparent
+    case outline
+
+    static func fromWire(_ raw: String) -> TextBoxStyle {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch normalized {
+        case "paper", "worksheet", "sheet", "card", "light", "white", "document":
+            return .paper
+        case "sticky", "sticky_note", "postit", "post_it", "note", "yellow":
+            return .sticky
+        case "transparent", "clear", "bare", "ink", "plain", "none", "overlay":
+            return .transparent
+        case "outline", "bordered", "border", "frame", "wireframe":
+            return .outline
+        case "glass", "stark", "dark", "hud", "frosted", "":
+            return .glass
+        default:
+            return TextBoxStyle(rawValue: normalized) ?? .glass
+        }
+    }
+}
+
 /// A normalized 2D canvas point (`0.0...1.0`) for `draw_on_screen` freehand strokes.
 struct DrawPoint: Codable, Equatable, Sendable {
     let x: Double
@@ -109,6 +140,10 @@ struct DrawShape: Identifiable, Equatable, Sendable {
     let target: String
     let fromTarget: String
     let toTarget: String
+    let title: String
+    let boxStyle: TextBoxStyle
+    let textAlign: String
+    let editable: Bool
 
     init(
         id: String = "shp_\(UUID().uuidString.prefix(8))",
@@ -137,7 +172,11 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         svgPath: String = "",
         target: String = "",
         fromTarget: String = "",
-        toTarget: String = ""
+        toTarget: String = "",
+        title: String = "",
+        boxStyle: TextBoxStyle = .glass,
+        textAlign: String = "left",
+        editable: Bool = true
     ) {
         self.id = id
         self.type = type
@@ -166,6 +205,10 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         self.target = target
         self.fromTarget = fromTarget
         self.toTarget = toTarget
+        self.title = title
+        self.boxStyle = boxStyle
+        self.textAlign = textAlign
+        self.editable = editable
     }
 
     func withGeometry(
@@ -203,7 +246,11 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             svgPath: svgPath,
             target: target,
             fromTarget: fromTarget,
-            toTarget: toTarget
+            toTarget: toTarget,
+            title: title,
+            boxStyle: boxStyle,
+            textAlign: textAlign,
+            editable: editable
         )
     }
 }
@@ -627,12 +674,213 @@ enum VisualOverlayParser {
             if let shapesArr = dict["shapes"] as? [Any] {
                 return parseDrawShapeArray(shapesArr, defaultBrush: effectiveBrush)
             }
+            if let boxesArr = dict["boxes"] as? [Any] {
+                return parseDrawShapeArray(boxesArr, defaultBrush: effectiveBrush)
+            }
             if let itemsArr = dict["items"] as? [Any] {
                 return parseDrawShapeArray(itemsArr, defaultBrush: effectiveBrush)
             }
             return parseDrawShapeArray([dict], defaultBrush: effectiveBrush)
         }
         return []
+    }
+
+    /// Parses one or more text box definitions (from `boxes_json` or Vision prompt JSON) with automatic
+    /// truncated-JSON recovery and fallback inheritance for `style`, `align`, `font_size`, and `color`.
+    static func parseTextBoxes(
+        raw: String,
+        defaultStyle: TextBoxStyle = .glass,
+        defaultAlign: String = "left",
+        defaultFontSize: Double = 15.0,
+        defaultColor: String = ""
+    ) -> [DrawShape] {
+        let stripped = stripCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return [] }
+
+        if let data = stripped.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            return parseTextBoxesFromJsonObject(
+                json,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+
+        if let firstBracket = stripped.firstIndex(of: "["),
+           let lastBracket = stripped.lastIndex(of: "]"),
+           firstBracket <= lastBracket {
+            let slice = String(stripped[firstBracket...lastBracket])
+            if let data = slice.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) {
+                return parseTextBoxesFromJsonObject(
+                    json,
+                    defaultStyle: defaultStyle,
+                    defaultAlign: defaultAlign,
+                    defaultFontSize: defaultFontSize,
+                    defaultColor: defaultColor
+                )
+            }
+        }
+        if let firstBrace = stripped.firstIndex(of: "{"),
+           let lastBrace = stripped.lastIndex(of: "}"),
+           firstBrace <= lastBrace {
+            let slice = String(stripped[firstBrace...lastBrace])
+            if let data = slice.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) {
+                return parseTextBoxesFromJsonObject(
+                    json,
+                    defaultStyle: defaultStyle,
+                    defaultAlign: defaultAlign,
+                    defaultFontSize: defaultFontSize,
+                    defaultColor: defaultColor
+                )
+            }
+        }
+
+        let recovered = recoverPartialJsonObjects(from: stripped)
+        if !recovered.isEmpty {
+            return parseTextBoxArray(
+                recovered,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        return []
+    }
+
+    static func parseTextBoxesFromJsonObject(
+        _ json: Any,
+        defaultStyle: TextBoxStyle = .glass,
+        defaultAlign: String = "left",
+        defaultFontSize: Double = 15.0,
+        defaultColor: String = ""
+    ) -> [DrawShape] {
+        if let array = json as? [Any] {
+            return parseTextBoxArray(
+                array,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        if let dict = json as? [String: Any] {
+            let wrapperStyleRaw = firstString(in: dict, keys: ["box_style", "boxStyle", "style"])
+            let effectiveStyle = wrapperStyleRaw.isEmpty ? defaultStyle : TextBoxStyle.fromWire(wrapperStyleRaw)
+            if let boxesArr = dict["boxes"] as? [Any] {
+                return parseTextBoxArray(
+                    boxesArr,
+                    defaultStyle: effectiveStyle,
+                    defaultAlign: defaultAlign,
+                    defaultFontSize: defaultFontSize,
+                    defaultColor: defaultColor
+                )
+            }
+            if let shapesArr = dict["shapes"] as? [Any] {
+                return parseTextBoxArray(
+                    shapesArr,
+                    defaultStyle: effectiveStyle,
+                    defaultAlign: defaultAlign,
+                    defaultFontSize: defaultFontSize,
+                    defaultColor: defaultColor
+                )
+            }
+            if let itemsArr = dict["items"] as? [Any] {
+                return parseTextBoxArray(
+                    itemsArr,
+                    defaultStyle: effectiveStyle,
+                    defaultAlign: defaultAlign,
+                    defaultFontSize: defaultFontSize,
+                    defaultColor: defaultColor
+                )
+            }
+            return parseTextBoxArray(
+                [dict],
+                defaultStyle: effectiveStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        return []
+    }
+
+    static func parseTextBoxArray(
+        _ array: [Any],
+        defaultStyle: TextBoxStyle = .glass,
+        defaultAlign: String = "left",
+        defaultFontSize: Double = 15.0,
+        defaultColor: String = ""
+    ) -> [DrawShape] {
+        var shapes: [DrawShape] = []
+        shapes.reserveCapacity(min(array.count, maxDrawShapes))
+        let normDefaultAlign = normalizeTextAlign(defaultAlign)
+        let clampedFontSize = max(10.0, min(44.0, defaultFontSize))
+
+        for (index, entry) in array.enumerated() {
+            if shapes.count >= maxDrawShapes { break }
+            guard let rawDict = entry as? [String: Any] else { continue }
+            var dict = rawDict
+
+            let rawType = firstString(in: dict, keys: ["type", "shape", "kind"])
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+                .replacingOccurrences(of: " ", with: "_")
+            let isStickyAlias = (rawType == "sticky" || rawType == "sticky_note")
+            if rawType.isEmpty || rawType == "text" || rawType == "label" || rawType == "caption" {
+                dict["type"] = "textbox"
+            }
+
+            let explicitStyle = firstString(in: dict, keys: ["box_style", "boxStyle", "style"])
+            if explicitStyle.isEmpty && !isStickyAlias {
+                dict["box_style"] = defaultStyle.rawValue
+            }
+
+            let explicitAlign = firstString(in: dict, keys: ["text_align", "textAlign", "align", "alignment"])
+            if explicitAlign.isEmpty {
+                dict["align"] = normDefaultAlign
+            }
+
+            if firstDouble(in: dict, keys: ["size", "font_size", "fontSize", "text_size", "textSize", "text_size_sp"]) == nil {
+                dict["font_size"] = clampedFontSize
+            }
+
+            let explicitColor = firstString(in: dict, keys: ["color", "stroke", "stroke_color", "accent_color", "accent"])
+            if explicitColor.isEmpty && !defaultColor.isEmpty && defaultColor != "theme" {
+                dict["color"] = defaultColor
+            }
+
+            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: .pen, defaultDelayMs: index * 110) {
+                shapes.append(shape)
+            }
+        }
+        return shapes
+    }
+
+    static func normalizeTextAlign(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "center", "middle", "centered":
+            return "center"
+        case "right", "trailing", "end":
+            return "right"
+        default:
+            return "left"
+        }
+    }
+
+    static func normalizeMultilineText(_ raw: String, maxLength: Int) -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized.count <= maxLength {
+            return normalized
+        }
+        return String(normalized.prefix(maxLength))
     }
 
     static func parseDrawShapeArray(_ array: [Any], defaultBrush: DrawBrush = .marker) -> [DrawShape] {
@@ -642,7 +890,7 @@ enum VisualOverlayParser {
         for (index, entry) in array.enumerated() {
             if shapes.count >= maxDrawShapes { break }
             guard let dict = entry as? [String: Any] else { continue }
-            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: defaultBrush) {
+            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: defaultBrush, defaultDelayMs: 0) {
                 shapes.append(shape)
             }
         }
@@ -652,7 +900,8 @@ enum VisualOverlayParser {
     private static func parseSingleDrawShape(
         _ dict: [String: Any],
         index: Int,
-        defaultBrush: DrawBrush
+        defaultBrush: DrawBrush,
+        defaultDelayMs: Int = 0
     ) -> DrawShape? {
         let rawType = firstString(in: dict, keys: ["type", "shape", "kind"])
             .lowercased()
@@ -676,8 +925,10 @@ enum VisualOverlayParser {
             normalizedType = "rect"
         case "circle", "ellipse", "oval", "ring", "dot":
             normalizedType = "circle"
-        case "text", "label", "caption", "note", "badge":
+        case "text", "label", "caption", "badge":
             normalizedType = "text"
+        case "textbox", "text_box", "note", "callout_box", "sticky", "sticky_note":
+            normalizedType = "textbox"
         case "svg_path", "svg", "svgpath":
             normalizedType = "svg_path"
         case "":
@@ -698,7 +949,9 @@ enum VisualOverlayParser {
         let shapeId = explicitId.isEmpty ? "shp_\(index)_\(UUID().uuidString.prefix(6))" : explicitId
         let color = firstString(in: dict, keys: ["color", "stroke", "stroke_color", "accent_color", "accent"])
 
-        let explicitBrushRaw = firstString(in: dict, keys: ["brush", "brush_style", "style"])
+        let explicitBrushRaw = normalizedType == "textbox"
+            ? firstString(in: dict, keys: ["brush", "brush_style"])
+            : firstString(in: dict, keys: ["brush", "brush_style", "style"])
         let brush: DrawBrush
         if !explicitBrushRaw.isEmpty {
             brush = DrawBrush.fromWire(explicitBrushRaw)
@@ -712,7 +965,7 @@ enum VisualOverlayParser {
         let strokeWidth = max(1.0, min(36.0, strokeRaw ?? brush.defaultStrokeWidth))
 
         let delayRaw = firstDouble(in: dict, keys: ["delay_ms", "delayMs", "delay"])
-        let delayMs = max(0, min(10_000, Int((delayRaw ?? 0.0).rounded())))
+        let delayMs = max(0, min(10_000, Int((delayRaw ?? Double(defaultDelayMs)).rounded())))
 
         let smooth = optionalBool(in: dict, key: "smooth") ?? true
         let closed = optionalBool(in: dict, key: "closed") ?? optionalBool(in: dict, key: "close") ?? false
@@ -1032,6 +1285,119 @@ enum VisualOverlayParser {
                 target: target,
                 fromTarget: fromTarget,
                 toTarget: toTarget
+            )
+
+        case "textbox":
+            let rawBoxText = firstString(in: dict, keys: ["text", "content", "label", "target"])
+            let boxText = normalizeMultilineText(rawBoxText, maxLength: 1200)
+            let rawTitle = firstString(in: dict, keys: ["title", "header", "heading"])
+            let cleanTitle = rawTitle.count <= 90 ? rawTitle : String(rawTitle.prefix(90))
+            guard !boxText.isEmpty || !cleanTitle.isEmpty else { return nil }
+
+            let boxStyleRaw = firstString(in: dict, keys: ["box_style", "boxStyle", "style"])
+            let resolvedBoxStyle: TextBoxStyle
+            if !boxStyleRaw.isEmpty {
+                resolvedBoxStyle = TextBoxStyle.fromWire(boxStyleRaw)
+            } else if rawType == "sticky" || rawType == "sticky_note" {
+                resolvedBoxStyle = .sticky
+            } else {
+                resolvedBoxStyle = .glass
+            }
+
+            let resolvedAlign = normalizeTextAlign(
+                firstString(in: dict, keys: ["text_align", "textAlign", "align", "alignment"])
+            )
+            let resolvedEditable = optionalBool(in: dict, key: "editable") ?? true
+            let tbTextSizeRaw = firstDouble(in: dict, keys: ["size", "font_size", "fontSize", "text_size", "textSize", "text_size_sp"])
+            let tbTextSize = max(10.0, min(44.0, tbTextSizeRaw ?? 15.0))
+
+            var left01 = 0.32
+            var top01 = 0.18
+            var right01 = 0.68
+            var bottom01 = 0.0
+
+            if let box = extractBox2d(from: dict) {
+                left01 = box.left01
+                top01 = box.top01
+                right01 = max(box.left01 + 0.04, box.right01)
+                bottom01 = box.bottom01
+            } else {
+                let rawX1 = firstDouble(in: dict, keys: ["x1", "left"])
+                let rawY1 = firstDouble(in: dict, keys: ["y1", "top"])
+                let rawX2 = firstDouble(in: dict, keys: ["x2", "right"])
+                let rawY2 = firstDouble(in: dict, keys: ["y2", "bottom"])
+
+                if let rx1 = rawX1, let ry1 = rawY1, let rx2 = rawX2 {
+                    let maxCoord = max(max(abs(rx1), abs(ry1)), max(abs(rx2), abs(rawY2 ?? 0.0)))
+                    let scale: Double = maxCoord > 1.0 ? 1000.0 : 1.0
+                    left01 = clamp01(min(rx1, rx2) / scale)
+                    right01 = clamp01(max(rx1, rx2) / scale)
+                    if let ry2 = rawY2, ry2 > 0.0 {
+                        top01 = clamp01(min(ry1, ry2) / scale)
+                        bottom01 = clamp01(max(ry1, ry2) / scale)
+                    } else {
+                        top01 = clamp01(ry1 / scale)
+                        bottom01 = 0.0
+                    }
+                } else {
+                    let rawX = firstDouble(in: dict, keys: ["x", "x1", "left"])
+                    let rawY = firstDouble(in: dict, keys: ["y", "y1", "top"])
+                    let rawW = firstDouble(in: dict, keys: ["width", "w"])
+                    let rawH = firstDouble(in: dict, keys: ["height", "h"])
+
+                    let maxCoord = max(
+                        max(abs(rawX ?? 0.0), abs(rawY ?? 0.0)),
+                        max(abs(rawW ?? 0.0), abs(rawH ?? 0.0))
+                    )
+                    let scale: Double = maxCoord > 1.0 ? 1000.0 : 1.0
+                    let w01: Double = rawW.map { (v: Double) -> Double in
+                        max(0.10, min(0.96, abs(v) / scale))
+                    } ?? 0.36
+                    let h01: Double = rawH.map { (v: Double) -> Double in
+                        v > 0.0 ? max(0.03, min(0.94, v / scale)) : 0.0
+                    } ?? 0.0
+
+                    if rawX != nil || rawY != nil {
+                        let x01 = rawX.map { (v: Double) -> Double in clamp01(v / scale) } ?? clamp01(0.50 - w01 * 0.5)
+                        let y01 = rawY.map { (v: Double) -> Double in clamp01(v / scale) } ?? 0.18
+                        left01 = x01
+                        top01 = y01
+                        right01 = clamp01(x01 + w01)
+                        bottom01 = h01 > 0.0 ? clamp01(y01 + h01) : 0.0
+                    } else {
+                        left01 = clamp01(0.50 - w01 * 0.5)
+                        top01 = 0.18
+                        right01 = clamp01(left01 + w01)
+                        bottom01 = h01 > 0.0 ? clamp01(top01 + h01) : 0.0
+                    }
+                }
+            }
+
+            return DrawShape(
+                id: shapeId,
+                type: "textbox",
+                x1: left01,
+                y1: top01,
+                x2: right01,
+                y2: bottom01,
+                cornerRadius: cornerRadius,
+                text: boxText,
+                label: label,
+                color: color,
+                strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
+                fill: fill,
+                dashed: dashed,
+                badge: badge,
+                textSize: tbTextSize,
+                target: target,
+                fromTarget: fromTarget,
+                toTarget: toTarget,
+                title: cleanTitle,
+                boxStyle: resolvedBoxStyle,
+                textAlign: resolvedAlign,
+                editable: resolvedEditable
             )
 
         case "svg_path":
@@ -1457,6 +1823,17 @@ enum VisualOverlayParser {
                 }
                 return shape
 
+            case "textbox":
+                if let box = lookup(shape.target) {
+                    resolvedCount += 1
+                    let nx1 = box.left01
+                    let ny1 = box.top01
+                    let nx2 = max(box.right01, min(0.98, box.left01 + 0.24))
+                    let ny2 = box.bottom01
+                    return shape.withGeometry(x1: nx1, y1: ny1, x2: nx2, y2: ny2)
+                }
+                return shape
+
             case "arrow", "line":
                 var nx1 = shape.x1
                 var ny1 = shape.y1
@@ -1695,7 +2072,7 @@ final class VisualOverlayStore: ObservableObject {
 
 private enum VisualToolArgHelper {
     static let validAccentNames: Set<String> = [
-        "theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink"
+        "theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink", "black", "navy", "blue"
     ]
 
     static func stringArg(_ args: [String: Any], _ key: String) -> String {
@@ -1753,6 +2130,72 @@ private enum VisualToolArgHelper {
         }
         return []
     }
+
+    static func hasBoxesArg(_ args: [String: Any]) -> Bool {
+        if let arr = args["boxes_json"] as? [Any], !arr.isEmpty { return true }
+        if let arr = args["boxes"] as? [Any], !arr.isEmpty { return true }
+        if args["boxes_json"] is [String: Any] { return true }
+        if !stringArg(args, "boxes_json").isEmpty { return true }
+        if !stringArg(args, "boxes").isEmpty { return true }
+        return false
+    }
+
+    static func parseTextBoxesArg(
+        _ args: [String: Any],
+        defaultStyle: TextBoxStyle,
+        defaultAlign: String,
+        defaultFontSize: Double,
+        defaultColor: String
+    ) -> [DrawShape] {
+        if let directArray = args["boxes_json"] as? [Any] {
+            return VisualOverlayParser.parseTextBoxArray(
+                directArray,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        if let directBoxes = args["boxes"] as? [Any] {
+            return VisualOverlayParser.parseTextBoxArray(
+                directBoxes,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        if let directDict = args["boxes_json"] as? [String: Any] {
+            return VisualOverlayParser.parseTextBoxesFromJsonObject(
+                directDict,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        let rawStr = stringArg(args, "boxes_json")
+        if !rawStr.isEmpty {
+            return VisualOverlayParser.parseTextBoxes(
+                raw: rawStr,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        let fallbackStr = stringArg(args, "boxes")
+        if !fallbackStr.isEmpty {
+            return VisualOverlayParser.parseTextBoxes(
+                raw: fallbackStr,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: defaultColor
+            )
+        }
+        return []
+    }
 }
 
 /// Draws live screen-marker strokes (marker, highlighter, pen, neon) directly over the workspace or a shared photo/screenshot.
@@ -1770,7 +2213,7 @@ struct DrawOnScreenTool: JarvisTool {
         riskLevel: .safe,
         params: [
             ToolParamSpec("prompt", "string", "Natural-language drawing instruction for the Vision Scene Marker Artist (e.g. 'Circle the lighthouse and draw a marker arrow to the storm cloud')."),
-            ToolParamSpec("shapes_json", "string", "Optional JSON array of direct shapes (freehand|line|arrow|rect|circle|text|svg_path) in 0..1000 or 0..1 coordinates with optional brush, delay_ms, color, stroke_width, smooth, closed, fill, dashed, curve, corner_radius, badge, text_size, label, text, svg_path, target, from_target, to_target."),
+            ToolParamSpec("shapes_json", "string", "Optional JSON array of direct shapes (freehand|line|arrow|rect|circle|text|textbox|svg_path) in 0..1000 or 0..1 coordinates with optional brush, delay_ms, color, stroke_width, smooth, closed, fill, dashed, curve, corner_radius, badge, text_size, label, text, title, box_style, align, svg_path, target, from_target, to_target."),
             ToolParamSpec(
                 "brush",
                 "string",
@@ -1788,8 +2231,8 @@ struct DrawOnScreenTool: JarvisTool {
             ToolParamSpec(
                 "accent_color",
                 "string",
-                "Default color override ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', 'yellow', 'pink', or #RRGGBB hex).",
-                enumValues: ["theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink"]
+                "Default color override ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', 'yellow', 'pink', 'black', 'navy', 'blue', or #RRGGBB hex).",
+                enumValues: ["theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink", "black", "navy", "blue"]
             ),
             ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 30, clamped 0..180; 0 stays until dismissed)."),
             ToolParamSpec("replace", "boolean", "If false (default), layers new strokes onto existing drawings; if true, replaces active overlays.")
@@ -1869,15 +2312,16 @@ struct DrawOnScreenTool: JarvisTool {
             Output ONLY compact single-line minified JSON (NO indentation, NO newlines, NO markdown fences, NO commentary): a JSON array of 1 to 24 shape objects.
             Keep every smooth freehand curve concise with at most 14 [x,y] points (the renderer applies smooth Catmull-Rom curves automatically).
             Supported shape types in 0..1000 normalized coordinates:
-            - {"type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|#RRGGBB","stroke_width":5,"smooth":true,"closed":false,"delay_ms":0,"label":""}
+            - {"type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|black|navy|blue|#RRGGBB","stroke_width":5,"smooth":true,"closed":false,"delay_ms":0,"label":""}
             - {"type":"arrow","x1":200,"y1":300,"x2":500,"y2":450,"curve":0.2,"brush":"\(brush.rawValue)","color":"amber","stroke_width":5,"delay_ms":150,"label":"short label"}
             - {"type":"line","x1":100,"y1":700,"x2":850,"y2":700,"brush":"\(brush.rawValue)","dashed":false,"color":"cyan","delay_ms":100}
             - {"type":"rect","x1":200,"y1":200,"x2":500,"y2":400,"brush":"\(brush.rawValue)","fill":false,"corner_radius":12,"color":"yellow","delay_ms":200,"label":""}
             - {"type":"circle","cx":500,"cy":500,"rx":120,"ry":90,"brush":"\(brush.rawValue)","fill":false,"color":"pink","delay_ms":250,"label":""}
             - {"type":"text","x":500,"y":120,"text":"Concise Label","badge":true,"text_size":15,"color":"white","delay_ms":300}
+            - {"type":"textbox","x":120,"y":180,"width":360,"title":"Optional Header","text":"Wrapped multi-line\\ntext box note","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|white|amber","delay_ms":280}
             - {"type":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","brush":"\(brush.rawValue)","color":"cyan","stroke_width":5,"delay_ms":200}
 
-            For filling static worksheets or writing answers directly onto blanks/lines, use "type":"text" with "badge":false, "brush":"pen", crisp contrasting ink color (e.g. "#1D4ED8" or "#DC2626" on bright paper, "cyan"/"yellow" on dark screens), and exact blank coordinates.
+            For filling static worksheets or writing multi-line answers/notes directly onto blanks or panels, use "type":"textbox" with "box_style":"paper" or "transparent" and crisp contrasting ink ("navy"/"black"/"#1D4ED8" on white paper; "glass"/"sticky" for notes on dark screens), OR "type":"text" with "badge":false and "brush":"pen" for single short blanks.
             Use staggered delay_ms (0, 140, 280, 420...) so strokes draw naturally one after another like a human hand with a real \(brush.rawValue).
             """
             let artistSystem = "You are J.A.R.V.I.S. Vision Scene Marker Artist. Output strictly a single-line minified JSON array of 1-24 drawing shape objects (<=14 points per freehand curve) with zero whitespace formatting, zero prose, and zero code fences."
@@ -1931,6 +2375,271 @@ struct DrawOnScreenTool: JarvisTool {
 
         let titleSummary = title.isEmpty ? "" : " '\(title)'"
         return .ok("Drew \(finalShapes.count) \(brush.rawValue) shape(s) on screen\(titleSummary) (overlay_id=\(overlayId))\(detailNote).")
+    }
+}
+
+/// First-class on-screen multi-line text boxes, sticky notes, explanations, and worksheet answer fills (`add_text_box`).
+/// Supports single `text`, multi-box `boxes_json`, and Vision `prompt` mode over shared photos/worksheets or the full workspace.
+struct AddTextBoxTool: JarvisTool {
+    private let overlayStore: VisualOverlayStore
+
+    init(store: VisualOverlayStore) {
+        self.overlayStore = store
+    }
+
+    let spec = ToolSpec(
+        name: "add_text_box",
+        description: "Places crisp, wrapped multi-line on-screen text boxes, sticky notes, callout explanations, or filled worksheet answers directly over the workspace or a shared photo/worksheet. Supports 3 modes: (1) single 'text' with optional x/y/width/height or 'target' Vision anchor, (2) multi-box 'boxes_json' array for placing multiple boxes at once, or (3) Vision 'prompt' mode (inspects the shared photo/worksheet via ModelRouter to align text boxes onto exact regions/blanks). Choose style='paper' or 'transparent' with 'navy'/'black' ink for bright worksheets, or 'glass'/'sticky'/'outline' for dark screens and notes.",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec("text", "string", "Multi-line body text (up to 1200 chars, supports \\n newlines) for placing a single text box."),
+            ToolParamSpec("boxes_json", "string", "Optional JSON array of multiple text box objects (each supporting text, title, x, y, width, height, box_2d, target, style/box_style, align, font_size, color, delay_ms)."),
+            ToolParamSpec("prompt", "string", "Natural-language instruction for Vision Text Box Composer mode (e.g. 'Place paper-style navy answer boxes on each blank of this worksheet')."),
+            ToolParamSpec("title", "string", "Optional compact bold header for the text box (<= 90 chars) and overlay pill."),
+            ToolParamSpec("target", "string", "Optional Vision anchor description (e.g. 'Question 2 blank') to ground the text box onto the shared image."),
+            ToolParamSpec("x", "number", "Optional left X coordinate in 0..1000 (or 0..1) normalized canvas space."),
+            ToolParamSpec("y", "number", "Optional top Y coordinate in 0..1000 (or 0..1) normalized canvas space."),
+            ToolParamSpec("width", "number", "Optional box width in 0..1000 (or 0..1) normalized space (default 360 / 0.36)."),
+            ToolParamSpec("height", "number", "Optional minimum box height in 0..1000 (or 0..1) space (omit or 0 to auto-size vertically to fit wrapped text)."),
+            ToolParamSpec(
+                "style",
+                "string",
+                "Visual box theme: 'glass' (Stark dark translucent, default), 'paper' (crisp white worksheet paper), 'sticky' (warm yellow sticky note), 'transparent' (bare wrapped ink text directly on the photo/worksheet), or 'outline' (translucent tint with colored border).",
+                enumValues: ["glass", "paper", "sticky", "transparent", "outline"]
+            ),
+            ToolParamSpec(
+                "align",
+                "string",
+                "Text alignment inside the box: 'left' (default), 'center', or 'right'.",
+                enumValues: ["left", "center", "right"]
+            ),
+            ToolParamSpec("font_size", "number", "Body font size in points (default 15, clamped 10..44)."),
+            ToolParamSpec(
+                "accent_color",
+                "string",
+                "Ink / accent color ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', 'yellow', 'pink', 'black', 'navy', 'blue', or #RRGGBB hex).",
+                enumValues: ["theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink", "black", "navy", "blue"]
+            ),
+            ToolParamSpec("inspect_screen", "boolean", "When true (default), inspects the currently shared photo/worksheet with Gemini Vision for prompt mode or target grounding."),
+            ToolParamSpec(
+                "complexity",
+                "string",
+                "Optional model tier override for prompt mode: 'auto' (default), 'simple' (Hydrogen), 'complex' (Neon), or 'frontier' (Carbon).",
+                enumValues: ["auto", "simple", "complex", "frontier"]
+            ),
+            ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 60, clamped 0..300; 0 stays until dismissed)."),
+            ToolParamSpec("replace", "boolean", "If false (default), layers new text boxes alongside existing overlays; if true, replaces active overlays.")
+        ]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        let rawText = VisualToolArgHelper.stringArg(args, "text")
+        let text = VisualOverlayParser.normalizeMultilineText(rawText, maxLength: 1200)
+        let prompt = VisualToolArgHelper.stringArg(args, "prompt")
+        let rawTitle = VisualToolArgHelper.stringArg(args, "title")
+        let title = rawTitle.count <= 90 ? rawTitle : String(rawTitle.prefix(90))
+        let target = VisualToolArgHelper.stringArg(args, "target")
+
+        let rawStyle = !VisualToolArgHelper.stringArg(args, "style").isEmpty
+            ? VisualToolArgHelper.stringArg(args, "style")
+            : VisualToolArgHelper.stringArg(args, "box_style")
+        let defaultStyle = TextBoxStyle.fromWire(rawStyle)
+        let defaultAlign = VisualOverlayParser.normalizeTextAlign(VisualToolArgHelper.stringArg(args, "align"))
+        let fontSizeRaw = VisualOverlayParser.asDouble(args["font_size"])
+        let defaultFontSize = max(10.0, min(44.0, fontSizeRaw ?? 15.0))
+        let rawAccent = VisualToolArgHelper.stringArg(args, "accent_color")
+        let accentColor = VisualToolArgHelper.normalizeAccent(rawAccent)
+        let explicitColorForShape = (!rawAccent.isEmpty && accentColor != "theme") ? accentColor : ""
+
+        let inspectScreen = VisualToolArgHelper.boolArg(args, "inspect_screen", defaultValue: true)
+        let rawComplexity = VisualToolArgHelper.stringArg(args, "complexity")
+        let complexity = rawComplexity.isEmpty ? "auto" : rawComplexity
+        let replace = VisualToolArgHelper.boolArg(args, "replace", defaultValue: false)
+        let rawDuration = VisualOverlayParser.asDouble(args["duration_sec"]) ?? 60.0
+        let durationSec = min(300.0, max(0.0, rawDuration))
+
+        var finalShapes: [DrawShape] = []
+        var attachToSharedImage = false
+        var modelUsed = ""
+        var detailNote = ""
+
+        if VisualToolArgHelper.hasBoxesArg(args) {
+            let parsedBoxes = VisualToolArgHelper.parseTextBoxesArg(
+                args,
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: explicitColorForShape
+            )
+            guard !parsedBoxes.isEmpty else {
+                return .fail("Could not parse any valid text boxes from 'boxes_json'.")
+            }
+            let grounded = await DrawVisionGrounder.groundIfNeeded(
+                shapes: parsedBoxes,
+                inspectScreen: inspectScreen,
+                ctx: ctx
+            )
+            if let err = grounded.error {
+                return .fail(err)
+            }
+            finalShapes = grounded.shapes
+            attachToSharedImage = grounded.attachToSharedImage
+            detailNote = grounded.note
+        } else if !text.isEmpty {
+            var singleDict: [String: Any] = [
+                "type": "textbox",
+                "text": text,
+                "box_style": defaultStyle.rawValue,
+                "align": defaultAlign,
+                "font_size": defaultFontSize
+            ]
+            if !title.isEmpty {
+                singleDict["title"] = title
+            }
+            if !target.isEmpty {
+                singleDict["target"] = target
+            }
+            if let xVal = VisualOverlayParser.asDouble(args["x"]) {
+                singleDict["x"] = xVal
+            }
+            if let yVal = VisualOverlayParser.asDouble(args["y"]) {
+                singleDict["y"] = yVal
+            }
+            if let wVal = VisualOverlayParser.asDouble(args["width"]) {
+                singleDict["width"] = wVal
+            }
+            if let hVal = VisualOverlayParser.asDouble(args["height"]) {
+                singleDict["height"] = hVal
+            }
+            if !explicitColorForShape.isEmpty {
+                singleDict["color"] = explicitColorForShape
+            }
+
+            let parsedSingle = VisualOverlayParser.parseTextBoxArray(
+                [singleDict],
+                defaultStyle: defaultStyle,
+                defaultAlign: defaultAlign,
+                defaultFontSize: defaultFontSize,
+                defaultColor: explicitColorForShape
+            )
+            guard !parsedSingle.isEmpty else {
+                return .fail("Could not construct valid text box from provided arguments.")
+            }
+            let grounded = await DrawVisionGrounder.groundIfNeeded(
+                shapes: parsedSingle,
+                inspectScreen: inspectScreen,
+                ctx: ctx
+            )
+            if let err = grounded.error {
+                return .fail(err)
+            }
+            finalShapes = grounded.shapes
+            attachToSharedImage = grounded.attachToSharedImage
+            detailNote = grounded.note
+        } else if !prompt.isEmpty {
+            let apiKey = ctx.keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !apiKey.isEmpty else {
+                return .fail("Gemini API key is required for Vision text box composition. Add it in Settings -> AI Engine.")
+            }
+
+            let route = ModelRouter.route(
+                text: prompt,
+                settings: ctx.settingsProvider(),
+                taskKind: .draw,
+                requestedComplexity: complexity
+            )
+            let normComplexity = complexity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerModel = route.model.lowercased()
+            let composerThinking: ThinkingLevel
+            if lowerModel.contains("neon") || (lowerModel.contains("carbon") && normComplexity != "frontier") {
+                composerThinking = .low
+            } else {
+                composerThinking = route.thinkingLevel
+            }
+            let composerClient = GeminiClient(
+                provider: .gemini,
+                apiKey: apiKey,
+                model: route.model,
+                thinkingLevel: composerThinking
+            )
+            let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
+            let sceneContext = sharedJpeg != nil
+                ? "An exact photo/worksheet is attached. Inspect every blank, question, region, or object carefully and align each text box onto exact 0..1000 coordinates (using box_2d or x/y/width) without overlapping neighboring text."
+                : "No photo is attached; lay out clean, well-spaced text boxes across the 0..1000 workspace canvas leaving breathing room around edges (60..940)."
+
+            let boxPrompt = """
+            Compose on-screen wrapped text box(es) for the following request:
+            "\(prompt)"
+
+            Default style: \(defaultStyle.rawValue)
+            Default alignment: \(defaultAlign)
+            Default font_size: \(Int(defaultFontSize.rounded()))
+            Default color: \(accentColor)
+            \(sceneContext)
+
+            Output ONLY compact single-line minified JSON (NO indentation, NO markdown fences, NO commentary): a JSON array of 1 to 24 text box objects.
+            Schema for each text box object (0..1000 normalized coordinates):
+            {"type":"textbox","x":120,"y":180,"width":360,"title":"Optional short header","text":"Wrapped multi-line\\ntext content","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|white|amber|cyan|emerald|red|yellow|pink|#RRGGBB","delay_ms":0}
+            You may also use "box_2d":[ymin,xmin,ymax,xmax] instead of x/y/width when aligning tightly to a worksheet blank or visual box.
+            For white worksheets or static forms, prefer "box_style":"paper" or "transparent" with crisp "navy" or "black" ink. For notes on dark screens, prefer "glass" or "sticky".
+            """
+            let boxSystem = "You are J.A.R.V.I.S. Vision Text Box Composer. Output strictly a single-line minified JSON array of 1-24 textbox objects with zero prose and zero markdown fences."
+
+            do {
+                let rawJson = try await composerClient.generateDeepResponse(
+                    prompt: boxPrompt,
+                    imageJpeg: sharedJpeg,
+                    systemInstruction: boxSystem,
+                    maxOutputTokens: 8192,
+                    responseMimeType: "application/json"
+                )
+                let generated = VisualOverlayParser.parseTextBoxes(
+                    raw: rawJson,
+                    defaultStyle: defaultStyle,
+                    defaultAlign: defaultAlign,
+                    defaultFontSize: defaultFontSize,
+                    defaultColor: explicitColorForShape
+                )
+                guard !generated.isEmpty else {
+                    return .fail("Text box Vision composer did not produce valid text boxes for '\(prompt)'.")
+                }
+                finalShapes = generated
+                attachToSharedImage = (sharedJpeg != nil)
+                modelUsed = route.model
+                detailNote = sharedJpeg != nil
+                    ? " via \(route.model) (grounded on shared image)"
+                    : " via \(route.model)"
+            } catch {
+                return .fail("Text box Vision composer failed: \(error.localizedDescription)")
+            }
+        } else {
+            return .fail("Provide 'text', 'boxes_json', or 'prompt' for add_text_box.")
+        }
+
+        let overlayId = "txt_\(UUID().uuidString.prefix(8))"
+        let now = Date()
+        let expiresAt: Date? = durationSec > 0.0 ? now.addingTimeInterval(durationSec) : nil
+
+        let item = VisualOverlayItem(
+            id: overlayId,
+            kind: .draw,
+            projectionMode: .fullscreen,
+            title: title,
+            html: "",
+            shapes: finalShapes,
+            modelUsed: modelUsed,
+            position: "top_right",
+            accentColor: accentColor,
+            durationSec: durationSec,
+            createdAt: now,
+            expiresAt: expiresAt,
+            attachToSharedImage: attachToSharedImage
+        )
+
+        await overlayStore.show(item, replace: replace)
+
+        let titleSummary = title.isEmpty ? "" : " '\(title)'"
+        return .ok("Added \(finalShapes.count) \(defaultStyle.rawValue) text box(es) on screen\(titleSummary) (overlay_id=\(overlayId))\(detailNote).")
     }
 }
 

@@ -1,15 +1,18 @@
 """
-J.A.R.V.I.S. v5.6.0 — Preset-Free Screen Marker & Scene-Aware Holographic Projection Backend.
+J.A.R.V.I.S. v5.7.0 — Preset-Free Screen Marker, First-Class On-Screen Text Boxes & Holographic Projection Backend.
 
 Provides:
   - VisualOverlayManager: thread-safe / async-safe overlay state for ONLY two clean kinds
-    ("draw" and "project"), stacking (max 8), monotonic TTL auto-dismiss timers, and /ws/ui broadcast.
-  - Upgraded parse_draw_shapes(): normalizes up to 48 vector strokes (freehand, line, arrow, rect,
-    circle, text, svg_path) in 0..1000 screen coords with brush styles (marker, highlighter, pen, neon),
-    brush-aware default stroke widths, named colors (including yellow & pink), and staggered delay_ms.
+    ("draw" and "project"), stacking (max 8), monotonic TTL auto-dismiss timers (up to 300s), and /ws/ui broadcast.
+  - Upgraded parse_draw_shapes(): normalizes up to 48 vector primitives (freehand, line, arrow, rect,
+    circle, text, textbox, svg_path) in 0..1000 screen coords with brush styles (marker, highlighter, pen, neon),
+    brush-aware default stroke widths, dark & bright named colors (including black, navy, blue, yellow, pink),
+    multi-line wrapped text boxes with 5 visual styles (glass, paper, sticky, transparent, outline), and staggered delay_ms.
   - DrawOnScreenTool (draw_on_screen): real screen marker / highlighter / pen / neon canvas supporting
     both Vision-guided scene sketching via `prompt` + `inspect_screen=true` (auto-routed across
     gemini-4-hydrogen / gemini-4-neon / gemini-4-carbon with Privacy Shield) AND direct `shapes_json`.
+  - AddTextBoxTool (add_text_box): dedicated first-class on-screen text box placement supporting direct single
+    `text`, multi-box `boxes_json`, Vision `target` grounding, and Vision Auto-Placement `prompt` mode.
   - ProjectOnScreenTool (project_on_screen): preset-free animated holographic projection supporting
     100% transparent click-through full-screen scene projections (`mode="fullscreen"`) aligned over
     live photos/apps AND floating translucent Stark glass interactive cards (`mode="card"`).
@@ -63,6 +66,23 @@ VALID_ACCENT_COLORS: tuple[str, ...] = (
     "yellow",
     "pink",
     "white",
+    "black",
+    "navy",
+    "blue",
+)
+
+VALID_TEXT_BOX_STYLES: tuple[str, ...] = (
+    "glass",
+    "paper",
+    "sticky",
+    "transparent",
+    "outline",
+)
+
+VALID_TEXT_ALIGNS: tuple[str, ...] = (
+    "left",
+    "center",
+    "right",
 )
 
 BRUSH_DEFAULT_STROKE_WIDTHS: dict[str, float] = {
@@ -77,9 +97,12 @@ MAX_CUSTOM_HTML_BYTES = 98_304  # 96 KB
 MAX_DRAW_SHAPES = 48
 MAX_DRAW_POINTS = 256
 MAX_DRAW_TARGETS = 6
+MAX_TEXT_BOX_CHARS = 1200
 DEFAULT_CARD_WIDTH = 480
 DEFAULT_CARD_HEIGHT = 400
 DEFAULT_DURATION_SEC = 30.0
+DEFAULT_TEXT_BOX_DURATION_SEC = 60.0
+MAX_OVERLAY_DURATION_SEC = 300.0
 DEFAULT_STAGGER_MS = 110
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json|html|svg|xml)?\s*|\s*```\s*$", re.IGNORECASE)
@@ -154,6 +177,39 @@ def _normalize_shape_color(raw: Any, fallback: str = "theme") -> str:
     if _HEX_COLOR_RE.match(val):
         return val
     return fallback
+
+
+def _normalize_text_box_style(raw: Any, fallback: str = "glass") -> str:
+    clean = str(raw or "").strip().lower()
+    if clean in VALID_TEXT_BOX_STYLES:
+        return clean
+    if clean in ("sticky_note", "note", "yellow_note"):
+        return "sticky"
+    if clean in ("worksheet", "card", "light", "white"):
+        return "paper"
+    if clean in ("bare", "none", "clear", "plain"):
+        return "transparent"
+    if clean in ("dark", "hud", "stark"):
+        return "glass"
+    if clean in ("border", "bordered", "frame"):
+        return "outline"
+    fb = str(fallback or "glass").strip().lower()
+    return fb if fb in VALID_TEXT_BOX_STYLES else "glass"
+
+
+def _normalize_text_align(raw: Any, fallback: str = "left") -> str:
+    clean = str(raw or "").strip().lower()
+    if clean in VALID_TEXT_ALIGNS:
+        return clean
+    fb = str(fallback or "left").strip().lower()
+    return fb if fb in VALID_TEXT_ALIGNS else "left"
+
+
+def _clean_multiline_text(raw: Any, max_chars: int = MAX_TEXT_BOX_CHARS) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).replace("\r\n", "\n").replace("\r", "\n").strip()
+    return text[:max_chars]
 
 
 def _sanitize_custom_html(raw_html: Any) -> str:
@@ -237,6 +293,7 @@ def _normalize_single_shape(
         return None
 
     inferred_brush: str | None = None
+    inferred_box_style: str | None = None
     if raw_type == "path":
         raw_type = "svg_path" if raw.get("d") and not raw.get("points") else "freehand"
     elif raw_type in ("polyline", "stroke", "scribble", "marker"):
@@ -252,9 +309,16 @@ def _normalize_single_shape(
         raw_type = "circle"
     elif raw_type == "label":
         raw_type = "text"
+    elif raw_type in ("textbox", "text_box", "note", "callout_box", "sticky_note", "sticky"):
+        if raw_type in ("sticky", "sticky_note"):
+            inferred_box_style = "sticky"
+        raw_type = "textbox"
 
     brush = _normalize_brush(raw.get("brush") or inferred_brush, fallback=default_brush)
-    color = _normalize_shape_color(raw.get("color") or raw.get("stroke") or raw.get("accent_color"), "theme")
+    color = _normalize_shape_color(
+        raw.get("color") or raw.get("text_color") or raw.get("stroke") or raw.get("accent_color"),
+        "theme",
+    )
 
     sw_in = _coerce_float(raw.get("stroke_width") if raw.get("stroke_width") is not None else raw.get("width_px"))
     default_sw = BRUSH_DEFAULT_STROKE_WIDTHS.get(brush, 7.0)
@@ -517,6 +581,86 @@ def _normalize_single_shape(
             )
         return None
 
+    if raw_type == "textbox":
+        raw_tb_text = (
+            raw.get("text")
+            if raw.get("text") not in (None, "")
+            else raw.get("content")
+            if raw.get("content") not in (None, "")
+            else raw.get("label")
+        )
+        text_val = _clean_multiline_text(raw_tb_text, MAX_TEXT_BOX_CHARS)
+        if not text_val:
+            if target:
+                text_val = _clean_multiline_text(target, MAX_TEXT_BOX_CHARS)
+            else:
+                return None
+
+        title_val = str(raw.get("title") or "").strip()[:90]
+        box_style = _normalize_text_box_style(
+            raw.get("box_style") if raw.get("box_style") is not None else raw.get("style"),
+            fallback=inferred_box_style or "glass",
+        )
+        align_val = _normalize_text_align(raw.get("align"), fallback="left")
+        size_raw = (
+            raw.get("size")
+            if raw.get("size") is not None
+            else raw.get("font_size")
+            if raw.get("font_size") is not None
+            else raw.get("text_size")
+        )
+        size_in = _coerce_float(size_raw)
+        size_val = round(_clamp(size_in if size_in is not None else 16.0, 10.0, 48.0), 1)
+        editable_val = _coerce_bool(raw.get("editable"), default=True)
+        cr_in = _coerce_float(raw.get("corner_radius") if raw.get("corner_radius") is not None else raw.get("rx"))
+        corner_radius = round(_clamp(cr_in if cr_in is not None else 10.0, 0.0, 32.0), 2)
+
+        w_in = _coerce_float(raw.get("width") if raw.get("width") is not None else raw.get("w"))
+        h_in = _coerce_float(raw.get("height") if raw.get("height") is not None else raw.get("h"))
+
+        base_tb: dict[str, Any] = {
+            "type": "textbox",
+            "text": text_val,
+            "box_style": box_style,
+            "align": align_val,
+            "size": size_val,
+            "editable": editable_val,
+            "color": color,
+            "corner_radius": corner_radius,
+        }
+        if title_val:
+            base_tb["title"] = title_val
+
+        box = _parse_box_2d(raw.get("box_2d"))
+        if box is not None:
+            ymin, xmin, ymax, xmax = box
+            w_tb = round(_clamp(w_in if w_in is not None else max(60.0, xmax - xmin), 60.0, 940.0), 2)
+            h_tb = round(_clamp(h_in if h_in is not None else max(24.0, ymax - ymin), 24.0, 880.0), 2)
+            base_tb["x"] = round(xmin, 2)
+            base_tb["y"] = round(ymin, 2)
+            base_tb["width"] = w_tb
+            base_tb["height"] = h_tb
+            base_tb["box_2d"] = box
+            return _finalize(base_tb)
+
+        x_in = _coerce_float(raw.get("x"))
+        y_in = _coerce_float(raw.get("y"))
+        if x_in is not None and y_in is not None:
+            base_tb["x"] = round(_clamp(x_in, 0.0, 1000.0), 2)
+            base_tb["y"] = round(_clamp(y_in, 0.0, 1000.0), 2)
+            base_tb["width"] = round(_clamp(w_in if w_in is not None else 240.0, 60.0, 940.0), 2)
+            if h_in is not None:
+                base_tb["height"] = round(_clamp(h_in, 24.0, 880.0), 2)
+            return _finalize(base_tb)
+
+        if target:
+            if w_in is not None:
+                base_tb["width"] = round(_clamp(w_in, 60.0, 940.0), 2)
+            if h_in is not None:
+                base_tb["height"] = round(_clamp(h_in, 24.0, 880.0), 2)
+            return _finalize(base_tb)
+        return None
+
     if raw_type == "svg_path":
         d_raw = str(raw.get("d") or "").strip()
         d_clean = _SVG_PATH_SAFE_RE.sub("", d_raw).strip()[:4096]
@@ -546,7 +690,7 @@ def _extract_partial_shapes_from_truncated_json(raw: str) -> list[dict[str, Any]
     if not text:
         return []
 
-    m_shapes = re.search(r'"shapes"\s*:\s*\[', text)
+    m_shapes = re.search(r'"(?:shapes|boxes)"\s*:\s*\[', text)
     if m_shapes:
         scan_start = m_shapes.end()
     else:
@@ -649,6 +793,102 @@ def parse_draw_shapes(shapes_json: Any, default_brush: str = "marker") -> list[d
         norm = _normalize_single_shape(
             raw_shape,
             default_brush=norm_default_brush,
+            stagger_index=len(normalized),
+        )
+        if norm is not None:
+            normalized.append(norm)
+    return normalized
+
+
+def parse_text_boxes(
+    boxes_json: Any,
+    *,
+    default_style: str = "glass",
+    default_align: str = "left",
+    default_font_size: float = 16.0,
+    default_color: str = "theme",
+    default_editable: bool = True,
+) -> list[dict[str, Any]]:
+    """
+    Tolerantly parses `boxes_json` (JSON array, `{"boxes":[...]}`, `{"shapes":[...]}`, single dict,
+    markdown-fenced JSON, or truncated JSON array) into up to 48 normalized `"textbox"` shapes.
+    Preserves internal `\\n` newlines up to 1200 chars and applies default style/align/font_size/color/editable.
+    """
+    if boxes_json is None:
+        return []
+
+    norm_style = _normalize_text_box_style(default_style, fallback="glass")
+    norm_align = _normalize_text_align(default_align, fallback="left")
+    norm_font_size = round(_clamp(default_font_size, 10.0, 48.0), 1)
+    norm_color = _normalize_shape_color(default_color, "theme")
+
+    raw_list: list[Any] | None = None
+    if isinstance(boxes_json, list):
+        raw_list = boxes_json
+    elif isinstance(boxes_json, dict):
+        inner = boxes_json.get("boxes") if isinstance(boxes_json.get("boxes"), list) else boxes_json.get("shapes")
+        raw_list = inner if isinstance(inner, list) else [boxes_json]
+    else:
+        text = str(boxes_json).strip()
+        if not text:
+            return []
+        cleaned = _CODE_FENCE_RE.sub("", text).strip()
+        parsed: Any = None
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:
+            start_arr = cleaned.find("[")
+            end_arr = cleaned.rfind("]")
+            start_obj = cleaned.find("{")
+            end_obj = cleaned.rfind("}")
+            candidates: list[str] = []
+            if start_arr != -1 and end_arr > start_arr:
+                candidates.append(cleaned[start_arr : end_arr + 1])
+            if start_obj != -1 and end_obj > start_obj:
+                candidates.append(cleaned[start_obj : end_obj + 1])
+            for cand in candidates:
+                try:
+                    parsed = json.loads(cand)
+                    break
+                except Exception:
+                    parsed = None
+        if isinstance(parsed, list):
+            raw_list = parsed
+        elif isinstance(parsed, dict):
+            inner = parsed.get("boxes") if isinstance(parsed.get("boxes"), list) else parsed.get("shapes")
+            raw_list = inner if isinstance(inner, list) else [parsed]
+        else:
+            raw_list = _extract_partial_shapes_from_truncated_json(cleaned)
+            if not raw_list:
+                return []
+
+    normalized: list[dict[str, Any]] = []
+    for raw_item in (raw_list or [])[:MAX_DRAW_SHAPES]:
+        if not isinstance(raw_item, dict):
+            continue
+        enriched = dict(raw_item)
+        raw_t = str(enriched.get("type") or enriched.get("kind") or enriched.get("shape") or "").strip().lower()
+        if raw_t not in ("textbox", "text_box", "note", "callout_box", "sticky_note", "sticky"):
+            enriched["type"] = "textbox"
+        if enriched.get("box_style") is None and enriched.get("style") is None and raw_t not in ("sticky", "sticky_note"):
+            enriched["box_style"] = norm_style
+        if enriched.get("align") is None:
+            enriched["align"] = norm_align
+        if enriched.get("size") is None and enriched.get("font_size") is None and enriched.get("text_size") is None:
+            enriched["size"] = norm_font_size
+        if (
+            enriched.get("color") is None
+            and enriched.get("text_color") is None
+            and enriched.get("stroke") is None
+            and enriched.get("accent_color") is None
+        ):
+            enriched["color"] = norm_color
+        if enriched.get("editable") is None:
+            enriched["editable"] = default_editable
+
+        norm = _normalize_single_shape(
+            enriched,
+            default_brush="pen",
             stagger_index=len(normalized),
         )
         if norm is not None:
@@ -842,7 +1082,7 @@ class VisualOverlayManager:
         now_ms = int(time.time() * 1000)
 
         raw_dur = spec.get("duration_sec")
-        dur_sec = _clamp(float(raw_dur), 0.0, 180.0) if raw_dur is not None else DEFAULT_DURATION_SEC
+        dur_sec = _clamp(float(raw_dur), 0.0, MAX_OVERLAY_DURATION_SEC) if raw_dur is not None else DEFAULT_DURATION_SEC
         expires_at_ms = int(now_ms + round(dur_sec * 1000)) if dur_sec > 0.0 else None
         expires_mono = (time.monotonic() + dur_sec) if dur_sec > 0.0 else None
 
@@ -1040,6 +1280,8 @@ def _shape_has_renderable_coords(shape: dict[str, Any]) -> bool:
     if st == "circle":
         return shape.get("x") is not None and shape.get("y") is not None
     if st == "text":
+        return shape.get("x") is not None and shape.get("y") is not None and bool(shape.get("text"))
+    if st == "textbox":
         return shape.get("x") is not None and shape.get("y") is not None and bool(shape.get("text"))
     if st == "svg_path":
         return bool(shape.get("d"))
@@ -1262,6 +1504,14 @@ async def _ground_draw_shapes_with_vision(
                 sh["x"] = cx
                 sh["y"] = round(_clamp(ymin - 18.0 if ymin > 50.0 else ymax + 22.0, 12.0, 988.0), 2)
                 sh["box_2d"] = t_box
+            elif st == "textbox":
+                sh["x"] = xmin
+                sh["y"] = ymin
+                if sh.get("width") is None:
+                    sh["width"] = round(_clamp(max(120.0, xmax - xmin), 60.0, 940.0), 2)
+                if sh.get("height") is None:
+                    sh["height"] = round(_clamp(max(32.0, ymax - ymin), 24.0, 880.0), 2)
+                sh["box_2d"] = t_box
             elif st in ("line", "arrow"):
                 if "to" not in sh:
                     sh["to"] = [cx, cy]
@@ -1312,6 +1562,7 @@ def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screen
         '{"type":"circle","brush":"marker","x":500,"y":400,"rx":90,"ry":60,"color":"red","delay_ms":380},'
         '{"type":"rect","brush":"pen","x":120,"y":200,"width":240,"height":90,"color":"emerald","delay_ms":500},'
         '{"type":"text","x":500,"y":120,"text":"Concise Label","size":18,"badge":true,"color":"white","delay_ms":620},'
+        '{"type":"textbox","x":560,"y":180,"width":280,"title":"Summary","text":"Line 1\\nLine 2","box_style":"paper","align":"left","size":16,"color":"navy","delay_ms":680},'
         '{"type":"svg_path","brush":"neon","d":"M 200 700 Q 350 500 500 650","color":"cyan","delay_ms":740}'
         "]}\n"
         "Rules:\n"
@@ -1319,9 +1570,50 @@ def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screen
         "- Use 1 to 24 shapes total and at most 14 points per smooth freehand curve.\n"
         "- All coordinates MUST be normalized 0..1000 (x: left->right, y: top->bottom).\n"
         "- Choose natural brushes: 'marker' (bold hand-drawn strokes/arrows), 'highlighter' (wide translucent wash over text/lines, great with 'yellow'/'pink'/'cyan'), 'pen' (crisp fine ink), 'neon' (Stark laser glow).\n"
-        "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white (or #RRGGBB hex).\n"
+        "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white, black, navy, blue (or #RRGGBB hex).\n"
         "- Use ascending delay_ms (e.g. +110ms per stroke) so strokes draw sequentially like a real hand.\n"
-        "- Keep text labels concise and readable: when filling in or writing answers/text onto a white worksheet, PDF, or form, use \"type\":\"text\" with \"badge\":false and crisp dark/blue ink (\"#1D4ED8\" or \"#0F172A\") aligned right on each blank line; use \"badge\":true over busy or dark photos/UIs."
+        "- For multi-line answers, notes, captions, or wrapped explanations use \"type\":\"textbox\" (box_style: 'paper' or 'transparent' with 'navy'/'black' ink on white worksheets/PDFs, 'glass' on dark screens, 'sticky' for sticky notes, 'outline' for crisp frames); for short single-line labels use \"type\":\"text\" (badge:false with dark/navy ink on white worksheets, badge:true over busy/dark photos)."
+    )
+
+
+def _build_textbox_artist_prompt(
+    user_prompt: str,
+    *,
+    default_style: str,
+    default_align: str,
+    default_font_size: float,
+    default_color: str,
+    has_screenshots: bool,
+) -> str:
+    scene_guidance = (
+        "Inspect the provided live monitor screenshot(s) carefully and align EVERY text box pixel-accurately "
+        "onto the exact answer blanks, worksheet regions, margins, diagram sections, or paragraphs visible on screen!\n"
+        "- Identify which 1-based [Monitor N ...] holds the target content and set monitor_number accordingly.\n"
+        "- Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly requested.\n"
+        if has_screenshots
+        else "Place clear, well-proportioned, non-overlapping text boxes in the 0..1000 full-screen canvas.\n"
+    )
+    return (
+        f"On-Screen Text Box Placement Request: {user_prompt}\n\n"
+        f"{scene_guidance}"
+        f"Defaults — style: '{default_style}', align: '{default_align}', font_size: {default_font_size}, color: '{default_color}'.\n"
+        "Return a SINGLE-LINE COMPACT MINIFIED JSON object (no indentation, no outer newlines, no markdown fences), "
+        "1 to 24 text boxes, matching this exact schema:\n"
+        '{"monitor_number":1,"title":"Short label","boxes":['
+        '{"title":"Optional Header","text":"Line 1\\nLine 2","x":120,"y":200,"width":280,"box_style":"paper","align":"left","size":16,"color":"navy"}'
+        "]}\n"
+        "Rules:\n"
+        "- Return ONE SINGLE-LINE minified JSON object ONLY (zero pretty-printing, zero extra prose, zero markdown fences).\n"
+        "- All coordinates MUST be normalized 0..1000 (x: left->right, y: top->bottom, width: 60..940, optional height: 24..880).\n"
+        "- Omit height when vertical auto-sizing is best so wrapped multi-line text never clips.\n"
+        "- Use literal \\n inside JSON string values for multi-line paragraphs, numbered steps, or bullet lists.\n"
+        "- Choose the cleanest box_style for the visible surface:\n"
+        "  * 'paper' (crisp white paper card) or 'transparent' (pure wrapped ink) with 'navy' or 'black' ink on white worksheets, PDFs, or light documents;\n"
+        "  * 'glass' (sleek dark translucent Stark glass) with 'theme', 'cyan', 'amber', 'emerald', or 'white' on dark apps, IDEs, or photos;\n"
+        "  * 'sticky' (warm golden sticky note) for margin notes, reminders, or annotations;\n"
+        "  * 'outline' (crisp colored border) for clean diagram callouts.\n"
+        "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white, black, navy, blue (or #RRGGBB hex).\n"
+        "- Never overlap text boxes with each other or obscure the question prompt itself."
     )
 
 
@@ -1406,7 +1698,7 @@ class DrawOnScreenTool(JarvisTool):
                 "string",
                 (
                     "Optional direct JSON array of vector marker strokes (up to 48) in 0..1000 coordinates: "
-                    'freehand, arrow, line, rect, circle, text, svg_path — each supporting brush, color, stroke_width, delay_ms, '
+                    'freehand, arrow, line, rect, circle, text, textbox, svg_path — each supporting brush, color, stroke_width, delay_ms, '
                     "and optional target/from_target/to_target."
                 ),
             ),
@@ -1432,13 +1724,12 @@ class DrawOnScreenTool(JarvisTool):
             ToolParam(
                 "accent_color",
                 "string",
-                "Default accent color for strokes using 'theme' ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white').",
-                enum=list(VALID_ACCENT_COLORS),
+                "Default accent color for strokes using 'theme' ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', 'black', 'navy', 'blue', or #RRGGBB).",
             ),
             ToolParam(
                 "duration_sec",
                 "number",
-                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 180).",
+                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 300).",
             ),
             ToolParam(
                 "replace",
@@ -1481,7 +1772,7 @@ class DrawOnScreenTool(JarvisTool):
         accent_color = _normalize_shape_color(args.get("accent_color"), "theme")
         replace = _coerce_bool(args.get("replace"), default=False)
         dur_in = _coerce_float(args.get("duration_sec"))
-        duration_sec = _clamp(dur_in, 0.0, 180.0) if dur_in is not None else DEFAULT_DURATION_SEC
+        duration_sec = _clamp(dur_in, 0.0, MAX_OVERLAY_DURATION_SEC) if dur_in is not None else DEFAULT_DURATION_SEC
 
         grounded_via_vision = False
         model_used = ""
@@ -1622,6 +1913,392 @@ class DrawOnScreenTool(JarvisTool):
         )
 
 
+class AddTextBoxTool(JarvisTool):
+    spec = ToolSpec(
+        name="add_text_box",
+        description=(
+            "Places crisp, multi-line wrapped on-screen text boxes directly over any Windows app, PDF, worksheet, "
+            "code editor, or photo — with optional hover Copy/Edit/Dismiss controls while keeping the rest of the screen click-through. "
+            "Three effortless modes:\n"
+            "1) Single text box: pass `text` (supports `\\n` newlines, up to 1200 chars) + optional `title`, `x`/`y`/`width`/`height` (0..1000) OR Vision `target`.\n"
+            "2) Multi-box batch: pass `boxes_json` to place multiple text boxes in ONE call.\n"
+            "3) Vision Auto-Placement: pass `prompt` (with `inspect_screen=true`, the default) so J.A.R.V.I.S. inspects the live screen "
+            "(Privacy Shielded) and places 1+ pixel-aligned text boxes automatically (ideal for filling out worksheets/PDFs, sticky notes next to paragraphs, or diagram explanations).\n"
+            "Styles: 'glass' (dark Stark HUD, default), 'paper' (crisp white paper + dark ink for white worksheets/PDFs), "
+            "'sticky' (warm yellow note), 'transparent' (pure wrapped ink on screen), 'outline' (crisp colored frame). "
+            "Defaults to replace=false so text boxes layer cleanly alongside drawings and projections."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "text",
+                "string",
+                "Text content for a single text box (supports \\n multi-line paragraphs/bullets, up to 1200 chars).",
+            ),
+            ToolParam(
+                "boxes_json",
+                "string",
+                (
+                    "Optional JSON array of multiple text boxes in ONE call: "
+                    '[{"text":"...","title":"...","x":...,"y":...,"width":...,"height":...,"target":"...","style":"paper|glass|sticky|transparent|outline","align":"left|center|right","font_size":16,"color":"..."}].'
+                ),
+            ),
+            ToolParam(
+                "prompt",
+                "string",
+                "Vision Auto-Placement mode: inspects the live screen (Privacy Shielded) and places 1+ crisp wrapped text boxes at exact normalized coordinates.",
+            ),
+            ToolParam("title", "string", "Optional short header inside a single text box (or Clear pill label)."),
+            ToolParam(
+                "target",
+                "string",
+                "Visual target description on screen (e.g. 'answer blank for question 1', 'top right margin') grounded automatically via Gemini Vision.",
+            ),
+            ToolParam("x", "number", "Left position in normalized 0..1000 screen coordinates."),
+            ToolParam("y", "number", "Top position in normalized 0..1000 screen coordinates."),
+            ToolParam("width", "number", "Box width in normalized 0..1000 screen coordinates (default 240, clamped 60..940)."),
+            ToolParam(
+                "height",
+                "number",
+                "Optional minimum height in normalized 0..1000 screen coordinates (omit to auto-size vertically; clamped 24..880).",
+            ),
+            ToolParam(
+                "style",
+                "string",
+                "Visual box style: 'glass' (default), 'paper' (white worksheets/PDFs), 'sticky' (warm note), 'transparent' (pure ink), or 'outline'.",
+                enum=list(VALID_TEXT_BOX_STYLES),
+            ),
+            ToolParam(
+                "align",
+                "string",
+                "Text alignment inside the box: 'left' (default), 'center', or 'right'.",
+                enum=list(VALID_TEXT_ALIGNS),
+            ),
+            ToolParam("font_size", "number", "Font size in px (10..48, default 16)."),
+            ToolParam(
+                "accent_color",
+                "string",
+                "Accent or ink color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', 'black', 'navy', 'blue', or #RRGGBB hex).",
+            ),
+            ToolParam(
+                "editable",
+                "boolean",
+                "If true (default), hovering reveals Copy & dismiss buttons and clicking edits text in place while keeping the rest of the screen click-through.",
+            ),
+            ToolParam(
+                "inspect_screen",
+                "boolean",
+                "Defaults to true when `prompt` or `target` is used. Captures live monitor(s) with Privacy Shield.",
+            ),
+            ToolParam(
+                "complexity",
+                "string",
+                "Model tier hint for Vision Auto-Placement: 'auto' (default — Gemini 4 Neon LOW), 'simple', 'complex', or 'frontier' (Gemini 4 Carbon MEDIUM).",
+                enum=list(VALID_COMPLEXITY_CHOICES),
+            ),
+            ToolParam("monitor", "string", "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'."),
+            ToolParam(
+                "duration_sec",
+                "number",
+                "Auto-dismiss timeout in seconds (default 60; 0 stays until dismissed; max 300).",
+            ),
+            ToolParam(
+                "replace",
+                "boolean",
+                "If false (default), layers text boxes alongside existing overlays; set true to replace all existing overlays.",
+            ),
+        ],
+    )
+
+    def __init__(self, manager: VisualOverlayManager | None = None) -> None:
+        self._manager = manager
+
+    def _resolve_manager(self, ctx: ToolContext) -> VisualOverlayManager | None:
+        if self._manager is not None:
+            return self._manager
+        return getattr(ctx.orchestrator, "visual_manager", None)
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        manager = self._resolve_manager(ctx)
+        if manager is None:
+            return ToolResult.fail("Visual overlay manager is not initialized.")
+
+        default_style = _normalize_text_box_style(
+            args.get("style") if args.get("style") is not None else args.get("box_style"),
+            fallback="glass",
+        )
+        default_align = _normalize_text_align(args.get("align"), fallback="left")
+        fs_raw = (
+            args.get("font_size")
+            if args.get("font_size") is not None
+            else args.get("size")
+            if args.get("size") is not None
+            else args.get("text_size")
+        )
+        fs_in = _coerce_float(fs_raw)
+        default_font_size = round(_clamp(fs_in if fs_in is not None else 16.0, 10.0, 48.0), 1)
+        default_color = _normalize_shape_color(args.get("accent_color") or args.get("color"), "theme")
+        default_editable = _coerce_bool(args.get("editable"), default=True)
+
+        complexity = str(args.get("complexity") or "auto").strip().lower()
+        if complexity not in VALID_COMPLEXITY_CHOICES:
+            complexity = "auto"
+
+        title = str(args.get("title") or "").strip()[:90]
+        raw_monitor = str(args.get("monitor") or "").strip()
+        replace = _coerce_bool(args.get("replace"), default=False)
+        dur_in = _coerce_float(args.get("duration_sec"))
+        duration_sec = _clamp(dur_in, 0.0, MAX_OVERLAY_DURATION_SEC) if dur_in is not None else DEFAULT_TEXT_BOX_DURATION_SEC
+
+        raw_boxes_arg = args.get("boxes_json") if args.get("boxes_json") is not None else args.get("boxes")
+        direct_boxes = (
+            parse_text_boxes(
+                raw_boxes_arg,
+                default_style=default_style,
+                default_align=default_align,
+                default_font_size=default_font_size,
+                default_color=default_color,
+                default_editable=default_editable,
+            )
+            if raw_boxes_arg is not None
+            else []
+        )
+
+        single_text = _clean_multiline_text(args.get("text"), MAX_TEXT_BOX_CHARS)
+        prompt = str(args.get("prompt") or "").strip()
+        target = str(args.get("target") or "").strip()[:160]
+        x_in = _coerce_float(args.get("x"))
+        y_in = _coerce_float(args.get("y"))
+        w_in = _coerce_float(args.get("width"))
+        h_in = _coerce_float(args.get("height"))
+
+        if not direct_boxes and not single_text and not prompt:
+            return ToolResult.fail(
+                "add_text_box requires 'text' (for a single text box), 'boxes_json' (for multiple text boxes), "
+                "or 'prompt' (for Vision auto-placement on screen)."
+            )
+
+        grounded_via_vision = False
+        model_used = ""
+        monitor_index = 0
+        final_shapes: list[dict[str, Any]] = []
+
+        # Mode 1: Multi-box batch via `boxes_json`
+        if direct_boxes:
+            has_targets = any(bool(sh.get("target")) for sh in direct_boxes)
+            inspect_flag = _coerce_bool(args.get("inspect_screen"), default=has_targets)
+            if has_targets and inspect_flag:
+                grounded_shapes, monitor_index, grounded_via_vision, model_used, err = (
+                    await _ground_draw_shapes_with_vision(
+                        shapes=direct_boxes,
+                        raw_monitor=raw_monitor,
+                        complexity=complexity,
+                        prompt_hint=prompt or title or "text box placement",
+                        ctx=ctx,
+                    )
+                )
+                if err:
+                    return ToolResult.fail(err)
+                final_shapes = grounded_shapes
+            else:
+                monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
+                final_shapes = [sh for sh in direct_boxes if _shape_has_renderable_coords(sh)]
+                if not final_shapes:
+                    return ToolResult.fail(
+                        "Provided boxes_json items had no renderable coordinates (provide x/y, box_2d, or target with inspect_screen=true)."
+                    )
+
+        # Mode 2: Single direct text box via `text` (unless user passed `prompt` without coords/target)
+        elif single_text and not (prompt and x_in is None and y_in is None and not target):
+            raw_single: dict[str, Any] = {
+                "type": "textbox",
+                "text": single_text,
+                "box_style": default_style,
+                "align": default_align,
+                "size": default_font_size,
+                "color": default_color,
+                "editable": default_editable,
+            }
+            if title:
+                raw_single["title"] = title
+            if target:
+                raw_single["target"] = target
+            if x_in is not None or y_in is not None:
+                raw_single["x"] = x_in if x_in is not None else 640.0
+                raw_single["y"] = y_in if y_in is not None else 140.0
+            elif not target:
+                raw_single["x"] = 640.0
+                raw_single["y"] = 140.0
+            if w_in is not None:
+                raw_single["width"] = w_in
+            if h_in is not None:
+                raw_single["height"] = h_in
+
+            norm_single = _normalize_single_shape(raw_single, default_brush="pen", stagger_index=0)
+            if norm_single is None:
+                return ToolResult.fail("Could not build valid text box from provided parameters.")
+
+            inspect_flag = _coerce_bool(args.get("inspect_screen"), default=bool(target))
+            if target and inspect_flag and (x_in is None or y_in is None):
+                grounded_shapes, monitor_index, grounded_via_vision, model_used, err = (
+                    await _ground_draw_shapes_with_vision(
+                        shapes=[norm_single],
+                        raw_monitor=raw_monitor,
+                        complexity=complexity,
+                        prompt_hint=prompt or title or f"text box on {target}",
+                        ctx=ctx,
+                    )
+                )
+                if err:
+                    return ToolResult.fail(err)
+                final_shapes = grounded_shapes
+            else:
+                monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
+                if not _shape_has_renderable_coords(norm_single):
+                    return ToolResult.fail(
+                        "Single text box requires x/y coordinates or target with inspect_screen=true."
+                    )
+                final_shapes = [norm_single]
+
+        # Mode 3: Vision Auto-Placement via `prompt`
+        else:
+            if not ctx.settings_store.current.gemini_api_key.strip():
+                return ToolResult.fail(
+                    "Gemini API key is required for Vision auto-placement in add_text_box (or pass explicit x/y with text or boxes_json)."
+                )
+
+            inspect_screen = _coerce_bool(args.get("inspect_screen"), default=True)
+            captures: list[tuple[str, bytes]] = []
+            if inspect_screen:
+                captures, cap_err = await _capture_protected_screens(raw_monitor, "On-screen text box placement")
+                if cap_err:
+                    return ToolResult.fail(cap_err)
+                grounded_via_vision = True
+
+            effective_prompt = prompt
+            if single_text:
+                effective_prompt = f"{prompt}\nExact text to place inside the text box:\n{single_text}"
+
+            route = route_model_for_task(
+                f"text box: {effective_prompt}",
+                ctx.settings_store.current,
+                task_kind="draw",
+                requested_complexity=complexity,
+            )
+            model_used = route.model
+            artist_thinking = route.thinking_level
+            low_model = route.model.lower()
+            if "neon" in low_model or ("carbon" in low_model and complexity != "frontier" and route.tier != "frontier"):
+                artist_thinking = "LOW"
+            log.info(
+                "add_text_box Vision Auto-Placement [%s] -> %s (%s): %s",
+                route.tier,
+                route.model,
+                artist_thinking,
+                route.reason,
+            )
+
+            artist_prompt = _build_textbox_artist_prompt(
+                effective_prompt,
+                default_style=default_style,
+                default_align=default_align,
+                default_font_size=default_font_size,
+                default_color=default_color,
+                has_screenshots=bool(captures),
+            )
+            client = _build_routed_gemini_client(ctx, route.model, artist_thinking)
+            raw_resp = await _invoke_vision_artist(
+                client,
+                captures,
+                artist_prompt,
+                "You are J.A.R.V.I.S. Spatial On-Screen Text Box Designer. Return strictly valid single-line minified JSON only.",
+                max_output_tokens=8192,
+                response_mime_type="application/json",
+            )
+
+            parsed = _parse_json_object(raw_resp)
+            parsed_mon: Any = None
+            if parsed is not None and (isinstance(parsed.get("boxes"), list) or isinstance(parsed.get("shapes"), list)):
+                candidate_boxes = parse_text_boxes(
+                    parsed,
+                    default_style=default_style,
+                    default_align=default_align,
+                    default_font_size=default_font_size,
+                    default_color=default_color,
+                    default_editable=default_editable,
+                )
+                if not title and parsed.get("title"):
+                    title = str(parsed.get("title")).strip()[:90]
+                parsed_mon = parsed.get("monitor_number")
+            else:
+                candidate_boxes = parse_text_boxes(
+                    raw_resp,
+                    default_style=default_style,
+                    default_align=default_align,
+                    default_font_size=default_font_size,
+                    default_color=default_color,
+                    default_editable=default_editable,
+                )
+                if candidate_boxes and isinstance(raw_resp, str):
+                    m_mon = re.search(r'"monitor_number"\s*:\s*(\d+)', raw_resp)
+                    if m_mon:
+                        parsed_mon = int(m_mon.group(1))
+
+            final_shapes = [sh for sh in candidate_boxes if _shape_has_renderable_coords(sh)]
+            if not final_shapes:
+                return ToolResult.fail(
+                    f"Text Box Vision Auto-Placement ({model_used}) did not produce valid text boxes for '{prompt[:80]}'."
+                )
+
+            if captures:
+                monitor_index = await asyncio.to_thread(
+                    _resolve_captured_monitor_index,
+                    parsed_mon,
+                    captures,
+                    raw_monitor,
+                )
+            else:
+                monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
+
+        overlay_title = title
+        if not overlay_title and len(final_shapes) == 1:
+            overlay_title = str(final_shapes[0].get("title") or "").strip()
+        if not overlay_title:
+            overlay_title = "Text Box" if len(final_shapes) == 1 else f"Text Boxes ({len(final_shapes)})"
+
+        entry = await manager.show(
+            {
+                "kind": "draw",
+                "brush": "pen",
+                "title": overlay_title,
+                "shapes": final_shapes,
+                "model_used": model_used,
+                "monitor_index": monitor_index,
+                "accent_color": default_color,
+                "duration_sec": duration_sec,
+            },
+            replace=replace,
+        )
+
+        n_boxes = len(entry["shapes"])
+        mon_tag = f" on Monitor {monitor_index}" if monitor_index >= 1 else ""
+        meta_parts = [f"id={entry['id']}"]
+        if model_used:
+            meta_parts.append(f"model={model_used}")
+        meta_str = ", ".join(meta_parts)
+        return ToolResult.ok(
+            f"Placed {n_boxes} text box{'es' if n_boxes != 1 else ''} on screen{mon_tag} ({meta_str}).",
+            data={
+                "overlay": entry,
+                "box_count": n_boxes,
+                "style": default_style,
+                "model_used": model_used,
+                "grounded_via_vision": grounded_via_vision,
+                "active_count": len(manager.active_items()),
+            },
+        )
+
+
 class ProjectOnScreenTool(JarvisTool):
     spec = ToolSpec(
         name="project_on_screen",
@@ -1691,13 +2368,12 @@ class ProjectOnScreenTool(JarvisTool):
             ToolParam(
                 "accent_color",
                 "string",
-                "Accent color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', or #RRGGBB).",
-                enum=list(VALID_ACCENT_COLORS),
+                "Accent color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', 'black', 'navy', 'blue', or #RRGGBB).",
             ),
             ToolParam(
                 "duration_sec",
                 "number",
-                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 180).",
+                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 300).",
             ),
             ToolParam(
                 "replace",
@@ -1760,7 +2436,7 @@ class ProjectOnScreenTool(JarvisTool):
         replace = _coerce_bool(args.get("replace"), default=True)
 
         dur_in = _coerce_float(args.get("duration_sec"))
-        duration_sec = _clamp(dur_in, 0.0, 180.0) if dur_in is not None else DEFAULT_DURATION_SEC
+        duration_sec = _clamp(dur_in, 0.0, MAX_OVERLAY_DURATION_SEC) if dur_in is not None else DEFAULT_DURATION_SEC
 
         cw_in = _coerce_float(args.get("card_width"))
         ch_in = _coerce_float(args.get("card_height"))
@@ -1937,4 +2613,9 @@ class DismissVisualOverlayTool(JarvisTool):
 
 
 def visual_overlay_tools(manager: VisualOverlayManager) -> list[JarvisTool]:
-    return [DrawOnScreenTool(manager), ProjectOnScreenTool(manager), DismissVisualOverlayTool(manager)]
+    return [
+        DrawOnScreenTool(manager),
+        AddTextBoxTool(manager),
+        ProjectOnScreenTool(manager),
+        DismissVisualOverlayTool(manager),
+    ]

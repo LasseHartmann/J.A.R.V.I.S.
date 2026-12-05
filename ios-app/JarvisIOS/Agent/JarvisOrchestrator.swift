@@ -401,41 +401,8 @@ final class JarvisOrchestrator: ObservableObject {
     private var isFromPcRelay = false
     private var isLiveTurnActive = false
 
-    init(keychain: KeychainStore = KeychainStore(), store: JarvisStore = JarvisStore()) {
-        self.keychain = keychain
-        self.store = store
-        let detectedType: DeviceType = UIDevice.current.userInterfaceIdiom == .pad ? .tablet : .phone
-        let detectedPlatform = detectedType == .tablet ? "ipados" : "ios"
-        let detectedName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let loaded = keychain.ensureSelfIdentity(
-            detectedType: detectedType,
-            detectedName: detectedName.isEmpty ? nil : detectedName
-        )
-        self.settings = loaded
-        self.soundFX = StarkSoundEffects { [keychain] in keychain.loadSettings().soundEffectsEnabled }
-        self.tts = GeminiTTSClient()
-        self.liveClient = GeminiLiveClient()
-        self.voiceCapture = VoiceCaptureEngine()
-        let overlayStore = VisualOverlayStore()
-        self.visualOverlayStore = overlayStore
-
-        self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isWakeMonitorActive = active
-                self.wakeStatusText = status
-            }
-        }
-
-        self.tts.onEngineStatusChanged = { [weak self] summary, error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.voiceEngineStatus = summary
-                self.voiceEngineError = error
-            }
-        }
-
-        let allTools: [any JarvisTool] = [
+    static func makeDefaultTools(overlayStore: VisualOverlayStore) -> [any JarvisTool] {
+        [
             GetDeviceDiagnosticsTool(),
             GetCalendarEventsTool(),
             CreateCalendarEventTool(),
@@ -472,6 +439,7 @@ final class JarvisOrchestrator: ObservableObject {
             DeepThinkSpecialistTool(),
             EndConversationTool(),
             DrawOnScreenTool(store: overlayStore),
+            AddTextBoxTool(store: overlayStore),
             ProjectOnScreenTool(store: overlayStore),
             DismissVisualOverlayTool(store: overlayStore),
             MeshListDevicesTool(),
@@ -484,6 +452,43 @@ final class JarvisOrchestrator: ObservableObject {
             MeshHandoffMediaTool(),
             PcBridgeActionTool()
         ]
+    }
+
+    init(keychain: KeychainStore = KeychainStore(), store: JarvisStore = JarvisStore()) {
+        self.keychain = keychain
+        self.store = store
+        let detectedType: DeviceType = UIDevice.current.userInterfaceIdiom == .pad ? .tablet : .phone
+        let detectedPlatform = detectedType == .tablet ? "ipados" : "ios"
+        let detectedName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loaded = keychain.ensureSelfIdentity(
+            detectedType: detectedType,
+            detectedName: detectedName.isEmpty ? nil : detectedName
+        )
+        self.settings = loaded
+        self.soundFX = StarkSoundEffects { [keychain] in keychain.loadSettings().soundEffectsEnabled }
+        self.tts = GeminiTTSClient()
+        self.liveClient = GeminiLiveClient()
+        self.voiceCapture = VoiceCaptureEngine()
+        let overlayStore = VisualOverlayStore()
+        self.visualOverlayStore = overlayStore
+
+        self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isWakeMonitorActive = active
+                self.wakeStatusText = status
+            }
+        }
+
+        self.tts.onEngineStatusChanged = { [weak self] summary, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.voiceEngineStatus = summary
+                self.voiceEngineError = error
+            }
+        }
+
+        let allTools = Self.makeDefaultTools(overlayStore: overlayStore)
         self.registry = ToolRegistry(list: allTools, keychain: keychain) { [keychain] in
             keychain.loadSettings()
         }

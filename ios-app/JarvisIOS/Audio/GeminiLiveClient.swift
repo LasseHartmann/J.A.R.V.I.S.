@@ -49,6 +49,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         "deep_think_specialist",
         "end_conversation",
         "draw_on_screen",
+        "add_text_box",
         "project_on_screen",
         "dismiss_visual_overlay",
         "get_device_diagnostics",

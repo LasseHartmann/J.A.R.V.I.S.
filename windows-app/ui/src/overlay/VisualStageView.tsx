@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pencil, Sparkles, X } from "lucide-react";
+import { Check, Copy, FileText, Pencil, Sparkles, X } from "lucide-react";
 import { resolveFinish, StarkFinish } from "../theme/starkTheme";
 import {
   DrawBrush,
   DrawShape,
+  TextBoxAlign,
+  TextBoxStyle,
   VisualAccentColor,
   VisualOverlayEntry,
   VisualPosition,
@@ -56,6 +58,15 @@ function hexToRgbString(hex: string): string {
   return "240, 180, 76";
 }
 
+function isDarkRgb(rgbStr: string): boolean {
+  const parts = (rgbStr || "").split(",").map((p) => parseFloat(p.trim()));
+  if (parts.length < 3 || parts.some((n) => Number.isNaN(n))) {
+    return false;
+  }
+  const lum = 0.299 * parts[0] + 0.587 * parts[1] + 0.114 * parts[2];
+  return lum < 135;
+}
+
 function resolveAccentPalette(
   accentColor: VisualAccentColor | string | undefined,
   themeFinish: StarkFinish
@@ -67,7 +78,7 @@ function resolveAccentPalette(
       primary: raw,
       rgb,
       soft: `rgba(${rgb}, 0.16)`,
-      bright: "#FFFFFF",
+      bright: isDarkRgb(rgb) ? raw : "#FFFFFF",
     };
   }
   switch (raw.toLowerCase()) {
@@ -119,6 +130,27 @@ function resolveAccentPalette(
         rgb: "244, 244, 245",
         soft: "rgba(244, 244, 245, 0.14)",
         bright: "#FFFFFF",
+      };
+    case "black":
+      return {
+        primary: "#0F172A",
+        rgb: "15, 23, 42",
+        soft: "rgba(15, 23, 42, 0.14)",
+        bright: "#0F172A",
+      };
+    case "navy":
+      return {
+        primary: "#1E3A8A",
+        rgb: "30, 58, 138",
+        soft: "rgba(30, 58, 138, 0.14)",
+        bright: "#1E3A8A",
+      };
+    case "blue":
+      return {
+        primary: "#2563EB",
+        rgb: "37, 99, 235",
+        soft: "rgba(37, 99, 235, 0.15)",
+        bright: "#93C5FD",
       };
     default: {
       const rgb = themeFinish.rgbPrimary.join(", ");
@@ -556,8 +588,54 @@ interface DrawHtmlOverlayItem {
   palette: ResolvedAccent;
 }
 
+interface VisualTextBoxDescriptor {
+  key: string;
+  entryId: string;
+  xNorm: number;
+  yNorm: number;
+  widthNorm: number;
+  heightNorm: number | null;
+  title: string;
+  text: string;
+  boxStyle: TextBoxStyle;
+  align: TextBoxAlign;
+  size: number;
+  cornerRadius: number;
+  editable: boolean;
+  delayMs: number;
+  palette: ResolvedAccent;
+  isExplicitColor: boolean;
+}
+
+function resolveTextBoxStyle(raw: string | undefined): TextBoxStyle {
+  switch ((raw || "").trim().toLowerCase()) {
+    case "paper":
+      return "paper";
+    case "sticky":
+      return "sticky";
+    case "transparent":
+      return "transparent";
+    case "outline":
+      return "outline";
+    default:
+      return "glass";
+  }
+}
+
+function resolveTextBoxAlign(raw: string | undefined): TextBoxAlign {
+  switch ((raw || "").trim().toLowerCase()) {
+    case "center":
+      return "center";
+    case "right":
+      return "right";
+    default:
+      return "left";
+  }
+}
+
 export const VisualStageView: React.FC = () => {
   const [items, setItems] = useState<VisualOverlayEntry[]>([]);
+  const [dismissedBoxKeys, setDismissedBoxKeys] = useState<Set<string>>(() => new Set());
   const [themeKey, setThemeKey] = useState<string>("JARVIS_AMBER");
   const [hoveredInteractive, setHoveredInteractive] = useState<boolean>(false);
   const [viewport, setViewport] = useState<{ w: number; h: number }>({
@@ -651,6 +729,24 @@ export const VisualStageView: React.FC = () => {
       setHoveredInteractive(false);
     }
   }, [items.length, hoveredInteractive]);
+
+  useEffect(() => {
+    const activeIds = new Set(items.map((it) => it.id));
+    setDismissedBoxKeys((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        const entryPrefix = k.split("-tb-")[0];
+        if (activeIds.has(entryPrefix)) {
+          next.add(k);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
 
   // Select target display index (prefer latest fullscreen projection or draw monitor_index, else latest item)
   const targetMonitorIndex = useMemo(() => {
@@ -748,6 +844,78 @@ export const VisualStageView: React.FC = () => {
   const vw = viewport.w;
   const vh = viewport.h;
 
+  const handleDismissTextBox = useCallback(
+    (entryId: string, boxKey: string) => {
+      setHoveredInteractive(false);
+      const targetEntry = items.find((it) => it.id === entryId);
+      if (!targetEntry) return;
+      const shapes = Array.isArray(targetEntry.shapes) ? targetEntry.shapes : [];
+      let remainingVisible = 0;
+      shapes.forEach((sh, idx) => {
+        if (sh.type !== "textbox") {
+          remainingVisible += 1;
+        } else {
+          const k = `${entryId}-tb-${idx}`;
+          if (k !== boxKey && !dismissedBoxKeys.has(k)) {
+            remainingVisible += 1;
+          }
+        }
+      });
+      if (remainingVisible === 0) {
+        dismissOverlay(entryId);
+      } else {
+        setDismissedBoxKeys((prev) => {
+          const next = new Set(prev);
+          next.add(boxKey);
+          return next;
+        });
+      }
+    },
+    [items, dismissedBoxKeys, dismissOverlay]
+  );
+
+  // Collect native-DPI first-class wrapped text boxes from draw overlays
+  const textBoxItems = useMemo<VisualTextBoxDescriptor[]>(() => {
+    const out: VisualTextBoxDescriptor[] = [];
+    for (const entry of drawEntries) {
+      const entryPal = resolveAccentPalette(entry.accent_color, themeFinish);
+      const shapes = Array.isArray(entry.shapes) ? entry.shapes : [];
+      shapes.forEach((shape, idx) => {
+        if (shape.type !== "textbox" || !shape.text || shape.x == null || shape.y == null) {
+          return;
+        }
+        const key = `${entry.id}-tb-${idx}`;
+        if (dismissedBoxKeys.has(key)) {
+          return;
+        }
+        const pal = resolveShapePalette(shape.color, entryPal, themeFinish);
+        const explicitColor = Boolean(
+          (shape.color && shape.color.trim().toLowerCase() !== "theme") ||
+            (entry.accent_color && entry.accent_color.trim().toLowerCase() !== "theme")
+        );
+        out.push({
+          key,
+          entryId: entry.id,
+          xNorm: clamp(shape.x, 0, 1000),
+          yNorm: clamp(shape.y, 0, 1000),
+          widthNorm: clamp(shape.width ?? 240, 60, 940),
+          heightNorm: shape.height != null ? clamp(shape.height, 24, 880) : null,
+          title: (shape.title || "").trim(),
+          text: shape.text,
+          boxStyle: resolveTextBoxStyle(shape.box_style),
+          align: resolveTextBoxAlign(shape.align),
+          size: clamp(shape.size ?? 16, 10, 48),
+          cornerRadius: clamp(shape.corner_radius ?? 10, 0, 32),
+          editable: shape.editable !== false,
+          delayMs: clamp(shape.delay_ms ?? idx * 110, 0, 10000),
+          palette: pal,
+          isExplicitColor: explicitColor,
+        });
+      });
+    }
+    return out;
+  }, [drawEntries, dismissedBoxKeys, themeFinish]);
+
   // Collect native-DPI crisp HTML floating text & shape label chips for draw overlays
   const drawHtmlItems = useMemo<DrawHtmlOverlayItem[]>(() => {
     const out: DrawHtmlOverlayItem[] = [];
@@ -755,6 +923,7 @@ export const VisualStageView: React.FC = () => {
       const entryPal = resolveAccentPalette(entry.accent_color, themeFinish);
       const shapes = Array.isArray(entry.shapes) ? entry.shapes : [];
       shapes.forEach((shape, idx) => {
+        if (shape.type === "textbox") return;
         const pal = resolveShapePalette(shape.color, entryPal, themeFinish);
         const key = `${entry.id}-txt-${idx}`;
         const delayMs = clamp(shape.delay_ms ?? idx * 110, 0, 10000);
@@ -896,8 +1065,14 @@ export const VisualStageView: React.FC = () => {
         )[drawEntries.length + fullscreenProjections.length - 1];
 
   const isLatestProjection = latestCanvasEntry?.kind === "project";
+  const isLatestOnlyTextBoxes =
+    latestCanvasEntry?.kind === "draw" &&
+    Array.isArray(latestCanvasEntry.shapes) &&
+    latestCanvasEntry.shapes.length > 0 &&
+    latestCanvasEntry.shapes.every((s) => s.type === "textbox");
   const clearPillLabel =
-    latestCanvasEntry?.title || (isLatestProjection ? "Projection" : "Marker");
+    latestCanvasEntry?.title ||
+    (isLatestProjection ? "Projection" : isLatestOnlyTextBoxes ? "Text Box" : "Marker");
   const clearPillModel = formatModelBadge(latestCanvasEntry?.model_used);
   const clearPillPalette = resolveAccentPalette(latestCanvasEntry?.accent_color, themeFinish);
 
@@ -1270,8 +1445,13 @@ export const VisualStageView: React.FC = () => {
         } as React.CSSProperties;
 
         if (item.kind === "text" && !item.badge) {
+          const darkInk = isDarkRgb(item.palette.rgb);
           return (
-            <div key={item.key} className="visual-draw-text-bare" style={styleVars}>
+            <div
+              key={item.key}
+              className={`visual-draw-text-bare${darkInk ? " visual-draw-text-bare-dark" : ""}`}
+              style={styleVars}
+            >
               {item.text}
             </div>
           );
@@ -1291,6 +1471,18 @@ export const VisualStageView: React.FC = () => {
         );
       })}
 
+      {/* Layer 2.5: First-Class Multi-Line Native-DPI On-Screen Text Boxes */}
+      {textBoxItems.map((box) => (
+        <VisualTextBoxItem
+          key={box.key}
+          box={box}
+          vw={vw}
+          vh={vh}
+          onDismissBox={handleDismissTextBox}
+          onHoverInteractive={setHoveredInteractive}
+        />
+      ))}
+
       {/* Layer 3: Compact Top-Right Hover-Interactive 'Clear ×' Pill for Draw / Fullscreen Projection */}
       {hasCanvasOverlay && cardsByPosition.top_right.length === 0 && (
         <button
@@ -1308,7 +1500,13 @@ export const VisualStageView: React.FC = () => {
           onMouseLeave={() => setHoveredInteractive(false)}
           onClick={clearCanvasOverlays}
         >
-          {isLatestProjection ? <Sparkles size={12} /> : <Pencil size={12} />}
+          {isLatestProjection ? (
+            <Sparkles size={12} />
+          ) : isLatestOnlyTextBoxes ? (
+            <FileText size={12} />
+          ) : (
+            <Pencil size={12} />
+          )}
           <span className="visual-draw-clear-title">{clearPillLabel}</span>
           {clearPillModel && <span className="visual-model-badge">{clearPillModel}</span>}
           <span className="visual-draw-clear-sep">·</span>
@@ -1335,6 +1533,224 @@ export const VisualStageView: React.FC = () => {
           </div>
         );
       })}
+    </div>
+  );
+};
+
+interface VisualTextBoxItemProps {
+  box: VisualTextBoxDescriptor;
+  vw: number;
+  vh: number;
+  onDismissBox: (entryId: string, boxKey: string) => void;
+  onHoverInteractive: (interactive: boolean) => void;
+}
+
+const VisualTextBoxItem: React.FC<VisualTextBoxItemProps> = ({
+  box,
+  vw,
+  vh,
+  onDismissBox,
+  onHoverInteractive,
+}) => {
+  const [draftText, setDraftText] = useState<string>(box.text);
+  const [isEditing, setIsEditing] = useState<boolean>(false);
+  const [copied, setCopied] = useState<boolean>(false);
+  const hoverRef = useRef<boolean>(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    setDraftText(box.text);
+  }, [box.text]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isEditing) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [isEditing, draftText, box.size]);
+
+  const rawLeft = (box.xNorm / 1000) * vw;
+  const rawTop = (box.yNorm / 1000) * vh;
+  const boxWidthPx = clamp((box.widthNorm / 1000) * vw, 110, Math.max(140, vw - 24));
+  const leftPx = clamp(rawLeft, 12, Math.max(12, vw - boxWidthPx - 12));
+  const topPx = clamp(rawTop, 12, Math.max(12, vh - 48));
+  const minHeightPx =
+    box.heightNorm != null
+      ? clamp((box.heightNorm / 1000) * vh, 28, Math.max(60, vh - topPx - 16))
+      : undefined;
+
+  const darkAccent = isDarkRgb(box.palette.rgb);
+
+  let inkColor = "#F4F7FB";
+  let titleColor = darkAccent ? "#E2E8F0" : box.palette.primary;
+  let useDarkInkHalo = false;
+
+  if (box.boxStyle === "paper") {
+    inkColor = box.isExplicitColor && darkAccent ? box.palette.primary : "#0F172A";
+    titleColor = box.isExplicitColor && darkAccent ? box.palette.primary : "#1E3A8A";
+    useDarkInkHalo = true;
+  } else if (box.boxStyle === "sticky") {
+    inkColor = box.isExplicitColor && darkAccent ? box.palette.primary : "#1F2937";
+    titleColor = "#92400E";
+    useDarkInkHalo = true;
+  } else if (box.boxStyle === "transparent") {
+    inkColor = box.isExplicitColor ? box.palette.primary : box.palette.bright;
+    titleColor = box.palette.primary;
+    useDarkInkHalo = isDarkRgb(hexToRgbString(inkColor));
+  } else if (box.boxStyle === "outline") {
+    inkColor = darkAccent ? box.palette.primary : "#F8FAFC";
+    titleColor = box.palette.primary;
+    useDarkInkHalo = darkAccent;
+  }
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    void navigator.clipboard?.writeText(draftText).catch(() => {});
+    setCopied(true);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1400);
+  };
+
+  const handleDismiss = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    hoverRef.current = false;
+    setIsEditing(false);
+    onDismissBox(box.entryId, box.key);
+  };
+
+  const enterEdit = () => {
+    if (!box.editable || isEditing) return;
+    setIsEditing(true);
+    onHoverInteractive(true);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  };
+
+  const styleVars = {
+    left: `${leftPx}px`,
+    top: `${topPx}px`,
+    width: `${boxWidthPx}px`,
+    minHeight: minHeightPx != null ? `${minHeightPx}px` : undefined,
+    borderRadius: `${box.cornerRadius}px`,
+    fontSize: `${box.size}px`,
+    textAlign: box.align,
+    animationDelay: `${box.delayMs}ms`,
+    "--v-accent": box.palette.primary,
+    "--v-accent-rgb": box.palette.rgb,
+    "--v-accent-soft": box.palette.soft,
+    "--v-accent-bright": box.palette.bright,
+    "--tb-ink": inkColor,
+    "--tb-title": titleColor,
+  } as React.CSSProperties;
+
+  return (
+    <div
+      className={[
+        "visual-textbox",
+        `visual-textbox-style-${box.boxStyle}`,
+        box.editable ? "visual-textbox-editable" : "",
+        isEditing ? "visual-textbox-editing" : "",
+        useDarkInkHalo ? "visual-textbox-ink-dark" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      style={styleVars}
+      onMouseEnter={
+        box.editable
+          ? () => {
+              hoverRef.current = true;
+              onHoverInteractive(true);
+            }
+          : undefined
+      }
+      onMouseLeave={
+        box.editable
+          ? () => {
+              hoverRef.current = false;
+              if (!isEditing) {
+                onHoverInteractive(false);
+              }
+            }
+          : undefined
+      }
+    >
+      {box.editable && (
+        <div className="visual-textbox-toolbar" role="toolbar" aria-label="Text box actions">
+          <button
+            type="button"
+            className={`visual-textbox-tool-btn${copied ? " copied" : ""}`}
+            title="Copy text"
+            aria-label="Copy text box content"
+            onClick={handleCopy}
+          >
+            {copied ? (
+              <>
+                <Check size={11} />
+                <span>Copied</span>
+              </>
+            ) : (
+              <Copy size={11} />
+            )}
+          </button>
+          <button
+            type="button"
+            className="visual-textbox-tool-btn"
+            title="Dismiss text box"
+            aria-label="Dismiss text box"
+            onClick={handleDismiss}
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+
+      {box.title && <div className="visual-textbox-title">{box.title}</div>}
+
+      {isEditing ? (
+        <textarea
+          ref={textareaRef}
+          className="visual-textbox-editor"
+          value={draftText}
+          rows={1}
+          spellCheck={false}
+          onChange={(e) => setDraftText(e.target.value)}
+          onBlur={() => {
+            setIsEditing(false);
+            if (!hoverRef.current) {
+              onHoverInteractive(false);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.currentTarget.blur();
+            }
+          }}
+        />
+      ) : (
+        <div
+          className="visual-textbox-body"
+          title={box.editable ? "Click to edit text" : undefined}
+          onClick={enterEdit}
+        >
+          {draftText}
+        </div>
+      )}
     </div>
   );
 };

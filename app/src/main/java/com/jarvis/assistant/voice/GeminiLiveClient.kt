@@ -838,6 +838,7 @@ class GeminiLiveClient(
             "analyze_screen_vision",
             "project_on_screen",
             "draw_on_screen",
+            "add_text_box",
             "dismiss_visual_overlay",
             "open_app",
             "play_music",

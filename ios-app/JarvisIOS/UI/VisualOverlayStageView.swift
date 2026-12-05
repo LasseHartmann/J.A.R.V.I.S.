@@ -22,6 +22,12 @@ private enum VisualAccentPalette {
             return Color(red: 0.957, green: 0.447, blue: 0.714)
         case "white":
             return Color.white
+        case "black":
+            return Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0)
+        case "navy":
+            return Color(red: 30.0 / 255.0, green: 58.0 / 255.0, blue: 138.0 / 255.0)
+        case "blue":
+            return Color(red: 37.0 / 255.0, green: 99.0 / 255.0, blue: 235.0 / 255.0)
         case "", "theme":
             return theme.primaryColor
         default:
@@ -55,6 +61,12 @@ private enum VisualAccentPalette {
             return "#F472B6"
         case "white":
             return "#FFFFFF"
+        case "black":
+            return "#0F172A"
+        case "navy":
+            return "#1E3A8A"
+        case "blue":
+            return "#2563EB"
         case "", "theme":
             return themeHex(theme)
         default:
@@ -562,6 +574,243 @@ private struct AnnotationBadgePill: View {
     }
 }
 
+/// First-class wrapped multi-line on-screen text box rendered for `shape.type == "textbox"`.
+private struct DrawTextBoxView: View {
+    let shape: DrawShape
+    let displayText: String
+    let accentColor: Color
+    let effectiveColorName: String
+    let boxWidth: Double
+    let minHeight: Double
+
+    private var cleanColorName: String {
+        effectiveColorName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var isExplicitNonThemeColor: Bool {
+        !cleanColorName.isEmpty && cleanColorName != "theme"
+    }
+
+    private var textAlignment: TextAlignment {
+        switch shape.textAlign.lowercased() {
+        case "center": return .center
+        case "right": return .trailing
+        default: return .leading
+        }
+    }
+
+    private var stackAlignment: HorizontalAlignment {
+        switch shape.textAlign.lowercased() {
+        case "center": return .center
+        case "right": return .trailing
+        default: return .leading
+        }
+    }
+
+    private var frameAlignment: Alignment {
+        switch shape.textAlign.lowercased() {
+        case "center": return .top
+        case "right": return .topTrailing
+        default: return .topLeading
+        }
+    }
+
+    private var horizontalPadding: Double {
+        switch shape.boxStyle {
+        case .transparent: return 4.0
+        case .paper: return 10.0
+        case .glass, .sticky, .outline: return 11.0
+        }
+    }
+
+    private var verticalPadding: Double {
+        switch shape.boxStyle {
+        case .transparent: return 2.0
+        case .paper: return 7.0
+        case .glass, .sticky, .outline: return 8.0
+        }
+    }
+
+    private var cornerR: Double {
+        max(0.0, min(24.0, shape.cornerRadius))
+    }
+
+    private var isLightInkName: Bool {
+        switch cleanColorName {
+        case "", "theme", "white", "yellow", "amber", "cyan", "pink":
+            return true
+        case "black", "navy", "blue", "red", "emerald":
+            return false
+        default:
+            let hex = VisualOverlayHtmlBuilder.sanitizeHexColor(cleanColorName, fallback: "")
+            guard hex.count == 7 else { return true }
+            let digits = String(hex.dropFirst())
+            guard let val = UInt64(digits, radix: 16) else { return true }
+            let r = Double((val >> 16) & 0xFF) / 255.0
+            let g = Double((val >> 8) & 0xFF) / 255.0
+            let b = Double(val & 0xFF) / 255.0
+            let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+            return luminance > 0.65
+        }
+    }
+
+    private var backgroundFill: Color {
+        switch shape.boxStyle {
+        case .glass:
+            return Color(red: 0.04, green: 0.06, blue: 0.10).opacity(0.90)
+        case .paper:
+            return Color.white.opacity(0.95)
+        case .sticky:
+            return Color(red: 0.996, green: 0.953, blue: 0.780).opacity(0.95)
+        case .transparent:
+            return Color.clear
+        case .outline:
+            return accentColor.opacity(0.14)
+        }
+    }
+
+    private var borderColor: Color {
+        switch shape.boxStyle {
+        case .glass:
+            return accentColor.opacity(0.65)
+        case .paper:
+            return Color(red: 0.79, green: 0.83, blue: 0.88).opacity(0.95)
+        case .sticky:
+            return Color(red: 0.961, green: 0.620, blue: 0.043).opacity(0.88)
+        case .transparent:
+            return Color.clear
+        case .outline:
+            return accentColor.opacity(0.90)
+        }
+    }
+
+    private var borderWidth: Double {
+        switch shape.boxStyle {
+        case .glass: return 1.1
+        case .paper: return 1.0
+        case .sticky: return 1.2
+        case .transparent: return 0.0
+        case .outline: return 1.5
+        }
+    }
+
+    private var titleColor: Color {
+        switch shape.boxStyle {
+        case .glass:
+            return accentColor
+        case .paper:
+            return (isExplicitNonThemeColor && !isLightInkName)
+                ? accentColor
+                : Color(red: 0.06, green: 0.09, blue: 0.16)
+        case .sticky:
+            return Color(red: 0.573, green: 0.251, blue: 0.055)
+        case .transparent:
+            return accentColor
+        case .outline:
+            return accentColor
+        }
+    }
+
+    private var bodyColor: Color {
+        switch shape.boxStyle {
+        case .glass:
+            return Color.white.opacity(0.95)
+        case .paper:
+            return (isExplicitNonThemeColor && !isLightInkName)
+                ? accentColor
+                : Color(red: 0.06, green: 0.09, blue: 0.16)
+        case .sticky:
+            return Color(red: 0.12, green: 0.16, blue: 0.22)
+        case .transparent:
+            return accentColor
+        case .outline:
+            return (isExplicitNonThemeColor && !isLightInkName)
+                ? accentColor
+                : Color.white.opacity(0.95)
+        }
+    }
+
+    private var bodyWeight: Font.Weight {
+        switch shape.boxStyle {
+        case .transparent: return .semibold
+        case .glass, .paper, .sticky, .outline: return .medium
+        }
+    }
+
+    private var shadowColor: Color {
+        switch shape.boxStyle {
+        case .glass:
+            return Color.black.opacity(0.45)
+        case .paper:
+            return Color.black.opacity(0.22)
+        case .sticky:
+            return Color.black.opacity(0.28)
+        case .transparent:
+            let darkInk = isExplicitNonThemeColor && !isLightInkName
+            return darkInk ? Color.clear : Color.black.opacity(0.75)
+        case .outline:
+            return Color.black.opacity(0.26)
+        }
+    }
+
+    private var shadowRadius: Double {
+        switch shape.boxStyle {
+        case .glass: return 8.0
+        case .paper: return 4.0
+        case .sticky: return 6.0
+        case .transparent:
+            let darkInk = isExplicitNonThemeColor && !isLightInkName
+            return darkInk ? 0.0 : 3.0
+        case .outline: return 4.0
+        }
+    }
+
+    private var shadowY: Double {
+        switch shape.boxStyle {
+        case .glass, .sticky: return 2.0
+        case .paper, .outline: return 1.0
+        case .transparent:
+            let darkInk = isExplicitNonThemeColor && !isLightInkName
+            return darkInk ? 0.0 : 1.0
+        }
+    }
+
+    var body: some View {
+        let innerWidth = max(40.0, boxWidth - horizontalPadding * 2.0)
+        let innerMinHeight: CGFloat? = minHeight > 0.0
+            ? CGFloat(max(0.0, minHeight - verticalPadding * 2.0))
+            : nil
+        let titleFontSize = max(10.0, shape.textSize - 1.5)
+
+        VStack(alignment: stackAlignment, spacing: 4) {
+            if !shape.title.isEmpty {
+                Text(shape.title)
+                    .font(.system(size: CGFloat(titleFontSize), weight: .bold))
+                    .foregroundStyle(titleColor)
+                    .multilineTextAlignment(textAlignment)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !displayText.isEmpty {
+                Text(displayText)
+                    .font(.system(size: CGFloat(shape.textSize), weight: bodyWeight))
+                    .foregroundStyle(bodyColor)
+                    .multilineTextAlignment(textAlignment)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(width: CGFloat(innerWidth), alignment: frameAlignment)
+        .frame(minHeight: innerMinHeight, alignment: frameAlignment)
+        .padding(.horizontal, CGFloat(horizontalPadding))
+        .padding(.vertical, CGFloat(verticalPadding))
+        .background(backgroundFill, in: RoundedRectangle(cornerRadius: CGFloat(cornerR)))
+        .overlay(
+            RoundedRectangle(cornerRadius: CGFloat(cornerR))
+                .stroke(borderColor, lineWidth: CGFloat(borderWidth))
+        )
+        .shadow(color: shadowColor, radius: CGFloat(shadowRadius), x: 0, y: CGFloat(shadowY))
+    }
+}
+
 // MARK: - Floating Interactive Projection Card (`mode == .card`)
 
 private struct ProjectionCardView: View {
@@ -975,6 +1224,34 @@ private struct DrawAnnotationOverlay: View {
                         .position(x: CGFloat(tx), y: CGFloat(ty))
                         .opacity(reveal)
                 }
+            }
+
+        case "textbox":
+            let displayText = shape.text.isEmpty ? shape.label : shape.text
+            if !displayText.isEmpty || !shape.title.isEmpty {
+                let padMargin = 8.0
+                let rawWFrac = max(0.18, shape.x2 - shape.x1)
+                let maxAvailW = max(64.0, w - padMargin * 2.0)
+                let boxWidth = min(maxAvailW, max(96.0, rawWFrac * w))
+                let minBoxHeight: Double = shape.y2 > shape.y1 ? max(0.0, (shape.y2 - shape.y1) * h) : 0.0
+                let maxX = max(padMargin, w - boxWidth - padMargin)
+                let clampedX = max(padMargin, min(maxX, shape.x1 * w))
+                let estMinBottomPad = max(44.0, min(minBoxHeight, h * 0.5))
+                let maxY = max(padMargin, h - estMinBottomPad - padMargin)
+                let clampedY = max(padMargin, min(maxY, shape.y1 * h))
+                let effectiveColorName = shape.color.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? item.accentColor
+                    : shape.color
+                DrawTextBoxView(
+                    shape: shape,
+                    displayText: displayText,
+                    accentColor: color,
+                    effectiveColorName: effectiveColorName,
+                    boxWidth: boxWidth,
+                    minHeight: minBoxHeight
+                )
+                .offset(x: CGFloat(clampedX), y: CGFloat(clampedY))
+                .opacity(reveal)
             }
 
         case "svg_path":

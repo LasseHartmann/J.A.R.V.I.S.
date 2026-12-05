@@ -27,12 +27,14 @@ import com.jarvis.assistant.assist.DrawShape
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
 import com.jarvis.assistant.assist.ProjectionMode
 import com.jarvis.assistant.assist.SvgPathHelper
+import com.jarvis.assistant.assist.TextBoxStyle
 import com.jarvis.assistant.assist.VisualOverlayColors
 import com.jarvis.assistant.assist.VisualOverlayHtmlBuilder
 import com.jarvis.assistant.assist.VisualOverlayItem
 import com.jarvis.assistant.assist.VisualOverlayKind
 import com.jarvis.assistant.assist.VisualOverlayParser
 import com.jarvis.assistant.data.JarvisStore
+import com.jarvis.assistant.tools.AddTextBoxTool
 import com.jarvis.assistant.tools.DeepThinkSpecialistTool
 import com.jarvis.assistant.tools.DismissVisualOverlayTool
 import com.jarvis.assistant.tools.DrawOnScreenTool
@@ -873,5 +875,314 @@ class VisualOverlayTest {
         val drawOut = failingDrawTool.execute(JSONObject().put("prompt", "Draw a hat"))
         assertFalse(drawOut.success)
         assertTrue(drawOut.message.contains("token budget exhausted"))
+    }
+
+    @Test
+    fun textBoxParserStylesNewlinesGeometryAndInkColorsVerified() {
+        // 1. TextBoxStyle wire parsing
+        assertEquals(5, TextBoxStyle.entries.size)
+        assertEquals(TextBoxStyle.GLASS, TextBoxStyle.fromWire("glass"))
+        assertEquals(TextBoxStyle.PAPER, TextBoxStyle.fromWire("paper"))
+        assertEquals(TextBoxStyle.STICKY, TextBoxStyle.fromWire("sticky"))
+        assertEquals(TextBoxStyle.TRANSPARENT, TextBoxStyle.fromWire("transparent"))
+        assertEquals(TextBoxStyle.OUTLINE, TextBoxStyle.fromWire("outline"))
+        assertEquals(TextBoxStyle.GLASS, TextBoxStyle.fromWire("unknown"))
+
+        // 2. Worksheet ink colors: black (#0F172A), navy (#1E3A8A), blue (#2563EB)
+        assertEquals("black", VisualOverlayParser.normalizeAccentColor("black"))
+        assertEquals("navy", VisualOverlayParser.normalizeAccentColor("navy"))
+        assertEquals("blue", VisualOverlayParser.normalizeAccentColor("blue"))
+        assertEquals(0xFF0F172A.toInt(), VisualOverlayColors.resolvePalette("black", HudColorTheme.JARVIS_AMBER).primaryArgb)
+        assertEquals(0xFF1E3A8A.toInt(), VisualOverlayColors.resolvePalette("navy", HudColorTheme.JARVIS_AMBER).primaryArgb)
+        assertEquals(0xFF2563EB.toInt(), VisualOverlayColors.resolvePalette("blue", HudColorTheme.JARVIS_AMBER).primaryArgb)
+
+        // 3. Parse textbox + sticky + note + callout_box with preserved \n newlines, box_2d, x/y default width & auto-height
+        val longMultiline = "Line 1: Quadratic formula\nLine 2: x = (-b ± √(b² - 4ac)) / 2a\nLine 3: x₁ = 2, x₂ = -3"
+        val raw = """
+            [
+              {
+                "type": "textbox",
+                "title": "Task 1 Solution",
+                "text": "Line 1: Quadratic formula\nLine 2: x = (-b ± √(b² - 4ac)) / 2a\nLine 3: x₁ = 2, x₂ = -3",
+                "x": 100,
+                "y": 220,
+                "box_style": "paper",
+                "align": "center",
+                "font_size": 17,
+                "color": "navy"
+              },
+              {
+                "type": "sticky",
+                "title": "Reminder",
+                "content": "Review step 2\nDouble-check units",
+                "box_2d": [500, 120, 720, 820],
+                "text_align": "right",
+                "color": "black"
+              },
+              {
+                "type": "note",
+                "text": "Answer: 42\nVerified",
+                "x": 200,
+                "y": 400,
+                "width": 450,
+                "height": 140,
+                "style": "transparent",
+                "color": "blue"
+              },
+              {
+                "type": "callout_box",
+                "text": "Outlined note",
+                "target": "Question 3 blank",
+                "width": 520,
+                "style": "outline"
+              }
+            ]
+        """.trimIndent()
+
+        val shapes = VisualOverlayParser.parseDrawShapes(raw)
+        assertEquals(4, shapes.size)
+
+        // First: textbox with x/y, default width 0.38, auto-height (y2 == 0f), preserved newlines, paper + navy
+        val tb1 = shapes[0]
+        assertEquals("textbox", tb1.type)
+        assertEquals("Task 1 Solution", tb1.title)
+        assertEquals(longMultiline, tb1.text)
+        assertTrue("Newlines must be preserved verbatim", tb1.text.contains("\n"))
+        assertEquals(3, tb1.text.lines().size)
+        assertEquals(0.10f, tb1.x1, 0.001f)
+        assertEquals(0.22f, tb1.y1, 0.001f)
+        assertEquals(0.48f, tb1.x2, 0.001f) // 0.10 + default 0.38
+        assertEquals(0f, tb1.y2, 0.001f)    // omitted height -> auto-height
+        assertEquals(TextBoxStyle.PAPER, tb1.boxStyle)
+        assertEquals("center", tb1.textAlign)
+        assertEquals(17f, tb1.textSizeSp, 0.001f)
+        assertEquals(10f, tb1.cornerRadius, 0.001f)
+        assertEquals("navy", tb1.color)
+        assertTrue(tb1.editable)
+
+        // Second: sticky alias defaults to TextBoxStyle.STICKY + box_2d + black ink
+        val tb2 = shapes[1]
+        assertEquals("textbox", tb2.type)
+        assertEquals(TextBoxStyle.STICKY, tb2.boxStyle)
+        assertEquals("Reminder", tb2.title)
+        assertEquals("Review step 2\nDouble-check units", tb2.text)
+        assertEquals(0.12f, tb2.x1, 0.001f)
+        assertEquals(0.50f, tb2.y1, 0.001f)
+        assertEquals(0.82f, tb2.x2, 0.001f)
+        assertEquals(0.72f, tb2.y2, 0.001f)
+        assertEquals("right", tb2.textAlign)
+        assertEquals(15f, tb2.textSizeSp, 0.001f)
+        assertEquals("black", tb2.color)
+
+        // Third: note alias -> textbox with explicit width/height + transparent + blue
+        val tb3 = shapes[2]
+        assertEquals("textbox", tb3.type)
+        assertEquals(TextBoxStyle.TRANSPARENT, tb3.boxStyle)
+        assertEquals("Answer: 42\nVerified", tb3.text)
+        assertEquals(0.20f, tb3.x1, 0.001f)
+        assertEquals(0.40f, tb3.y1, 0.001f)
+        assertEquals(0.65f, tb3.x2, 0.001f)
+        assertEquals(0.54f, tb3.y2, 0.001f)
+        assertEquals("blue", tb3.color)
+
+        // Fourth: target anchor with explicit width preserved prior to grounding
+        val tb4 = shapes[3]
+        assertEquals("textbox", tb4.type)
+        assertEquals("Question 3 blank", tb4.target)
+        assertEquals(TextBoxStyle.OUTLINE, tb4.boxStyle)
+        assertEquals(0f, tb4.x1, 0.001f)
+        assertEquals(0f, tb4.y1, 0.001f)
+        assertEquals(0.52f, tb4.x2, 0.001f)
+
+        // Text up to 1200 chars preserved
+        val hugeText = "A".repeat(1350)
+        val parsedHuge = VisualOverlayParser.parseDrawShapes(
+            JSONArray().put(JSONObject().put("type", "textbox").put("text", hugeText)).toString()
+        )
+        assertEquals(1, parsedHuge.size)
+        assertEquals(1200, parsedHuge.first().text.length)
+    }
+
+    @Test
+    fun addTextBoxToolDirectBatchVisionModesAndTargetGroundingVerified() = runTest {
+        val manager = JarvisVisualOverlayManager(settingsStore = null)
+        val settings = JarvisSettings(
+            provider = AiProvider.GEMINI,
+            geminiApiKey = "test-key",
+            geminiModel = GeminiModel.FLASH_LITE_35.apiId,
+            strongModel = GeminiModel.NEON.apiId
+        )
+
+        val visionDecisions = mutableListOf<String>()
+        val textBoxTool = AddTextBoxTool(
+            visualOverlayManager = manager,
+            settingsProvider = { settings },
+            screenCaptureOverride = { byteArrayOf(7, 8, 9) to "ok" },
+            visionGeneratorOverride = { decision, jpeg, _, _ ->
+                assertNotNull("Expected live screenshot in Vision Auto-Placement mode", jpeg)
+                visionDecisions.add("${decision.tier}:${decision.model}")
+                """[{"type":"textbox","title":"Q1","text":"x = 4\ny = 7","x":180,"y":280,"width":360,"box_style":"paper","color":"navy"},{"type":"textbox","text":"Photosynthesis converts light into chemical energy.","x":180,"y":520,"width":640,"box_style":"transparent","color":"black"}]"""
+            }
+        )
+
+        assertEquals("add_text_box", textBoxTool.spec.name)
+        assertEquals(RiskLevel.SAFE, textBoxTool.spec.defaultRisk)
+
+        // 1. Single text box mode (default duration 60s, replace=false)
+        val singleOut = textBoxTool.execute(
+            JSONObject()
+                .put("title", "Formula")
+                .put("text", "E = mc²\nc = 299,792,458 m/s")
+                .put("x", 120)
+                .put("y", 200)
+                .put("style", "glass")
+                .put("align", "left")
+                .put("font_size", 16)
+                .put("accent_color", "cyan")
+        )
+        assertTrue(singleOut.success)
+        assertEquals("draw", singleOut.data!!.getString("kind"))
+        assertEquals(1, singleOut.data!!.getInt("box_count"))
+        assertEquals(1, manager.activeOverlays.value.size)
+        val firstOverlay = manager.activeOverlays.value.first()
+        assertEquals(VisualOverlayKind.DRAW, firstOverlay.kind)
+        assertEquals(60f, firstOverlay.durationSec, 0.001f)
+        assertEquals("textbox", firstOverlay.shapes.first().type)
+        assertEquals("Formula", firstOverlay.shapes.first().title)
+        assertEquals("E = mc²\nc = 299,792,458 m/s", firstOverlay.shapes.first().text)
+        assertEquals(TextBoxStyle.GLASS, firstOverlay.shapes.first().boxStyle)
+
+        // 2. Multi-box boxes_json mode stacks cleanly (replace=false default)
+        val batchOut = textBoxTool.execute(
+            JSONObject()
+                .put("style", "paper")
+                .put("accent_color", "navy")
+                .put(
+                    "boxes_json",
+                    """[{"text":"Answer 1:\n12 cm","x":100,"y":300},{"text":"Answer 2:\n24 cm²","x":100,"y":500,"style":"sticky"}]"""
+                )
+        )
+        assertTrue(batchOut.success)
+        assertEquals(2, batchOut.data!!.getInt("box_count"))
+        assertEquals(2, manager.activeOverlays.value.size)
+        val batchShapes = manager.activeOverlays.value.last().shapes
+        assertEquals(2, batchShapes.size)
+        assertEquals(TextBoxStyle.PAPER, batchShapes[0].boxStyle)
+        assertEquals("navy", batchShapes[0].color)
+        assertEquals(TextBoxStyle.STICKY, batchShapes[1].boxStyle)
+
+        // 3. Vision Auto-Placement prompt mode (worksheet -> Neon, thinking_level LOW, preserves smart paper/transparent styles)
+        val visionOut = textBoxTool.execute(
+            JSONObject()
+                .put("prompt", "Fill the worksheet blanks with clean text boxes")
+                .put("inspect_screen", true)
+        )
+        assertTrue(visionOut.success)
+        assertEquals(2, visionOut.data!!.getInt("box_count"))
+        assertEquals("gemini-4-neon", visionOut.data!!.getString("model_used"))
+        assertEquals("LOW", visionOut.data!!.getString("thinking_level"))
+        assertEquals("DEEP:gemini-4-neon", visionDecisions.last())
+        assertEquals(3, manager.activeOverlays.value.size)
+        val visionShapes = manager.activeOverlays.value.last().shapes
+        assertEquals(TextBoxStyle.PAPER, visionShapes[0].boxStyle)
+        assertEquals("navy", visionShapes[0].color)
+        assertEquals("x = 4\ny = 7", visionShapes[0].text)
+        assertEquals(TextBoxStyle.TRANSPARENT, visionShapes[1].boxStyle)
+        assertEquals("black", visionShapes[1].color)
+
+        // 4. Frontier complexity preserves Carbon MEDIUM thinking
+        val frontierOut = textBoxTool.execute(
+            JSONObject()
+                .put("prompt", "Place formal proof steps in text boxes")
+                .put("complexity", "frontier")
+                .put("inspect_screen", true)
+                .put("replace", true)
+        )
+        assertTrue(frontierOut.success)
+        assertEquals("gemini-4-carbon", frontierOut.data!!.getString("model_used"))
+        assertEquals("MEDIUM", frontierOut.data!!.getString("thinking_level"))
+        assertEquals(1, manager.activeOverlays.value.size)
+
+        // 5. DrawTargetGrounder grounds "textbox" targets (min width 0.24f and preserves larger explicit width)
+        val targetBoxes = VisualOverlayParser.parseDrawShapes(
+            """
+            [
+              {"type": "textbox", "text": "Compact answer", "target": "Blank A", "style": "transparent"},
+              {"type": "textbox", "text": "Wide explanation", "target": "Blank A", "width": 500, "style": "paper"}
+            ]
+            """.trimIndent()
+        )
+        val resolvedBoxes = DrawTargetGrounder.parseMultiTargetBoxes(
+            """{"targets": {"Blank A": {"found": true, "box_2d": [300, 200, 360, 320]}}}""",
+            DrawTargetGrounder.collectUniqueTargets(targetBoxes)
+        )
+        val (groundedBoxes, groundedCount) = DrawTargetGrounder.applyGroundedBoxes(targetBoxes, resolvedBoxes)
+        assertEquals(2, groundedCount)
+        // Compact: box width 0.12 < 0.24 -> expanded to left01 + 0.24 = 0.44
+        assertEquals(0.20f, groundedBoxes[0].x1, 0.001f)
+        assertEquals(0.30f, groundedBoxes[0].y1, 0.001f)
+        assertEquals(0.44f, groundedBoxes[0].x2, 0.001f)
+        assertEquals(0.36f, groundedBoxes[0].y2, 0.001f)
+        // Wide explicit width 0.50 > 0.24 -> preserved: left01 + 0.50 = 0.70
+        assertEquals(0.20f, groundedBoxes[1].x1, 0.001f)
+        assertEquals(0.70f, groundedBoxes[1].x2, 0.001f)
+
+        // Missing inputs fail cleanly
+        assertFalse(textBoxTool.execute(JSONObject()).success)
+    }
+
+    @Test
+    fun addTextBoxRegisteredCuratedHumanizedRoutedAndInPersona() {
+        val registrySrc = File("src/main/java/com/jarvis/assistant/tools/ToolRegistry.kt").readText()
+        assertTrue("AddTextBoxTool must be registered in ToolRegistry", registrySrc.contains("AddTextBoxTool("))
+
+        // Curated in GeminiLiveClient.selectLiveTools() without pushing out any existing curated tool
+        val specs = listOf(
+            ToolSpec("deep_think_specialist", "Deep think"),
+            ToolSpec("project_on_screen", "Project scene hologram"),
+            ToolSpec("draw_on_screen", "Draw over screen"),
+            ToolSpec("add_text_box", "Place on-screen text box"),
+            ToolSpec("dismiss_visual_overlay", "Dismiss HUD overlay")
+        ) + (1..44).map { ToolSpec("filler_tool_$it", "Filler $it") }
+        val selected = GeminiLiveClient.selectLiveTools(specs)
+        assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selected.size)
+        val selectedNames = selected.map { it.name }
+        assertTrue("add_text_box must be curated for Gemini Live", "add_text_box" in selectedNames)
+        assertTrue(GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.size <= GeminiLiveClient.MAX_LIVE_TOOLS)
+
+        // Humanized in AmbientPillStateResolver
+        assertEquals("Adding text box", AmbientPillStateResolver.humanizeActionLabel("Live • add_text_box"))
+        assertEquals("Adding text box", AmbientPillStateResolver.humanizeActionLabel("Step 1 • add_text_box"))
+
+        // ModelRouter complexVisualPatterns routes EN + DE text box prompts to Neon
+        val flashLiteSettings = JarvisSettings(
+            provider = AiProvider.GEMINI,
+            geminiApiKey = "test-key",
+            geminiModel = GeminiModel.FLASH_LITE_35.apiId,
+            strongModel = GeminiModel.NEON.apiId
+        )
+        for (p in listOf(
+            "Add a text box explaining this formula",
+            "Place a textbox next to the chart",
+            "Erstelle ein Textfeld neben der Grafik",
+            "Pin a sticky note reminder here",
+            "Mach eine Notiz auf den Bildschirm"
+        )) {
+            assertEquals(
+                "Expected Neon for '$p'",
+                GeminiModel.NEON.apiId,
+                ModelRouter.route(p, flashLiteSettings, TaskKind.DRAW).model
+            )
+        }
+
+        // JarvisPersona Operating Doctrine #15 references add_text_box & styles
+        val prompt = JarvisPersona.buildSystemPrompt(
+            settings = JarvisSettings(),
+            telemetryContext = "Battery 90%",
+            memories = emptyList()
+        )
+        assertTrue(prompt.contains("add_text_box"))
+        assertTrue(prompt.contains("paper"))
+        assertTrue(prompt.contains("transparent"))
     }
 }

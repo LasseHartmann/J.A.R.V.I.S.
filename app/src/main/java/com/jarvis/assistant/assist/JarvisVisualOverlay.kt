@@ -16,6 +16,8 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Layout
+import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
@@ -109,6 +111,30 @@ enum class DrawBrush(val wireName: String, val defaultStrokeDp: Float) {
     }
 }
 
+enum class TextBoxStyle(val wireName: String) {
+    GLASS("glass"),
+    PAPER("paper"),
+    STICKY("sticky"),
+    TRANSPARENT("transparent"),
+    OUTLINE("outline");
+
+    companion object {
+        fun fromWire(raw: String?, fallback: TextBoxStyle = GLASS): TextBoxStyle {
+            val clean = raw?.trim()?.lowercase()?.replace('-', '_')?.replace(' ', '_').orEmpty()
+            if (clean.isEmpty()) return fallback
+            return entries.firstOrNull { it.wireName == clean || it.name.equals(clean, ignoreCase = true) }
+                ?: when (clean) {
+                    "dark", "hud", "stark", "card" -> GLASS
+                    "white", "light", "worksheet", "document", "doc", "clean" -> PAPER
+                    "note", "postit", "post_it", "yellow", "amber", "sticky_note" -> STICKY
+                    "clear", "none", "ink", "plain", "bare", "overlay", "floating" -> TRANSPARENT
+                    "border", "bordered", "wire", "wireframe", "frame", "framed" -> OUTLINE
+                    else -> fallback
+                }
+        }
+    }
+}
+
 data class DrawShape(
     val type: String,
     val points: List<Pair<Float, Float>> = emptyList(),
@@ -135,7 +161,11 @@ data class DrawShape(
     val svgPath: String = "",
     val target: String = "",
     val fromTarget: String = "",
-    val toTarget: String = ""
+    val toTarget: String = "",
+    val title: String = "",
+    val boxStyle: TextBoxStyle = TextBoxStyle.GLASS,
+    val textAlign: String = "left",
+    val editable: Boolean = true
 )
 
 data class SvgPathCommand(
@@ -598,10 +628,25 @@ object VisualOverlayColors {
                 secondaryArgb = 0xFFC87D20.toInt(),
                 highlightArgb = 0xFFFFF3D6.toInt()
             )
-            "cyan", "frost", "blue", "arc" -> VisualAccentPalette(
+            "cyan", "frost", "arc" -> VisualAccentPalette(
                 primaryArgb = 0xFF38BDF8.toInt(),
                 secondaryArgb = 0xFF0284C7.toInt(),
                 highlightArgb = 0xFFE0F2FE.toInt()
+            )
+            "blue", "cobalt", "royal" -> VisualAccentPalette(
+                primaryArgb = 0xFF2563EB.toInt(),
+                secondaryArgb = 0xFF1D4ED8.toInt(),
+                highlightArgb = 0xFFDBEAFE.toInt()
+            )
+            "navy", "ink", "indigo" -> VisualAccentPalette(
+                primaryArgb = 0xFF1E3A8A.toInt(),
+                secondaryArgb = 0xFF172554.toInt(),
+                highlightArgb = 0xFFDBEAFE.toInt()
+            )
+            "black", "charcoal", "slate", "dark" -> VisualAccentPalette(
+                primaryArgb = 0xFF0F172A.toInt(),
+                secondaryArgb = 0xFF020617.toInt(),
+                highlightArgb = 0xFF334155.toInt()
             )
             "emerald", "green", "mint", "success" -> VisualAccentPalette(
                 primaryArgb = 0xFF34D399.toInt(),
@@ -644,7 +689,9 @@ object VisualOverlayParser {
         "center"
     )
 
-    private val VALID_ACCENTS = setOf("theme", "amber", "yellow", "pink", "cyan", "emerald", "red", "white")
+    private val VALID_ACCENTS = setOf(
+        "theme", "amber", "yellow", "pink", "cyan", "blue", "navy", "black", "emerald", "red", "white"
+    )
 
     fun normalizePosition(raw: String?): String {
         val clean = raw?.trim()?.lowercase()?.replace('-', '_')?.replace(' ', '_').orEmpty()
@@ -670,7 +717,10 @@ object VisualOverlayParser {
             clean in setOf("lemon", "highlighter") -> "yellow"
             clean in setOf("magenta", "rose", "hotpink") -> "pink"
             clean in setOf("gold", "orange") -> "amber"
-            clean in setOf("blue", "frost", "arc") -> "cyan"
+            clean in setOf("frost", "arc") -> "cyan"
+            clean in setOf("cobalt", "royal") -> "blue"
+            clean in setOf("ink", "indigo") -> "navy"
+            clean in setOf("charcoal", "slate", "dark") -> "black"
             clean in setOf("green", "mint", "success") -> "emerald"
             clean in setOf("crimson", "danger", "alert") -> "red"
             clean in setOf("mono", "silver") -> "white"
@@ -709,6 +759,10 @@ object VisualOverlayParser {
                 val obj = runCatching { JSONObject(trimmed) }.getOrNull()
                 if (obj != null) {
                     obj.optJSONArray("shapes")
+                        ?: obj.optJSONArray("boxes")
+                        ?: obj.optJSONArray("textboxes")
+                        ?: obj.optJSONArray("text_boxes")
+                        ?: obj.optJSONArray("notes")
                         ?: obj.optJSONArray("elements")
                         ?: obj.optJSONArray("strokes")
                         ?: obj.optJSONArray("drawings")
@@ -750,7 +804,7 @@ object VisualOverlayParser {
         val trimmed = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
         if (trimmed.isEmpty()) return emptyList()
 
-        val wrapperMatch = Regex(""""(?:shapes|elements|strokes|drawings|items)"\s*:\s*\[""").find(trimmed)
+        val wrapperMatch = Regex(""""(?:shapes|boxes|textboxes|text_boxes|notes|elements|strokes|drawings|items)"\s*:\s*\[""").find(trimmed)
         val firstBracket = trimmed.indexOf('[')
         val firstBrace = trimmed.indexOf('{')
         val scanStart = when {
@@ -906,6 +960,22 @@ object VisualOverlayParser {
             }
         }
 
+        fun firstMultilineStr(vararg keys: String): String {
+            for (k in keys) {
+                if (obj.has(k) && !obj.isNull(k)) {
+                    val v = obj.opt(k)
+                    if (v is String || v is Number || v is Boolean) {
+                        val s = v.toString()
+                            .replace("\r\n", "\n")
+                            .replace("\r", "\n")
+                            .trim()
+                        if (s.isNotEmpty() && !s.equals("null", ignoreCase = true)) return s
+                    }
+                }
+            }
+            return ""
+        }
+
         val rawType = firstStr("type", "shape", "kind").lowercase().replace('-', '_').replace(' ', '_')
         val explicitSvgPath = firstStr("svg_path", "svgPath", "d").ifBlank {
             (obj.opt("path") as? String)?.trim().orEmpty()
@@ -918,18 +988,31 @@ object VisualOverlayParser {
             "arrow", "pointer", "vector" -> "arrow"
             "rect", "box", "rectangle", "frame", "highlight", "square" -> "rect"
             "circle", "ellipse", "oval", "ring", "dot" -> "circle"
-            "text", "label", "note", "caption", "badge", "callout" -> "text"
+            "textbox", "text_box", "note", "callout_box", "sticky", "sticky_note" -> "textbox"
+            "text", "label", "caption", "badge", "callout" -> "text"
             "svg_path", "svgpath", "svg", "d" -> "svg_path"
             "" -> when {
                 explicitSvgPath.isNotBlank() -> "svg_path"
                 pts.size >= 2 -> "freehand"
+                firstMultilineStr("text", "content").isNotBlank() && (
+                    firstStr("box_style", "boxStyle").isNotBlank() ||
+                        obj.has("title") ||
+                        obj.has("align") ||
+                        obj.has("text_align") ||
+                        obj.has("width") ||
+                        obj.has("w")
+                    ) -> "textbox"
                 firstStr("text").isNotBlank() -> "text"
                 else -> return null
             }
             else -> return null
         }
 
-        val brushStr = firstStr("brush", "style", "tool")
+        val brushStr = if (canonicalType == "textbox") {
+            firstStr("brush", "tool")
+        } else {
+            firstStr("brush", "style", "tool")
+        }
         val inferredBrush = when {
             brushStr.isNotBlank() -> DrawBrush.fromWire(brushStr, defaultBrush)
             rawType == "highlighter" -> DrawBrush.HIGHLIGHTER
@@ -951,9 +1034,11 @@ object VisualOverlayParser {
         val fill = obj.optBoolean("fill", false)
         val dashed = obj.optBoolean("dashed", false)
         val badge = obj.optBoolean("badge", true)
-        val textSizeSp = (optNum("text_size_sp", "textSizeSp", "text_size", "font_size", "size") ?: 16.0)
+        val defaultTextSizeSp = if (canonicalType == "textbox") 15.0 else 16.0
+        val textSizeSp = (optNum("text_size_sp", "textSizeSp", "text_size", "font_size", "size") ?: defaultTextSizeSp)
             .toFloat().coerceIn(10f, 44f)
-        val cornerRadius = (optNum("corner_radius", "cornerRadius", "radius_dp") ?: 12.0)
+        val defaultCornerRadius = if (canonicalType == "textbox") 10.0 else 12.0
+        val cornerRadius = (optNum("corner_radius", "cornerRadius", "radius_dp") ?: defaultCornerRadius)
             .toFloat().coerceIn(0f, 64f)
         val rawCurve = optNum("curve", "bend") ?: 0.0
         val curve = (if (abs(rawCurve) > 1.5) rawCurve / 1000.0 else rawCurve).toFloat().coerceIn(-0.8f, 0.8f)
@@ -1157,6 +1242,105 @@ object VisualOverlayParser {
                     fill = fill,
                     dashed = dashed,
                     target = target
+                )
+            }
+
+            "textbox" -> {
+                val txt = firstMultilineStr("text", "content", "label", "target").take(1200)
+                val tbTitle = firstStr("title", "header", "heading").replace('\n', ' ').trim().take(90)
+                if (txt.isBlank() && tbTitle.isBlank()) return null
+
+                val defaultBoxStyle = if (rawType == "sticky" || rawType == "sticky_note") {
+                    TextBoxStyle.STICKY
+                } else {
+                    TextBoxStyle.GLASS
+                }
+                val boxStyle = TextBoxStyle.fromWire(
+                    firstStr("box_style", "boxStyle", "style"),
+                    fallback = defaultBoxStyle
+                )
+                val rawAlign = firstStr("text_align", "textAlign", "align", "alignment").lowercase()
+                val textAlign = when (rawAlign) {
+                    "center", "centre", "middle" -> "center"
+                    "right", "end" -> "right"
+                    else -> "left"
+                }
+                val editable = obj.optBoolean("editable", true)
+
+                val l: Float
+                val t: Float
+                val r: Float
+                val b: Float
+                when {
+                    box != null -> {
+                        l = box[0]
+                        t = box[1]
+                        r = maxOf(box[2], (l + 0.12f).coerceAtMost(0.98f))
+                        b = box[3]
+                    }
+                    x1Raw != null && y1Raw != null && x2Raw != null && y2Raw != null -> {
+                        val a = norm(x1Raw); val c = norm(x2Raw)
+                        val d = norm(y1Raw); val e = norm(y2Raw)
+                        l = minOf(a, c); r = maxOf(a, c)
+                        t = minOf(d, e); b = maxOf(d, e)
+                    }
+                    (xRaw != null || x1Raw != null) && (yRaw != null || y1Raw != null) -> {
+                        val originX = norm(xRaw ?: x1Raw!!)
+                        val originY = norm(yRaw ?: y1Raw!!)
+                        val nw = wRaw?.let(::normSize)
+                            ?: if (x2Raw != null) abs(norm(x2Raw) - originX).coerceAtLeast(0.08f) else 0.38f
+                        val isCenter = obj.has("cx") || obj.has("cy")
+                        val rawLeft = if (isCenter) (originX - nw * 0.5f).coerceIn(0f, 1f) else originX
+                        if (rawLeft + nw > 1f) {
+                            l = (1f - nw).coerceAtLeast(0f)
+                            r = (l + nw).coerceAtMost(1f)
+                        } else {
+                            l = rawLeft
+                            r = (rawLeft + nw).coerceIn(0f, 1f)
+                        }
+                        t = originY
+                        b = if (hRaw != null && hRaw > 0.0) {
+                            (t + normSize(hRaw)).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                    }
+                    target.isNotBlank() -> {
+                        l = 0f
+                        t = 0f
+                        r = wRaw?.let(::normSize) ?: 0f
+                        b = if (hRaw != null && hRaw > 0.0) normSize(hRaw) else 0f
+                    }
+                    else -> {
+                        val nw = wRaw?.let(::normSize) ?: 0.38f
+                        l = ((1f - nw) * 0.5f).coerceIn(0.04f, 0.90f)
+                        t = 0.18f
+                        r = (l + nw).coerceAtMost(0.96f)
+                        b = if (hRaw != null && hRaw > 0.0) {
+                            (t + normSize(hRaw)).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                    }
+                }
+                DrawShape(
+                    type = "textbox",
+                    x1 = l,
+                    y1 = t,
+                    x2 = r,
+                    y2 = b,
+                    cornerRadius = cornerRadius,
+                    text = txt,
+                    label = firstStr("label", "caption"),
+                    color = color,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
+                    textSizeSp = textSizeSp,
+                    target = target,
+                    title = tbTitle,
+                    boxStyle = boxStyle,
+                    textAlign = textAlign,
+                    editable = editable
                 )
             }
 
@@ -1527,9 +1711,12 @@ class JarvisVisualOverlayManager(
                     }
                 }
                 val latestPassThrough = (fullscreenProjections + drawItems).maxByOrNull { it.createdAtMs }
+                val allTextBoxes = drawItems.isNotEmpty() &&
+                    drawItems.all { item -> item.shapes.all { it.type == "textbox" } }
                 val modePrefix = when {
                     topFullscreen != null && drawItems.isNotEmpty() -> "Projection"
                     topFullscreen != null -> "Projection"
+                    allTextBoxes -> "Text Box"
                     else -> "Marker"
                 }
                 val modelTag = VisualOverlayParser.shortModelBadge(latestPassThrough?.modelUsed.orEmpty())
@@ -1794,6 +1981,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
     private val itemEntranceUptime = mutableMapOf<String, Long>()
 
     private val boxRect = RectF()
+    private val textBoxRect = RectF()
     private val chipRect = RectF()
     private val ovalRect = RectF()
     private val arrowHeadPath = Path()
@@ -1840,6 +2028,19 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         textSize = 13f * density
         color = Color.rgb(245, 247, 250)
+    }
+    private val textBoxBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val textBoxBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val textBoxDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val textBoxHeaderPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+    }
+    private val textBoxBodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+    }
+    private val textBoxHaloPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
     }
 
     private var cachedBlurRadius: Float = -1f
@@ -2153,6 +2354,11 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     if (txt.isEmpty()) continue
                     drawVectorTextBadge(canvas, w, h, shape, txt, shapePalette, fadeT)
                 }
+
+                "textbox" -> {
+                    if (shape.text.isBlank() && shape.title.isBlank()) continue
+                    drawTextBox(canvas, w, h, shape, shapePalette, fadeT)
+                }
             }
         }
         return stillRevealing
@@ -2411,6 +2617,292 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             val fillInkArgb = if (isDarkInk) palette.primaryArgb else palette.highlightArgb
             drawTextPaint.color = withAlpha(fillInkArgb, (250 * alphaT).toInt())
             canvas.drawText(ellipsized, drawX, baseline, drawTextPaint)
+        }
+    }
+
+    private fun isDarkColor(argb: Int): Boolean {
+        val r = Color.red(argb)
+        val g = Color.green(argb)
+        val b = Color.blue(argb)
+        val luma = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+        return luma < 0.52f
+    }
+
+    private fun drawTextBox(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        shape: DrawShape,
+        palette: VisualAccentPalette,
+        alphaT: Float
+    ) {
+        val a = alphaT.coerceIn(0f, 1f)
+        if (a <= 0.01f) return
+
+        val style = shape.boxStyle
+        val marginH = 10f * density
+        val topSafe = 32f * density
+        val bottomSafe = 24f * density
+        val maxBoxW = (screenW - marginH * 2f).coerceAtLeast(100f * density)
+        val minBoxW = min(110f * density, maxBoxW)
+
+        val widthFrac = if (shape.x2 > shape.x1) (shape.x2 - shape.x1) else 0.38f
+        val boxW = (widthFrac * screenW).coerceIn(minBoxW, maxBoxW)
+
+        val padH = if (style == TextBoxStyle.TRANSPARENT) 6f * density else 12f * density
+        val padV = if (style == TextBoxStyle.TRANSPARENT) 4f * density else 10f * density
+        val contentW = (boxW - padH * 2f).toInt().coerceAtLeast((48f * density).toInt())
+
+        val alignment = when (shape.textAlign.lowercase()) {
+            "center" -> Layout.Alignment.ALIGN_CENTER
+            "right" -> Layout.Alignment.ALIGN_OPPOSITE
+            else -> Layout.Alignment.ALIGN_NORMAL
+        }
+
+        val bodySp = shape.textSizeSp.coerceIn(10f, 44f)
+        val bodyTypeface = when (style) {
+            TextBoxStyle.TRANSPARENT, TextBoxStyle.OUTLINE -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            else -> Typeface.create("sans-serif", Typeface.NORMAL)
+        }
+        textBoxBodyPaint.typeface = bodyTypeface
+        textBoxBodyPaint.textSize = bodySp * density
+
+        val headerText = shape.title.trim().take(90)
+        val headerSp = (bodySp * 0.88f).coerceIn(10.5f, 26f)
+        textBoxHeaderPaint.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        textBoxHeaderPaint.textSize = headerSp * density
+
+        val hasAccentDarkInk = !shape.color.equals("theme", ignoreCase = true) &&
+            !shape.color.equals("white", ignoreCase = true) &&
+            isDarkColor(palette.primaryArgb)
+        val accentIsDark = isDarkColor(palette.primaryArgb)
+
+        val bodyColorArgb: Int
+        val headerColorArgb: Int
+        val dividerColorArgb: Int
+        var useHalo = false
+        var haloColorArgb = 0
+        var haloStrokePx = 3.2f * density
+
+        when (style) {
+            TextBoxStyle.GLASS -> {
+                bodyColorArgb = 0xFFF4F7FB.toInt()
+                headerColorArgb = if (accentIsDark) theme.accentArgb else palette.highlightArgb
+                dividerColorArgb = if (accentIsDark) theme.primaryArgb else palette.primaryArgb
+            }
+            TextBoxStyle.PAPER -> {
+                bodyColorArgb = if (hasAccentDarkInk) palette.primaryArgb else 0xFF0F172A.toInt()
+                headerColorArgb = if (hasAccentDarkInk) palette.primaryArgb else 0xFF1E3A8A.toInt()
+                dividerColorArgb = 0xFF94A3B8.toInt()
+            }
+            TextBoxStyle.STICKY -> {
+                bodyColorArgb = 0xFF1F2937.toInt()
+                headerColorArgb = if (hasAccentDarkInk) palette.primaryArgb else 0xFF92400E.toInt()
+                dividerColorArgb = 0xFFD97706.toInt()
+            }
+            TextBoxStyle.TRANSPARENT -> {
+                useHalo = true
+                if (accentIsDark) {
+                    bodyColorArgb = palette.primaryArgb
+                    headerColorArgb = palette.primaryArgb
+                    dividerColorArgb = palette.primaryArgb
+                    haloColorArgb = Color.argb((224 * a).toInt(), 255, 255, 255)
+                    haloStrokePx = 3.2f * density
+                } else {
+                    bodyColorArgb = if (shape.color.equals("theme", ignoreCase = true)) {
+                        palette.highlightArgb
+                    } else {
+                        palette.primaryArgb
+                    }
+                    headerColorArgb = palette.highlightArgb
+                    dividerColorArgb = palette.primaryArgb
+                    haloColorArgb = Color.argb((218 * a).toInt(), 6, 8, 12)
+                    haloStrokePx = 4.2f * density
+                }
+            }
+            TextBoxStyle.OUTLINE -> {
+                useHalo = true
+                if (hasAccentDarkInk) {
+                    bodyColorArgb = palette.primaryArgb
+                    headerColorArgb = palette.primaryArgb
+                    dividerColorArgb = palette.primaryArgb
+                    haloColorArgb = Color.argb((210 * a).toInt(), 255, 255, 255)
+                    haloStrokePx = 2.6f * density
+                } else {
+                    bodyColorArgb = 0xFFF4F7FB.toInt()
+                    headerColorArgb = palette.highlightArgb
+                    dividerColorArgb = palette.primaryArgb
+                    haloColorArgb = Color.argb((175 * a).toInt(), 6, 8, 12)
+                    haloStrokePx = 2.6f * density
+                }
+            }
+        }
+
+        textBoxHeaderPaint.color = withAlpha(headerColorArgb, (250 * a).toInt())
+        textBoxBodyPaint.color = withAlpha(bodyColorArgb, (250 * a).toInt())
+
+        val headerLayout: StaticLayout? = if (headerText.isNotEmpty()) {
+            StaticLayout.Builder.obtain(headerText, 0, headerText.length, textBoxHeaderPaint, contentW)
+                .setAlignment(alignment)
+                .setLineSpacing(1.5f * density, 1.08f)
+                .setIncludePad(false)
+                .build()
+        } else {
+            null
+        }
+        val dividerGapPx = if (headerLayout != null && shape.text.isNotBlank()) 8f * density else 0f
+        val headerBlockH = (headerLayout?.height?.toFloat() ?: 0f) + dividerGapPx
+
+        val bodyText = shape.text
+        val bodyLayout: StaticLayout? = if (bodyText.isNotBlank()) {
+            StaticLayout.Builder.obtain(bodyText, 0, bodyText.length, textBoxBodyPaint, contentW)
+                .setAlignment(alignment)
+                .setLineSpacing(2.5f * density, 1.12f)
+                .setIncludePad(false)
+                .build()
+        } else {
+            null
+        }
+
+        val explicitH = if (shape.y2 > shape.y1) (shape.y2 - shape.y1) * screenH else 0f
+        val contentH = padV * 2f + headerBlockH + (bodyLayout?.height?.toFloat() ?: 0f)
+        val boxH = max(explicitH, contentH)
+
+        val left = (shape.x1 * screenW).coerceIn(marginH, (screenW - boxW - marginH).coerceAtLeast(marginH))
+        val top = (shape.y1 * screenH).coerceIn(topSafe, (screenH - boxH - bottomSafe).coerceAtLeast(topSafe))
+        textBoxRect.set(left, top, left + boxW, top + boxH)
+        val radius = min(shape.cornerRadius * density, min(boxW, boxH) * 0.45f)
+
+        // 1. Background + shadow + border per TextBoxStyle
+        when (style) {
+            TextBoxStyle.GLASS -> {
+                fillPaint.color = Color.argb((92 * a).toInt(), 0, 0, 0)
+                canvas.drawRoundRect(
+                    textBoxRect.left - 1.5f * density,
+                    textBoxRect.top + 2.5f * density,
+                    textBoxRect.right + 1.5f * density,
+                    textBoxRect.bottom + 5f * density,
+                    radius,
+                    radius,
+                    fillPaint
+                )
+                textBoxBgPaint.color = Color.argb((0xE0 * a).toInt(), 0x08, 0x0C, 0x14)
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBgPaint)
+
+                val borderBase = if (accentIsDark) theme.primaryArgb else palette.primaryArgb
+                textBoxBorderPaint.strokeWidth = 1.25f * density
+                textBoxBorderPaint.color = withAlpha(borderBase, (205 * a).toInt())
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBorderPaint)
+            }
+
+            TextBoxStyle.PAPER -> {
+                fillPaint.color = Color.argb((42 * a).toInt(), 15, 23, 42)
+                canvas.drawRoundRect(
+                    textBoxRect.left - 1f * density,
+                    textBoxRect.top + 1.5f * density,
+                    textBoxRect.right + 1f * density,
+                    textBoxRect.bottom + 3.5f * density,
+                    radius,
+                    radius,
+                    fillPaint
+                )
+                textBoxBgPaint.color = Color.argb((0xF2 * a).toInt(), 255, 255, 255)
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBgPaint)
+
+                textBoxBorderPaint.strokeWidth = 1.15f * density
+                textBoxBorderPaint.color = Color.argb((235 * a).toInt(), 0xCB, 0xD5, 0xE1)
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBorderPaint)
+            }
+
+            TextBoxStyle.STICKY -> {
+                fillPaint.color = Color.argb((64 * a).toInt(), 120, 53, 15)
+                canvas.drawRoundRect(
+                    textBoxRect.left - 1.5f * density,
+                    textBoxRect.top + 2f * density,
+                    textBoxRect.right + 1.5f * density,
+                    textBoxRect.bottom + 4.5f * density,
+                    radius,
+                    radius,
+                    fillPaint
+                )
+                textBoxBgPaint.color = Color.argb((0xF0 * a).toInt(), 0xFE, 0xF3, 0xC7)
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBgPaint)
+
+                textBoxBorderPaint.strokeWidth = 1.25f * density
+                textBoxBorderPaint.color = Color.argb((225 * a).toInt(), 0xF5, 0x9E, 0x0B)
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBorderPaint)
+            }
+
+            TextBoxStyle.TRANSPARENT -> {
+                // Bare wrapped ink text directly on the screen/worksheet — no box fill or border
+            }
+
+            TextBoxStyle.OUTLINE -> {
+                textBoxBgPaint.color = Color.argb((0x22 * a).toInt(), 0x08, 0x0C, 0x14)
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBgPaint)
+
+                textBoxBorderPaint.strokeWidth = 1.6f * density
+                textBoxBorderPaint.color = withAlpha(palette.primaryArgb, (235 * a).toInt())
+                canvas.drawRoundRect(textBoxRect, radius, radius, textBoxBorderPaint)
+            }
+        }
+
+        // 2. Header + subtle divider + multi-line StaticLayout body
+        val textLeft = textBoxRect.left + padH
+        var cursorY = textBoxRect.top + padV
+
+        if (headerLayout != null) {
+            if (useHalo) {
+                textBoxHaloPaint.typeface = textBoxHeaderPaint.typeface
+                textBoxHaloPaint.textSize = textBoxHeaderPaint.textSize
+                textBoxHaloPaint.strokeWidth = haloStrokePx
+                textBoxHaloPaint.color = haloColorArgb
+                val haloHeader = StaticLayout.Builder.obtain(headerText, 0, headerText.length, textBoxHaloPaint, contentW)
+                    .setAlignment(alignment)
+                    .setLineSpacing(1.5f * density, 1.08f)
+                    .setIncludePad(false)
+                    .build()
+                canvas.save()
+                canvas.translate(textLeft, cursorY)
+                haloHeader.draw(canvas)
+                canvas.restore()
+            }
+            canvas.save()
+            canvas.translate(textLeft, cursorY)
+            headerLayout.draw(canvas)
+            canvas.restore()
+            cursorY += headerLayout.height
+
+            if (bodyLayout != null) {
+                if (style != TextBoxStyle.TRANSPARENT) {
+                    val divY = cursorY + dividerGapPx * 0.45f
+                    textBoxDividerPaint.color = withAlpha(dividerColorArgb, (88 * a).toInt())
+                    canvas.drawRect(textLeft, divY, textLeft + contentW, divY + 1f * density, textBoxDividerPaint)
+                }
+                cursorY += dividerGapPx
+            }
+        }
+
+        if (bodyLayout != null) {
+            if (useHalo) {
+                textBoxHaloPaint.typeface = textBoxBodyPaint.typeface
+                textBoxHaloPaint.textSize = textBoxBodyPaint.textSize
+                textBoxHaloPaint.strokeWidth = haloStrokePx
+                textBoxHaloPaint.color = haloColorArgb
+                val haloBody = StaticLayout.Builder.obtain(bodyText, 0, bodyText.length, textBoxHaloPaint, contentW)
+                    .setAlignment(alignment)
+                    .setLineSpacing(2.5f * density, 1.12f)
+                    .setIncludePad(false)
+                    .build()
+                canvas.save()
+                canvas.translate(textLeft, cursorY)
+                haloBody.draw(canvas)
+                canvas.restore()
+            }
+            canvas.save()
+            canvas.translate(textLeft, cursorY)
+            bodyLayout.draw(canvas)
+            canvas.restore()
         }
     }
 

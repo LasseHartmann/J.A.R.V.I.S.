@@ -55,6 +55,7 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "deep_think_specialist",
     "project_on_screen",
     "draw_on_screen",
+    "add_text_box",
     "dismiss_visual_overlay",
     "pc_locate_and_click",
     "pc_type_text",

@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.6.1"
-    assert is_newer_version("5.7.0", "5.6.1") is True
-    assert is_newer_version("5.10.0", "5.6.1") is True
-    assert is_newer_version("5.6.1", "5.6.1") is False
-    assert is_newer_version("5.6.0", "5.6.1") is False
+    assert __version__ == "5.7.0"
+    assert is_newer_version("5.8.0", "5.7.0") is True
+    assert is_newer_version("5.10.0", "5.7.0") is True
+    assert is_newer_version("5.7.0", "5.7.0") is False
+    assert is_newer_version("5.6.1", "5.7.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.6.1"
-        assert body["build"] == 35
+        assert body["version"] == "5.7.0"
+        assert body["build"] == 36
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -3606,7 +3606,7 @@ async def test_v540_visual_overlay_lifecycle_ttl_rest_and_ws(
         events.append(payload)
 
     manager = VisualOverlayManager(emit_ui=_capture_emit)
-    draw_tool, project_tool, dismiss_tool = visual_overlay_tools(manager)
+    draw_tool, _textbox_tool, project_tool, dismiss_tool = visual_overlay_tools(manager)
 
     store = SettingsStore(tmp_path / "v540_vis_settings.json")
     store.update({"gemini_api_key": "fake-vision-key", "gemini_model": "gemini-3.8-flash-lite"})
@@ -3802,8 +3802,8 @@ async def test_v550_custom_self_made_visuals_and_draw_on_screen(
 
     manager = VisualOverlayManager(emit_ui=_capture_emit)
     tools = visual_overlay_tools(manager)
-    assert len(tools) == 3
-    draw_tool, project_tool, dismiss_tool = tools
+    assert len(tools) == 4
+    draw_tool, _textbox_tool, project_tool, dismiss_tool = tools
     assert isinstance(draw_tool, DrawOnScreenTool)
     assert isinstance(project_tool, ProjectOnScreenTool)
     assert draw_tool.spec.name == "draw_on_screen"
@@ -4217,7 +4217,7 @@ async def test_v560_marker_scene_projection_and_auto_model_router(
         events.append(payload)
 
     manager = VisualOverlayManager(emit_ui=_capture_emit)
-    draw_tool, project_tool, dismiss_tool = visual_overlay_tools(manager)
+    draw_tool, _textbox_tool, project_tool, dismiss_tool = visual_overlay_tools(manager)
     db = JarvisDatabase(tmp_path / "v560.db")
 
     artist_calls: list[tuple[str | None, str | None, int, str]] = []
@@ -4727,7 +4727,7 @@ async def test_v561_history_sanitization_token_budgets_truncation_recovery_and_s
 
     # --- 4) DrawOnScreenTool / ProjectOnScreenTool JSON MIME + token budgets & DeepThinkSpecialistTool empty guard ---
     manager = VisualOverlayManager()
-    draw_tool, project_tool, _ = visual_overlay_tools(manager)
+    draw_tool, _textbox_tool, project_tool, _ = visual_overlay_tools(manager)
     captured_calls: list[dict] = []
 
     class _RecordingArtistClient:
@@ -4817,6 +4817,341 @@ async def test_v561_history_sanitization_token_budgets_truncation_recovery_and_s
     sys_prompt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [])
     assert "Action Integrity" in sys_prompt
     assert "Worksheets, Homework & Forms on Screen" in sys_prompt
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v570_first_class_on_screen_text_boxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive v5.7.0 test verifying:
+    1) parse_draw_shapes() parses 'textbox' & aliases ('sticky', 'sticky_note') preserving multi-line \\n,
+       box_style, align, title, editable, width/height/box_2d, corner_radius, and navy/black/blue ink colors.
+    2) AddTextBoxTool in all 3 modes: direct single `text`, multi-box `boxes_json` (with Vision target grounding
+       & Privacy Shield), and Vision Auto-Placement `prompt` mode (gemini-4-neon LOW unless frontier,
+       response_mime_type='application/json', max_output_tokens=8192, truncated-JSON recovery).
+    3) add_text_box registered in visual_overlay_tools, runtime registry, CURATED_LIVE_TOOL_NAMES &
+       select_live_tools() (<= 40 tools), Persona rule #11, and ModelRouter EN/DE triggers."""
+    from jarvis_win.agent.model_router import route_model_for_task
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import RiskLevel, ToolContext
+    from jarvis_win.tools.visual_overlay import (
+        VALID_ACCENT_COLORS,
+        VALID_TEXT_ALIGNS,
+        VALID_TEXT_BOX_STYLES,
+        AddTextBoxTool,
+        VisualOverlayManager,
+        parse_draw_shapes,
+        visual_overlay_tools,
+    )
+
+    # 1) Constants & parse_draw_shapes() for 'textbox' and 'sticky' alias
+    assert "black" in VALID_ACCENT_COLORS
+    assert "navy" in VALID_ACCENT_COLORS
+    assert "blue" in VALID_ACCENT_COLORS
+    assert VALID_TEXT_BOX_STYLES == ("glass", "paper", "sticky", "transparent", "outline")
+    assert VALID_TEXT_ALIGNS == ("left", "center", "right")
+
+    parsed_boxes = parse_draw_shapes(
+        [
+            {
+                "type": "textbox",
+                "title": "Question 1",
+                "text": "Line 1: x = 4\nLine 2: y = 9\n\nCheck: 4 + 9 = 13",
+                "x": 140,
+                "y": 220,
+                "width": 310,
+                "box_style": "paper",
+                "align": "left",
+                "font_size": 18,
+                "color": "navy",
+                "corner_radius": 12,
+                "editable": True,
+            },
+            {
+                "type": "sticky",
+                "content": "Review step 2\nbefore submitting",
+                "box_2d": [100, 620, 260, 910],
+                "align": "center",
+                "text_size": 15,
+                "color": "black",
+                "editable": False,
+            },
+        ]
+    )
+    assert len(parsed_boxes) == 2
+    tb1, tb2 = parsed_boxes
+    assert tb1["type"] == "textbox"
+    assert tb1["title"] == "Question 1"
+    assert tb1["text"] == "Line 1: x = 4\nLine 2: y = 9\n\nCheck: 4 + 9 = 13"
+    assert tb1["x"] == 140.0 and tb1["y"] == 220.0 and tb1["width"] == 310.0
+    assert "height" not in tb1  # omitted so UI auto-sizes vertically
+    assert tb1["box_style"] == "paper"
+    assert tb1["align"] == "left"
+    assert tb1["size"] == 18.0
+    assert tb1["color"] == "navy"
+    assert tb1["corner_radius"] == 12.0
+    assert tb1["editable"] is True
+
+    assert tb2["type"] == "textbox"
+    assert tb2["box_style"] == "sticky"  # inferred from 'sticky' alias
+    assert tb2["text"] == "Review step 2\nbefore submitting"
+    assert tb2["x"] == 620.0 and tb2["y"] == 100.0
+    assert tb2["width"] == 290.0 and tb2["height"] == 160.0
+    assert tb2["box_2d"] == [100.0, 620.0, 260.0, 910.0]
+    assert tb2["align"] == "center"
+    assert tb2["size"] == 15.0
+    assert tb2["color"] == "black"
+    assert tb2["editable"] is False
+
+    # 2) AddTextBoxTool registered & all 3 execution modes
+    events: list[dict] = []
+
+    async def _capture_emit(payload: dict) -> None:
+        events.append(payload)
+
+    manager = VisualOverlayManager(emit_ui=_capture_emit)
+    tools = visual_overlay_tools(manager)
+    assert len(tools) == 4
+    draw_tool, tb_tool, project_tool, dismiss_tool = tools
+    assert isinstance(tb_tool, AddTextBoxTool)
+    assert tb_tool.spec.name == "add_text_box"
+    assert tb_tool.spec.risk_level == RiskLevel.SAFE
+
+    store = SettingsStore(tmp_path / "v570_tb_settings.json")
+    store.update(
+        {
+            "gemini_api_key": "fake-v570-key",
+            "gemini_model": "gemini-4-hydrogen",
+            "strong_model": "gemini-4-neon",
+            "tts_enabled": False,
+            "sound_effects_enabled": False,
+        }
+    )
+    db = JarvisDatabase(tmp_path / "v570_tb.db")
+
+    vision_calls: list[dict] = []
+    vision_mode = {"next_resp": "auto"}
+
+    class _FakeTextBoxVisionClient:
+        def __init__(self, model_name: str | None = None, thinking: str | None = None) -> None:
+            self.model_name = model_name
+            self.thinking = thinking
+
+        async def analyze_images(
+            self,
+            images,
+            prompt,
+            system_instruction="",
+            max_output_tokens=2048,
+            response_mime_type=None,
+        ):
+            vision_calls.append(
+                {
+                    "model": self.model_name,
+                    "thinking": self.thinking,
+                    "image_count": len(images),
+                    "max_output_tokens": max_output_tokens,
+                    "response_mime_type": response_mime_type,
+                    "prompt": prompt,
+                }
+            )
+            if "Locate ALL of the following UI elements" in prompt:
+                return json.dumps(
+                    {
+                        "monitor_number": 2,
+                        "targets": {
+                            "answer blank for question 1": {"found": True, "box_2d": [240, 180, 264, 260]},
+                        },
+                    }
+                )
+            if vision_mode["next_resp"] == "truncated":
+                return (
+                    '{"monitor_number":1,"title":"Worksheet Answers","boxes":['
+                    '{"title":"Q1","text":"Photosynthesis\\n6CO2 + 6H2O -> C6H12O6 + 6O2","x":160,"y":240,"width":340,"box_style":"paper","color":"navy"},'
+                    '{"title":"Q2","text":"Mitosis produces 2 identical cells","x":160,"y":420,"width":340,"box_style":"paper","color":"black"},'
+                    '{"title":"Q3","text":"Truncated start'
+                )
+            return json.dumps(
+                {
+                    "monitor_number": 1,
+                    "title": "Diagram Notes",
+                    "boxes": [
+                        {
+                            "title": "Evaporation",
+                            "text": "Solar heat turns liquid water into vapor.\nRises into cooler air.",
+                            "x": 180,
+                            "y": 540,
+                            "width": 260,
+                            "box_style": "glass",
+                            "align": "left",
+                            "size": 15,
+                            "color": "cyan",
+                        }
+                    ],
+                }
+            )
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _FakeTextBoxVisionClient(m, t),
+        phone_hub=None,
+        notify_ui=_capture_emit,
+    )
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Biology_Worksheet.pdf")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [
+            ("Monitor 1 (Primary, 1920x1080)", b"\xff\xd8mon1"),
+            ("Monitor 2 (Right, 2560x1440)", b"\xff\xd8mon2"),
+        ],
+    )
+    monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 2 if str(m) == "2" else 1)
+
+    try:
+        # Mode 2a: Direct single `text` with newlines, style='paper', color='navy', duration_sec=240 (<= 300)
+        res_single = await tb_tool.execute(
+            {
+                "title": "Summary",
+                "text": "Step 1: Measure mass\nStep 2: Compute density",
+                "x": 120,
+                "y": 180,
+                "width": 300,
+                "style": "paper",
+                "align": "left",
+                "font_size": 17,
+                "accent_color": "navy",
+                "duration_sec": 240,
+            },
+            ctx,
+        )
+        assert res_single.success is True and res_single.data is not None
+        ov1 = res_single.data["overlay"]
+        assert ov1["kind"] == "draw"
+        assert ov1["duration_sec"] == 240.0
+        assert len(ov1["shapes"]) == 1
+        sh1 = ov1["shapes"][0]
+        assert sh1["type"] == "textbox"
+        assert sh1["text"] == "Step 1: Measure mass\nStep 2: Compute density"
+        assert sh1["box_style"] == "paper"
+        assert sh1["color"] == "navy"
+        assert sh1["editable"] is True
+        assert res_single.data["grounded_via_vision"] is False
+        assert len(vision_calls) == 0
+
+        # Mode 2b: Multi-box `boxes_json` mixing explicit coords + Vision target grounding (layers with replace=False)
+        res_batch = await tb_tool.execute(
+            {
+                "boxes_json": json.dumps(
+                    [
+                        {
+                            "text": "x = 7",
+                            "target": "answer blank for question 1",
+                            "style": "transparent",
+                            "color": "blue",
+                        },
+                        {
+                            "title": "Reminder",
+                            "text": "Show all units\nRound to 2 decimals",
+                            "x": 680,
+                            "y": 140,
+                            "width": 240,
+                            "style": "sticky",
+                            "color": "black",
+                        },
+                    ]
+                ),
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_batch.success is True and res_batch.data is not None
+        assert res_batch.data["box_count"] == 2
+        assert res_batch.data["grounded_via_vision"] is True
+        assert len(manager.active_items()) == 2  # layered cleanly (replace=False default)
+        ov_batch = res_batch.data["overlay"]
+        assert ov_batch["monitor_index"] == 2
+        grounded_tb, explicit_tb = ov_batch["shapes"]
+        # Target box [240, 180, 264, 260] -> width min 120, height min 32
+        assert grounded_tb["x"] == 180.0 and grounded_tb["y"] == 240.0
+        assert grounded_tb["width"] == 120.0 and grounded_tb["height"] == 32.0
+        assert grounded_tb["box_2d"] == [240.0, 180.0, 264.0, 260.0]
+        assert grounded_tb["box_style"] == "transparent" and grounded_tb["color"] == "blue"
+        assert explicit_tb["box_style"] == "sticky" and explicit_tb["text"] == "Show all units\nRound to 2 decimals"
+
+        # Mode 2c: Vision Auto-Placement `prompt` mode -> gemini-4-neon LOW, JSON MIME, 8192 tokens, truncated recovery
+        vision_mode["next_resp"] = "truncated"
+        res_prompt = await tb_tool.execute(
+            {
+                "prompt": "Fill out this biology worksheet with paper text boxes in navy ink",
+                "style": "paper",
+                "accent_color": "navy",
+                "duration_sec": 0,
+                "replace": True,
+            },
+            ctx,
+        )
+        assert res_prompt.success is True and res_prompt.data is not None
+        assert res_prompt.data["box_count"] == 2  # recovered 2 complete boxes before truncation
+        assert res_prompt.data["model_used"] == "gemini-4-neon"
+        assert vision_calls[-1]["model"] == "gemini-4-neon"
+        assert vision_calls[-1]["thinking"] == "LOW"
+        assert vision_calls[-1]["response_mime_type"] == "application/json"
+        assert vision_calls[-1]["max_output_tokens"] == 8192
+        assert vision_calls[-1]["image_count"] == 2
+        ov_prompt = res_prompt.data["overlay"]
+        assert ov_prompt["shapes"][0]["text"] == "Photosynthesis\n6CO2 + 6H2O -> C6H12O6 + 6O2"
+        assert ov_prompt["shapes"][1]["color"] == "black"
+
+        # Frontier complexity uses gemini-4-carbon with MEDIUM thinking
+        vision_mode["next_resp"] = "auto"
+        res_frontier = await tb_tool.execute(
+            {
+                "prompt": "Add labeled explanations over the diagram",
+                "complexity": "frontier",
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_frontier.success is True
+        assert vision_calls[-1]["model"] == "gemini-4-carbon"
+        assert vision_calls[-1]["thinking"] == "MEDIUM"
+
+        # Privacy Shield blocks Vision auto-placement on sensitive windows
+        monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "KeePassXC - Passwords")
+        res_priv = await tb_tool.execute({"prompt": "Put a sticky note on screen"}, ctx)
+        assert res_priv.success is False and "Privacy Shield" in res_priv.output
+
+        await dismiss_tool.execute({}, ctx)
+        assert manager.active_items() == []
+    finally:
+        manager.stop()
+
+    # 3) Live curation (<= 40), runtime registration, Persona & ModelRouter
+    assert "add_text_box" in CURATED_LIVE_TOOL_NAMES
+    assert len(CURATED_LIVE_TOOL_NAMES) <= MAX_LIVE_TOOLS
+
+    assert route_model_for_task("Add a text box with notes", store.current, task_kind="draw").model == "gemini-4-neon"
+    assert route_model_for_task("Erstelle ein Textfeld mit einer Notiz", store.current, task_kind="draw").model == "gemini-4-neon"
+    assert route_model_for_task("Put a sticky note next to the paragraph", store.current, task_kind="draw").model == "gemini-4-neon"
+
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app):
+        rt = app.state.runtime
+        assert rt.registry.get("add_text_box") is not None
+        live_names = [sp.name for sp in select_live_tools(rt.registry.specs())]
+        assert len(live_names) <= MAX_LIVE_TOOLS
+        assert "add_text_box" in live_names
+        assert "draw_on_screen" in live_names
+        assert "project_on_screen" in live_names
+        assert "dismiss_visual_overlay" in live_names
+
+        prompt_txt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [])
+        assert "add_text_box" in prompt_txt
     db.close()
 
 

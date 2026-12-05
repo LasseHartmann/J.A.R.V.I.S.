@@ -298,7 +298,13 @@ enum ModelRouter {
         "person",
         "gesicht",
         "character",
-        "figure"
+        "figure",
+        // First-class on-screen text boxes & sticky notes (EN + DE)
+        "text box",
+        "textbox",
+        "textfeld",
+        "sticky note",
+        "notiz"
     ]
 
     /// Short single-word visual draw cues matched on word boundaries so words like

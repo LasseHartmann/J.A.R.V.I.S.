@@ -112,9 +112,10 @@ object ModelRouter {
             "cycle", "kreislauf", "hologram", "hologramm", "visualize", "visualisiere",
             "explain", "erkläre", "erklaere", "labeled", "beschriftet", "detailed", "detailliert",
             "animate", "animiere", "stages", "phasen",
-            // Creative sketching onto photos & filling worksheets (EN + DE)
+            // Creative sketching onto photos, filling worksheets & on-screen text boxes (EN + DE)
             "hat", "hut", "top hat", "worksheet", "arbeitsblatt", "fill", "ausfüllen", "ausfuellen",
-            "answer", "antwort", "people", "person", "face", "gesicht", "character", "figure"
+            "answer", "antwort", "people", "person", "face", "gesicht", "character", "figure",
+            "text box", "textbox", "textfeld", "sticky note", "notiz"
         )
     )
 

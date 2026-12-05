@@ -50,8 +50,9 @@ class ToolRegistry(
             AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot),
             LookWithCameraTool(context, settingsProvider),
             DeepThinkSpecialistTool(context, settingsProvider, prepareScreenForPilot),
-            // Preset-Free Screen Marker & Scene-Aware Holographic Projection (v5.6.0)
+            // Preset-Free Screen Marker, On-Screen Text Boxes & Scene-Aware Holographic Projection (v5.6.0 - v5.7.0)
             DrawOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
+            AddTextBoxTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             ProjectOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             DismissVisualOverlayTool(resolvedVisualOverlayManager),
             // Live Web Grounding, GPS, Weather & Public Transit

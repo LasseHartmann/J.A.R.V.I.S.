@@ -706,8 +706,8 @@ class DeepThinkSpecialistTool(JarvisTool):
             "READ-ONLY deep reasoning & visual analysis specialist (cannot click, type, fill forms, or draw on screen). "
             "Auto-switches between Gemini 4 Neon (MEDIUM) and Gemini 4 Carbon (MEDIUM). Use to solve difficult questions, "
             "coding, math/science, or to READ & SOLVE all questions on a visible worksheet/form (include_screen=true) — "
-            "then YOU must immediately fill editable fields using pc_locate_and_click/pc_type_text OR write answers onto "
-            "static PDF/image worksheets via draw_on_screen."
+            "then YOU must immediately fill editable fields using pc_locate_and_click/pc_type_text OR place crisp answers onto "
+            "static PDF/image worksheets via add_text_box or draw_on_screen."
         ),
         risk_level=RiskLevel.SAFE,
         params=[

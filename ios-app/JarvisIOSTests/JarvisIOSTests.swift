@@ -2747,4 +2747,266 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(prompt.contains("Action Integrity & Worksheets on Screen"))
         XCTAssertTrue(prompt.contains("READ-ONLY"))
     }
+
+    // MARK: - v5.7.0 First-Class On-Screen Text Boxes (`add_text_box`) Tests
+
+    func testV570TextBoxParsingAliasesGroundingAndColors() throws {
+        // 1. TextBoxStyle wire mapping
+        XCTAssertEqual(TextBoxStyle.fromWire("glass"), .glass)
+        XCTAssertEqual(TextBoxStyle.fromWire("paper"), .paper)
+        XCTAssertEqual(TextBoxStyle.fromWire("worksheet"), .paper)
+        XCTAssertEqual(TextBoxStyle.fromWire("sticky"), .sticky)
+        XCTAssertEqual(TextBoxStyle.fromWire("sticky_note"), .sticky)
+        XCTAssertEqual(TextBoxStyle.fromWire("transparent"), .transparent)
+        XCTAssertEqual(TextBoxStyle.fromWire("clear"), .transparent)
+        XCTAssertEqual(TextBoxStyle.fromWire("outline"), .outline)
+        XCTAssertEqual(TextBoxStyle.fromWire("bordered"), .outline)
+        XCTAssertEqual(TextBoxStyle.fromWire(""), .glass)
+
+        // 2. VisualOverlayParser.parseDrawShapes parses "textbox", "sticky" alias, multiline \n,
+        //    boxStyle, textAlign, title, box_2d, and "navy" / "black" colors cleanly
+        let shapesJson = """
+        [
+            {
+                "type": "textbox",
+                "title": "Worksheet Summary",
+                "text": "1) x = 42\\n2) y = 84\\n3) Done",
+                "box_2d": [120, 150, 340, 680],
+                "box_style": "paper",
+                "align": "center",
+                "font_size": 17,
+                "color": "navy",
+                "delay_ms": 140
+            },
+            {
+                "type": "sticky",
+                "text": "Remember:\\nCheck lab notes",
+                "x": 620,
+                "y": 100,
+                "align": "right",
+                "color": "black",
+                "size": 14
+            },
+            {
+                "type": "note",
+                "title": "Anchored",
+                "text": "Target box",
+                "target": "Question 2 Blank",
+                "style": "transparent",
+                "color": "blue"
+            }
+        ]
+        """
+        let shapes = VisualOverlayParser.parseDrawShapes(raw: shapesJson, defaultBrush: .marker)
+        XCTAssertEqual(shapes.count, 3)
+
+        let tb0 = shapes[0]
+        XCTAssertEqual(tb0.type, "textbox")
+        XCTAssertEqual(tb0.title, "Worksheet Summary")
+        XCTAssertEqual(tb0.text, "1) x = 42\n2) y = 84\n3) Done")
+        XCTAssertTrue(tb0.text.contains("\n"))
+        XCTAssertEqual(tb0.boxStyle, .paper)
+        XCTAssertEqual(tb0.textAlign, "center")
+        XCTAssertEqual(tb0.color, "navy")
+        XCTAssertEqual(tb0.textSize, 17.0, accuracy: 0.001)
+        XCTAssertEqual(tb0.cornerRadius, 10.0, accuracy: 0.001)
+        XCTAssertEqual(tb0.delayMs, 140)
+        XCTAssertTrue(tb0.editable)
+        XCTAssertEqual(tb0.x1, 0.15, accuracy: 0.001)
+        XCTAssertEqual(tb0.y1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(tb0.x2, 0.68, accuracy: 0.001)
+        XCTAssertEqual(tb0.y2, 0.34, accuracy: 0.001)
+
+        let tb1 = shapes[1]
+        XCTAssertEqual(tb1.type, "textbox")
+        XCTAssertEqual(tb1.boxStyle, .sticky, "'sticky' alias defaults to .sticky boxStyle")
+        XCTAssertEqual(tb1.text, "Remember:\nCheck lab notes")
+        XCTAssertEqual(tb1.textAlign, "right")
+        XCTAssertEqual(tb1.color, "black")
+        XCTAssertEqual(tb1.textSize, 14.0, accuracy: 0.001)
+        XCTAssertEqual(tb1.x1, 0.62, accuracy: 0.001)
+        XCTAssertEqual(tb1.y1, 0.10, accuracy: 0.001)
+        XCTAssertEqual(tb1.x2, 0.98, accuracy: 0.001, "default width 0.36 from x=0.62")
+        XCTAssertEqual(tb1.y2, 0.0, accuracy: 0.001, "omitted height stays 0.0 for vertical auto-sizing")
+
+        let tb2 = shapes[2]
+        XCTAssertEqual(tb2.type, "textbox")
+        XCTAssertEqual(tb2.boxStyle, .transparent)
+        XCTAssertEqual(tb2.title, "Anchored")
+        XCTAssertEqual(tb2.color, "blue")
+        XCTAssertEqual(tb2.target, "Question 2 Blank")
+
+        // 3. Vision grounding grounds "textbox" shapes and preserves title/boxStyle/textAlign/editable
+        let boxes: [String: GroundedVisionBox] = [
+            "question 2 blank": GroundedVisionBox(left01: 0.20, top01: 0.45, right01: 0.32, bottom01: 0.52)
+        ]
+        let grounded = VisualOverlayParser.applyGroundedBoxes(shapes: [tb2], boxes: boxes)
+        XCTAssertEqual(grounded.resolvedCount, 1)
+        let groundedBox = try XCTUnwrap(grounded.shapes.first)
+        XCTAssertEqual(groundedBox.x1, 0.20, accuracy: 0.001)
+        XCTAssertEqual(groundedBox.y1, 0.45, accuracy: 0.001)
+        XCTAssertEqual(groundedBox.x2, 0.44, accuracy: 0.001, "x2 expands to min(0.98, left + 0.24)")
+        XCTAssertEqual(groundedBox.y2, 0.52, accuracy: 0.001)
+        XCTAssertEqual(groundedBox.title, "Anchored")
+        XCTAssertEqual(groundedBox.boxStyle, .transparent)
+        XCTAssertEqual(groundedBox.textAlign, "left")
+        XCTAssertTrue(groundedBox.editable)
+
+        // 4. Truncated-JSON recovery works for parseTextBoxes
+        let truncatedBoxes = """
+        [{"type":"textbox","text":"Box A\\nLine 2","x":100,"y":120,"box_style":"paper","color":"navy"},{"type":"textbox","text":"Incomplete
+        """
+        let recovered = VisualOverlayParser.parseTextBoxes(raw: truncatedBoxes, defaultStyle: .glass)
+        XCTAssertEqual(recovered.count, 1)
+        XCTAssertEqual(recovered[0].text, "Box A\nLine 2")
+        XCTAssertEqual(recovered[0].boxStyle, .paper)
+        XCTAssertEqual(recovered[0].color, "navy")
+    }
+
+    func testV570AddTextBoxToolExecutionLiveCurationAndToolRegistry() async throws {
+        let suite = "com.jarvis.tests.v570tb.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v570_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v570svc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let fakePhotoBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { fakePhotoBytes },
+            onReminderChanged: {}
+        )
+
+        let overlayStore = await VisualOverlayStore()
+        let textBoxTool = AddTextBoxTool(store: overlayStore)
+        let dismissTool = DismissVisualOverlayTool(store: overlayStore)
+
+        XCTAssertEqual(textBoxTool.spec.name, "add_text_box")
+        XCTAssertEqual(textBoxTool.spec.riskLevel, .safe)
+
+        // Empty args fail cleanly
+        let emptyRes = await textBoxTool.execute(args: [:], ctx: ctx)
+        XCTAssertFalse(emptyRes.success)
+
+        // 1. Single text mode with paper style, navy ink, newlines & default duration (60s)
+        let singleArgs: [String: Any] = [
+            "title": "Answer 1",
+            "text": "F = m * a\nResult = 42 N",
+            "x": 150,
+            "y": 240,
+            "width": 420,
+            "style": "paper",
+            "align": "left",
+            "font_size": 16,
+            "accent_color": "navy"
+        ]
+        let singleRes = await textBoxTool.execute(args: singleArgs, ctx: ctx)
+        XCTAssertTrue(singleRes.success)
+        XCTAssertTrue(singleRes.message.contains("overlay_id=txt_"))
+
+        var overlays = await overlayStore.activeOverlays
+        XCTAssertEqual(overlays.count, 1)
+        XCTAssertEqual(overlays[0].kind, .draw)
+        XCTAssertEqual(overlays[0].accentColor, "navy")
+        XCTAssertEqual(overlays[0].durationSec, 60.0, accuracy: 0.001)
+        XCTAssertTrue(overlays[0].attachToSharedImage)
+        XCTAssertEqual(overlays[0].shapes.count, 1)
+        let firstShape = try XCTUnwrap(overlays[0].shapes.first)
+        XCTAssertEqual(firstShape.type, "textbox")
+        XCTAssertEqual(firstShape.title, "Answer 1")
+        XCTAssertEqual(firstShape.text, "F = m * a\nResult = 42 N")
+        XCTAssertEqual(firstShape.boxStyle, .paper)
+        XCTAssertEqual(firstShape.textAlign, "left")
+        XCTAssertEqual(firstShape.color, "navy")
+        XCTAssertEqual(firstShape.x1, 0.15, accuracy: 0.001)
+        XCTAssertEqual(firstShape.y1, 0.24, accuracy: 0.001)
+        XCTAssertEqual(firstShape.x2, 0.57, accuracy: 0.001)
+        XCTAssertEqual(firstShape.y2, 0.0, accuracy: 0.001)
+
+        // 2. Multi-box boxes_json mode layers by default (replace=false) and clamps duration_sec to 300s
+        let multiArgs: [String: Any] = [
+            "boxes_json": """
+            [
+                {"title": "Note A", "text": "Step 1\\nStep 2", "x": 100, "y": 500, "align": "center"},
+                {"type": "sticky", "text": "Reminder", "box_2d": [650, 520, 820, 900], "color": "black"}
+            ]
+            """,
+            "style": "outline",
+            "accent_color": "blue",
+            "duration_sec": 999
+        ]
+        let multiRes = await textBoxTool.execute(args: multiArgs, ctx: ctx)
+        XCTAssertTrue(multiRes.success)
+
+        overlays = await overlayStore.activeOverlays
+        XCTAssertEqual(overlays.count, 2, "add_text_box layers by default (replace=false)")
+        XCTAssertEqual(overlays[1].durationSec, 300.0, accuracy: 0.001)
+        XCTAssertEqual(overlays[1].shapes.count, 2)
+        XCTAssertEqual(overlays[1].shapes[0].type, "textbox")
+        XCTAssertEqual(overlays[1].shapes[0].boxStyle, .outline, "inherits default style from tool args")
+        XCTAssertEqual(overlays[1].shapes[0].color, "blue", "inherits default color from tool args")
+        XCTAssertEqual(overlays[1].shapes[0].textAlign, "center")
+        XCTAssertEqual(overlays[1].shapes[0].text, "Step 1\nStep 2")
+        XCTAssertEqual(overlays[1].shapes[1].type, "textbox")
+        XCTAssertEqual(overlays[1].shapes[1].boxStyle, .sticky, "sticky alias preserves .sticky style")
+        XCTAssertEqual(overlays[1].shapes[1].color, "black")
+        XCTAssertEqual(overlays[1].shapes[1].x1, 0.52, accuracy: 0.001)
+        XCTAssertEqual(overlays[1].shapes[1].y1, 0.65, accuracy: 0.001)
+        XCTAssertEqual(overlays[1].shapes[1].x2, 0.90, accuracy: 0.001)
+        XCTAssertEqual(overlays[1].shapes[1].y2, 0.82, accuracy: 0.001)
+
+        // Clears cleanly via dismiss_visual_overlay
+        let clearRes = await dismissTool.execute(args: [:], ctx: ctx)
+        XCTAssertTrue(clearRes.success)
+        overlays = await overlayStore.activeOverlays
+        XCTAssertTrue(overlays.isEmpty)
+
+        // 3. ToolRegistry & GeminiLiveClient curated live tools include add_text_box (<= 32 cap)
+        let defaultTools = await JarvisOrchestrator.makeDefaultTools(overlayStore: overlayStore)
+        let registry = ToolRegistry(list: defaultTools, keychain: keychain) { JarvisSettings() }
+        XCTAssertNotNil(registry.tool(named: "add_text_box"))
+        XCTAssertTrue(registry.allToolNames().contains("add_text_box"))
+
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertTrue(curatedNames.contains("add_text_box"))
+        XCTAssertTrue(curatedNames.contains("draw_on_screen"))
+        XCTAssertTrue(curatedNames.contains("project_on_screen"))
+        XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+
+        let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
+        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
+        XCTAssertTrue(curatedSpecNames.contains("add_text_box"))
+        XCTAssertTrue(curatedSpecNames.contains("draw_on_screen"))
+        XCTAssertTrue(curatedSpecNames.contains("project_on_screen"))
+        XCTAssertTrue(curatedSpecNames.contains("dismiss_visual_overlay"))
+
+        // 4. ModelRouter draw cues & JarvisPersona doctrine include add_text_box / text box cues
+        var settings = JarvisSettings()
+        settings.provider = .gemini
+        settings.geminiModel = GeminiModel.hydrogen.rawValue
+        settings.autoEscalateStrongModel = true
+        settings.strongModel = GeminiModel.neon.rawValue
+
+        XCTAssertEqual(ModelRouter.route(text: "Add a text box with notes", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Erstelle ein Textfeld mit Notiz", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Place a sticky note on screen", settings: settings, taskKind: .draw).tier, .deep)
+
+        let personaPrompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: true
+        )
+        XCTAssertTrue(personaPrompt.contains("add_text_box"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.7.0", currentVersion: "5.6.1"))
+    }
 }

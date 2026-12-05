@@ -268,7 +268,14 @@ export type VisualAccentColor =
   | "red"
   | "yellow"
   | "pink"
-  | "white";
+  | "white"
+  | "black"
+  | "navy"
+  | "blue";
+
+export type TextBoxStyle = "glass" | "paper" | "sticky" | "transparent" | "outline";
+
+export type TextBoxAlign = "left" | "center" | "right";
 
 export type DrawShapeType =
   | "freehand"
@@ -277,6 +284,7 @@ export type DrawShapeType =
   | "rect"
   | "circle"
   | "text"
+  | "textbox"
   | "svg_path";
 
 export interface DrawShape {
@@ -288,6 +296,10 @@ export interface DrawShape {
   fill?: boolean;
   dashed?: boolean;
   label?: string;
+  title?: string;
+  box_style?: TextBoxStyle;
+  align?: TextBoxAlign;
+  editable?: boolean;
   points?: [number, number][];
   smooth?: boolean;
   closed?: boolean;

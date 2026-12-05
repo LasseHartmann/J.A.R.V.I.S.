@@ -1,5 +1,5 @@
 """
-J.A.R.V.I.S. v5.6.0 — Automatic Multi-Tier Model Router.
+J.A.R.V.I.S. v5.7.0 — Automatic Multi-Tier Model Router.
 
 Live-verified Gemini 4 model tiers (NEVER auto-routes to deprecated gemini-4-argon):
   - FAST     -> user primary model (default gemini-4-hydrogen, LOW; upgrades flash-lite -> gemini-4-hydrogen LOW for Vision draw/project)
@@ -94,7 +94,8 @@ _DEEP_VISUAL_CHAT_RE = re.compile(
     r"water\s+cycle|wasserkreislauf|project\s+onto|projiziere|sketch|skizziere|skizze|"
     r"diagram|diagramm|flowchart|flussdiagramm|anatomy|anatomie|circuit|schaltkreis|schaltplan|"
     r"schematic|explain\s+visually|erkl[aä]re\s+visuell|zeichne|visualisiere|visualize|"
-    r"infographic|blueprint|mind\s*map|solar\s+system|sonnensystem|ecosystem|evaporation|verdunstung"
+    r"infographic|blueprint|mind\s*map|solar\s+system|sonnensystem|ecosystem|evaporation|verdunstung|"
+    r"text\s*box(?:es)?|textfeld(?:er)?|sticky\s*note|notiz(?:en)?"
     r")\b",
     re.IGNORECASE,
 )
@@ -111,7 +112,8 @@ _COMPLEX_DRAW_RE = re.compile(
     r"graph|chart|plot|timeline|layers|map|karte|scene|szene|"
     r"hat|hats|hut|h[uü]te|worksheet|worksheets|arbeitsblatt|arbeitsbl[aä]tter|"
     r"fill(?:\s+(?:in|out))?|ausf[uü]llen|ausf[uü]lle|answer|answers|antwort|antworten|"
-    r"people|person|personen|face|faces|gesicht|gesichter|object|objects|character|characters|figure|figures"
+    r"people|person|personen|face|faces|gesicht|gesichter|object|objects|character|characters|figure|figures|"
+    r"text\s*box(?:es)?|textfeld(?:er)?|notiz(?:en)?|sticky\s*note"
     r")\b",
     re.IGNORECASE,
 )

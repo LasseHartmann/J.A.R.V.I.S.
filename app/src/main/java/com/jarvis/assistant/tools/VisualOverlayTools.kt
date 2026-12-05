@@ -5,6 +5,7 @@ import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.ModelRouteDecision
 import com.jarvis.assistant.agent.ModelRouter
+import com.jarvis.assistant.agent.ModelTier
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.agent.ThinkingLevel
@@ -12,6 +13,7 @@ import com.jarvis.assistant.assist.DrawBrush
 import com.jarvis.assistant.assist.DrawShape
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
 import com.jarvis.assistant.assist.ProjectionMode
+import com.jarvis.assistant.assist.TextBoxStyle
 import com.jarvis.assistant.assist.VisualOverlayHtmlBuilder
 import com.jarvis.assistant.assist.VisualOverlayItem
 import com.jarvis.assistant.assist.VisualOverlayKind
@@ -254,6 +256,30 @@ object DrawTargetGrounder {
                     } else s
                 }
 
+                "textbox" -> {
+                    val box = targetBox ?: toBox ?: fromBox
+                    if (box != null) {
+                        groundedMatches++
+                        val explicitWidth = (s.x2 - s.x1).coerceAtLeast(0f)
+                        val groundedRight = maxOf(
+                            box.right01,
+                            (box.left01 + 0.24f).coerceAtMost(0.98f),
+                            (box.left01 + explicitWidth).coerceAtMost(0.98f)
+                        )
+                        val groundedBottom = if (s.y2 > s.y1) {
+                            maxOf(box.bottom01, (box.top01 + (s.y2 - s.y1)).coerceAtMost(0.98f))
+                        } else {
+                            box.bottom01
+                        }
+                        s.copy(
+                            x1 = box.left01,
+                            y1 = box.top01,
+                            x2 = groundedRight,
+                            y2 = groundedBottom
+                        )
+                    } else s
+                }
+
                 "freehand" -> {
                     when {
                         s.points.isEmpty() && fromBox != null && toBox != null -> {
@@ -378,7 +404,7 @@ object DrawTargetGrounder {
         "freehand" -> s.points.size < 2
         "svg_path" -> s.svgPath.isBlank()
         "line", "arrow", "rect" -> s.x1 == 0f && s.y1 == 0f && s.x2 == 0f && s.y2 == 0f
-        "circle" -> s.x1 == 0f && s.y1 == 0f
+        "circle", "textbox" -> s.x1 == 0f && s.y1 == 0f
         else -> false
     }
 }
@@ -440,7 +466,7 @@ class DrawOnScreenTool(
             ToolParam(
                 name = "shapes_json",
                 type = "string",
-                description = "Optional direct JSON array (or {\"shapes\":[...]}) of up to 48 shapes for instant 0ms drawing: 'freehand', 'arrow', 'line', 'rect', 'circle', 'text', 'svg_path' in 0..1000 coordinates or with target/from_target/to_target. Supports per-shape 'brush', 'color', 'stroke_width', 'delay_ms', 'dashed', 'fill', 'label'.",
+                description = "Optional direct JSON array (or {\"shapes\":[...]}) of up to 48 shapes for instant 0ms drawing: 'freehand', 'arrow', 'line', 'rect', 'circle', 'text', 'textbox', 'svg_path' in 0..1000 coordinates or with target/from_target/to_target. Supports per-shape 'brush', 'color', 'stroke_width', 'delay_ms', 'dashed', 'fill', 'label', 'box_style', 'title', 'align'.",
                 required = false
             ),
             ToolParam(
@@ -508,7 +534,7 @@ class DrawOnScreenTool(
             if (parsedShapes.isEmpty()) {
                 return ToolExecutionOutput(
                     false,
-                    "Could not parse any valid drawing shapes from 'shapes_json' (supported: freehand, arrow, line, rect, circle, text, svg_path)."
+                    "Could not parse any valid drawing shapes from 'shapes_json' (supported: freehand, arrow, line, rect, circle, text, textbox, svg_path)."
                 )
             }
             val grounded = DrawTargetGrounder.groundShapesOnScreen(
@@ -593,10 +619,11 @@ class DrawOnScreenTool(
             - {"type":"rect","box_2d":[ymin,xmin,ymax,xmax],"corner_radius":12,"fill":false,"brush":"...","color":"...","delay_ms":120}
             - {"type":"circle","x":cx,"y":cy,"rx":rx,"ry":ry,"fill":false,"brush":"...","color":"...","delay_ms":120}
             - {"type":"text","text":"Short label","x":...,"y":...,"badge":true,"text_size_sp":15,"color":"...","delay_ms":240}
+            - {"type":"textbox","text":"Multi-line\nwrapped text","title":"optional header","x":...,"y":...,"width":380,"box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"...","delay_ms":240}
             - {"type":"svg_path","svg_path":"M ... Q ... C ...","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
-            Colors: 'yellow', 'pink', 'cyan', 'emerald', 'amber', 'red', 'white', or '#RRGGBB'.
+            Colors: 'yellow', 'pink', 'cyan', 'blue', 'navy', 'black', 'emerald', 'amber', 'red', 'white', or '#RRGGBB'.
             Brushes: 'marker' (bold felt-tip), 'highlighter' (wide translucent chisel-tip, stroke_width 24-30), 'pen' (fine precision ink), 'neon' (glowing Stark laser).
-            Worksheets & forms: when writing solved answers onto a white worksheet, quiz, or form, use {"type":"text","badge":false,"brush":"pen","color":"#1D4ED8"} (or "#0F172A") aligned directly over each blank line or answer field.
+            Worksheets & forms: when writing solved answers onto a white worksheet, quiz, or form, use {"type":"textbox","box_style":"paper"|"transparent","color":"navy"} (or "black" / "#1D4ED8") aligned directly over each blank line or answer field.
         """.trimIndent()
 
         val artistPrompt = buildString {
@@ -687,6 +714,501 @@ class DrawOnScreenTool(
 
     companion object {
         const val DEFAULT_DRAW_DURATION_SEC = 30f
+    }
+}
+
+/**
+ * Tool 1b (v5.7.0): First-Class On-Screen Text Boxes (`add_text_box`).
+ *
+ * Places clean, multi-line word-wrapped text boxes (powered by Android `StaticLayout`) directly over
+ * ANY Android app — stacking seamlessly with marker strokes and clearing via the Clear chip or
+ * `dismiss_visual_overlay`.
+ *
+ * Supports THREE modes:
+ * 1. Direct single text box (`text` + optional `title`, `target`, `x`/`y`/`width`/`height`, `style`, `align`, `font_size`, `accent_color`)
+ * 2. Multi-box batch in ONE call (`boxes_json`)
+ * 3. Vision Auto-Placement (`prompt` + `inspect_screen=true` default): captures live screen (Stark Security Shielded),
+ *    routes via [ModelRouter] (`TaskKind.DRAW`), calls `GeminiLlmClient.deepThink` with `ThinkingLevel.LOW` (unless `frontier`),
+ *    `maxOutputTokens = 8192`, `responseMimeType = "application/json"`, and places pixel-aligned `"textbox"` shapes
+ *    (auto-choosing `"paper"`/`"transparent"` on white worksheets/PDFs and `"glass"`/`"sticky"` on dark screens/notes).
+ */
+class AddTextBoxTool(
+    private val visualOverlayManager: JarvisVisualOverlayManager,
+    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
+    private val prepareScreenForPilot: suspend () -> Unit = {},
+    private val screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)? = null,
+    private val visionGeneratorOverride: (suspend (decision: ModelRouteDecision, jpeg: ByteArray?, prompt: String, systemInstruction: String) -> String)? = null
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "add_text_box",
+        description = "Place one or more clean, multi-line word-wrapped text boxes, notes, explanations, or filled worksheet answers directly over ANY app on screen (100% click-through, auto-height so text never clips, stacks cleanly with marker strokes). Supports single 'text' (with optional x/y/width/height or Vision 'target'), multiple boxes in ONE call via 'boxes_json', OR Vision Auto-Placement via 'prompt' (inspect_screen=true default) which inspects the live screen and places aligned boxes (automatically picking 'paper'/'transparent' with dark ink for white worksheets/PDFs and 'glass'/'sticky' for dark screens/notes).",
+        params = listOf(
+            ToolParam(
+                name = "text",
+                type = "string",
+                description = "Single text box content (supports multi-line \\n line breaks, up to 1200 chars).",
+                required = false
+            ),
+            ToolParam(
+                name = "boxes_json",
+                type = "string",
+                description = "JSON array of multiple text box objects in ONE call (each supports text, title, x, y, width, height, box_2d, target, style/box_style, align, font_size, color).",
+                required = false
+            ),
+            ToolParam(
+                name = "prompt",
+                type = "string",
+                description = "Natural-language Vision Auto-Placement instruction (inspect_screen=true default): inspects the live screen and places pixel-aligned text boxes onto blanks, worksheets, forms, or margins.",
+                required = false
+            ),
+            ToolParam(
+                name = "title",
+                type = "string",
+                description = "Optional short bold header line displayed above the body text (<= 90 chars).",
+                required = false
+            ),
+            ToolParam(
+                name = "target",
+                type = "string",
+                description = "Optional named UI element or worksheet region to visually ground the text box onto in one Vision pass.",
+                required = false
+            ),
+            ToolParam(
+                name = "x",
+                type = "number",
+                description = "Left X position in 0..1000 (or 0..1) normalized screen coordinates.",
+                required = false
+            ),
+            ToolParam(
+                name = "y",
+                type = "number",
+                description = "Top Y position in 0..1000 (or 0..1) normalized screen coordinates.",
+                required = false
+            ),
+            ToolParam(
+                name = "width",
+                type = "number",
+                description = "Optional text box width in 0..1000 (or 0..1) screen width (default 380 / 0.38).",
+                required = false
+            ),
+            ToolParam(
+                name = "height",
+                type = "number",
+                description = "Optional minimum box height in 0..1000 (or 0..1); omit for automatic height based on wrapped lines.",
+                required = false
+            ),
+            ToolParam(
+                name = "style",
+                type = "string",
+                description = "Visual text box theme: 'glass' (default dark translucent Stark card), 'paper' (white worksheet card with crisp dark/navy ink), 'sticky' (warm yellow sticky note), 'transparent' (bare multi-line ink directly over screen/worksheets), or 'outline' (tinted transparent box with crisp colored border).",
+                required = false,
+                enumValues = listOf("glass", "paper", "sticky", "transparent", "outline")
+            ),
+            ToolParam(
+                name = "align",
+                type = "string",
+                description = "Multi-line text alignment: 'left' (default), 'center', or 'right'.",
+                required = false,
+                enumValues = listOf("left", "center", "right")
+            ),
+            ToolParam(
+                name = "font_size",
+                type = "number",
+                description = "Body text size in sp (default 15, range 10..44).",
+                required = false
+            ),
+            ToolParam(
+                name = "accent_color",
+                type = "string",
+                description = "Accent or ink color: 'theme', 'black', 'navy', 'blue', 'amber', 'yellow', 'pink', 'cyan', 'emerald', 'red', 'white', or '#RRGGBB'.",
+                required = false
+            ),
+            ToolParam(
+                name = "inspect_screen",
+                type = "boolean",
+                description = "When true (default for prompt mode), captures the live screen (honoring Stark Security Shield) so text boxes align accurately with worksheets, blanks, or apps.",
+                required = false
+            ),
+            ToolParam(
+                name = "complexity",
+                type = "string",
+                description = "Model tier hint for prompt mode: 'auto' (default), 'simple', 'complex', or 'frontier'.",
+                required = false,
+                enumValues = listOf("auto", "simple", "complex", "frontier")
+            ),
+            ToolParam(
+                name = "duration_sec",
+                type = "number",
+                description = "Auto-dismiss timer in seconds (default 60s; 0 stays until dismissed; range 0..180).",
+                required = false
+            ),
+            ToolParam(
+                name = "replace",
+                type = "boolean",
+                description = "If false (default), stacks cleanly alongside existing marks and text boxes. Set true to clear previous overlays first.",
+                required = false
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val rawText = if (args.has("text") && !args.isNull("text")) {
+            args.optString("text", "")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+                .trim()
+        } else ""
+        val boxesRaw = extractVisualArgString(args, "boxes_json", "boxes")
+        val prompt = args.optString("prompt", "").trim()
+        val title = args.optString("title", "").replace('\n', ' ').trim().take(90)
+        val target = args.optString("target", "").trim()
+        val styleRaw = args.optString("style", "").ifBlank { args.optString("box_style", "") }.trim()
+        val boxStyle = TextBoxStyle.fromWire(styleRaw, TextBoxStyle.GLASS)
+        val alignRaw = args.optString("align", "").ifBlank { args.optString("text_align", "") }.trim().lowercase()
+        val textAlign = when (alignRaw) {
+            "center", "centre", "middle" -> "center"
+            "right", "end" -> "right"
+            else -> "left"
+        }
+        val fontSizeSp = (optVisualDouble(args, "font_size") ?: optVisualDouble(args, "text_size_sp") ?: 15.0)
+            .toFloat().coerceIn(10f, 44f)
+        val accentRaw = args.optString("accent_color", "").ifBlank { args.optString("color", "theme") }
+        val accentColor = VisualOverlayParser.normalizeAccentColor(accentRaw)
+        val complexity = args.optString("complexity", "auto").trim().ifBlank { "auto" }
+        val replace = args.optBoolean("replace", false)
+        val durationSec = (optVisualDouble(args, "duration_sec")?.toFloat() ?: DEFAULT_TEXTBOX_DURATION_SEC)
+            .coerceIn(JarvisVisualOverlayManager.MIN_DURATION_SEC, JarvisVisualOverlayManager.MAX_DURATION_SEC)
+
+        // Mode 1: Multi-box batch via boxes_json
+        if (boxesRaw.isNotBlank()) {
+            val parsedBoxes = parseTextBoxArray(
+                raw = boxesRaw,
+                defaultStyle = boxStyle,
+                defaultAlign = textAlign,
+                defaultFontSizeSp = fontSizeSp,
+                defaultColor = accentColor
+            )
+            if (parsedBoxes.isEmpty()) {
+                return ToolExecutionOutput(
+                    false,
+                    "Could not parse any valid text boxes from 'boxes_json' (each item needs non-empty 'text' or 'title')."
+                )
+            }
+            val grounded = DrawTargetGrounder.groundShapesOnScreen(
+                shapes = parsedBoxes,
+                settingsProvider = settingsProvider,
+                prepareScreenForPilot = prepareScreenForPilot
+            )
+            if (!grounded.ok) {
+                return ToolExecutionOutput(false, grounded.errorMessage)
+            }
+            val item = VisualOverlayItem(
+                id = "tbox_${UUID.randomUUID().toString().take(8)}",
+                kind = VisualOverlayKind.DRAW,
+                title = title,
+                shapes = grounded.shapes,
+                modelUsed = "",
+                accentColor = accentColor,
+                durationSec = durationSec
+            )
+            val shown = visualOverlayManager.show(item, replace = replace)
+            val hostAttached = visualOverlayManager.isHostAttached()
+            val hostNote = if (hostAttached) "" else {
+                " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to display text boxes over other apps.)"
+            }
+            val groundNote = if (grounded.groundedCount > 0) {
+                " (${grounded.groundedCount} vision target${if (grounded.groundedCount == 1) "" else "s"} grounded)"
+            } else ""
+            val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
+            val msg = "Placed ${shown.shapes.size} text box${if (shown.shapes.size == 1) "" else "es"} on screen$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+            val data = JSONObject()
+                .put("overlay_id", shown.id)
+                .put("kind", shown.kind.wireName)
+                .put("box_count", shown.shapes.size)
+                .put("style", boxStyle.wireName)
+                .put("grounded_targets", grounded.groundedCount)
+                .put("active_count", visualOverlayManager.activeOverlays.value.size)
+                .put("host_attached", hostAttached)
+            return ToolExecutionOutput(true, msg, data)
+        }
+
+        // Mode 2: Single direct text box via text
+        if (rawText.isNotBlank()) {
+            val singleObj = JSONObject()
+                .put("type", "textbox")
+                .put("text", rawText)
+                .put("box_style", boxStyle.wireName)
+                .put("text_align", textAlign)
+                .put("text_size_sp", fontSizeSp.toDouble())
+                .put("color", accentColor)
+                .put("delay_ms", 0)
+            if (title.isNotBlank()) singleObj.put("title", title)
+            if (target.isNotBlank()) singleObj.put("target", target)
+            optVisualDouble(args, "x")?.let { singleObj.put("x", it) }
+            optVisualDouble(args, "y")?.let { singleObj.put("y", it) }
+            optVisualDouble(args, "width")?.let { singleObj.put("width", it) }
+            optVisualDouble(args, "height")?.let { singleObj.put("height", it) }
+            args.optJSONArray("box_2d")?.let { singleObj.put("box_2d", it) }
+
+            val parsed = VisualOverlayParser.parseDrawShapes(JSONArray().put(singleObj).toString())
+            if (parsed.isEmpty()) {
+                return ToolExecutionOutput(false, "Could not build a valid text box from the supplied arguments.")
+            }
+            val grounded = DrawTargetGrounder.groundShapesOnScreen(
+                shapes = parsed,
+                settingsProvider = settingsProvider,
+                prepareScreenForPilot = prepareScreenForPilot
+            )
+            if (!grounded.ok) {
+                return ToolExecutionOutput(false, grounded.errorMessage)
+            }
+            val item = VisualOverlayItem(
+                id = "tbox_${UUID.randomUUID().toString().take(8)}",
+                kind = VisualOverlayKind.DRAW,
+                title = title,
+                shapes = grounded.shapes,
+                modelUsed = "",
+                accentColor = accentColor,
+                durationSec = durationSec
+            )
+            val shown = visualOverlayManager.show(item, replace = replace)
+            val hostAttached = visualOverlayManager.isHostAttached()
+            val hostNote = if (hostAttached) "" else {
+                " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to display text boxes over other apps.)"
+            }
+            val groundNote = if (grounded.groundedCount > 0) " (vision target grounded)" else ""
+            val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
+            val msg = "Placed ${boxStyle.wireName} text box on screen$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+            val data = JSONObject()
+                .put("overlay_id", shown.id)
+                .put("kind", shown.kind.wireName)
+                .put("box_count", shown.shapes.size)
+                .put("style", boxStyle.wireName)
+                .put("align", textAlign)
+                .put("grounded_targets", grounded.groundedCount)
+                .put("active_count", visualOverlayManager.activeOverlays.value.size)
+                .put("host_attached", hostAttached)
+            return ToolExecutionOutput(true, msg, data)
+        }
+
+        // Mode 3: Vision Auto-Placement via prompt + ModelRouter
+        if (prompt.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Provide 'text' (single text box), 'boxes_json' (multiple text boxes), or 'prompt' (Vision Auto-Placement) to add_text_box."
+            )
+        }
+
+        val settings = settingsProvider()
+        if (visionGeneratorOverride == null && settings.geminiApiKey.isBlank()) {
+            return ToolExecutionOutput(
+                false,
+                "Gemini API key is required for Vision Auto-Placement mode (or pass direct 'text' / 'boxes_json')."
+            )
+        }
+
+        val inspectScreen = args.optBoolean("inspect_screen", true)
+        var screenJpeg: ByteArray? = null
+        if (inspectScreen) {
+            val (jpeg, capMsg) = captureLiveScreen(prepareScreenForPilot, screenCaptureOverride)
+            if (jpeg == null || jpeg.isEmpty()) {
+                return ToolExecutionOutput(false, capMsg)
+            }
+            screenJpeg = jpeg
+        }
+
+        val decision = ModelRouter.route(
+            text = prompt,
+            settings = settings,
+            taskKind = TaskKind.DRAW,
+            requestedComplexity = complexity
+        )
+
+        val tbThinking = if (
+            decision.tier == ModelTier.FRONTIER ||
+            complexity.equals("frontier", ignoreCase = true)
+        ) {
+            decision.thinkingLevel
+        } else {
+            ThinkingLevel.LOW.apiValue
+        }
+
+        val textBoxSystem = """
+            You are J.A.R.V.I.S. Vision On-Screen Text Box Architect.
+            Output ONLY a single-line minified compact JSON array of 1 to 24 "textbox" objects (NO indentation outside strings, NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized smartphone screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            Schema for each text box:
+            {"type":"textbox","text":"Multi-line\nwrapped text","title":"optional short header","x":left,"y":top,"width":w,"box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|theme|amber|cyan|emerald|red|white|#RRGGBB","delay_ms":0}
+            (You may also use "box_2d":[ymin,xmin,ymax,xmax] instead of x/y/width. Omit "height" so vertical height auto-sizes cleanly to wrapped lines without clipping!)
+            SMART SURFACE STYLE SELECTION:
+            - On white/light worksheets, PDFs, quizzes, forms, or documents: ALWAYS choose "box_style":"paper" (clean white card over dense areas) or "box_style":"transparent" (crisp multi-line ink directly over blank lines/answer boxes) with dark ink "navy" (#1E3A8A), "black" (#0F172A), or "blue" (#2563EB).
+            - On dark apps, code editors, photos, videos, or dark-mode screens: choose "box_style":"glass" (sleek dark translucent Stark glass card) or "box_style":"sticky" (warm yellow sticky note for reminders/callouts) or "box_style":"outline".
+            - Preserve real line breaks using \n inside "text" for lists, derivations, steps, or multi-line explanations.
+            - Keep every text box cleanly inside margins (x >= 20, x + width <= 980, y >= 50) without overlapping other boxes.
+        """.trimIndent()
+
+        val textBoxPrompt = buildString {
+            appendLine("Task: $prompt")
+            if (title.isNotBlank()) appendLine("Preferred header title: $title")
+            if (styleRaw.isNotBlank()) appendLine("Preferred box_style: ${boxStyle.wireName}")
+            if (alignRaw.isNotBlank()) appendLine("Preferred text alignment: $textAlign")
+            if (accentColor != "theme") appendLine("Preferred ink/accent color: $accentColor")
+            if (screenJpeg != null) {
+                appendLine("Inspect the attached live smartphone screenshot carefully and align every text box directly over the exact blank lines, worksheet fields, margins, or UI regions visible on screen.")
+            }
+            appendLine("Output ONLY a single-line minified compact JSON array of 'textbox' objects (no prose, no markdown fences).")
+        }
+
+        val rawResponse = try {
+            if (visionGeneratorOverride != null) {
+                visionGeneratorOverride.invoke(decision, screenJpeg, textBoxPrompt, textBoxSystem)
+            } else {
+                val client = GeminiLlmClient(
+                    apiKey = settings.geminiApiKey,
+                    model = decision.model,
+                    thinkingLevel = tbThinking
+                )
+                val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
+                client.deepThink(
+                    task = textBoxPrompt,
+                    imagesJpeg = imgs,
+                    systemInstruction = textBoxSystem,
+                    maxOutputTokens = 8192,
+                    temperature = 0.2,
+                    responseMimeType = "application/json"
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            return ToolExecutionOutput(
+                false,
+                "Vision Text Box Architect (${decision.model}) failed: ${err.message ?: "unknown error"}"
+            )
+        }
+
+        val shapes = parseTextBoxArray(
+            raw = rawResponse,
+            defaultStyle = boxStyle,
+            defaultAlign = textAlign,
+            defaultFontSizeSp = fontSizeSp,
+            defaultColor = accentColor
+        )
+        if (shapes.isEmpty()) {
+            return ToolExecutionOutput(
+                false,
+                "Vision Text Box Architect (${decision.model}) did not return valid text boxes: ${rawResponse.take(160)}"
+            )
+        }
+
+        val item = VisualOverlayItem(
+            id = "tbox_${UUID.randomUUID().toString().take(8)}",
+            kind = VisualOverlayKind.DRAW,
+            title = title.ifBlank { prompt.take(42) },
+            shapes = shapes,
+            modelUsed = decision.model,
+            accentColor = accentColor,
+            durationSec = durationSec
+        )
+        val shown = visualOverlayManager.show(item, replace = replace)
+        val hostAttached = visualOverlayManager.isHostAttached()
+        val hostNote = if (hostAttached) "" else {
+            " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to display text boxes over other apps.)"
+        }
+        val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
+        val msg = "Placed ${shown.shapes.size} scene-aligned text box${if (shown.shapes.size == 1) "" else "es"} via ${decision.model} (${decision.tier.name.lowercase()})$ttlNote [overlay_id=${shown.id}].$hostNote"
+        val data = JSONObject()
+            .put("overlay_id", shown.id)
+            .put("kind", shown.kind.wireName)
+            .put("box_count", shown.shapes.size)
+            .put("style", shown.shapes.first().boxStyle.wireName)
+            .put("model_used", decision.model)
+            .put("tier", decision.tier.name.lowercase())
+            .put("thinking_level", tbThinking)
+            .put("route_reason", decision.reason)
+            .put("inspected_screen", screenJpeg != null)
+            .put("active_count", visualOverlayManager.activeOverlays.value.size)
+            .put("host_attached", hostAttached)
+        return ToolExecutionOutput(true, msg, data)
+    }
+
+    companion object {
+        const val DEFAULT_TEXTBOX_DURATION_SEC = 60f
+
+        internal fun parseTextBoxArray(
+            raw: String,
+            defaultStyle: TextBoxStyle = TextBoxStyle.GLASS,
+            defaultAlign: String = "left",
+            defaultFontSizeSp: Float = 15f,
+            defaultColor: String = "theme"
+        ): List<DrawShape> {
+            val trimmed = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
+            if (trimmed.isEmpty()) return emptyList()
+
+            val jsonArr: JSONArray? = when {
+                trimmed.startsWith("[") -> runCatching { JSONArray(trimmed) }.getOrNull()
+                trimmed.startsWith("{") -> {
+                    val obj = runCatching { JSONObject(trimmed) }.getOrNull()
+                    if (obj != null) {
+                        obj.optJSONArray("boxes")
+                            ?: obj.optJSONArray("textboxes")
+                            ?: obj.optJSONArray("text_boxes")
+                            ?: obj.optJSONArray("notes")
+                            ?: obj.optJSONArray("shapes")
+                            ?: obj.optJSONArray("items")
+                            ?: JSONArray().put(obj)
+                    } else null
+                }
+                else -> {
+                    val arrMatch = Regex("\\[.*]", RegexOption.DOT_MATCHES_ALL).find(trimmed)
+                    arrMatch?.let { m -> runCatching { JSONArray(m.value) }.getOrNull() }
+                }
+            }
+            val rawObjects: List<JSONObject> = if (jsonArr != null && jsonArr.length() > 0) {
+                buildList(jsonArr.length()) {
+                    for (i in 0 until jsonArr.length()) {
+                        jsonArr.optJSONObject(i)?.let { add(it) }
+                    }
+                }
+            } else {
+                VisualOverlayParser.recoverPartialJsonShapeObjects(trimmed)
+            }
+            if (rawObjects.isEmpty()) return emptyList()
+
+            val normalizedArr = JSONArray()
+            for (obj in rawObjects) {
+                val copy = runCatching { JSONObject(obj.toString()) }.getOrElse { continue }
+                val rawType = (copy.optString("type", "")
+                    .ifBlank { copy.optString("shape", "") }
+                    .ifBlank { copy.optString("kind", "") })
+                    .trim().lowercase().replace('-', '_').replace(' ', '_')
+                if (rawType.isEmpty() || rawType == "text") {
+                    copy.put("type", "textbox")
+                }
+                val isStickyAlias = rawType == "sticky" || rawType == "sticky_note"
+                if (!isStickyAlias &&
+                    !copy.has("box_style") && !copy.has("boxStyle") && !copy.has("style")
+                ) {
+                    copy.put("box_style", defaultStyle.wireName)
+                }
+                if (!copy.has("align") && !copy.has("text_align") && !copy.has("textAlign")) {
+                    copy.put("text_align", defaultAlign)
+                }
+                if (!copy.has("font_size") && !copy.has("text_size") &&
+                    !copy.has("text_size_sp") && !copy.has("textSizeSp") && !copy.has("size")
+                ) {
+                    copy.put("text_size_sp", defaultFontSizeSp.toDouble())
+                }
+                if (!copy.has("color") && !copy.has("stroke") &&
+                    !copy.has("accent_color") && !copy.has("accentColor") && defaultColor != "theme"
+                ) {
+                    copy.put("color", defaultColor)
+                }
+                normalizedArr.put(copy)
+            }
+            return VisualOverlayParser.parseDrawShapes(normalizedArr.toString())
+        }
     }
 }
 
@@ -1042,7 +1564,7 @@ class DismissVisualOverlayTool(
             ToolParam(
                 name = "overlay_id",
                 type = "string",
-                description = "Optional overlay_id returned by draw_on_screen or project_on_screen. Omit or leave empty to erase all active screen drawings and projections.",
+                description = "Optional overlay_id returned by draw_on_screen, add_text_box, or project_on_screen. Omit or leave empty to erase all active screen drawings, text boxes, and projections.",
                 required = false
             )
         ),
