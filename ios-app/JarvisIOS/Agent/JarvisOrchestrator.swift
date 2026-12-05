@@ -378,6 +378,7 @@ final class JarvisOrchestrator: ObservableObject {
     let tts: GeminiTTSClient
     let liveClient: GeminiLiveClient
     let voiceCapture: VoiceCaptureEngine
+    let visualOverlayStore: VisualOverlayStore
     private(set) var registry: ToolRegistry!
     private(set) var pcLink: PcLinkClient!
 
@@ -415,6 +416,8 @@ final class JarvisOrchestrator: ObservableObject {
         self.tts = GeminiTTSClient()
         self.liveClient = GeminiLiveClient()
         self.voiceCapture = VoiceCaptureEngine()
+        let overlayStore = VisualOverlayStore()
+        self.visualOverlayStore = overlayStore
 
         self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
             Task { @MainActor [weak self] in
@@ -468,6 +471,8 @@ final class JarvisOrchestrator: ObservableObject {
             DismissReminderTool(),
             DeepThinkSpecialistTool(),
             EndConversationTool(),
+            ShowVisualOverlayTool(store: overlayStore),
+            DismissVisualOverlayTool(store: overlayStore),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
             MeshRemoteTool(),

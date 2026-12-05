@@ -31,7 +31,9 @@ class JarvisAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         runCatching {
-            (applicationContext as? JarvisApplication)?.container?.ambientIndicator?.attachHost(this)
+            val container = (applicationContext as? JarvisApplication)?.container
+            container?.ambientIndicator?.attachHost(this)
+            container?.visualOverlayManager?.attachHost(this)
         }
         Log.i(TAG, "JarvisAccessibilityService connected (canPerformGestures=true)")
     }
@@ -49,7 +51,9 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         runCatching {
-            (applicationContext as? JarvisApplication)?.container?.ambientIndicator?.detachHost(this)
+            val container = (applicationContext as? JarvisApplication)?.container
+            container?.ambientIndicator?.detachHost(this)
+            container?.visualOverlayManager?.detachHost(this)
         }
         if (instance === this) {
             instance = null

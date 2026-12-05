@@ -160,6 +160,7 @@ enum JarvisPersona {
         lines.append("6. Never fabricate actions. If a permission or integration is not configured yet, concisely tell \(title) how to enable it in Settings.")
         lines.append("7. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.")
         lines.append("8. Natural Conversation Ending: Whenever \(title) wraps up, says they are done, thanks you with no further request, or says goodbye (e.g. 'that's it', 'that's all', 'thank you', 'I'm good', 'danke', 'das war's', 'fertig', 'alles klar, danke', 'tschüss'), ALWAYS call end_conversation first, then deliver a brief, polite sign-off so the follow-up microphone closes cleanly without reopening.")
+        lines.append("9. Holographic Visual Overlays: Use show_visual_overlay(preset=timeline|bullet_points|steps|stats|highlight|circle|callout) whenever a visual card, timeline, step checklist, metric grid, or screen/image annotation helps \(title) — automatically grounds 'target' onto a shared screenshot/photo via Vision box_2d on iPad/iPhone, or project directly onto a linked Windows PC or Android phone over the Mesh via mesh_remote_tool(tool_name='show_visual_overlay'). Use dismiss_visual_overlay to clear active overlays.")
 
         if !recentCrossDeviceTurns.isEmpty {
             lines.append("")

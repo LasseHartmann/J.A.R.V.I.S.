@@ -21,6 +21,9 @@ const START_MINIMIZED = process.argv.includes("--minimized");
 
 let hudWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
+let visualOverlayWindow: BrowserWindow | null = null;
+let lastVisualVisible = false;
+let lastVisualMonitorIndex = 0;
 let tray: Tray | null = null;
 let backendProc: ChildProcess | null = null;
 let currentHotkey = "Alt+Space";
@@ -143,7 +146,7 @@ async function ensureBackendRunning(): Promise<void> {
   await waitForBackend(18000);
 }
 
-function viewUrl(view: "hud" | "overlay"): string {
+function viewUrl(view: "hud" | "overlay" | "visual"): string {
   if (DEV_VITE_URL) {
     return `${DEV_VITE_URL}/?view=${view}`;
   }
@@ -226,6 +229,77 @@ function createOverlayWindow(): BrowserWindow {
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   positionOverlayBottomCenter(win);
   win.loadURL(viewUrl("overlay"));
+  return win;
+}
+
+function resolveTargetDisplay(monitorIndex?: number): Electron.Display {
+  const all = screen.getAllDisplays();
+  if (typeof monitorIndex === "number" && monitorIndex >= 1 && all.length > 0) {
+    // Match backend _describe_monitors(): sort left-to-right, then top-to-bottom (1-based)
+    const sorted = [...all].sort(
+      (a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y
+    );
+    if (monitorIndex <= sorted.length) {
+      return sorted[monitorIndex - 1];
+    }
+    return screen.getPrimaryDisplay();
+  }
+  const cursorPt = screen.getCursorScreenPoint();
+  return screen.getDisplayNearestPoint(cursorPt) || screen.getPrimaryDisplay();
+}
+
+function positionVisualOverlayWindow(win: BrowserWindow, monitorIndex?: number): void {
+  const display = resolveTargetDisplay(monitorIndex);
+  const b = display.bounds;
+  const target = {
+    x: Math.round(b.x),
+    y: Math.round(b.y),
+    width: Math.round(b.width),
+    height: Math.round(b.height),
+  };
+  const cur = win.getBounds();
+  if (
+    cur.x !== target.x ||
+    cur.y !== target.y ||
+    cur.width !== target.width ||
+    cur.height !== target.height
+  ) {
+    win.setBounds(target);
+  }
+}
+
+function createVisualOverlayWindow(): BrowserWindow {
+  const display = resolveTargetDisplay(0);
+  const b = display.bounds;
+  const win = new BrowserWindow({
+    x: Math.round(b.x),
+    y: Math.round(b.y),
+    width: Math.round(b.width),
+    height: Math.round(b.height),
+    transparent: true,
+    backgroundColor: "#00000000",
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    focusable: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, "screen-saver");
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.setIgnoreMouseEvents(true, { forward: true });
+  win.loadURL(viewUrl("visual"));
   return win;
 }
 
@@ -357,6 +431,37 @@ ipcMain.handle("overlay:visibility", (_e, opts: { visible: boolean; clickThrough
 });
 
 ipcMain.handle(
+  "visualOverlay:state",
+  (
+    _e,
+    opts: { visible: boolean; monitorIndex?: number; interactive?: boolean }
+  ) => {
+    if (!visualOverlayWindow || visualOverlayWindow.isDestroyed()) return;
+    const visible = Boolean(opts?.visible);
+    const monitorIndex = typeof opts?.monitorIndex === "number" ? opts.monitorIndex : 0;
+    const interactive = Boolean(opts?.interactive);
+    const monitorChanged = monitorIndex !== lastVisualMonitorIndex;
+    lastVisualVisible = visible;
+    lastVisualMonitorIndex = monitorIndex;
+
+    if (visible) {
+      if (!visualOverlayWindow.isVisible() || monitorChanged) {
+        positionVisualOverlayWindow(visualOverlayWindow, monitorIndex);
+      }
+      visualOverlayWindow.setIgnoreMouseEvents(!interactive, { forward: true });
+      if (!visualOverlayWindow.isVisible()) {
+        visualOverlayWindow.showInactive();
+      }
+    } else {
+      visualOverlayWindow.setIgnoreMouseEvents(true, { forward: true });
+      if (visualOverlayWindow.isVisible()) {
+        visualOverlayWindow.hide();
+      }
+    }
+  }
+);
+
+ipcMain.handle(
   "desktop:setHotkey",
   (_e, payload: string | { accelerator?: string; enabled?: boolean }) => {
     if (typeof payload === "string") {
@@ -389,6 +494,7 @@ ipcMain.handle("desktop:openExternal", (_e, url: string) => {
 app.whenReady().then(async () => {
   await ensureBackendRunning();
   overlayWindow = createOverlayWindow();
+  visualOverlayWindow = createVisualOverlayWindow();
   hudWindow = createHudWindow();
   setupTray();
 
@@ -405,6 +511,9 @@ app.whenReady().then(async () => {
   const reposition = () => {
     if (overlayWindow && !overlayWindow.isDestroyed()) {
       positionOverlayBottomCenter(overlayWindow);
+    }
+    if (visualOverlayWindow && !visualOverlayWindow.isDestroyed() && lastVisualVisible) {
+      positionVisualOverlayWindow(visualOverlayWindow, lastVisualMonitorIndex);
     }
   };
   screen.on("display-metrics-changed", reposition);

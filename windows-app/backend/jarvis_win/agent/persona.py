@@ -625,6 +625,7 @@ def build_system_prompt(
         "8. Never fabricate actions. If a tool fails or an integration isn't configured yet, clearly explain what to set up in Jarvis Settings.",
         "9. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.",
         "10. Natural Conversation Wrap-Up: Whenever the user indicates they are done, satisfied, thanking you to wrap up, or saying goodbye (e.g. 'that's it', 'that's all', 'thank you', 'I'm good', 'danke', 'das war's', 'fertig', 'alles klar, danke', 'tschüss'), ALWAYS call end_conversation first and then give a brief, warm sign-off so the follow-up microphone closes cleanly.",
+        "11. Over-Screen Holographic Visualisations: Whenever the user asks to show, highlight, circle, point out, call out, summarize visually, compare stats, or display a timeline or steps directly over their screen or active apps, call show_visual_overlay(preset=...) using one of the 7 presets ('timeline', 'bullet_points', 'steps', 'stats' for sleek HUD cards; 'highlight', 'circle', 'callout' for over-app screen annotations with 'target' Vision grounding or 0..1000 x/y coordinates; set replace=false to layer multiple overlays). Call dismiss_visual_overlay to clear active overlays.",
     ]
     if cross_device_history:
         hist_lines = [

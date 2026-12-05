@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.3.2"
-    assert is_newer_version("5.4.0", "5.3.2") is True
-    assert is_newer_version("5.10.0", "5.3.2") is True
-    assert is_newer_version("5.3.2", "5.3.2") is False
-    assert is_newer_version("5.3.1", "5.3.2") is False
+    assert __version__ == "5.4.0"
+    assert is_newer_version("5.5.0", "5.4.0") is True
+    assert is_newer_version("5.10.0", "5.4.0") is True
+    assert is_newer_version("5.4.0", "5.4.0") is False
+    assert is_newer_version("5.3.2", "5.4.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.3.2"
-        assert body["build"] == 31
+        assert body["version"] == "5.4.0"
+        assert body["build"] == 32
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -2309,7 +2309,7 @@ def test_v530_universal_remote_tool_rpc_hello_and_curated_live_tools(tmp_path: P
     from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
     from jarvis_win.tools.base import ToolContext
 
-    assert MAX_LIVE_TOOLS == 38
+    assert MAX_LIVE_TOOLS == 40
     for tname in ("mesh_remote_tool", "mesh_list_remote_tools", "mesh_remote_session"):
         assert tname in CURATED_LIVE_TOOL_NAMES
 
@@ -3578,6 +3578,329 @@ def test_v532_british_rp_and_hochdeutsch_language_code_locks(tmp_path: Path) -> 
     store.update({"language_mode": "BILINGUAL_EN_DE"})
     bi_prompt = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [], for_live_audio=True)
     assert "Received Pronunciation" in bi_prompt and "Hochdeutsch" in bi_prompt
+
+
+@pytest.mark.asyncio
+async def test_v540_visual_overlay_presets_vision_grounding_ttl_and_ws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive v5.4.0 test covering all 7 visual presets, tolerant items parsing, Vision box_2d grounding,
+    direct coords, stacking/dismiss, TTL expiry, REST/WS endpoints, and Gemini Live tool curation."""
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.visual_overlay import (
+        SCREEN_ANNOTATION_PRESETS,
+        VALID_VISUAL_PRESETS,
+        VisualOverlayManager,
+        parse_visual_items,
+        visual_overlay_tools,
+    )
+
+    assert VALID_VISUAL_PRESETS == (
+        "timeline",
+        "bullet_points",
+        "highlight",
+        "circle",
+        "callout",
+        "steps",
+        "stats",
+    )
+    assert SCREEN_ANNOTATION_PRESETS == ("highlight", "circle", "callout")
+
+    # 1) Tolerant items_json parsing (JSON arrays, wrapped objects, and plain newline/bullet text)
+    tl_json = parse_visual_items(
+        "timeline",
+        json.dumps([{"time": "09:00", "title": "Standup", "detail": "Core sync", "status": "done"}]),
+    )
+    assert tl_json == [{"time": "09:00", "title": "Standup", "detail": "Core sync", "status": "done"}]
+
+    tl_plain = parse_visual_items("timeline", "09:00 - Standup\n11:00 - Architecture Review")
+    assert len(tl_plain) == 2
+    assert tl_plain[0]["time"] == "09:00" and tl_plain[0]["title"] == "Standup"
+    assert tl_plain[1]["time"] == "11:00" and tl_plain[1]["title"] == "Architecture Review"
+
+    bullets_plain = parse_visual_items("bullet_points", "- Fast Vision grounding\n• Click-through glass HUD")
+    assert [b["title"] for b in bullets_plain] == ["Fast Vision grounding", "Click-through glass HUD"]
+
+    bullets_wrapped = parse_visual_items("bullet_points", json.dumps({"items": ["Alpha", "Beta"]}))
+    assert [b["title"] for b in bullets_wrapped] == ["Alpha", "Beta"]
+
+    steps_plain = parse_visual_items("steps", "[x] 1. Open Settings\n[>] 2. Enable Overlay\n3. Verify HUD")
+    assert len(steps_plain) == 3
+    assert steps_plain[0]["done"] is True and steps_plain[1]["active"] is True
+
+    stats_plain = parse_visual_items("stats", "CPU: 12% (Nominal)\nRAM: 48% (15.4 / 32 GB)")
+    assert stats_plain[0] == {"label": "CPU", "value": "12%", "note": "Nominal"}
+    assert stats_plain[1]["label"] == "RAM" and stats_plain[1]["value"] == "48%"
+
+    # 2) Direct tool execution across all 7 presets + Vision auto-grounding + Privacy Shield + TTL
+    events: list[dict] = []
+
+    async def _capture_emit(payload: dict) -> None:
+        events.append(payload)
+
+    manager = VisualOverlayManager(emit_ui=_capture_emit)
+    show_tool, dismiss_tool = visual_overlay_tools(manager)
+
+    store = SettingsStore(tmp_path / "v540_vis_settings.json")
+    store.update({"gemini_api_key": "fake-vision-key", "gemini_model": "gemini-3.8-flash-lite"})
+    db = JarvisDatabase(tmp_path / "v540_vis.db")
+
+    vision_calls: list[tuple[str | None, str | None, str]] = []
+
+    class _FakeVisionClient:
+        def __init__(self, model_name: str | None = None, thinking: str | None = None) -> None:
+            self.model_name = model_name
+            self.thinking = thinking
+
+        async def analyze_images(self, images, prompt, system_instruction=""):
+            vision_calls.append((self.model_name, self.thinking, prompt))
+            return json.dumps(
+                {
+                    "found": True,
+                    "monitor_number": 2,
+                    "box_2d": [240, 600, 320, 760],
+                    "x_norm": 680,
+                    "y_norm": 280,
+                    "label": "Export Button",
+                }
+            )
+
+    def _fake_gemini_factory(model_override: str | None = None, thinking_override: str | None = None):
+        return _FakeVisionClient(model_override, thinking_override)
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=_fake_gemini_factory,
+        phone_hub=None,
+        notify_ui=_capture_emit,
+    )
+
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Visual Studio Code")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [
+            ("Monitor 1 (Left, Primary, 1920x1080)", b"\xff\xd8fake1"),
+            ("Monitor 2 (Right, Secondary, 2560x1440)", b"\xff\xd8fake2"),
+        ],
+    )
+    monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 2 if str(m) == "2" else 0)
+
+    try:
+        # 2a) Vision auto-grounding for 'highlight' (upgrades Flash-Lite -> gemini-4-hydrogen LOW)
+        res_hl = await show_tool.execute(
+            {"preset": "highlight", "target": "the Export button", "accent_color": "cyan", "duration_sec": 0},
+            ctx,
+        )
+        assert res_hl.success is True
+        assert res_hl.data is not None and res_hl.data["grounded_via_vision"] is True
+        ov_hl = res_hl.data["overlay"]
+        assert ov_hl["preset"] == "highlight"
+        assert ov_hl["box_2d"] == [240.0, 600.0, 320.0, 760.0]
+        assert ov_hl["x"] == 680.0 and ov_hl["y"] == 280.0
+        assert ov_hl["width"] == 160.0 and ov_hl["height"] == 80.0
+        assert ov_hl["monitor_index"] == 2
+        assert ov_hl["title"] == "Export Button"
+        assert len(vision_calls) == 1
+        assert vision_calls[0][0] == "gemini-4-hydrogen" and vision_calls[0][1] == "LOW"
+
+        # 2b) Vision auto-grounding for 'circle' with replace=False (stacking)
+        res_cir = await show_tool.execute(
+            {"preset": "circle", "target": "the Export button", "replace": False, "duration_sec": 0},
+            ctx,
+        )
+        assert res_cir.success is True
+        assert len(manager.active_items()) == 2
+        assert len(vision_calls) == 2
+
+        # 2c) Privacy Shield blocks Vision auto-grounding on password manager / banking window
+        monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "1Password - Vault")
+        res_priv = await show_tool.execute({"preset": "highlight", "target": "Save"}, ctx)
+        assert res_priv.success is False
+        assert "Privacy Shield" in res_priv.output
+        assert len(vision_calls) == 2  # Never called Vision!
+        monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Visual Studio Code")
+
+        # 2d) Direct x/y coordinate path for 'callout' -> ZERO Vision call!
+        res_call = await show_tool.execute(
+            {
+                "preset": "callout",
+                "title": "Start Here",
+                "subtitle": "Click to deploy",
+                "x": 350,
+                "y": 420,
+                "width": 120,
+                "height": 60,
+                "monitor": "2",
+                "replace": False,
+                "duration_sec": 0,
+            },
+            ctx,
+        )
+        assert res_call.success is True
+        assert res_call.data is not None and res_call.data["grounded_via_vision"] is False
+        assert len(vision_calls) == 2  # Zero extra Vision calls!
+        ov_call = res_call.data["overlay"]
+        assert ov_call["box_2d"] == [390.0, 290.0, 450.0, 410.0]
+        assert ov_call["monitor_index"] == 2
+
+        # 2e) HUD Card presets (timeline, bullet_points, steps, stats) stacked with replace=False
+        for preset_name, payload_items in (
+            ("timeline", "09:00 - Kickoff\n10:30 - Demo"),
+            ("bullet_points", "- Point A\n- Point B"),
+            ("steps", "1. Pull branch\n2. Run tests"),
+            ("stats", json.dumps([{"label": "Latency", "value": "0.39s", "note": "Live"}])),
+        ):
+            r = await show_tool.execute(
+                {
+                    "preset": preset_name,
+                    "title": f"Test {preset_name}",
+                    "items_json": payload_items,
+                    "position": "top_right",
+                    "replace": False,
+                    "duration_sec": 0,
+                },
+                ctx,
+            )
+            assert r.success is True
+            assert r.data is not None and r.data["overlay"]["preset"] == preset_name
+            assert len(r.data["overlay"]["items"]) >= 1
+
+        # All 7 overlays stacked cleanly (<= 8 max)
+        active = manager.active_items()
+        assert len(active) == 7
+        assert {it["preset"] for it in active} == set(VALID_VISUAL_PRESETS)
+
+        # 2f) Dismiss one specific overlay by ID, then clear all
+        first_id = active[0]["id"]
+        d1 = await dismiss_tool.execute({"overlay_id": first_id}, ctx)
+        assert d1.success is True and d1.data == {"removed": 1, "remaining": 6}
+        assert all(it["id"] != first_id for it in manager.active_items())
+
+        d_all = await dismiss_tool.execute({}, ctx)
+        assert d_all.success is True and d_all.data == {"removed": 6, "remaining": 0}
+        assert manager.active_items() == []
+
+        # 2g) Auto-dismiss TTL expiry automatically prunes & broadcasts empty list
+        events.clear()
+        res_ttl = await show_tool.execute(
+            {
+                "preset": "bullet_points",
+                "title": "Ephemeral",
+                "items_json": "- Auto fades quickly",
+                "duration_sec": 0.08,
+            },
+            ctx,
+        )
+        assert res_ttl.success is True
+        assert len(manager.active_items()) == 1
+        assert events[-1]["type"] == "visual_overlay" and len(events[-1]["items"]) == 1
+
+        await asyncio.sleep(0.18)
+        assert manager.active_items() == []
+        assert events[-1]["type"] == "visual_overlay" and events[-1]["items"] == []
+    finally:
+        manager.stop()
+        db.close()
+
+    # 3) FastAPI integration: /ui/visuals, /ui/visuals/dismiss, /ws/ui init + visual_overlay + dismiss_visual, Live curation & Persona
+    store_api = SettingsStore(tmp_path / "v540_api_settings.json")
+    store_api.update({"tts_enabled": False, "sound_effects_enabled": False})
+    db_api = JarvisDatabase(tmp_path / "v540_api.db")
+    app = create_app(settings_store=store_api, db=db_api, enable_hardware=False)
+
+    assert MAX_LIVE_TOOLS == 40
+    assert "show_visual_overlay" in CURATED_LIVE_TOOL_NAMES
+    assert "dismiss_visual_overlay" in CURATED_LIVE_TOOL_NAMES
+
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        live_selected = [sp.name for sp in select_live_tools(rt.registry.specs())]
+        assert len(live_selected) <= MAX_LIVE_TOOLS
+        assert "show_visual_overlay" in live_selected
+        assert "dismiss_visual_overlay" in live_selected
+
+        prompt = build_system_prompt(store_api.current, "CPU 10%", "Not connected.", [], [])
+        assert "show_visual_overlay" in prompt
+        assert "dismiss_visual_overlay" in prompt
+
+        # Preserves all required opt-in defaults
+        assert store_api.current.hotkey_enabled is False
+        assert store_api.current.show_overlay_captions is False
+        assert store_api.current.live_clipboard_auto_sync is False
+
+        # Initially empty
+        r0 = client.get("/ui/visuals")
+        assert r0.status_code == 200 and r0.json()["items"] == []
+
+        with client.websocket_connect("/ws/ui") as ui_ws:
+            init_msg = json.loads(ui_ws.receive_text())
+            assert init_msg["type"] == "init"
+            assert init_msg["visual_overlays"] == []
+
+            # Show a visual via the runtime's tool registry (runs inside FastAPI event loop)
+            # Trigger via WebSocket-safe background call using runtime.visual_manager.show on server loop
+            show_res = rt.registry.get("show_visual_overlay")
+            assert show_res is not None
+            fut = asyncio.run_coroutine_threadsafe(
+                rt.visual_manager.show(
+                    {
+                        "preset": "stats",
+                        "title": "System Metrics",
+                        "items": [{"label": "CPU", "value": "14%", "note": "Cool"}],
+                        "duration_sec": 0,
+                    },
+                    replace=True,
+                ),
+                rt.loop,
+            )
+            created = fut.result(timeout=3.0)
+            ov_id = created["id"]
+
+            ev_show = json.loads(ui_ws.receive_text())
+            assert ev_show["type"] == "visual_overlay"
+            assert len(ev_show["items"]) == 1
+            assert ev_show["items"][0]["id"] == ov_id
+
+            # REST GET /ui/visuals sees the active item
+            r1 = client.get("/ui/visuals")
+            assert r1.status_code == 200 and len(r1.json()["items"]) == 1
+
+            # New WS client receives active visual in 'init' snapshot immediately
+            with client.websocket_connect("/ws/ui") as ui_ws2:
+                init2 = json.loads(ui_ws2.receive_text())
+                assert init2["type"] == "init"
+                assert len(init2["visual_overlays"]) == 1
+                assert init2["visual_overlays"][0]["id"] == ov_id
+
+            # Dismiss over WS via dismiss_visual
+            ui_ws.send_text(json.dumps({"type": "dismiss_visual", "overlay_id": ov_id}))
+            ev_dismiss = json.loads(ui_ws.receive_text())
+            assert ev_dismiss["type"] == "visual_overlay"
+            assert ev_dismiss["items"] == []
+
+            # Add another and dismiss via REST POST /ui/visuals/dismiss
+            fut2 = asyncio.run_coroutine_threadsafe(
+                rt.visual_manager.show(
+                    {"preset": "bullet_points", "title": "Notes", "items": [{"title": "Done", "detail": ""}], "duration_sec": 0},
+                    replace=True,
+                ),
+                rt.loop,
+            )
+            ov2_id = fut2.result(timeout=3.0)["id"]
+            ev_show2 = json.loads(ui_ws.receive_text())
+            assert ev_show2["type"] == "visual_overlay" and len(ev_show2["items"]) == 1
+
+            r_dis = client.post("/ui/visuals/dismiss", json={"overlay_id": ov2_id})
+            assert r_dis.status_code == 200
+            assert r_dis.json()["removed"] == 1 and r_dis.json()["items"] == []
+            ev_dis2 = json.loads(ui_ws.receive_text())
+            assert ev_dis2["type"] == "visual_overlay" and ev_dis2["items"] == []
+
 
 
 

@@ -47,12 +47,14 @@ DEFAULT_LIVE_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 
-# Curated core + desktop screen pilot + universal mesh RPC + Tier 2 deep_think_specialist tools (<= 38 tools so Live stays ~0.4s fast while supporting full cross-device parity)
-MAX_LIVE_TOOLS = 38
+# Curated core + desktop screen pilot + over-screen visual overlays + universal mesh RPC + Tier 2 deep_think_specialist tools (<= 40 tools so Live stays ~0.4s fast while supporting full cross-device parity)
+MAX_LIVE_TOOLS = 40
 
 CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "end_conversation",
     "deep_think_specialist",
+    "show_visual_overlay",
+    "dismiss_visual_overlay",
     "pc_locate_and_click",
     "pc_type_text",
     "pc_press_hotkey",

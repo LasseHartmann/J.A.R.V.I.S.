@@ -1250,7 +1250,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertFalse(livePrompt.contains("[DE]"))
         XCTAssertFalse(livePrompt.contains("[EN]"))
 
-        // Build tool specs including all curated tools + extras to verify <= 28 curation
+        // Build tool specs including all curated tools + extras to verify <= 30 curation
         var manyTools: [ToolSpec] = GeminiLiveClient.curatedLiveToolNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Curated \(name)", riskLevel: .safe, params: [
                 ToolParamSpec("task", "string", "Input", required: true)
@@ -1285,7 +1285,7 @@ final class JarvisIOSTests: XCTestCase {
 
         let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
-        XCTAssertLessThanOrEqual(decls.count, 28)
+        XCTAssertLessThanOrEqual(decls.count, 30)
         let declNames: [String] = decls.compactMap { (d: [String: Any]) -> String? in d["name"] as? String }
         XCTAssertTrue(declNames.contains("deep_think_specialist"))
         XCTAssertTrue(declNames.contains("mesh_device_action"))
@@ -1491,9 +1491,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.0", currentVersion: "5.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.2.4", currentVersion: "5.3.0"))
 
-        // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 28 cap
+        // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 30 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 28)
+        XCTAssertLessThanOrEqual(curatedNames.count, 30)
         XCTAssertTrue(curatedNames.contains("mesh_handoff_media"))
         XCTAssertTrue(curatedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(curatedNames.contains("mesh_list_remote_tools"))
@@ -1506,7 +1506,7 @@ final class JarvisIOSTests: XCTestCase {
             allSpecs.append(ToolSpec(name: "overflow_tool_\(i)", description: "Overflow \(i)", riskLevel: .safe, params: []))
         }
         let selected = GeminiLiveClient.selectLiveTools(allSpecs)
-        XCTAssertLessThanOrEqual(selected.count, 28)
+        XCTAssertLessThanOrEqual(selected.count, 30)
         let selectedNames: [String] = selected.map { (s: ToolSpec) -> String in s.name }
         XCTAssertTrue(selectedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(selectedNames.contains("mesh_list_remote_tools"))
@@ -2007,11 +2007,11 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(applied.voiceProfileDe, .enceladus)
         XCTAssertTrue(applied.hasDistinctBilingualVoices)
 
-        // Semver checks for v5.3.1 / v5.3.2
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.3.2"))
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.3", currentVersion: "5.3.2"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.2", currentVersion: "5.3.2"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.1", currentVersion: "5.3.2"))
+        // Semver checks for v5.4.0
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.5.0", currentVersion: "5.4.0"))
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.1", currentVersion: "5.4.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.4.0", currentVersion: "5.4.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v5.3.2", currentVersion: "5.4.0"))
     }
 
     // MARK: - v5.3.2 British RP & Hochdeutsch Accent LanguageCode Locks
@@ -2111,5 +2111,231 @@ final class JarvisIOSTests: XCTestCase {
             forLiveAudio: true
         )
         XCTAssertTrue(enPrompt.contains("Received Pronunciation") && enPrompt.contains("British"))
+    }
+
+    // MARK: - v5.4.0 Over-System / Over-App AI Visualisations Tests
+
+    func testV540VisualOverlayPresetsStoreToolsAndLiveCuration() async throws {
+        // 1. All 7 VisualOverlayPreset wire values, aliases & isScreenAnnotation flags
+        let wireValues: [String] = VisualOverlayPreset.allCases.map { (preset: VisualOverlayPreset) -> String in
+            preset.rawValue
+        }
+        XCTAssertEqual(
+            wireValues,
+            ["timeline", "bullet_points", "highlight", "circle", "callout", "steps", "stats"]
+        )
+        XCTAssertFalse(VisualOverlayPreset.timeline.isScreenAnnotation)
+        XCTAssertFalse(VisualOverlayPreset.bulletPoints.isScreenAnnotation)
+        XCTAssertFalse(VisualOverlayPreset.steps.isScreenAnnotation)
+        XCTAssertFalse(VisualOverlayPreset.stats.isScreenAnnotation)
+        XCTAssertTrue(VisualOverlayPreset.highlight.isScreenAnnotation)
+        XCTAssertTrue(VisualOverlayPreset.circle.isScreenAnnotation)
+        XCTAssertTrue(VisualOverlayPreset.callout.isScreenAnnotation)
+
+        XCTAssertEqual(VisualOverlayPreset.fromWire("timeline"), .timeline)
+        XCTAssertEqual(VisualOverlayPreset.fromWire("bullet_points"), .bulletPoints)
+        XCTAssertEqual(VisualOverlayPreset.fromWire("bullets"), .bulletPoints)
+        XCTAssertEqual(VisualOverlayPreset.fromWire("highlight"), .highlight)
+        XCTAssertEqual(VisualOverlayPreset.fromWire("circle"), .circle)
+        XCTAssertEqual(VisualOverlayPreset.fromWire("callout"), .callout)
+        XCTAssertEqual(VisualOverlayPreset.fromWire("steps"), .steps)
+        XCTAssertEqual(VisualOverlayPreset.fromWire("stats"), .stats)
+
+        // 2. VisualOverlayParser.parseItems (JSON timeline, JSON stats & plain-text bullet points)
+        let timelineJson = """
+        [
+            {"time":"09:00","title":"Standup","detail":"Engineering sync","status":"done"},
+            {"time":"11:30","title":"Launch Review","detail":"Final checks","status":"active"},
+            {"time":"15:00","title":"Release","status":"pending"}
+        ]
+        """
+        let timelineItems = VisualOverlayParser.parseItems(preset: .timeline, raw: timelineJson)
+        XCTAssertEqual(timelineItems.count, 3)
+        XCTAssertEqual(timelineItems[0].time, "09:00")
+        XCTAssertEqual(timelineItems[0].title, "Standup")
+        XCTAssertEqual(timelineItems[0].detail, "Engineering sync")
+        XCTAssertEqual(timelineItems[0].status, "done")
+        XCTAssertTrue(timelineItems[0].done)
+        XCTAssertEqual(timelineItems[1].status, "active")
+        XCTAssertFalse(timelineItems[1].done)
+
+        let statsJson = """
+        [
+            {"label":"Live Latency","value":"0.39s","note":"Gemini 4 Live"},
+            {"label":"Mesh Peers","value":"3 online","note":"LAN + Tailscale"}
+        ]
+        """
+        let statItems = VisualOverlayParser.parseItems(preset: .stats, raw: statsJson)
+        XCTAssertEqual(statItems.count, 2)
+        XCTAssertEqual(statItems[0].title, "Live Latency")
+        XCTAssertEqual(statItems[0].value, "0.39s")
+        XCTAssertEqual(statItems[0].detail, "Gemini 4 Live")
+        XCTAssertEqual(statItems[1].title, "Mesh Peers")
+        XCTAssertEqual(statItems[1].value, "3 online")
+
+        let plainBullets = "- Verify macOS Xcode 16 CI\n- Confirm Android overlay\n• Ship v5.4.0"
+        let bulletItems = VisualOverlayParser.parseItems(preset: .bulletPoints, raw: plainBullets)
+        XCTAssertEqual(bulletItems.count, 3)
+        XCTAssertEqual(bulletItems[0].title, "Verify macOS Xcode 16 CI")
+        XCTAssertEqual(bulletItems[1].title, "Confirm Android overlay")
+        XCTAssertEqual(bulletItems[2].title, "Ship v5.4.0")
+
+        // 3. VisualOverlayParser.parseVisionBox (Gemini Vision box_2d [ymin, xmin, ymax, xmax] -> 0..1)
+        let visionRaw = """
+        ```json
+        {"found": true, "box_2d": [200, 300, 450, 700], "label": "Export button", "reason": "Top-right toolbar"}
+        ```
+        """
+        let parsedBox = try XCTUnwrap(VisualOverlayParser.parseVisionBox(raw: visionRaw))
+        XCTAssertTrue(parsedBox.found)
+        XCTAssertEqual(parsedBox.top01, 0.20, accuracy: 0.001)
+        XCTAssertEqual(parsedBox.left01, 0.30, accuracy: 0.001)
+        XCTAssertEqual(parsedBox.bottom01, 0.45, accuracy: 0.001)
+        XCTAssertEqual(parsedBox.right01, 0.70, accuracy: 0.001)
+        XCTAssertEqual(parsedBox.label, "Export button")
+        XCTAssertEqual(parsedBox.reason, "Top-right toolbar")
+
+        let notFoundBox = try XCTUnwrap(
+            VisualOverlayParser.parseVisionBox(raw: "{\"found\": false, \"label\": \"\", \"reason\": \"Off screen\"}")
+        )
+        XCTAssertFalse(notFoundBox.found)
+        XCTAssertEqual(notFoundBox.reason, "Off screen")
+
+        // 4. VisualOverlayStore show(replace: true), stacking (replace: false), dismiss(id:) & clearAll()
+        let overlayStore = await VisualOverlayStore()
+        let itemA = VisualOverlayItem(id: "vis_a", preset: .timeline, title: "Morning Plan", durationSec: 0)
+        let itemB = VisualOverlayItem(id: "vis_b", preset: .circle, title: "Export", durationSec: 0)
+        let itemC = VisualOverlayItem(id: "vis_c", preset: .stats, title: "Telemetry", durationSec: 0)
+
+        await overlayStore.show(itemA, replace: true)
+        var snapshot = await overlayStore.activeOverlays
+        XCTAssertEqual(snapshot.map { (o: VisualOverlayItem) -> String in o.id }, ["vis_a"])
+
+        await overlayStore.show(itemB, replace: false)
+        snapshot = await overlayStore.activeOverlays
+        XCTAssertEqual(snapshot.map { (o: VisualOverlayItem) -> String in o.id }, ["vis_a", "vis_b"])
+
+        await overlayStore.dismiss(id: "vis_a")
+        snapshot = await overlayStore.activeOverlays
+        XCTAssertEqual(snapshot.map { (o: VisualOverlayItem) -> String in o.id }, ["vis_b"])
+
+        await overlayStore.show(itemC, replace: true)
+        snapshot = await overlayStore.activeOverlays
+        XCTAssertEqual(snapshot.map { (o: VisualOverlayItem) -> String in o.id }, ["vis_c"])
+
+        await overlayStore.clearAll()
+        snapshot = await overlayStore.activeOverlays
+        XCTAssertTrue(snapshot.isEmpty)
+
+        // 5. ShowVisualOverlayTool & DismissVisualOverlayTool end-to-end execution
+        let suite = "com.jarvis.tests.v540vis.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v540_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v540svc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {}
+        )
+
+        let showTool = ShowVisualOverlayTool(store: overlayStore)
+        let dismissTool = DismissVisualOverlayTool(store: overlayStore)
+        XCTAssertEqual(showTool.spec.name, "show_visual_overlay")
+        XCTAssertEqual(showTool.spec.riskLevel, .safe)
+        XCTAssertEqual(showTool.spec.params.first(where: { $0.name == "preset" })?.required, true)
+        XCTAssertEqual(dismissTool.spec.name, "dismiss_visual_overlay")
+        XCTAssertEqual(dismissTool.spec.riskLevel, .safe)
+
+        let showCardRes = await showTool.execute(
+            args: [
+                "preset": "timeline",
+                "title": "Mission Timeline",
+                "items_json": timelineJson,
+                "position": "top_right",
+                "accent_color": "cyan",
+                "duration_sec": 0
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(showCardRes.success)
+        XCTAssertTrue(showCardRes.message.contains("overlay_id="))
+
+        let stackedCircleRes = await showTool.execute(
+            args: [
+                "preset": "circle",
+                "title": "Primary CTA",
+                "x": 500,
+                "y": 400,
+                "width": 200,
+                "height": 120,
+                "duration_sec": 0,
+                "replace": false
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(stackedCircleRes.success)
+
+        let activeAfterShow = await overlayStore.activeOverlays
+        XCTAssertEqual(activeAfterShow.count, 2)
+        XCTAssertEqual(activeAfterShow[0].preset, .timeline)
+        XCTAssertEqual(activeAfterShow[0].items.count, 3)
+        XCTAssertEqual(activeAfterShow[0].accentColor, "cyan")
+        XCTAssertEqual(activeAfterShow[1].preset, .circle)
+        XCTAssertEqual(activeAfterShow[1].left01, 0.40, accuracy: 0.001)
+        XCTAssertEqual(activeAfterShow[1].right01, 0.60, accuracy: 0.001)
+        XCTAssertEqual(activeAfterShow[1].top01, 0.34, accuracy: 0.001)
+        XCTAssertEqual(activeAfterShow[1].bottom01, 0.46, accuracy: 0.001)
+
+        let dismissOneRes = await dismissTool.execute(
+            args: ["overlay_id": activeAfterShow[0].id],
+            ctx: ctx
+        )
+        XCTAssertTrue(dismissOneRes.success)
+        let afterDismissOne = await overlayStore.activeOverlays
+        XCTAssertEqual(afterDismissOne.count, 1)
+        XCTAssertEqual(afterDismissOne[0].preset, .circle)
+
+        let dismissAllRes = await dismissTool.execute(args: [:], ctx: ctx)
+        XCTAssertTrue(dismissAllRes.success)
+        let afterDismissAll = await overlayStore.activeOverlays
+        XCTAssertTrue(afterDismissAll.isEmpty)
+
+        // 6. GeminiLiveClient.curateToolsForLive prioritizes show_visual_overlay & dismiss_visual_overlay within <= 30 cap
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertTrue(curatedNames.contains("show_visual_overlay"))
+        XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
+        XCTAssertLessThanOrEqual(curatedNames.count, 30)
+
+        var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
+            ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
+        }
+        for idx in 1...6 {
+            allSpecs.append(ToolSpec(name: "overflow_visual_\(idx)", description: "Overflow \(idx)", riskLevel: .safe, params: []))
+        }
+        let liveSelected = GeminiLiveClient.curateToolsForLive(allSpecs)
+        XCTAssertLessThanOrEqual(liveSelected.count, 30)
+        let liveSelectedNames: [String] = liveSelected.map { (spec: ToolSpec) -> String in spec.name }
+        XCTAssertTrue(liveSelectedNames.contains("show_visual_overlay"))
+        XCTAssertTrue(liveSelectedNames.contains("dismiss_visual_overlay"))
+        XCTAssertFalse(liveSelectedNames.contains("overflow_visual_1"))
+
+        // 7. JarvisPersona includes show_visual_overlay & dismiss_visual_overlay doctrine
+        let personaPrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: true
+        )
+        XCTAssertTrue(personaPrompt.contains("show_visual_overlay"))
+        XCTAssertTrue(personaPrompt.contains("dismiss_visual_overlay"))
     }
 }

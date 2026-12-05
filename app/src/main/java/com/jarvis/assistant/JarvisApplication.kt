@@ -11,6 +11,7 @@ import com.jarvis.assistant.agent.LlmClient
 import com.jarvis.assistant.agent.OpenAiCompatibleLlmClient
 import com.jarvis.assistant.assist.JarvisAmbientIndicator
 import com.jarvis.assistant.assist.JarvisTaskCoordinator
+import com.jarvis.assistant.assist.JarvisVisualOverlayManager
 import com.jarvis.assistant.data.JarvisDatabaseHelper
 import com.jarvis.assistant.data.JarvisRepository
 import com.jarvis.assistant.data.SecureSettingsStore
@@ -34,6 +35,7 @@ class JarvisAppContainer(context: Context) {
     val soundEffects = StarkSoundEffects { settingsStore.current().soundEffectsEnabled }
     val voiceEngine = JarvisVoiceEngine(appContext)
     val geminiLiveClient = GeminiLiveClient()
+    val visualOverlayManager = JarvisVisualOverlayManager(settingsStore)
 
     lateinit var taskCoordinator: JarvisTaskCoordinator
         private set
@@ -79,7 +81,8 @@ class JarvisAppContainer(context: Context) {
             if (::taskCoordinator.isInitialized) {
                 taskCoordinator.clearRemoteControlTarget()
             }
-        }
+        },
+        visualOverlayManager = visualOverlayManager
     )
 
     val orchestrator = JarvisOrchestrator(

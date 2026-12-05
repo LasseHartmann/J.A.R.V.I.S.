@@ -173,7 +173,11 @@ class LocateAndTapTool(
         val yNorm01: Float,
         val label: String,
         val isSensitive: Boolean,
-        val reason: String
+        val reason: String,
+        val left01: Float = (xNorm01 - 0.08f).coerceIn(0f, 1f),
+        val top01: Float = (yNorm01 - 0.05f).coerceIn(0f, 1f),
+        val right01: Float = (xNorm01 + 0.08f).coerceIn(0f, 1f),
+        val bottom01: Float = (yNorm01 + 0.05f).coerceIn(0f, 1f)
     )
 
     companion object {
@@ -183,6 +187,10 @@ class LocateAndTapTool(
             val found = obj.optBoolean("found", false)
             var x1000 = obj.optDouble("x_norm", 500.0)
             var y1000 = obj.optDouble("y_norm", 500.0)
+            var parsedLeft: Float? = null
+            var parsedTop: Float? = null
+            var parsedRight: Float? = null
+            var parsedBottom: Float? = null
             val box = obj.optJSONArray("box_2d")
             if (box != null && box.length() == 4) {
                 val ymin = box.optDouble(0, Double.NaN)
@@ -190,19 +198,38 @@ class LocateAndTapTool(
                 val ymax = box.optDouble(2, Double.NaN)
                 val xmax = box.optDouble(3, Double.NaN)
                 if (!ymin.isNaN() && !xmin.isNaN() && !ymax.isNaN() && !xmax.isNaN()) {
+                    val scale = if (maxOf(ymin, xmin, ymax, xmax) > 1.0) 1000.0 else 1.0
+                    parsedLeft = (minOf(xmin, xmax) / scale).toFloat().coerceIn(0f, 1f)
+                    parsedTop = (minOf(ymin, ymax) / scale).toFloat().coerceIn(0f, 1f)
+                    parsedRight = (maxOf(xmin, xmax) / scale).toFloat().coerceIn(0f, 1f)
+                    parsedBottom = (maxOf(ymin, ymax) / scale).toFloat().coerceIn(0f, 1f)
                     x1000 = (xmin + xmax) / 2.0
                     y1000 = (ymin + ymax) / 2.0
                 }
             }
             val nx = if (x1000 > 1.0) (x1000 / 1000.0) else x1000
             val ny = if (y1000 > 1.0) (y1000 / 1000.0) else y1000
+            val cx = nx.toFloat().coerceIn(0.01f, 0.99f)
+            val cy = ny.toFloat().coerceIn(0.01f, 0.99f)
+            val left01 = (parsedLeft ?: (cx - 0.08f)).coerceIn(0f, 1f)
+            val top01 = (parsedTop ?: (cy - 0.05f)).coerceIn(0f, 1f)
+            val right01 = (parsedRight ?: (cx + 0.08f)).coerceIn(0f, 1f).let { r ->
+                if (r > left01) r else (left01 + 0.02f).coerceAtMost(1f)
+            }
+            val bottom01 = (parsedBottom ?: (cy + 0.05f)).coerceIn(0f, 1f).let { b ->
+                if (b > top01) b else (top01 + 0.02f).coerceAtMost(1f)
+            }
             return ParsedVisualBox(
                 found = found,
-                xNorm01 = nx.toFloat().coerceIn(0.01f, 0.99f),
-                yNorm01 = ny.toFloat().coerceIn(0.01f, 0.99f),
+                xNorm01 = cx,
+                yNorm01 = cy,
                 label = obj.optString("label", "").trim(),
                 isSensitive = obj.optBoolean("is_sensitive", false),
-                reason = obj.optString("reason", "").trim()
+                reason = obj.optString("reason", "").trim(),
+                left01 = left01,
+                top01 = top01,
+                right01 = right01,
+                bottom01 = bottom01
             )
         }
     }

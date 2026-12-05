@@ -246,6 +246,56 @@ export interface PairingQrPayload {
   expires_in_sec: number;
 }
 
+export type VisualPreset =
+  | "timeline"
+  | "bullet_points"
+  | "highlight"
+  | "circle"
+  | "callout"
+  | "steps"
+  | "stats";
+
+export type VisualPosition =
+  | "top_right"
+  | "top_left"
+  | "top_center"
+  | "bottom_right"
+  | "bottom_left"
+  | "center";
+
+export type VisualAccentColor = "theme" | "amber" | "cyan" | "emerald" | "red" | "white";
+
+export interface VisualOverlayItemData {
+  time?: string;
+  title?: string;
+  detail?: string;
+  status?: "done" | "active" | "pending" | string;
+  done?: boolean;
+  active?: boolean;
+  label?: string;
+  value?: string;
+  note?: string;
+}
+
+export interface VisualOverlayEntry {
+  id: string;
+  preset: VisualPreset;
+  title: string;
+  subtitle: string;
+  items: VisualOverlayItemData[];
+  box_2d: [number, number, number, number] | null;
+  x: number | null;
+  y: number | null;
+  width: number | null;
+  height: number | null;
+  monitor_index: number;
+  position: VisualPosition;
+  accent_color: VisualAccentColor;
+  created_at_ms: number;
+  expires_at_ms: number | null;
+  duration_sec: number;
+}
+
 declare global {
   interface Window {
     jarvisDesktop?: {
@@ -253,6 +303,11 @@ declare global {
       backendWsUrl: string;
       windowControl: (action: "minimize" | "maximize" | "hide" | "quit") => Promise<void>;
       setOverlayVisible: (visible: boolean, clickThrough?: boolean) => Promise<void>;
+      setVisualOverlayState: (opts: {
+        visible: boolean;
+        monitorIndex?: number;
+        interactive?: boolean;
+      }) => Promise<void>;
       setHotkey: (accelerator: string, enabled?: boolean) => Promise<boolean>;
       setAutostart: (enabled: boolean) => Promise<boolean>;
       getAutostart: () => Promise<boolean>;

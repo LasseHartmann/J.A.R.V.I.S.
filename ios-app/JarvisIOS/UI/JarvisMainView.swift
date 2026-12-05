@@ -43,6 +43,12 @@ struct JarvisMainView: View {
                 bottomDirectiveBar
             }
 
+            VisualOverlayStageView(
+                store: orchestrator.visualOverlayStore,
+                theme: theme,
+                sharedImageData: orchestrator.pendingSharedImage
+            )
+
             if !orchestrator.toastMessage.isEmpty {
                 VStack {
                     Text(orchestrator.toastMessage)

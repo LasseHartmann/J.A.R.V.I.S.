@@ -4,6 +4,7 @@ import android.content.Context
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.ToolCall
 import com.jarvis.assistant.agent.ToolResult
+import com.jarvis.assistant.assist.JarvisVisualOverlayManager
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.device.InstalledAppsRepository
@@ -27,12 +28,14 @@ class ToolRegistry(
     private val isLiveVoiceProvider: () -> Boolean = { false },
     private val getRemoteControlTarget: () -> Pair<String, String>? = { null },
     private val setRemoteControlTarget: (String, String) -> Unit = { _, _ -> },
-    private val clearRemoteControlTarget: () -> Unit = {}
+    private val clearRemoteControlTarget: () -> Unit = {},
+    visualOverlayManager: JarvisVisualOverlayManager? = null
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
 
     init {
+        val resolvedVisualOverlayManager = visualOverlayManager ?: JarvisVisualOverlayManager()
         val list: List<JarvisTool> = listOf(
             // System Hardware & OS Controls
             EndConversationTool(),
@@ -47,6 +50,9 @@ class ToolRegistry(
             AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot),
             LookWithCameraTool(context, settingsProvider),
             DeepThinkSpecialistTool(context, settingsProvider, prepareScreenForPilot),
+            // Over-System / Over-App Holographic Visualisations (v5.4.0)
+            ShowVisualOverlayTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
+            DismissVisualOverlayTool(resolvedVisualOverlayManager),
             // Live Web Grounding, GPS, Weather & Public Transit
             LiveWebAnswerTool(settingsProvider),
             FetchWebpageTool(),

@@ -7,6 +7,11 @@ contextBridge.exposeInMainWorld("jarvisDesktop", {
     ipcRenderer.invoke("window:control", action),
   setOverlayVisible: (visible: boolean, clickThrough?: boolean) =>
     ipcRenderer.invoke("overlay:visibility", { visible, clickThrough: Boolean(clickThrough) }),
+  setVisualOverlayState: (opts: {
+    visible: boolean;
+    monitorIndex?: number;
+    interactive?: boolean;
+  }) => ipcRenderer.invoke("visualOverlay:state", opts),
   setHotkey: (accelerator: string, enabled: boolean = true) =>
     ipcRenderer.invoke("desktop:setHotkey", { accelerator, enabled }),
   setAutostart: (enabled: boolean) => ipcRenderer.invoke("desktop:setAutostart", enabled),

@@ -48,6 +48,8 @@ final class GeminiLiveClient: @unchecked Sendable {
     static let curatedLiveToolNames: [String] = [
         "deep_think_specialist",
         "end_conversation",
+        "show_visual_overlay",
+        "dismiss_visual_overlay",
         "get_device_diagnostics",
         "get_calendar_events",
         "create_calendar_event",

@@ -66,6 +66,7 @@ from .tools.telemetry import (
     is_screen_unlocked,
     telemetry_summary_line,
 )
+from .tools.visual_overlay import VisualOverlayManager, visual_overlay_tools
 from .tools.windows_apps import app_window_tools
 from .tools.windows_camera import camera_tools
 from .tools.windows_core import _show_windows_toast_sync, core_windows_tools
@@ -179,6 +180,10 @@ class RemoteSessionRequest(BaseModel):
     target_device: str = ""
 
 
+class VisualDismissRequest(BaseModel):
+    overlay_id: str | None = None
+
+
 class JarvisRuntime:
     def __init__(self, settings_store: SettingsStore | None = None, db: JarvisDatabase | None = None) -> None:
         self.settings_store = settings_store or SettingsStore()
@@ -191,6 +196,7 @@ class JarvisRuntime:
         self.live_client = GeminiLiveClient()
         self.arbitrator = WakeArbitrator(window_ms=65)
         self.sync_engine = SyncEngine(self.db)
+        self.visual_manager = VisualOverlayManager(emit_ui=self.broadcast_ui)
 
         self.registry = ToolRegistry()
         self.registry.register_many(core_windows_tools())
@@ -202,6 +208,7 @@ class JarvisRuntime:
         self.registry.register_many(file_and_powershell_tools())
         self.registry.register_many(ecosystem_tools())
         self.registry.register_many(phone_relay_tools())
+        self.registry.register_many(visual_overlay_tools(self.visual_manager))
 
         self.phone_hub = PhoneLinkHub(
             settings_store=self.settings_store,
@@ -245,6 +252,7 @@ class JarvisRuntime:
             live_client=self.live_client,
         )
         self.phone_hub._orchestrator = self.orchestrator
+        self.orchestrator.visual_manager = self.visual_manager
 
         self._telemetry_task: asyncio.Task | None = None
         self._clipboard_task: asyncio.Task | None = None
@@ -622,6 +630,7 @@ class JarvisRuntime:
             self._telemetry_task.cancel()
         if self._clipboard_task and not self._clipboard_task.done():
             self._clipboard_task.cancel()
+        self.visual_manager.stop()
         self.orchestrator.stop_background_tasks()
         self.cancel_monitor.stop()
         self.wake_service.stop()
@@ -807,6 +816,7 @@ def create_app(
                     "remote_session": runtime.orchestrator.get_remote_session_state(),
                     "telemetry": await asyncio.to_thread(collect_telemetry),
                     "wake_word_running": runtime.wake_service.is_running,
+                    "visual_overlays": runtime.visual_manager.active_items(),
                 },
                 ensure_ascii=False,
             )
@@ -834,6 +844,9 @@ def create_app(
                                 text, speak=bool(msg.get("speak", True)), show_overlay=bool(msg.get("show_overlay", False))
                             )
                         )
+                elif t == "dismiss_visual":
+                    oid = msg.get("overlay_id")
+                    await runtime.visual_manager.dismiss(str(oid).strip() if oid else None)
         except WebSocketDisconnect:
             pass
         finally:
@@ -859,6 +872,7 @@ def create_app(
             "reminders": runtime.db.list_reminders(active_only=False),
             "audit_logs": runtime.db.list_audit_logs(50),
             "tools_count": len(runtime.registry.names()),
+            "visual_overlays": runtime.visual_manager.active_items(),
         }
 
     @app.get("/ui/about")
@@ -1022,6 +1036,20 @@ def create_app(
             p_ok, p_msg, _p_data = await runtime.orchestrator.resolve_parked_confirm(body.confirm_id, body.approved)
             return {"ok": p_ok, "message": p_msg}
         return {"ok": ok}
+
+    @app.get("/ui/visuals")
+    async def ui_get_visuals(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return {"ok": True, "items": runtime.visual_manager.active_items()}
+
+    @app.post("/ui/visuals/dismiss")
+    async def ui_dismiss_visuals(
+        request: Request, body: VisualDismissRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        oid = body.overlay_id if body else None
+        removed, remaining = await runtime.visual_manager.dismiss(oid)
+        return {"ok": True, "removed": removed, "items": remaining}
 
     @app.post("/ui/directive")
     async def ui_directive(body: DirectiveRequest, request: Request) -> dict[str, Any]:
