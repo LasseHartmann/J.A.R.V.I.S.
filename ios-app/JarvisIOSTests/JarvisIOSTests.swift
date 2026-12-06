@@ -2314,17 +2314,17 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(shapes[6].type, "svg_path")
         XCTAssertTrue(shapes[6].svgPath.contains("Q 500 200 400 300"))
 
-        // Shape cap (48) & point cap (256)
-        let manyRawShapes: [[String: Any]] = (0..<60).map { (idx: Int) -> [String: Any] in
-            ["type": "line", "x1": 100, "y1": idx * 10, "x2": 900, "y2": idx * 10]
+        // Shape cap (96 in v6.0.0) & point cap (512 in v6.0.0)
+        let manyRawShapes: [[String: Any]] = (0..<120).map { (idx: Int) -> [String: Any] in
+            ["type": "line", "x1": 100, "y1": (idx * 8) % 1000, "x2": 900, "y2": (idx * 8) % 1000]
         }
-        XCTAssertEqual(VisualOverlayParser.parseDrawShapeArray(manyRawShapes, defaultBrush: .pen).count, 48)
+        XCTAssertEqual(VisualOverlayParser.parseDrawShapeArray(manyRawShapes, defaultBrush: .pen).count, 96)
 
-        let hugePoints: [[Int]] = (0..<310).map { (idx: Int) -> [Int] in [idx * 3, 500] }
+        let hugePoints: [[Int]] = (0..<560).map { (idx: Int) -> [Int] in [idx % 1000, 500] }
         let cappedStrokeDict: [String: Any] = ["type": "freehand", "points": hugePoints]
         let cappedStroke = VisualOverlayParser.parseDrawShapeArray([cappedStrokeDict], defaultBrush: .highlighter)
         XCTAssertEqual(cappedStroke.count, 1)
-        XCTAssertEqual(cappedStroke[0].points.count, 256)
+        XCTAssertEqual(cappedStroke[0].points.count, 512)
         XCTAssertEqual(cappedStroke[0].brush, .highlighter)
 
         // Multi-target Vision grounding
