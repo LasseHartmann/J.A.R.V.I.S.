@@ -54,6 +54,7 @@ from .link.phone_hub import PhoneLinkHub, detect_lan_ipv4
 from .link.sync_engine import SyncEngine
 from .tools.ecosystem import ecosystem_tools
 from .tools.image_canvas import ImageCanvasManager, image_canvas_tools, parse_operations_payload
+from .tools.notes import NotesManager, notes_tools
 from .tools.phone_relay import (
     get_active_browser_url_sync,
     get_windows_clipboard_sync,
@@ -278,6 +279,62 @@ class WebAppBoundsRequest(BaseModel):
     broadcast: bool = False
 
 
+class NoteCreateRequest(BaseModel):
+    title: str = "Untitled Note"
+    content_md: str = ""
+    notebook: str = "Inbox"
+    tags: Any = None
+    pinned: bool = False
+    open_window: bool = False
+
+
+class NoteUpdateRequest(BaseModel):
+    title: str | None = None
+    content_md: str | None = None
+    notebook: str | None = None
+    tags: Any = None
+    pinned: bool | None = None
+    archived: bool | None = None
+
+
+class NoteToggleCheckboxRequest(BaseModel):
+    line_index: int
+
+
+class NoteExportRequest(BaseModel):
+    export_path: str | None = None
+
+
+class NoteOpenWindowRequest(BaseModel):
+    position: str | None = None
+    width: int | None = None
+    height: int | None = None
+
+
+class NoteCaptureScreenRequest(BaseModel):
+    instruction: str = ""
+    format_style: str = "bullets"
+    mode: str = "auto"
+    monitor: str | None = None
+
+
+class NoteCaptureCameraRequest(BaseModel):
+    instruction: str = ""
+    format_style: str = "bullets"
+    mode: str = "auto"
+    camera: str | None = None
+
+
+class NotesWindowBoundsRequest(BaseModel):
+    x: int | None = None
+    y: int | None = None
+    width: int | None = None
+    height: int | None = None
+    position: str | None = None
+    pinned: bool | None = None
+    broadcast: bool = False
+
+
 class JarvisRuntime:
     def __init__(self, settings_store: SettingsStore | None = None, db: JarvisDatabase | None = None) -> None:
         self.settings_store = settings_store or SettingsStore()
@@ -293,6 +350,13 @@ class JarvisRuntime:
         self.visual_manager = VisualOverlayManager(emit_ui=self.broadcast_ui)
         self.image_canvas_manager = ImageCanvasManager(emit_ui=self.broadcast_ui)
         self.web_app_manager = WebAppWindowManager(emit_ui=self.broadcast_ui)
+        self.notes_manager = NotesManager(
+            db=self.db,
+            settings_store=self.settings_store,
+            emit_ui=self.broadcast_ui,
+            push_mesh_sync=self._push_notes_sync,
+            has_image_canvases=lambda: bool(self.image_canvas_manager.list_sessions()),
+        )
 
         self.registry = ToolRegistry()
         self.registry.register_many(core_windows_tools())
@@ -308,6 +372,7 @@ class JarvisRuntime:
         self.registry.register_many(image_canvas_tools(self.image_canvas_manager))
         self.registry.register(ModifyDrawingTool(self.visual_manager, self.image_canvas_manager))
         self.registry.register_many(web_app_tools(self.web_app_manager))
+        self.registry.register_many(notes_tools(self.notes_manager))
 
         self.phone_hub = PhoneLinkHub(
             settings_store=self.settings_store,
@@ -351,9 +416,11 @@ class JarvisRuntime:
             live_client=self.live_client,
         )
         self.phone_hub._orchestrator = self.orchestrator
+        self.phone_hub._notes_manager = self.notes_manager
         self.orchestrator.visual_manager = self.visual_manager
         self.orchestrator.image_canvas_manager = self.image_canvas_manager
         self.orchestrator.web_app_manager = self.web_app_manager
+        self.orchestrator.notes_manager = self.notes_manager
 
         self._telemetry_task: asyncio.Task | None = None
         self._clipboard_task: asyncio.Task | None = None
@@ -405,6 +472,14 @@ class JarvisRuntime:
             self._token_sync_task = asyncio.create_task(self._delayed_token_sync(delay))
 
     async def _push_token_sync_now(self) -> None:
+        try:
+            await self.phone_hub.push_sync_snapshot()
+        except Exception:
+            pass
+
+    async def _push_notes_sync(self) -> None:
+        if getattr(self, "phone_hub", None) is None:
+            return
         try:
             await self.phone_hub.push_sync_snapshot()
         except Exception:
@@ -604,6 +679,7 @@ class JarvisRuntime:
             orchestrator=self.orchestrator,
             image_canvas_manager=self.image_canvas_manager,
             web_app_manager=self.web_app_manager,
+            notes_manager=self.notes_manager,
         )
         act = action.strip().lower()
 
@@ -995,6 +1071,8 @@ def create_app(
                     "image_canvases": runtime.image_canvas_manager.list_sessions(),
                     "web_apps": runtime.web_app_manager.list_sessions(),
                     "web_app_presets": runtime.web_app_manager.preset_catalog(),
+                    "notes": runtime.db.list_notes(),
+                    "notes_state": runtime.notes_manager.get_state_payload(),
                     "token_usage": runtime.db.get_mesh_token_summary(cur_init.mesh_id, cur_init.cost_currency),
                 },
                 ensure_ascii=False,
@@ -1056,6 +1134,8 @@ def create_app(
             "image_canvases": runtime.image_canvas_manager.list_sessions(),
             "web_apps": runtime.web_app_manager.list_sessions(),
             "web_app_presets": runtime.web_app_manager.preset_catalog(),
+            "notes": runtime.db.list_notes(),
+            "notes_state": runtime.notes_manager.get_state_payload(),
             "token_usage": runtime.db.get_mesh_token_summary(cur.mesh_id, cur.cost_currency),
         }
 
@@ -1229,6 +1309,8 @@ def create_app(
                 await runtime.phone_hub.push_sync_snapshot()
         if global_changed:
             await runtime.phone_hub.publish_local_global_config(broadcast=True)
+        if "notes_mirror_dir" in patch and updated.notes_mirror_dir:
+            await asyncio.to_thread(runtime.notes_manager.sync_all_to_mirror_dir)
 
         pub = updated.public_dict()
         await runtime.broadcast_ui({"type": "settings", "settings": pub})
@@ -1624,6 +1706,206 @@ def create_app(
         _require_localhost(request)
         closed = await runtime.web_app_manager.close(window_id)
         return {"ok": True, "closed": closed}
+
+    # --- Smart Notes Studio Endpoints (v6.2.0) ---
+
+    def _build_notes_tool_ctx() -> Any:
+        from .tools.base import ToolContext
+
+        return ToolContext(
+            settings_store=runtime.settings_store,
+            db=runtime.db,
+            gemini_factory=runtime.orchestrator.build_gemini_client,
+            phone_hub=runtime.phone_hub,
+            notify_ui=runtime.broadcast_ui,
+            orchestrator=runtime.orchestrator,
+            image_canvas_manager=runtime.image_canvas_manager,
+            web_app_manager=runtime.web_app_manager,
+            notes_manager=runtime.notes_manager,
+        )
+
+    @app.get("/notes")
+    async def notes_list(
+        request: Request,
+        notebook: str | None = None,
+        query: str | None = None,
+        include_archived: bool = False,
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        payload = runtime.notes_manager.get_state_payload(
+            notebook=notebook,
+            query=query,
+            include_archived=include_archived,
+        )
+        return {"ok": True, **payload}
+
+    @app.post("/notes")
+    async def notes_create(body: NoteCreateRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        note = await runtime.notes_manager.create_note(
+            title=body.title,
+            content_md=body.content_md,
+            notebook=body.notebook,
+            tags=body.tags,
+            pinned=body.pinned,
+            open_window=body.open_window,
+            highlight=False,
+        )
+        return {"ok": True, "note": note, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.put("/notes/{note_id}")
+    async def notes_update(note_id: str, body: NoteUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        updated = await runtime.notes_manager.update_note(
+            note_id,
+            title=body.title,
+            content_md=body.content_md,
+            notebook=body.notebook,
+            tags=body.tags,
+            pinned=body.pinned,
+            archived=body.archived,
+            push_undo=True,
+            highlight=False,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Note '{note_id}' not found.")
+        return {"ok": True, "note": updated, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.post("/notes/{note_id}/toggle-checkbox")
+    async def notes_toggle_checkbox(
+        note_id: str, body: NoteToggleCheckboxRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        if runtime.db.get_note(note_id) is None:
+            raise HTTPException(status_code=404, detail=f"Note '{note_id}' not found.")
+        updated = await runtime.notes_manager.toggle_checkbox(note_id, body.line_index)
+        if updated is None:
+            raise HTTPException(status_code=400, detail=f"Line {body.line_index} is not a Markdown checkbox.")
+        return {"ok": True, "note": updated, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.post("/notes/{note_id}/undo")
+    async def notes_undo(note_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, note, msg = await runtime.notes_manager.undo(note_id)
+        if note is None:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": ok, "note": note, "message": msg, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.post("/notes/{note_id}/redo")
+    async def notes_redo(note_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, note, msg = await runtime.notes_manager.redo(note_id)
+        if note is None:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": ok, "note": note, "message": msg, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.post("/notes/{note_id}/export")
+    async def notes_export(
+        note_id: str, request: Request, body: NoteExportRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        note = runtime.db.get_note(note_id)
+        if note is None:
+            raise HTTPException(status_code=404, detail=f"Note '{note_id}' not found.")
+        try:
+            saved = await asyncio.to_thread(
+                runtime.notes_manager.export_note_to_file,
+                note,
+                body.export_path if body else None,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "path": str(saved), "note": note}
+
+    @app.post("/notes/{note_id}/open-window")
+    async def notes_open_window(
+        note_id: str, request: Request, body: NoteOpenWindowRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        target_id = None if note_id in ("active", "default") else note_id
+        if target_id is not None and runtime.db.get_note(target_id) is None:
+            raise HTTPException(status_code=404, detail=f"Note '{note_id}' not found.")
+        opened = await runtime.notes_manager.open_window(
+            target_id,
+            position=body.position if body else None,
+            width=body.width if body else None,
+            height=body.height if body else None,
+        )
+        return {"ok": True, "note": opened, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.post("/notes/{note_id}/capture-screen")
+    async def notes_capture_screen(
+        note_id: str, request: Request, body: NoteCaptureScreenRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        target_id = None if note_id in ("new", "active") else note_id
+        if target_id is not None and runtime.db.get_note(target_id) is None:
+            raise HTTPException(status_code=404, detail=f"Note '{note_id}' not found.")
+        mode = "create" if note_id == "new" else (body.mode if body else "auto")
+        ok, note, msg = await runtime.notes_manager.capture_and_apply(
+            source="screen",
+            note_id=target_id,
+            instruction=body.instruction if body else "",
+            format_style=body.format_style if body else "bullets",
+            mode=mode,
+            monitor=body.monitor if body else "all",
+            show_window=True,
+            ctx=_build_notes_tool_ctx(),
+        )
+        if not ok or note is None:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "note": note, "message": msg, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.post("/notes/{note_id}/capture-camera")
+    async def notes_capture_camera(
+        note_id: str, request: Request, body: NoteCaptureCameraRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        target_id = None if note_id in ("new", "active") else note_id
+        if target_id is not None and runtime.db.get_note(target_id) is None:
+            raise HTTPException(status_code=404, detail=f"Note '{note_id}' not found.")
+        mode = "create" if note_id == "new" else (body.mode if body else "auto")
+        ok, note, msg = await runtime.notes_manager.capture_and_apply(
+            source="camera",
+            note_id=target_id,
+            instruction=body.instruction if body else "",
+            format_style=body.format_style if body else "bullets",
+            mode=mode,
+            camera=body.camera if body else "0",
+            show_window=True,
+            ctx=_build_notes_tool_ctx(),
+        )
+        if not ok or note is None:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "note": note, "message": msg, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.delete("/notes/{note_id}")
+    async def notes_delete(note_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, msg = await runtime.notes_manager.delete_note(note_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": True, "message": msg, "state": runtime.notes_manager.get_state_payload()}
+
+    @app.post("/notes-window/bounds")
+    async def notes_window_bounds(body: NotesWindowBoundsRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        bounds = await runtime.notes_manager.update_window_bounds(
+            x=body.x,
+            y=body.y,
+            width=body.width,
+            height=body.height,
+            position=body.position,
+            pinned=body.pinned,
+            broadcast=body.broadcast,
+        )
+        return {"ok": True, "bounds": bounds}
+
+    @app.post("/notes-window/close")
+    async def notes_window_close(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        await runtime.notes_manager.close_window()
+        return {"ok": True, "window_open": False}
 
     @app.post("/ui/directive")
     async def ui_directive(body: DirectiveRequest, request: Request) -> dict[str, Any]:

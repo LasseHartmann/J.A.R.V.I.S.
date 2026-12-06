@@ -145,7 +145,8 @@ enum CryptoBootstrap {
             "alexa_webhook_url": settings.alexaWebhookUrl,
             "custom_system_notes": settings.customSystemNotes,
             "max_agent_steps": JarvisSettings.clampAgentSteps(settings.maxAgentSteps),
-            "cost_currency": settings.costCurrency.rawValue
+            "cost_currency": settings.costCurrency.rawValue,
+            "notes_auto_show_window": settings.notesAutoShowWindow
         ]
     }
 

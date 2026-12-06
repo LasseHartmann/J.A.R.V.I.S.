@@ -31,6 +31,10 @@ const imageCanvasTempHidden = new Set<string>();
 let isImageCanvasTempHidden = false;
 const webAppWindows = new Map<string, BrowserWindow>();
 const webAppBoundsSeq = new Map<string, number>();
+let notesWindow: BrowserWindow | null = null;
+let notesBoundsSeq = 0;
+let isNotesWindowTempHidden = false;
+let wasNotesWindowVisibleBeforeTempHide = false;
 let tray: Tray | null = null;
 let backendProc: ChildProcess | null = null;
 let currentHotkey = "Alt+Space";
@@ -200,7 +204,7 @@ async function ensureBackendRunning(): Promise<void> {
 }
 
 function viewUrl(
-  view: "hud" | "overlay" | "visual" | "image-canvas" | "web-app",
+  view: "hud" | "overlay" | "visual" | "image-canvas" | "web-app" | "notes-window",
   id?: string
 ): string {
   const qs = id ? `view=${view}&id=${encodeURIComponent(id)}` : `view=${view}`;
@@ -760,6 +764,187 @@ function closeWebAppWindow(windowId?: string): void {
   }
 }
 
+interface NotesWindowBoundsInput {
+  x?: number | null;
+  y?: number | null;
+  width?: number | null;
+  height?: number | null;
+  position?: string | null;
+  pinned?: boolean;
+  bounds_seq?: number;
+}
+
+interface NotesWindowPayloadInput {
+  title?: string;
+  active_note?: { title?: string } | null;
+  bounds?: NotesWindowBoundsInput;
+}
+
+function computeNotesWindowBounds(
+  bounds?: NotesWindowBoundsInput,
+  existingWin?: BrowserWindow | null
+): Electron.Rectangle {
+  const display =
+    existingWin && !existingWin.isDestroyed()
+      ? screen.getDisplayMatching(existingWin.getBounds())
+      : screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) || screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const maxW = Math.max(280, Math.min(1280, area.width - 24));
+  const maxH = Math.max(240, Math.min(960, area.height - 24));
+  const curBounds = existingWin && !existingWin.isDestroyed() ? existingWin.getBounds() : null;
+
+  const width = Math.round(
+    clampNum(
+      typeof bounds?.width === "number" && Number.isFinite(bounds.width)
+        ? bounds.width
+        : curBounds?.width || 420,
+      280,
+      maxW
+    )
+  );
+  const height = Math.round(
+    clampNum(
+      typeof bounds?.height === "number" && Number.isFinite(bounds.height)
+        ? bounds.height
+        : curBounds?.height || 500,
+      240,
+      maxH
+    )
+  );
+
+  let x: number;
+  let y: number;
+  if (
+    typeof bounds?.x === "number" &&
+    Number.isFinite(bounds.x) &&
+    typeof bounds?.y === "number" &&
+    Number.isFinite(bounds.y)
+  ) {
+    x = Math.round(bounds.x);
+    y = Math.round(bounds.y);
+  } else {
+    const pos = String(bounds?.position || "top_right").toLowerCase();
+    const margin = 24;
+    if (pos === "top_left") {
+      x = area.x + margin;
+      y = area.y + margin;
+    } else if (pos === "bottom_right") {
+      x = area.x + area.width - width - margin;
+      y = area.y + area.height - height - margin;
+    } else if (pos === "bottom_left") {
+      x = area.x + margin;
+      y = area.y + area.height - height - margin;
+    } else if (pos === "center") {
+      x = area.x + Math.round((area.width - width) / 2);
+      y = area.y + Math.round((area.height - height) / 2);
+    } else {
+      x = area.x + area.width - width - margin;
+      y = area.y + margin;
+    }
+  }
+
+  x = Math.round(clampNum(x, area.x, area.x + Math.max(0, area.width - width)));
+  y = Math.round(clampNum(y, area.y, area.y + Math.max(0, area.height - height)));
+  return { x, y, width, height };
+}
+
+function openOrUpdateNotesWindow(payload?: NotesWindowPayloadInput): void {
+  const pinned = payload?.bounds?.pinned !== false;
+  const incomingSeq = Number(payload?.bounds?.bounds_seq || 1);
+  const resolvedTitle =
+    payload?.active_note?.title || payload?.title || "J.A.R.V.I.S. Smart Notes";
+
+  if (notesWindow && !notesWindow.isDestroyed()) {
+    notesWindow.setTitle(resolvedTitle);
+    notesWindow.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+    if (incomingSeq > notesBoundsSeq) {
+      notesBoundsSeq = incomingSeq;
+      const nextBounds = computeNotesWindowBounds(payload?.bounds, notesWindow);
+      notesWindow.setBounds(nextBounds);
+    }
+    if (!isNotesWindowTempHidden && !notesWindow.isVisible()) {
+      notesWindow.showInactive();
+    }
+    return;
+  }
+
+  const initialBounds = computeNotesWindowBounds(payload?.bounds, null);
+  const win = new BrowserWindow({
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    minWidth: 280,
+    minHeight: 240,
+    frame: false,
+    resizable: true,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: pinned,
+    skipTaskbar: false,
+    backgroundColor: "#070a10",
+    hasShadow: true,
+    show: false,
+    title: resolvedTitle,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  win.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+  notesWindow = win;
+  notesBoundsSeq = incomingSeq;
+
+  let boundsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleBoundsSync = () => {
+    if (boundsSyncTimer) clearTimeout(boundsSyncTimer);
+    boundsSyncTimer = setTimeout(() => {
+      if (win.isDestroyed()) return;
+      const b = win.getBounds();
+      void httpPostJson(`${BASE_URL}/notes-window/bounds`, {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        broadcast: false,
+      });
+    }, 320);
+  };
+  win.on("moved", scheduleBoundsSync);
+  win.on("resized", scheduleBoundsSync);
+
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed() && !isNotesWindowTempHidden) {
+      win.showInactive();
+    }
+  });
+
+  win.on("closed", () => {
+    if (boundsSyncTimer) clearTimeout(boundsSyncTimer);
+    if (notesWindow === win) {
+      notesWindow = null;
+      notesBoundsSeq = 0;
+      wasNotesWindowVisibleBeforeTempHide = false;
+    }
+  });
+
+  win.loadURL(viewUrl("notes-window"));
+}
+
+function closeNotesWindow(): void {
+  const win = notesWindow;
+  notesWindow = null;
+  notesBoundsSeq = 0;
+  wasNotesWindowVisibleBeforeTempHide = false;
+  if (win && !win.isDestroyed()) {
+    win.destroy();
+  }
+}
+
 function showHudWindow(): void {
   if (!hudWindow || hudWindow.isDestroyed()) {
     hudWindow = createHudWindow();
@@ -1066,6 +1251,47 @@ ipcMain.handle(
   }
 );
 
+ipcMain.handle("notesWindow:openOrUpdate", (_e, payload?: NotesWindowPayloadInput) => {
+  openOrUpdateNotesWindow(payload);
+});
+
+ipcMain.handle("notesWindow:close", () => {
+  closeNotesWindow();
+});
+
+ipcMain.handle("notesWindow:setBounds", (_e, bounds: NotesWindowBoundsInput) => {
+  if (!notesWindow || notesWindow.isDestroyed()) return;
+  const next = computeNotesWindowBounds(bounds, notesWindow);
+  notesWindow.setBounds(next);
+});
+
+ipcMain.handle("notesWindow:setAlwaysOnTop", (_e, pinned: boolean) => {
+  const pin = Boolean(pinned);
+  if (!notesWindow || notesWindow.isDestroyed()) return pin;
+  notesWindow.setAlwaysOnTop(pin, pin ? "floating" : "normal");
+  return notesWindow.isAlwaysOnTop();
+});
+
+ipcMain.handle("notesWindow:setTemporaryHidden", (_e, hidden: boolean) => {
+  const hide = Boolean(hidden);
+  isNotesWindowTempHidden = hide;
+  if (!notesWindow || notesWindow.isDestroyed()) {
+    wasNotesWindowVisibleBeforeTempHide = false;
+    return;
+  }
+  if (hide) {
+    if (notesWindow.isVisible()) {
+      wasNotesWindowVisibleBeforeTempHide = true;
+      notesWindow.hide();
+    }
+  } else {
+    if (wasNotesWindowVisibleBeforeTempHide) {
+      notesWindow.showInactive();
+    }
+    wasNotesWindowVisibleBeforeTempHide = false;
+  }
+});
+
 app.whenReady().then(async () => {
   await ensureBackendRunning();
   overlayWindow = createOverlayWindow();
@@ -1101,6 +1327,7 @@ app.on("before-quit", () => {
   globalShortcut.unregisterAll();
   closeImageCanvasWindow();
   closeWebAppWindow();
+  closeNotesWindow();
   if (backendProc && !backendProc.killed) {
     try {
       backendProc.kill();

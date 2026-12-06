@@ -321,7 +321,7 @@ final class PcLinkClient: @unchecked Sendable {
         let lanUrls = hostPort.map { p in addrs.lanIps.map { "http://\($0):\(p)" } } ?? []
         let vpnUrls = hostPort.map { p in addrs.vpnIps.map { "http://\($0):\(p)" } } ?? []
         let nowMs = Self.nowMs()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.2.0"
         let plat = currentSelfPlatform()
         let existing = store.getMeshDevice(s.deviceId)
         let updatedTs: Int64
@@ -442,6 +442,13 @@ final class PcLinkClient: @unchecked Sendable {
             }
             if let cur = dict["cost_currency"] as? String, !cur.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 cfg.costCurrency = CostCurrency.fromCode(cur)
+            }
+            if let autoNotes = dict["notes_auto_show_window"] as? Bool {
+                cfg.notesAutoShowWindow = autoNotes
+            } else if let autoNotesNum = dict["notes_auto_show_window"] as? NSNumber {
+                cfg.notesAutoShowWindow = autoNotesNum.intValue != 0
+            } else if let autoNotesStr = dict["notes_auto_show_window"] as? String {
+                cfg.notesAutoShowWindow = autoNotesStr == "1" || autoNotesStr.lowercased() == "true"
             }
             cfg.meshGlobalConfigUpdatedAtMs = config.updatedAtMs
         }
@@ -615,7 +622,7 @@ final class PcLinkClient: @unchecked Sendable {
                 "device_type": s.deviceType.rawValue,
                 "platform": currentSelfPlatform(),
                 "capabilities": MeshCapabilities.appleDefault,
-                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.1.0",
+                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.2.0",
                 "provider": s.provider.rawValue,
                 "gemini_model": s.geminiModel,
                 "thinking_level": s.thinkingLevel.rawValue,
@@ -636,6 +643,7 @@ final class PcLinkClient: @unchecked Sendable {
                 "custom_system_notes": s.customSystemNotes,
                 "max_agent_steps": JarvisSettings.clampAgentSteps(s.maxAgentSteps),
                 "cost_currency": s.costCurrency.rawValue,
+                "notes_auto_show_window": s.notesAutoShowWindow,
                 "sync_snapshot": store.exportSyncSnapshot()
             ]
             let gem = keychain.getSecret(.geminiApiKey)
@@ -776,6 +784,13 @@ final class PcLinkClient: @unchecked Sendable {
                         if let cur = pcBundle["cost_currency"] as? String, !cur.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             cfg.costCurrency = CostCurrency.fromCode(cur)
                         }
+                        if let autoNotes = pcBundle["notes_auto_show_window"] as? Bool {
+                            cfg.notesAutoShowWindow = autoNotes
+                        } else if let autoNotesNum = pcBundle["notes_auto_show_window"] as? NSNumber {
+                            cfg.notesAutoShowWindow = autoNotesNum.intValue != 0
+                        } else if let autoNotesStr = pcBundle["notes_auto_show_window"] as? String {
+                            cfg.notesAutoShowWindow = autoNotesStr == "1" || autoNotesStr.lowercased() == "true"
+                        }
                         if cfg.homeAssistantUrl.isEmpty, let ha = pcBundle["home_assistant_url"] as? String, !ha.isEmpty {
                             cfg.homeAssistantUrl = ha
                         }
@@ -813,7 +828,7 @@ final class PcLinkClient: @unchecked Sendable {
                         lanUrls: lanList,
                         vpnUrls: vpnList,
                         online: true,
-                        appVersion: parsed.schemeVersion == "v2" ? "6.1.0" : "4.1.0",
+                        appVersion: parsed.schemeVersion == "v2" ? "6.2.0" : "4.1.0",
                         lastSeenMs: nowMs,
                         updatedAtMs: nowMs,
                         revoked: false
@@ -1693,7 +1708,7 @@ final class PcLinkClient: @unchecked Sendable {
     private func sendHelloAndHeartbeat(to sock: PeerSocket) async {
         let s = keychain.ensureSelfIdentity()
         let dev = await AppleDeviceTelemetry.snapshot()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.2.0"
         let plat = currentSelfPlatform()
         let toolNames = localToolNamesProvider?() ?? []
         let hello: [String: Any] = [
@@ -1715,7 +1730,7 @@ final class PcLinkClient: @unchecked Sendable {
         let s = settingsProvider()
         let dev = await AppleDeviceTelemetry.snapshot()
         let activeRems = store.listReminders(activeOnly: true).count
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.2.0"
         let plat = currentSelfPlatform()
         if !s.deviceId.isEmpty {
             store.updateMeshDeviceRuntimeStatus(

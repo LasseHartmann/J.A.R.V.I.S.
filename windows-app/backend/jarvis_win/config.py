@@ -100,6 +100,7 @@ GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "alexa_default_device",
     "alexa_webhook_url",
     "custom_system_notes",
+    "notes_auto_show_window",
 )
 
 PER_DEVICE_SETTING_KEYS: tuple[str, ...] = (
@@ -327,6 +328,8 @@ class JarvisWinSettings:
     alexa_voice_monkey_token: str = ""
     alexa_default_device: str = ""
     alexa_webhook_url: str = ""
+    notes_auto_show_window: bool = True
+    notes_mirror_dir: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     def resolve_voice_for_language(self, language: str | None = None) -> str:
@@ -444,8 +447,10 @@ class SettingsStore:
                 if k == "thinking_level":
                     norm = str(v).strip().upper()
                     v = norm if norm in THINKING_LEVELS else "MINIMAL"
-                elif k in ("auto_escalate_strong_model", "live_voice_mode_enabled"):
+                elif k in ("auto_escalate_strong_model", "live_voice_mode_enabled", "notes_auto_show_window"):
                     v = bool(v)
+                elif k == "notes_mirror_dir":
+                    v = str(v).strip()
                 elif k == "live_voice_model":
                     v = str(v).strip() or "gemini-4-live"
                 elif k == "max_agent_steps":

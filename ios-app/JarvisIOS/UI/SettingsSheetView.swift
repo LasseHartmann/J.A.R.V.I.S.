@@ -12,6 +12,7 @@ struct SettingsSheetView: View {
     @State private var alexaTokenDraft: String = ""
     @State private var showQrScanner = false
     @State private var showAddDeviceQr = false
+    @State private var showNotesBrowser = false
     @State private var showAbout = false
     @State private var editingDevice: MeshDeviceRecord? = nil
     @State private var syncKeysOnScan = true
@@ -505,11 +506,32 @@ struct SettingsSheetView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // 7. Data Overview
-                Section("Synced Memory, Reminders & Logs") {
+                // 7. Data Overview & Smart Notes
+                Section("Smart Notes, Memory & Logs") {
+                    let notes = orchestrator.store.listNotes(includeArchived: false)
                     let mems = orchestrator.store.listMemories()
                     let rems = orchestrator.store.listReminders(activeOnly: true)
                     let protos = orchestrator.store.listProtocols()
+
+                    Button {
+                        showNotesBrowser = true
+                    } label: {
+                        HStack {
+                            Label("Smart Notes", systemImage: "note.text")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(notes.count)")
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Toggle("Auto-show Floating Note Window", isOn: binding(\.notesAutoShowWindow))
+                        .tint(accent)
+
                     HStack {
                         Text("Memories")
                         Spacer()
@@ -585,6 +607,12 @@ struct SettingsSheetView: View {
             .sheet(isPresented: $showAddDeviceQr) {
                 MeshAddDeviceQrSheet(orchestrator: orchestrator)
             }
+            .sheet(isPresented: $showNotesBrowser) {
+                NotesBrowserSheetView(
+                    orchestrator: orchestrator,
+                    notesStore: orchestrator.notesWindowStore
+                )
+            }
             .sheet(isPresented: $showAbout) {
                 AboutJarvisSheetView(orchestrator: orchestrator)
             }
@@ -596,7 +624,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.2.0"
     }
 
     private var activeVoiceEngineLabel: String {
@@ -1134,11 +1162,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.2.0"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "40"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "41"
     }
 
     private var costCurrencyBinding: Binding<CostCurrency> {

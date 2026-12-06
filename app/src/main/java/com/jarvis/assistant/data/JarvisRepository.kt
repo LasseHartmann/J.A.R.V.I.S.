@@ -6,6 +6,7 @@ import com.jarvis.assistant.agent.AuditLogEntry
 import com.jarvis.assistant.agent.ChatMessage
 import com.jarvis.assistant.agent.DeviceTokenUsageRow
 import com.jarvis.assistant.agent.JarvisMemory
+import com.jarvis.assistant.agent.JarvisNote
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.MeshCrdtMerge
@@ -64,6 +65,20 @@ interface JarvisStore {
     fun upsertMeshGlobalConfig(config: MeshGlobalConfigRecord, triggerSync: Boolean = true): Boolean = false
     fun getConversationTailConfig(): MeshGlobalConfigRecord? = null
     fun upsertConversationTailConfig(config: MeshGlobalConfigRecord, triggerSync: Boolean = true): Boolean = false
+
+    // Persistent CRDT Smart Notes (v6.2.0)
+    val notesFlow: StateFlow<List<JarvisNote>>
+        get() = MutableStateFlow(emptyList())
+    fun upsertNote(note: JarvisNote, triggerSync: Boolean = true): JarvisNote = note
+    fun getNote(noteId: String): JarvisNote? = null
+    fun findNoteByTitle(title: String, includeArchived: Boolean = true): JarvisNote? = null
+    fun listNotes(
+        notebook: String? = null,
+        query: String? = null,
+        includeArchived: Boolean = false
+    ): List<JarvisNote> = emptyList()
+    fun searchNotes(query: String, includeArchived: Boolean = false): List<JarvisNote> = emptyList()
+    fun deleteNote(noteId: String, triggerSync: Boolean = true): Boolean = false
 }
 
 class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore {
@@ -84,6 +99,9 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
     @Volatile
     var onRemindersDismissedRemotely: ((List<Long>) -> Unit)? = null
 
+    @Volatile
+    var onNotesRemotelyUpdated: ((List<JarvisNote>) -> Unit)? = null
+
     private val _messages = MutableStateFlow(loadRecentMessages())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
 
@@ -101,6 +119,9 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
 
     private val _meshDevices = MutableStateFlow(loadAllMeshDevices())
     val meshDevices: StateFlow<List<MeshDeviceRecord>> = _meshDevices.asStateFlow()
+
+    private val _notes = MutableStateFlow(loadVisibleNotes())
+    override val notesFlow: StateFlow<List<JarvisNote>> = _notes.asStateFlow()
 
     @Volatile
     private var activeMeshId: String = ""
@@ -566,7 +587,141 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         return changed
     }
 
-    /** Exports memories, custom protocols, reminders (active + recent dismissals), mesh devices, token usage ledger, global_config, and conversation_tail for N-device CRDT sync. */
+    // -------------------------------------------------------------------------
+    // Persistent CRDT Smart Notes (v6.2.0)
+    // -------------------------------------------------------------------------
+
+    override fun upsertNote(note: JarvisNote, triggerSync: Boolean): JarvisNote {
+        val now = System.currentTimeMillis()
+        val saved = synchronized(lock) {
+            val cleanId = note.noteId.trim().ifBlank { "note_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}" }
+            val existing = loadNoteByIdLocked(cleanId, includeDeleted = true)
+            val createdMs = when {
+                existing != null && existing.createdAtMs > 0L -> minOf(existing.createdAtMs, note.createdAtMs.takeIf { it > 0L } ?: existing.createdAtMs)
+                note.createdAtMs > 0L -> note.createdAtMs
+                else -> now
+            }
+            val updatedMs = maxOf(
+                note.updatedAtMs.takeIf { it > 0L } ?: now,
+                now,
+                (existing?.updatedAtMs ?: 0L) + 1L
+            )
+            val normalized = note.copy(
+                noteId = cleanId,
+                title = note.title.trim().ifBlank { "Untitled Note" },
+                notebook = note.notebook.trim().ifBlank { "Inbox" },
+                tags = JarvisNote.normalizeTagsList(note.tags),
+                sourceContext = note.sourceContext.trim(),
+                createdAtMs = createdMs,
+                updatedAtMs = updatedMs
+            )
+            writeNoteLocked(normalized)
+            _notes.value = loadVisibleNotes()
+            normalized
+        }
+        if (triggerSync) {
+            onSyncMutation?.invoke()
+        }
+        return saved
+    }
+
+    override fun getNote(noteId: String): JarvisNote? = synchronized(lock) {
+        val cleanId = noteId.trim()
+        if (cleanId.isBlank()) return null
+        loadNoteByIdLocked(cleanId, includeDeleted = false)
+    }
+
+    override fun findNoteByTitle(title: String, includeArchived: Boolean): JarvisNote? = synchronized(lock) {
+        val q = title.trim()
+        if (q.isBlank()) return null
+        val candidates = _notes.value.filter { !it.deleted && (includeArchived || !it.archived) }
+        candidates.firstOrNull { it.title.equals(q, ignoreCase = true) }
+            ?: candidates.firstOrNull { it.title.startsWith(q, ignoreCase = true) }
+            ?: candidates.firstOrNull { it.title.contains(q, ignoreCase = true) }
+            ?: candidates.firstOrNull { q.contains(it.title, ignoreCase = true) && it.title.length >= 3 }
+    }
+
+    override fun listNotes(
+        notebook: String?,
+        query: String?,
+        includeArchived: Boolean
+    ): List<JarvisNote> = synchronized(lock) {
+        val nb = notebook?.trim()?.takeIf { it.isNotEmpty() }
+        val q = query?.trim()?.takeIf { it.isNotEmpty() }
+        val base = _notes.value.filter { note ->
+            !note.deleted &&
+                (includeArchived || !note.archived) &&
+                (nb == null || note.notebook.equals(nb, ignoreCase = true))
+        }
+        if (q == null) {
+            base.sortedWith(compareByDescending<JarvisNote> { it.pinned }.thenByDescending { it.updatedAtMs })
+        } else {
+            rankNotesByQuery(base, q)
+        }
+    }
+
+    override fun searchNotes(query: String, includeArchived: Boolean): List<JarvisNote> = synchronized(lock) {
+        val q = query.trim()
+        val base = _notes.value.filter { !it.deleted && (includeArchived || !it.archived) }
+        if (q.isBlank()) {
+            return base.sortedWith(compareByDescending<JarvisNote> { it.pinned }.thenByDescending { it.updatedAtMs })
+        }
+        rankNotesByQuery(base, q)
+    }
+
+    override fun deleteNote(noteId: String, triggerSync: Boolean): Boolean {
+        val cleanId = noteId.trim()
+        if (cleanId.isBlank()) return false
+        val deleted = synchronized(lock) {
+            val existing = loadNoteByIdLocked(cleanId, includeDeleted = true) ?: return false
+            if (existing.deleted) return false
+            val now = maxOf(System.currentTimeMillis(), existing.updatedAtMs + 1L)
+            val tombstone = existing.copy(
+                deleted = true,
+                pinned = false,
+                updatedAtMs = now
+            )
+            writeNoteLocked(tombstone)
+            _notes.value = loadVisibleNotes()
+            true
+        }
+        if (deleted && triggerSync) {
+            onSyncMutation?.invoke()
+        }
+        return deleted
+    }
+
+    private fun rankNotesByQuery(notes: List<JarvisNote>, query: String): List<JarvisNote> {
+        val qLower = query.lowercase()
+        val tokens = qLower.split(Regex("\\s+")).filter { it.length >= 2 }.ifEmpty { listOf(qLower) }
+        return notes.mapNotNull { note ->
+            val tLower = note.title.lowercase()
+            val nbLower = note.notebook.lowercase()
+            val tagsLower = note.tags.joinToString(" ").lowercase()
+            val bodyLower = note.contentMd.lowercase()
+            var score = 0
+            if (tLower == qLower) score += 100
+            else if (tLower.contains(qLower)) score += 60
+            if (nbLower == qLower) score += 35
+            if (tagsLower.contains(qLower)) score += 40
+            if (bodyLower.contains(qLower)) score += 25
+            for (tok in tokens) {
+                if (tLower.contains(tok)) score += 20
+                if (tagsLower.contains(tok)) score += 15
+                if (nbLower.contains(tok)) score += 10
+                if (bodyLower.contains(tok)) score += 8
+            }
+            if (score > 0) note to score else null
+        }
+            .sortedWith(
+                compareByDescending<Pair<JarvisNote, Int>> { it.second }
+                    .thenByDescending { it.first.pinned }
+                    .thenByDescending { it.first.updatedAtMs }
+            )
+            .map { it.first }
+    }
+
+    /** Exports memories, custom protocols, reminders (active + recent dismissals), mesh devices, token usage ledger, notes (active + soft-delete tombstones), global_config, and conversation_tail for N-device CRDT sync. */
     fun exportSyncSnapshot(meshId: String? = null): JSONObject = synchronized(lock) {
         val now = System.currentTimeMillis()
         val memArr = JSONArray()
@@ -620,12 +775,18 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
             loadAllTokenUsageRowsLocked()
         }
         val tokenUsageArr = MeshTokenUsageCrdt.exportToJsonArray(tokenUsageRows)
+        val notesArr = JSONArray()
+        val noteTombstoneCutoff = now - 30L * 24L * 60L * 60L * 1000L
+        loadAllNotesIncludingDeletedLocked()
+            .filter { !it.deleted || it.updatedAtMs >= noteTombstoneCutoff }
+            .forEach { n -> notesArr.put(n.toWireJson()) }
         val obj = JSONObject()
             .put("memories", memArr)
             .put("protocols", protoArr)
             .put("reminders", remArr)
             .put("devices", devicesArr)
             .put("token_usage", tokenUsageArr)
+            .put("notes", notesArr)
         loadMeshGlobalConfigLocked(MeshGlobalConfigRecord.DEFAULT_CONFIG_ID)?.takeIf { it.isValid() }?.let { gc ->
             obj.put("global_config", gc.toWireJson())
         }
@@ -642,6 +803,7 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         var updatedGlobal: MeshGlobalConfigRecord? = null
         var updatedConversationTail: MeshGlobalConfigRecord? = null
         val remotelyDismissedReminderIds = mutableListOf<Long>()
+        val remotelyUpdatedNotes = mutableListOf<JarvisNote>()
 
         synchronized(lock) {
             val db = dbHelper.writableDatabase
@@ -820,11 +982,29 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
                 }
             }
 
+            val notesArr = payload.optJSONArray("notes")
+            var notesChanged = false
+            if (notesArr != null && notesArr.length() > 0) {
+                val localNotesById = loadAllNotesIncludingDeletedLocked().associateBy { it.noteId }
+                val mergedNotes = MeshCrdtMerge.mergeNotes(localNotesById, notesArr)
+                for (changedId in mergedNotes.changedIds) {
+                    mergedNotes.merged[changedId]?.let { note ->
+                        writeNoteLocked(note)
+                        remotelyUpdatedNotes.add(note)
+                        changes++
+                        notesChanged = true
+                    }
+                }
+            }
+
             if (changes > 0) {
                 _memories.value = loadAllMemories()
                 _protocols.value = loadAllProtocols()
                 _reminders.value = loadActiveReminders()
                 _meshDevices.value = loadAllMeshDevices()
+                if (notesChanged) {
+                    _notes.value = loadVisibleNotes()
+                }
                 if (tokenUsageChanged) {
                     val targetMesh = activeMeshId?.trim()?.takeIf { it.isNotEmpty() } ?: this.activeMeshId.trim()
                     if (targetMesh.isNotEmpty()) {
@@ -839,6 +1019,9 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
 
         if (remotelyDismissedReminderIds.isNotEmpty()) {
             onRemindersDismissedRemotely?.invoke(remotelyDismissedReminderIds.distinct())
+        }
+        if (remotelyUpdatedNotes.isNotEmpty()) {
+            onNotesRemotelyUpdated?.invoke(remotelyUpdatedNotes.toList())
         }
         updatedGlobal?.let { gc -> onGlobalConfigRemotelyUpdated?.invoke(gc) }
         updatedConversationTail?.let { tail -> onConversationTailRemotelyUpdated?.invoke(tail) }
@@ -1176,6 +1359,104 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         byModelJson = cursor.getString(10).orEmpty().ifBlank { "{}" },
         resetEpochMs = cursor.getLong(11),
         updatedAtMs = cursor.getLong(12)
+    )
+
+    private fun writeNoteLocked(note: JarvisNote) {
+        val values = ContentValues().apply {
+            put("note_id", note.noteId)
+            put("title", note.title)
+            put("notebook", note.notebook.ifBlank { "Inbox" })
+            put("tags_json", JSONArray(note.tags).toString())
+            put("content_md", note.contentMd)
+            put("pinned", if (note.pinned) 1 else 0)
+            put("archived", if (note.archived) 1 else 0)
+            put("deleted", if (note.deleted) 1 else 0)
+            put("source_context", note.sourceContext)
+            put("created_at_ms", note.createdAtMs)
+            put("updated_at_ms", note.updatedAtMs)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict(
+            JarvisDatabaseHelper.TABLE_NOTES,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    private fun loadNoteByIdLocked(noteId: String, includeDeleted: Boolean): JarvisNote? {
+        val db = dbHelper.readableDatabase
+        val deletedClause = if (includeDeleted) "" else " AND deleted = 0"
+        return runCatching {
+            db.rawQuery(
+                """
+                SELECT note_id, title, notebook, tags_json, content_md, pinned, archived, deleted,
+                       source_context, created_at_ms, updated_at_ms
+                FROM ${JarvisDatabaseHelper.TABLE_NOTES}
+                WHERE note_id = ?$deletedClause
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(noteId)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) readNoteRow(cursor) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun loadVisibleNotes(): List<JarvisNote> {
+        val list = mutableListOf<JarvisNote>()
+        val db = dbHelper.readableDatabase
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT note_id, title, notebook, tags_json, content_md, pinned, archived, deleted,
+                       source_context, created_at_ms, updated_at_ms
+                FROM ${JarvisDatabaseHelper.TABLE_NOTES}
+                WHERE deleted = 0
+                ORDER BY pinned DESC, updated_at_ms DESC
+                """.trimIndent(),
+                null
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(readNoteRow(cursor))
+                }
+            }
+        }
+        return list
+    }
+
+    private fun loadAllNotesIncludingDeletedLocked(): List<JarvisNote> {
+        val list = mutableListOf<JarvisNote>()
+        val db = dbHelper.readableDatabase
+        runCatching {
+            db.rawQuery(
+                """
+                SELECT note_id, title, notebook, tags_json, content_md, pinned, archived, deleted,
+                       source_context, created_at_ms, updated_at_ms
+                FROM ${JarvisDatabaseHelper.TABLE_NOTES}
+                ORDER BY updated_at_ms DESC
+                """.trimIndent(),
+                null
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(readNoteRow(cursor))
+                }
+            }
+        }
+        return list
+    }
+
+    private fun readNoteRow(cursor: android.database.Cursor): JarvisNote = JarvisNote(
+        noteId = cursor.getString(0),
+        title = cursor.getString(1).orEmpty().ifBlank { "Untitled Note" },
+        notebook = cursor.getString(2).orEmpty().ifBlank { "Inbox" },
+        tags = JarvisNote.normalizeTagsList(cursor.getString(3)),
+        contentMd = cursor.getString(4).orEmpty(),
+        pinned = cursor.getInt(5) != 0,
+        archived = cursor.getInt(6) != 0,
+        deleted = cursor.getInt(7) != 0,
+        sourceContext = cursor.getString(8).orEmpty(),
+        createdAtMs = cursor.getLong(9),
+        updatedAtMs = cursor.getLong(10)
     )
 
     private fun serializeTraces(traces: List<ToolExecutionTrace>): String {

@@ -158,6 +158,20 @@ class JarvisDatabase:
                     PRIMARY KEY (mesh_id, device_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS notes (
+                    note_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    notebook TEXT NOT NULL DEFAULT 'Inbox',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    content_md TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    source_context TEXT NOT NULL DEFAULT '',
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS audit_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp_ms INTEGER NOT NULL,
@@ -403,6 +417,282 @@ class JarvisDatabase:
                 )
             else:
                 return False
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # --- Smart Notes (CRDT Mesh-Synced Markdown Notes, v6.2.0) ---
+
+    @classmethod
+    def _normalize_note_tags(cls, raw: Any) -> list[str]:
+        items: list[str] = []
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                items = cls._decode_json_list(stripped)
+            else:
+                items = [part.strip() for part in stripped.split(",")]
+        elif isinstance(raw, (list, tuple, set)):
+            items = [str(x).strip() for x in raw if x is not None]
+        else:
+            items = [str(raw).strip()]
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            clean = item.strip().lstrip("#").strip()
+            if not clean:
+                continue
+            low = clean.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            out.append(clean[:40])
+            if len(out) >= 24:
+                break
+        return out
+
+    @classmethod
+    def _row_to_note(cls, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        tags_list = cls._normalize_note_tags(d.get("tags_json"))
+        tags_json = json.dumps(tags_list, ensure_ascii=False)
+        return {
+            "note_id": str(d.get("note_id") or ""),
+            "title": str(d.get("title") or "Untitled Note"),
+            "notebook": str(d.get("notebook") or "Inbox") or "Inbox",
+            "tags_json": tags_json,
+            "tags": tags_list,
+            "content_md": str(d.get("content_md") or ""),
+            "pinned": 1 if int(d.get("pinned") or 0) else 0,
+            "archived": 1 if int(d.get("archived") or 0) else 0,
+            "deleted": 1 if int(d.get("deleted") or 0) else 0,
+            "source_context": str(d.get("source_context") or ""),
+            "created_at_ms": int(d.get("created_at_ms") or 0),
+            "updated_at_ms": int(d.get("updated_at_ms") or 0),
+        }
+
+    def upsert_note(
+        self,
+        note_id: str | None,
+        title: str,
+        content_md: str,
+        notebook: str = "Inbox",
+        tags: Any = None,
+        pinned: bool | int = False,
+        archived: bool | int = False,
+        source_context: str = "",
+        updated_at_ms: int | None = None,
+        created_at_ms: int | None = None,
+    ) -> dict[str, Any]:
+        nid = str(note_id or "").strip() or f"note_{uuid.uuid4().hex[:12]}"
+        clean_title = str(title or "").strip()[:160] or "Untitled Note"
+        clean_notebook = str(notebook or "").strip()[:80] or "Inbox"
+        clean_content = str(content_md if content_md is not None else "")
+        clean_tags = self._normalize_note_tags(tags)
+        tags_json = json.dumps(clean_tags, ensure_ascii=False)
+        pin_int = 1 if bool(pinned) else 0
+        arch_int = 1 if bool(archived) else 0
+        clean_src = str(source_context or "").strip()[:240]
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT created_at_ms, updated_at_ms FROM notes WHERE note_id = ?",
+                (nid,),
+            ).fetchone()
+            now = _now_ms()
+            if updated_at_ms is not None:
+                upd_ts = int(updated_at_ms)
+            elif existing is not None:
+                upd_ts = max(now, int(existing["updated_at_ms"] or 0) + 1)
+            else:
+                upd_ts = now
+
+            if created_at_ms is not None and int(created_at_ms) > 0:
+                cre_ts = int(created_at_ms)
+            elif existing is not None and int(existing["created_at_ms"] or 0) > 0:
+                cre_ts = int(existing["created_at_ms"])
+            else:
+                cre_ts = upd_ts
+
+            self._conn.execute(
+                """
+                INSERT INTO notes (
+                    note_id, title, notebook, tags_json, content_md,
+                    pinned, archived, deleted, source_context, created_at_ms, updated_at_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(note_id) DO UPDATE SET
+                    title = excluded.title,
+                    notebook = excluded.notebook,
+                    tags_json = excluded.tags_json,
+                    content_md = excluded.content_md,
+                    pinned = excluded.pinned,
+                    archived = excluded.archived,
+                    deleted = 0,
+                    source_context = excluded.source_context,
+                    updated_at_ms = excluded.updated_at_ms
+                WHERE excluded.updated_at_ms >= notes.updated_at_ms
+                """,
+                (
+                    nid,
+                    clean_title,
+                    clean_notebook,
+                    tags_json,
+                    clean_content,
+                    pin_int,
+                    arch_int,
+                    clean_src,
+                    cre_ts,
+                    upd_ts,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM notes WHERE note_id = ?", (nid,)).fetchone()
+            return self._row_to_note(row) if row else {
+                "note_id": nid,
+                "title": clean_title,
+                "notebook": clean_notebook,
+                "tags_json": tags_json,
+                "tags": clean_tags,
+                "content_md": clean_content,
+                "pinned": pin_int,
+                "archived": arch_int,
+                "deleted": 0,
+                "source_context": clean_src,
+                "created_at_ms": cre_ts,
+                "updated_at_ms": upd_ts,
+            }
+
+    def get_note(self, note_id: str, include_deleted: bool = False) -> dict[str, Any] | None:
+        nid = str(note_id or "").strip()
+        if not nid:
+            return None
+        with self._lock:
+            q = "SELECT * FROM notes WHERE note_id = ?" + ("" if include_deleted else " AND deleted = 0")
+            row = self._conn.execute(q, (nid,)).fetchone()
+            return self._row_to_note(row) if row else None
+
+    def find_note_by_title(self, title: str) -> dict[str, Any] | None:
+        clean = str(title or "").strip().lower()
+        if not clean:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM notes
+                WHERE deleted = 0 AND LOWER(TRIM(title)) = ?
+                ORDER BY archived ASC, pinned DESC, updated_at_ms DESC
+                LIMIT 1
+                """,
+                (clean,),
+            ).fetchone()
+            if row is not None:
+                return self._row_to_note(row)
+            row = self._conn.execute(
+                """
+                SELECT * FROM notes
+                WHERE deleted = 0 AND LOWER(title) LIKE ?
+                ORDER BY archived ASC, pinned DESC, updated_at_ms DESC
+                LIMIT 1
+                """,
+                (f"%{clean}%",),
+            ).fetchone()
+            return self._row_to_note(row) if row else None
+
+    def list_notes(
+        self,
+        notebook: str | None = None,
+        query: str | None = None,
+        include_archived: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(500, int(limit or 100)))
+        clauses: list[str] = ["deleted = 0"]
+        params: list[Any] = []
+        if not include_archived:
+            clauses.append("archived = 0")
+        nb = str(notebook or "").strip()
+        if nb and nb.lower() != "all":
+            clauses.append("LOWER(notebook) = ?")
+            params.append(nb.lower())
+        q = str(query or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(LOWER(title) LIKE ? OR LOWER(notebook) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(content_md) LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+        params.append(lim)
+        sql = f"SELECT * FROM notes WHERE {' AND '.join(clauses)} ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?"
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_note(r) for r in rows]
+
+    def search_notes(self, query: str, limit: int = 25) -> list[dict[str, Any]]:
+        clean = str(query or "").strip().lower()
+        lim = max(1, min(200, int(limit or 25)))
+        if not clean:
+            return self.list_notes(include_archived=False, limit=lim)
+        like = f"%{clean}%"
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM notes
+                WHERE deleted = 0
+                  AND (LOWER(title) LIKE ? OR LOWER(notebook) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(content_md) LIKE ?)
+                ORDER BY
+                    CASE WHEN LOWER(title) LIKE ? THEN 0 ELSE 1 END ASC,
+                    pinned DESC,
+                    updated_at_ms DESC
+                LIMIT ?
+                """,
+                (like, like, like, like, like, lim),
+            ).fetchall()
+            if rows:
+                return [self._row_to_note(r) for r in rows]
+            tokens = [t for t in clean.split() if t]
+            if len(tokens) > 1:
+                tok_clauses = [
+                    "(LOWER(title) LIKE ? OR LOWER(notebook) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(content_md) LIKE ?)"
+                    for _ in tokens
+                ]
+                tok_params: list[Any] = []
+                for t in tokens:
+                    tl = f"%{t}%"
+                    tok_params.extend([tl, tl, tl, tl])
+                tok_params.append(lim)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT * FROM notes
+                    WHERE deleted = 0 AND {' AND '.join(tok_clauses)}
+                    ORDER BY pinned DESC, updated_at_ms DESC
+                    LIMIT ?
+                    """,
+                    tuple(tok_params),
+                ).fetchall()
+                return [self._row_to_note(r) for r in rows]
+            return []
+
+    def delete_note(self, note_id: str, updated_at_ms: int | None = None) -> bool:
+        nid = str(note_id or "").strip()
+        if not nid:
+            return False
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT updated_at_ms, deleted FROM notes WHERE note_id = ?",
+                (nid,),
+            ).fetchone()
+            if existing is None or int(existing["deleted"] or 0) != 0:
+                return False
+            prev_ts = int(existing["updated_at_ms"] or 0)
+            ts = int(updated_at_ms) if updated_at_ms is not None else max(_now_ms(), prev_ts + 1)
+            cur = self._conn.execute(
+                "UPDATE notes SET deleted = 1, updated_at_ms = ? WHERE note_id = ? AND deleted = 0",
+                (ts, nid),
+            )
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -1152,6 +1442,29 @@ class JarvisDatabase:
                         "SELECT sync_uid, title, message, trigger_at_ms, repeat_daily, is_briefing, active, dismissed_at_ms, updated_at_ms, deleted FROM reminders"
                     ).fetchall()
                 ],
+                "notes": [
+                    {
+                        "note_id": str(r["note_id"]),
+                        "title": str(r["title"]),
+                        "notebook": str(r["notebook"]),
+                        "tags_json": str(r["tags_json"]),
+                        "content_md": str(r["content_md"]),
+                        "pinned": 1 if int(r["pinned"] or 0) else 0,
+                        "archived": 1 if int(r["archived"] or 0) else 0,
+                        "deleted": 1 if int(r["deleted"] or 0) else 0,
+                        "source_context": str(r["source_context"] or ""),
+                        "created_at_ms": int(r["created_at_ms"] or 0),
+                        "updated_at_ms": int(r["updated_at_ms"] or 0),
+                    }
+                    for r in self._conn.execute(
+                        """
+                        SELECT note_id, title, notebook, tags_json, content_md,
+                               pinned, archived, deleted, source_context,
+                               created_at_ms, updated_at_ms
+                        FROM notes
+                        """
+                    ).fetchall()
+                ],
                 "devices": self.list_mesh_devices(include_revoked=True),
                 "global_config": gc_payload,
                 "conversation_tail": ct_payload,
@@ -1174,6 +1487,7 @@ class JarvisDatabase:
             "memories": 0,
             "protocols": 0,
             "reminders": 0,
+            "notes": 0,
             "devices": 0,
             "global_config": 0,
             "conversation_tail": 0,
@@ -1270,6 +1584,73 @@ class JarvisDatabase:
                     ),
                 )
                 merged["reminders"] += cur.rowcount
+
+            for n in payload.get("notes", []) or []:
+                if not isinstance(n, dict):
+                    continue
+                nid = str(n.get("note_id") or n.get("noteId") or "").strip()
+                if not nid:
+                    continue
+                remote_ts = int(n.get("updated_at_ms") or n.get("updatedAtMs") or 0)
+                if remote_ts <= 0:
+                    remote_ts = _now_ms()
+                created_ts = int(n.get("created_at_ms") or n.get("createdAtMs") or remote_ts)
+                if created_ts <= 0:
+                    created_ts = remote_ts
+                raw_tags = n.get("tags_json") if n.get("tags_json") is not None else n.get("tags")
+                tags_list = self._normalize_note_tags(raw_tags)
+                tags_json_str = json.dumps(tags_list, ensure_ascii=False)
+                title_str = str(n.get("title") or "Untitled Note").strip()[:160] or "Untitled Note"
+                notebook_str = str(n.get("notebook") or "Inbox").strip()[:80] or "Inbox"
+                content_str = str(
+                    n.get("content_md")
+                    if n.get("content_md") is not None
+                    else n.get("contentMd", "")
+                )
+                pinned_int = 1 if bool(n.get("pinned", 0)) else 0
+                archived_int = 1 if bool(n.get("archived", 0)) else 0
+                deleted_int = 1 if bool(n.get("deleted", 0)) else 0
+                source_ctx = str(n.get("source_context") or n.get("sourceContext") or "").strip()[:240]
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO notes (
+                        note_id, title, notebook, tags_json, content_md,
+                        pinned, archived, deleted, source_context, created_at_ms, updated_at_ms
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(note_id) DO UPDATE SET
+                        title = excluded.title,
+                        notebook = excluded.notebook,
+                        tags_json = excluded.tags_json,
+                        content_md = excluded.content_md,
+                        pinned = excluded.pinned,
+                        archived = excluded.archived,
+                        deleted = excluded.deleted,
+                        source_context = excluded.source_context,
+                        created_at_ms = CASE
+                            WHEN notes.created_at_ms > 0 AND excluded.created_at_ms > 0
+                                THEN MIN(notes.created_at_ms, excluded.created_at_ms)
+                            WHEN notes.created_at_ms > 0 THEN notes.created_at_ms
+                            ELSE excluded.created_at_ms
+                        END,
+                        updated_at_ms = excluded.updated_at_ms
+                    WHERE excluded.updated_at_ms > notes.updated_at_ms
+                    """,
+                    (
+                        nid,
+                        title_str,
+                        notebook_str,
+                        tags_json_str,
+                        content_str,
+                        pinned_int,
+                        archived_int,
+                        deleted_int,
+                        source_ctx,
+                        created_ts,
+                        remote_ts,
+                    ),
+                )
+                merged["notes"] += cur.rowcount
 
             for d in payload.get("devices", []) or []:
                 if not isinstance(d, dict):

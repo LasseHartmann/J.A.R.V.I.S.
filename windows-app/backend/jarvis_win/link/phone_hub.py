@@ -2329,6 +2329,12 @@ class PhoneLinkHub:
                 await self._emit_ui({"type": "mesh_devices_updated", "devices": self.list_mesh_devices_with_status()})
             if counts.get("reminders", 0) > 0:
                 await self._emit_ui({"type": "reminders_updated"})
+            if counts.get("notes", 0) > 0:
+                notes_mgr = getattr(self, "_notes_manager", None)
+                if notes_mgr is not None:
+                    await notes_mgr.on_external_sync_merge()
+                else:
+                    await self._emit_ui({"type": "notes_updated", "notes": self._sync.db.list_notes()})
             if counts.get("token_usage", 0) > 0 or currency_changed:
                 cur_s = self._settings_store.current
                 await self._emit_ui(

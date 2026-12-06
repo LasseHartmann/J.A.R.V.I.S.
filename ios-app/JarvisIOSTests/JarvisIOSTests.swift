@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.1.0")
+        XCTAssertEqual(devRec.appVersion, "6.2.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,421 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.1.0")
+        XCTAssertEqual(devRec.appVersion, "6.2.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
+    }
+
+    // MARK: - v6.2.0 (Build 41) Smart Notes Optimization Tests
+
+    func testV620NotesStoreCrudCrdtWireParityAndSettingsBackwardCompat() throws {
+        // 1. Backward-compatible JarvisSettings decoding & CryptoBootstrap global config sync
+        let legacyJson = Data("{\"userTitle\":\"Boss\"}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertEqual(decodedLegacy.userTitle, "Boss")
+        XCTAssertTrue(decodedLegacy.notesAutoShowWindow)
+
+        var customSettings = JarvisSettings()
+        customSettings.notesAutoShowWindow = false
+        let encodedSettings = try JSONEncoder().encode(customSettings)
+        let decodedCustom = try JSONDecoder().decode(JarvisSettings.self, from: encodedSettings)
+        XCTAssertFalse(decodedCustom.notesAutoShowWindow)
+
+        let suite = "com.jarvis.tests.v620cfg.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v620cfgsvc.\(UUID().uuidString)")
+        let globalPlaintext = CryptoBootstrap.buildGlobalConfigPlaintext(settings: customSettings, keychain: keychain)
+        XCTAssertEqual(globalPlaintext["notes_auto_show_window"] as? Bool, false)
+
+        // 2. JarvisStore CRUD, pinned sorting, search, soft-delete tombstones & exact cross-platform wire keys
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v620_notes_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let storeA = JarvisStore(fileURL: tmpDir.appendingPathComponent("store_a.json"))
+        let storeB = JarvisStore(fileURL: tmpDir.appendingPathComponent("store_b.json"))
+
+        let n1 = storeA.upsertNote(
+            noteId: "note_phys_01",
+            title: "Quantum Mechanics Lecture",
+            contentMd: "## Key Equations\n- Schrodinger equation\n- [ ] Review wavefunctions",
+            notebook: "Study",
+            tags: ["physics", "exam", "Physics"],
+            pinned: false,
+            sourceContext: "screen",
+            updatedAtMs: 1_000
+        )
+        XCTAssertEqual(n1.noteId, "note_phys_01")
+        XCTAssertEqual(n1.notebook, "Study")
+        XCTAssertEqual(n1.tags, ["physics", "exam"])
+
+        let n2 = storeA.upsertNote(
+            noteId: "note_plan_02",
+            title: "Weekly Sprint Checklist",
+            contentMd: "- [ ] Ship v6.2.0\n- [x] Audit Swift 5.9",
+            notebook: "Work",
+            tags: ["release"],
+            pinned: true,
+            sourceContext: "text",
+            updatedAtMs: 900
+        )
+        XCTAssertTrue(n2.pinned)
+
+        // Pinned note sorts first even with older updatedAtMs
+        let allListed = storeA.listNotes()
+        XCTAssertEqual(allListed.count, 2)
+        XCTAssertEqual(allListed.first?.noteId, "note_plan_02")
+
+        // Notebook & query filtering + findNoteByTitle + searchNotes
+        let studyNotes = storeA.listNotes(notebook: "study")
+        XCTAssertEqual(studyNotes.count, 1)
+        XCTAssertEqual(studyNotes.first?.noteId, "note_phys_01")
+        XCTAssertEqual(storeA.findNoteByTitle("quantum mechanics")?.noteId, "note_phys_01")
+        XCTAssertEqual(storeA.searchNotes(query: "wavefunctions").first?.noteId, "note_phys_01")
+
+        // Exact cross-platform wire keys (Windows / Android / iOS parity)
+        let wire = n1.toWireDict()
+        XCTAssertEqual(wire["note_id"] as? String, "note_phys_01")
+        XCTAssertEqual(wire["title"] as? String, "Quantum Mechanics Lecture")
+        XCTAssertEqual(wire["notebook"] as? String, "Study")
+        XCTAssertEqual(wire["content_md"] as? String, n1.contentMd)
+        XCTAssertEqual(wire["source_context"] as? String, "screen")
+        XCTAssertEqual(wire["created_at_ms"] as? Int64, 1_000)
+        XCTAssertEqual(wire["updated_at_ms"] as? Int64, 1_000)
+        XCTAssertNotNil(wire["pinned"])
+        XCTAssertNotNil(wire["archived"])
+        XCTAssertNotNil(wire["deleted"])
+        let tagsJsonStr = try XCTUnwrap(wire["tags_json"] as? String)
+        XCTAssertTrue(tagsJsonStr.contains("physics"))
+        XCTAssertTrue(tagsJsonStr.contains("exam"))
+
+        let roundTripped = try XCTUnwrap(JarvisNote.fromWireDict(wire))
+        XCTAssertEqual(roundTripped, n1)
+
+        // 3. CRDT Snapshot Export & LWW Merge + Delete Tombstone Propagation
+        let snapA = storeA.exportSyncSnapshot()
+        let exportedNotes = try XCTUnwrap(snapA["notes"] as? [[String: Any]])
+        XCTAssertEqual(exportedNotes.count, 2)
+
+        let merge1 = storeB.mergeSyncSnapshotDetailed(snapA)
+        XCTAssertTrue(merge1.notesChanged)
+        XCTAssertGreaterThanOrEqual(merge1.changedCount, 2)
+        XCTAssertEqual(storeB.listNotes().count, 2)
+
+        // Stale remote overwrite is rejected (LWW)
+        let staleNoteDict: [String: Any] = [
+            "note_id": "note_phys_01",
+            "title": "Stale Title",
+            "notebook": "Inbox",
+            "tags_json": "[]",
+            "content_md": "Stale body",
+            "pinned": 0,
+            "archived": 0,
+            "deleted": 0,
+            "source_context": "text",
+            "created_at_ms": Int64(500),
+            "updated_at_ms": Int64(999)
+        ]
+        let staleOutcome = storeB.mergeSyncSnapshotDetailed(["notes": [staleNoteDict]])
+        XCTAssertFalse(staleOutcome.notesChanged)
+        XCTAssertEqual(storeB.getNote(noteId: "note_phys_01")?.title, "Quantum Mechanics Lecture")
+
+        // Newer remote update wins
+        let newerNoteDict: [String: Any] = [
+            "note_id": "note_phys_01",
+            "title": "Quantum Mechanics Lecture (Updated)",
+            "notebook": "Study",
+            "tags_json": "[\"physics\",\"updated\"]",
+            "content_md": "## Key Equations\n- Dirac notation",
+            "pinned": 1,
+            "archived": 0,
+            "deleted": 0,
+            "source_context": "camera",
+            "created_at_ms": Int64(1_000),
+            "updated_at_ms": Int64(2_500)
+        ]
+        let newerOutcome = storeB.mergeSyncSnapshotDetailed(["notes": [newerNoteDict]])
+        XCTAssertTrue(newerOutcome.notesChanged)
+        let mergedNote = try XCTUnwrap(storeB.getNote(noteId: "note_phys_01"))
+        XCTAssertEqual(mergedNote.title, "Quantum Mechanics Lecture (Updated)")
+        XCTAssertTrue(mergedNote.pinned)
+        XCTAssertEqual(mergedNote.tags, ["physics", "updated"])
+
+        // Soft-delete tombstone on storeA propagates to storeB via CRDT merge
+        XCTAssertTrue(storeA.deleteNote(noteId: "note_plan_02"))
+        XCTAssertNil(storeA.getNote(noteId: "note_plan_02"))
+        let snapAfterDelete = storeA.exportSyncSnapshot()
+        let delMerge = storeB.mergeSyncSnapshotDetailed(snapAfterDelete)
+        XCTAssertTrue(delMerge.notesChanged)
+        XCTAssertNil(storeB.getNote(noteId: "note_plan_02"))
+        let tombstoneB = try XCTUnwrap(storeB.getNote(noteId: "note_plan_02", includeDeleted: true))
+        XCTAssertTrue(tombstoneB.deleted)
+    }
+
+    func testV620MarkdownHelperWindowStoreUndoRedoAndTools() async throws {
+        // 1. NotesMarkdownHelper: smartAppendMarkdown, toggleCheckbox, parseLines, parseAdaptJson
+        let appendedBullets = NotesMarkdownHelper.smartAppendMarkdown(
+            existing: "- Alpha",
+            addition: "Alpha\nBeta",
+            formatStyle: "bullets"
+        )
+        XCTAssertTrue(appendedBullets.contains("- Alpha"))
+        XCTAssertTrue(appendedBullets.contains("- Beta"))
+        XCTAssertEqual(appendedBullets.components(separatedBy: "Alpha").count - 1, 1)
+
+        let checklistMd = NotesMarkdownHelper.smartAppendMarkdown(
+            existing: "",
+            addition: "Pack passport\nCharge iPad",
+            formatStyle: "checklist"
+        )
+        XCTAssertEqual(checklistMd, "- [ ] Pack passport\n- [ ] Charge iPad")
+
+        let toggledOnce = NotesMarkdownHelper.toggleCheckbox(in: checklistMd, lineIndex: 1)
+        XCTAssertEqual(toggledOnce, "- [ ] Pack passport\n- [x] Charge iPad")
+        let toggledTwice = NotesMarkdownHelper.toggleCheckbox(in: toggledOnce, lineIndex: 1)
+        XCTAssertEqual(toggledTwice, "- [ ] Pack passport\n- [ ] Charge iPad")
+
+        let sampleDoc = "# Main\n## Sub\n- [ ] Task A\n- [x] Task B\n- Bullet\n> Quote\n```\nlet x = 1\n```\nParagraph"
+        let parsedLines = NotesMarkdownHelper.parseLines(sampleDoc)
+        XCTAssertEqual(parsedLines.count, 10)
+        XCTAssertEqual(parsedLines[0].kind, .heading(level: 1))
+        XCTAssertEqual(parsedLines[1].kind, .heading(level: 2))
+        XCTAssertEqual(parsedLines[2].kind, .checkbox(checked: false))
+        XCTAssertEqual(parsedLines[3].kind, .checkbox(checked: true))
+        XCTAssertEqual(parsedLines[4].kind, .bullet)
+        XCTAssertEqual(parsedLines[5].kind, .quote)
+        XCTAssertEqual(parsedLines[7].kind, .code)
+        XCTAssertEqual(parsedLines[9].kind, .paragraph)
+
+        let fencedAdapt = "```json\n{\"title\":\"Adapted Title\",\"content_md\":\"## Notes\\n- Merged fact\",\"summary\":\"Merged 1 item\"}\n```"
+        let adaptedParsed = try XCTUnwrap(NotesMarkdownHelper.parseAdaptJson(fencedAdapt))
+        XCTAssertEqual(adaptedParsed.title, "Adapted Title")
+        XCTAssertEqual(adaptedParsed.contentMd, "## Notes\n- Merged fact")
+        XCTAssertEqual(adaptedParsed.summary, "Merged 1 item")
+        XCTAssertNil(NotesMarkdownHelper.parseAdaptJson("not json at all"))
+
+        // 2. NotesWindowStore: 20-step Undo/Redo, active working note, window geometry & export
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v620_win_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let backingStore = JarvisStore(fileURL: tmpDir.appendingPathComponent("notes.json"))
+        let notesWin = await NotesWindowStore(store: backingStore)
+        await notesWin.updateWorkspaceSize(CGSize(width: 430.0, height: 860.0))
+
+        let created = await notesWin.createNote(
+            title: "Lab Notebook",
+            contentMd: "- [ ] Step 0",
+            notebook: "Science",
+            tags: ["lab"],
+            showWindow: true
+        )
+        let isOpenNow = await notesWin.isWindowOpen
+        let activeIdNow = await notesWin.activeNoteId
+        XCTAssertTrue(isOpenNow)
+        XCTAssertEqual(activeIdNow, created.noteId)
+
+        // Push 24 edits to verify 20-step undo cap
+        for step in 1...24 {
+            _ = await notesWin.saveManualEdit(
+                noteId: created.noteId,
+                title: "Lab Notebook v\(step)",
+                contentMd: "- [ ] Step \(step)",
+                pushUndo: true
+            )
+        }
+        let canUndoBefore = await notesWin.canUndo(noteId: created.noteId)
+        let canRedoBefore = await notesWin.canRedo(noteId: created.noteId)
+        XCTAssertTrue(canUndoBefore)
+        XCTAssertFalse(canRedoBefore)
+
+        var undoSteps = 0
+        while await notesWin.undo(noteId: created.noteId) != nil {
+            undoSteps += 1
+        }
+        XCTAssertEqual(undoSteps, 20)
+        let noteAfter20Undos = backingStore.getNote(noteId: created.noteId)
+        XCTAssertEqual(noteAfter20Undos?.contentMd, "- [ ] Step 4")
+
+        let redone = await notesWin.redo(noteId: created.noteId)
+        XCTAssertEqual(redone?.contentMd, "- [ ] Step 5")
+
+        // Checkbox toggle via window store
+        let toggledNote = await notesWin.toggleCheckbox(noteId: created.noteId, lineIndex: 0)
+        XCTAssertEqual(toggledNote?.contentMd, "- [x] Step 5")
+
+        // Window bounds clamping (min 240x240..workspace)
+        await notesWin.resizeWindow(width: 100.0, height: 120.0)
+        let clampedSmall = await notesWin.windowBounds
+        XCTAssertGreaterThanOrEqual(clampedSmall.width, 240.0)
+        XCTAssertGreaterThanOrEqual(clampedSmall.height, 240.0)
+
+        await notesWin.moveWindow(x: 9999.0, y: -200.0)
+        let clampedPos = await notesWin.windowBounds
+        XCTAssertLessThanOrEqual(clampedPos.x + clampedPos.width, 430.0)
+        XCTAssertGreaterThanOrEqual(clampedPos.y, 8.0)
+
+        await notesWin.toggleMinimized()
+        let minimizedFlag = await notesWin.isMinimized
+        XCTAssertTrue(minimizedFlag)
+        await notesWin.closeWindow()
+        let openAfterClose = await notesWin.isWindowOpen
+        XCTAssertFalse(openAfterClose)
+
+        // 3. TakeNoteTool & ManageNotesTool end-to-end execution
+        let suite = "com.jarvis.tests.v620tools.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v620toolssvc.\(UUID().uuidString)")
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: backingStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(provider: .gemini, apiKey: "", model: GeminiModel.hydrogen.rawValue) },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {},
+            lastAssistantReplyProvider: { "Photosynthesis converts CO2 and H2O into glucose using light energy." }
+        )
+
+        let takeTool = TakeNoteTool(notesStore: notesWin)
+        let manageTool = ManageNotesTool(notesStore: notesWin)
+
+        let createArgs: [String: Any] = [
+            "mode": "create",
+            "source": "text",
+            "title": "Biology Study",
+            "notebook": "Study",
+            "tags": "bio,exam",
+            "format_style": "checklist",
+            "content": "Review chloroplasts\nPractice light reactions",
+            "show_window": true
+        ]
+        let createOut = await takeTool.execute(args: createArgs, ctx: ctx)
+        XCTAssertTrue(createOut.success)
+        let openAfterTake = await notesWin.isWindowOpen
+        let bioNote = await notesWin.activeNote
+        XCTAssertTrue(openAfterTake)
+        XCTAssertEqual(bioNote?.title, "Biology Study")
+        XCTAssertEqual(bioNote?.notebook, "Study")
+        XCTAssertTrue(bioNote?.contentMd.contains("- [ ] Review chloroplasts") == true)
+
+        // Capture last_reply into active note
+        let replyArgs: [String: Any] = [
+            "mode": "append",
+            "source": "last_reply",
+            "format_style": "bullets",
+            "show_window": true
+        ]
+        let replyOut = await takeTool.execute(args: replyArgs, ctx: ctx)
+        XCTAssertTrue(replyOut.success)
+        let updatedBio = await notesWin.activeNote
+        XCTAssertTrue(updatedBio?.contentMd.contains("Photosynthesis converts CO2") == true)
+
+        // ManageNotesTool: list, search, read, rename, pin, undo, redo, export, close_window, delete
+        let listOut = await manageTool.execute(args: ["action": "list", "notebook": "Study"], ctx: ctx)
+        XCTAssertTrue(listOut.success)
+        XCTAssertTrue(listOut.message.contains("Biology Study"))
+
+        let searchOut = await manageTool.execute(args: ["action": "search", "query": "chloroplasts"], ctx: ctx)
+        XCTAssertTrue(searchOut.success)
+        XCTAssertTrue(searchOut.message.contains("Biology Study"))
+
+        let readOut = await manageTool.execute(args: ["action": "read", "title": "Biology Study"], ctx: ctx)
+        XCTAssertTrue(readOut.success)
+        XCTAssertTrue(readOut.message.contains("Photosynthesis"))
+
+        let renameOut = await manageTool.execute(args: ["action": "rename", "new_title": "Biology Exam Prep"], ctx: ctx)
+        XCTAssertTrue(renameOut.success)
+        let renamedBio = await notesWin.activeNote
+        XCTAssertEqual(renamedBio?.title, "Biology Exam Prep")
+
+        let pinOut = await manageTool.execute(args: ["action": "pin"], ctx: ctx)
+        XCTAssertTrue(pinOut.success)
+        let pinnedBio = await notesWin.activeNote
+        XCTAssertEqual(pinnedBio?.pinned, true)
+
+        let undoOut = await manageTool.execute(args: ["action": "undo"], ctx: ctx)
+        XCTAssertTrue(undoOut.success)
+        let undoneBio = await notesWin.activeNote
+        XCTAssertEqual(undoneBio?.title, "Biology Study")
+
+        let redoOut = await manageTool.execute(args: ["action": "redo"], ctx: ctx)
+        XCTAssertTrue(redoOut.success)
+        let redoneBio = await notesWin.activeNote
+        XCTAssertEqual(redoneBio?.title, "Biology Exam Prep")
+
+        let exportOut = await manageTool.execute(args: ["action": "export"], ctx: ctx)
+        XCTAssertTrue(exportOut.success)
+        XCTAssertTrue(exportOut.message.contains("# Biology Exam Prep"))
+
+        let closeOut = await manageTool.execute(args: ["action": "close_window"], ctx: ctx)
+        XCTAssertTrue(closeOut.success)
+        let isOpenAfterClose = await notesWin.isWindowOpen
+        XCTAssertFalse(isOpenAfterClose)
+
+        let openArgs: [String: Any] = [
+            "action": "open",
+            "title": "Biology Exam Prep",
+            "position": "center",
+            "width": 320.0,
+            "height": 380.0
+        ]
+        let openOut = await manageTool.execute(args: openArgs, ctx: ctx)
+        XCTAssertTrue(openOut.success)
+        let isOpenAfterReopen = await notesWin.isWindowOpen
+        XCTAssertTrue(isOpenAfterReopen)
+
+        let delOut = await manageTool.execute(args: ["action": "delete", "title": "Biology Exam Prep"], ctx: ctx)
+        XCTAssertTrue(delOut.success)
+        XCTAssertNil(backingStore.findNoteByTitle("Biology Exam Prep"))
+    }
+
+    func testV620RegistrationLiveCapPersonaDoctrineAndSemver() async throws {
+        let suite = "com.jarvis.tests.v620reg.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v620regsvc.\(UUID().uuidString)")
+
+        let overlayStore = await VisualOverlayStore()
+        let canvasStore = await ImageCanvasStore()
+        let appStore = await WebAppWindowStore()
+        let defaultTools = await JarvisOrchestrator.makeDefaultTools(
+            overlayStore: overlayStore,
+            imageCanvasStore: canvasStore,
+            webAppStore: appStore
+        )
+        let registry = ToolRegistry(list: defaultTools, keychain: keychain) { JarvisSettings() }
+        XCTAssertNotNil(registry.tool(named: "take_note"))
+        XCTAssertNotNil(registry.tool(named: "manage_notes"))
+
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertTrue(curatedNames.contains("take_note"))
+        XCTAssertTrue(curatedNames.contains("manage_notes"))
+
+        let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
+        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
+        XCTAssertTrue(curatedSpecNames.contains("take_note"))
+        XCTAssertTrue(curatedSpecNames.contains("manage_notes"))
+
+        let personaPrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: false
+        )
+        XCTAssertTrue(personaPrompt.contains("take_note"))
+        XCTAssertTrue(personaPrompt.contains("manage_notes"))
+        XCTAssertTrue(personaPrompt.contains("take a note"))
+        XCTAssertTrue(personaPrompt.contains("mach eine Notiz"))
+        XCTAssertTrue(personaPrompt.contains("remember_fact"))
+
+        let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.2.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
 }

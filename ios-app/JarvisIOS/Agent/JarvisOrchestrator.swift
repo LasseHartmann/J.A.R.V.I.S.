@@ -22,6 +22,24 @@ private final class AtomicFlag: @unchecked Sendable {
     }
 }
 
+/// Synchronous lock-protected string safe to read/write across Sendable tool callbacks and async loops.
+private final class AtomicString: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = ""
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+}
+
 /// Thread-safe bridge incrementally streaming Gemini 4 text deltas through `StreamingLanguageTagFilter`
 /// and `SentenceChunker` into a pipelined `SpeechStreamSession` without capturing `@MainActor` state off-main.
 private final class TurnSpeechBridge: @unchecked Sendable {
@@ -382,6 +400,7 @@ final class JarvisOrchestrator: ObservableObject {
     let visualOverlayStore: VisualOverlayStore
     let imageCanvasStore: ImageCanvasStore
     let webAppStore: WebAppWindowStore
+    let notesWindowStore: NotesWindowStore
     private(set) var registry: ToolRegistry!
     private(set) var pcLink: PcLinkClient!
 
@@ -396,6 +415,7 @@ final class JarvisOrchestrator: ObservableObject {
     private var activeTurnToken: UInt64 = 0
     private var cancelRequested = false
     private let endConversationFlag = AtomicFlag()
+    private let latestAssistantReplyBox = AtomicString()
     private var endConversationRequested: Bool {
         get { endConversationFlag.get() }
         set { endConversationFlag.set(newValue) }
@@ -409,10 +429,13 @@ final class JarvisOrchestrator: ObservableObject {
     static func makeDefaultTools(
         overlayStore: VisualOverlayStore,
         imageCanvasStore: ImageCanvasStore? = nil,
-        webAppStore: WebAppWindowStore? = nil
+        webAppStore: WebAppWindowStore? = nil,
+        notesWindowStore: NotesWindowStore? = nil,
+        store: JarvisStore? = nil
     ) -> [any JarvisTool] {
         let canvasStore = imageCanvasStore ?? ImageCanvasStore()
         let appStore = webAppStore ?? WebAppWindowStore()
+        let resolvedNotesStore = notesWindowStore ?? NotesWindowStore(store: store ?? JarvisStore())
         return [
             GetDeviceDiagnosticsTool(),
             GetCalendarEventsTool(),
@@ -459,6 +482,8 @@ final class JarvisOrchestrator: ObservableObject {
             ControlImageWindowTool(store: canvasStore),
             OpenWebAppWindowTool(store: appStore),
             ControlWebAppWindowTool(store: appStore),
+            TakeNoteTool(notesStore: resolvedNotesStore),
+            ManageNotesTool(notesStore: resolvedNotesStore),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
             MeshRemoteTool(),
@@ -492,6 +517,8 @@ final class JarvisOrchestrator: ObservableObject {
         self.imageCanvasStore = canvasStore
         let appStore = WebAppWindowStore()
         self.webAppStore = appStore
+        let notesStore = NotesWindowStore(store: store)
+        self.notesWindowStore = notesStore
 
         self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
             Task { @MainActor [weak self] in
@@ -512,7 +539,9 @@ final class JarvisOrchestrator: ObservableObject {
         let allTools = Self.makeDefaultTools(
             overlayStore: overlayStore,
             imageCanvasStore: canvasStore,
-            webAppStore: appStore
+            webAppStore: appStore,
+            notesWindowStore: notesStore,
+            store: store
         )
         self.registry = ToolRegistry(list: allTools, keychain: keychain) { [keychain] in
             keychain.loadSettings()
@@ -537,6 +566,11 @@ final class JarvisOrchestrator: ObservableObject {
         self.store.onMutation = {
             link.pushSyncSnapshotAsync()
         }
+        self.store.onNotesMerged = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.notesWindowStore.reloadFromStore()
+            }
+        }
         link.onStatusChange = { [weak self] st in
             Task { @MainActor [weak self] in
                 self?.pcLinkStatus = st
@@ -548,6 +582,7 @@ final class JarvisOrchestrator: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.refreshMeshDevices()
                 self?.refreshMeshTokenUsage()
+                self?.notesWindowStore.reloadFromStore()
             }
         }
         link.onMeshEvent = { [weak self] msg in
@@ -795,6 +830,37 @@ final class JarvisOrchestrator: ObservableObject {
         }
     }
 
+    /// Quick UI capture action triggered from the floating Note Studio window (`+ Screen`, `+ Cam`, `+ Clipboard`).
+    func captureToActiveNote(source: String, cameraLens: String = "back") {
+        let lowerSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lens = (cameraLens.lowercased() == "front" || cameraLens.lowercased() == "selfie") ? "front" : "back"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.notesWindowStore.showStatusBanner("Capturing \(lowerSource)...")
+            let turnClient = self.buildGeminiClient()
+            let ctx = self.buildToolRuntimeContext(
+                turnSettings: self.settings,
+                turnClient: turnClient,
+                isLiveVoice: false
+            )
+            let tool = TakeNoteTool(notesStore: self.notesWindowStore)
+            var toolArgs: [String: Any] = [
+                "mode": "auto",
+                "source": lowerSource,
+                "camera": lens,
+                "show_window": true
+            ]
+            if let activeId = self.notesWindowStore.activeNoteId {
+                toolArgs["note_id"] = activeId
+            }
+            let result = await tool.execute(args: toolArgs, ctx: ctx)
+            if !result.success {
+                self.notesWindowStore.showStatusBanner(result.message)
+                self.showToast(result.message)
+            }
+        }
+    }
+
     func refreshMeshDevices() {
         let selfId = settings.deviceId
         let onlineIds = pcLink.onlineDeviceIds()
@@ -900,6 +966,7 @@ final class JarvisOrchestrator: ObservableObject {
             || prev.customSystemNotes != next.customSystemNotes
             || prev.maxAgentSteps != next.maxAgentSteps
             || prev.costCurrency != next.costCurrency
+            || prev.notesAutoShowWindow != next.notesAutoShowWindow
 
         let selfProfileChanged = prev.deviceName != next.deviceName
             || prev.deviceType != next.deviceType
@@ -1716,6 +1783,7 @@ final class JarvisOrchestrator: ObservableObject {
                 }
             }
             if !result.outputTranscript.isEmpty {
+                latestAssistantReplyBox.set(result.outputTranscript)
                 messages.append(ChatMessage(isUser: false, text: result.outputTranscript))
                 if turnSettings.conversationContinuityEnabled {
                     linkRef.publishConversationTurn(role: "assistant", text: result.outputTranscript)
@@ -1775,6 +1843,7 @@ final class JarvisOrchestrator: ObservableObject {
         let linkRef = pcLink!
         let turnPcUrl = linkRef.activeBaseUrl()
         let endFlag = endConversationFlag
+        let replyBox = latestAssistantReplyBox
         return ToolRuntimeContext(
             keychain: keychain,
             store: store,
@@ -1833,6 +1902,9 @@ final class JarvisOrchestrator: ObservableObject {
             },
             onEndConversationRequested: {
                 endFlag.set(true)
+            },
+            lastAssistantReplyProvider: {
+                replyBox.get()
             }
         )
     }
@@ -1922,6 +1994,7 @@ final class JarvisOrchestrator: ObservableObject {
             let finalReply = ok
                 ? (sanitized.isEmpty ? "Completed on \(remote.name)." : sanitized)
                 : "[\(remote.name)] \(sanitized.isEmpty ? "Remote directive failed." : sanitized)"
+            latestAssistantReplyBox.set(finalReply)
             messages.append(ChatMessage(isUser: false, text: finalReply))
             if messages.count > 40 { messages.removeFirst(messages.count - 40) }
 
@@ -1963,6 +2036,7 @@ final class JarvisOrchestrator: ObservableObject {
                 rmsLevel = 0
                 refreshForegroundWakeMonitor()
             }
+            latestAssistantReplyBox.set(reflex.reply)
             messages.append(ChatMessage(isUser: true, text: clean))
             messages.append(ChatMessage(isUser: false, text: reflex.reply))
             if messages.count > 40 { messages.removeFirst(messages.count - 40) }
@@ -2428,6 +2502,9 @@ final class JarvisOrchestrator: ObservableObject {
         }
 
         if !finalReply.isEmpty && !cancelRequested {
+            if !encounteredError {
+                latestAssistantReplyBox.set(finalReply)
+            }
             messages.append(ChatMessage(isUser: false, text: finalReply))
             if messages.count > 40 { messages.removeFirst(messages.count - 40) }
             if !encounteredError && turnSettings.conversationContinuityEnabled {

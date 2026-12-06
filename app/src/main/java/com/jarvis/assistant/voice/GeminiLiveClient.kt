@@ -868,9 +868,10 @@ class GeminiLiveClient(
             "control_image_window",
             "open_web_app_window",
             "control_web_app_window",
+            "take_note",
+            "manage_notes",
             "open_app",
             "play_music",
-            "switch_spotify_device",
             "send_whatsapp",
             "navigate_to",
             "set_volume",
@@ -887,8 +888,7 @@ class GeminiLiveClient(
             "mesh_remote_tool",
             "mesh_list_remote_tools",
             "mesh_remote_session",
-            "mesh_intercom_announce",
-            "mesh_handoff_media"
+            "mesh_intercom_announce"
         )
 
         val CURATED_LIVE_TOOL_NAMES: List<String> get() = CURATED_LIVE_TOOL_PRIORITY

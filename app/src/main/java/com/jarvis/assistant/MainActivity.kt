@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
             val settings by viewModel.settings.collectAsState()
             val telemetry by viewModel.telemetry.collectAsState()
             val memories by viewModel.memories.collectAsState()
+            val notes by viewModel.notes.collectAsState()
             val auditLogs by viewModel.auditLogs.collectAsState()
             val protocols by viewModel.protocols.collectAsState()
             val reminders by viewModel.reminders.collectAsState()
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
                         settings = settings,
                         telemetry = telemetry,
                         memories = memories,
+                        notes = notes,
                         auditLogs = auditLogs,
                         protocols = protocols,
                         reminders = reminders,
@@ -94,6 +96,11 @@ class MainActivity : ComponentActivity() {
                         onResolveLocalConfirm = viewModel::resolveLocalConfirmation,
                         onCheckForUpdates = viewModel::checkForUpdates,
                         onDeleteMemory = viewModel::deleteMemory,
+                        onSaveNote = viewModel::saveNote,
+                        onToggleNoteCheckbox = viewModel::toggleNoteCheckbox,
+                        onToggleNotePin = viewModel::toggleNotePin,
+                        onDeleteNote = viewModel::deleteNote,
+                        onOpenNoteFloatingWindow = viewModel::openNoteFloatingWindow,
                         onDeleteProtocol = viewModel::deleteProtocol,
                         onCancelReminder = viewModel::cancelReminder,
                         onClearAuditLogs = viewModel::clearAuditLogs,

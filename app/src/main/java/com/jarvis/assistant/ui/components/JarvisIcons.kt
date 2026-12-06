@@ -356,4 +356,24 @@ object JarvisIcons {
             }
         }
     }
+
+    val Note: ImageVector by lazy {
+        strokeIcon("Note") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(6f, 3.5f)
+                horizontalLineTo(14.5f)
+                lineTo(18.5f, 7.5f)
+                verticalLineTo(20.5f)
+                horizontalLineTo(6f)
+                close()
+                moveTo(14.5f, 3.5f)
+                verticalLineTo(7.5f)
+                horizontalLineTo(18.5f)
+                moveTo(9f, 11.5f)
+                horizontalLineTo(15.5f)
+                moveTo(9f, 15.5f)
+                horizontalLineTo(13.5f)
+            }
+        }
+    }
 }

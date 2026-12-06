@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "6.1.0"
-    assert is_newer_version("6.2.0", "6.1.0") is True
-    assert is_newer_version("7.0.0", "6.1.0") is True
-    assert is_newer_version("6.1.0", "6.1.0") is False
-    assert is_newer_version("6.0.0", "6.1.0") is False
+    assert __version__ == "6.2.0"
+    assert is_newer_version("6.3.0", "6.2.0") is True
+    assert is_newer_version("7.0.0", "6.2.0") is True
+    assert is_newer_version("6.2.0", "6.2.0") is False
+    assert is_newer_version("6.1.0", "6.2.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "6.1.0"
-        assert body["build"] == 40
+        assert body["version"] == "6.2.0"
+        assert body["build"] == 41
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -5725,7 +5725,7 @@ async def test_v590_image_canvas_manager_tools_vision_and_rest(
         image_canvas_tools,
     )
 
-    assert __version__ == "6.1.0" and APP_BUILD == 40 and BUILD_NUMBER == 40
+    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
 
     def _make_jpeg(rgb: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
         buf = io.BytesIO()
@@ -6641,7 +6641,7 @@ async def test_v600_phase5_rest_endpoints_persona_and_version(
     from jarvis_win.tools import image_canvas as ic_mod
     from jarvis_win.tools import visual_overlay as vo_mod
 
-    assert __version__ == "6.1.0" and APP_BUILD == 40 and BUILD_NUMBER == 40
+    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
 
     store = SettingsStore(tmp_path / "v600_p5_settings.json")
     store.update({"tts_enabled": False, "sound_effects_enabled": False})
@@ -7003,7 +7003,7 @@ async def test_v610_web_app_presets_sanitization_tools_and_rest(tmp_path: Path) 
         wrap_sandboxed_web_app_html,
     )
 
-    assert __version__ == "6.1.0" and APP_BUILD == 40 and BUILD_NUMBER == 40
+    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
 
     # 1) All 10 built-in presets + aliases + config injection + CSP
     assert len(WEB_APP_PRESET_CATALOG) == 10
@@ -7217,4 +7217,480 @@ async def test_v610_web_app_presets_sanitization_tools_and_rest(tmp_path: Path) 
         assert client.get(f"/web-app/{rwid}/html").status_code == 404
 
     wm.stop()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v620_smart_notes_db_crdt_mirror_and_undo(tmp_path: Path) -> None:
+    """v6.2.0 Part 1: SQLite notes CRUD, CRDT export/merge LWW + tombstones, settings split,
+    20-step undo/redo, active working note continuity, checkbox toggle, and local .md YAML mirror."""
+    from jarvis_win import APP_BUILD, BUILD_NUMBER, __version__
+    from jarvis_win.config import GLOBAL_CONFIG_KEYS
+    from jarvis_win.tools.notes import MAX_NOTE_UNDO_STEPS, NotesManager
+
+    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
+    assert MAX_NOTE_UNDO_STEPS == 20
+    assert "notes_auto_show_window" in GLOBAL_CONFIG_KEYS
+    assert "notes_mirror_dir" not in GLOBAL_CONFIG_KEYS
+
+    store = SettingsStore(tmp_path / "v620_notes_settings.json")
+    assert store.current.notes_auto_show_window is True
+    assert store.current.notes_mirror_dir == ""
+
+    db_a = JarvisDatabase(tmp_path / "v620_a.db")
+    db_b = JarvisDatabase(tmp_path / "v620_b.db")
+
+    # 1) SQLite notes CRUD + exact/substring title lookup + ordering + search
+    n1 = db_a.upsert_note(
+        note_id="note_phys",
+        title="Physics Lecture",
+        content_md="## Kinematics\n- [ ] Review Newton's laws\n- F = m * a",
+        notebook="Study",
+        tags=["physics", "exam"],
+        pinned=False,
+        updated_at_ms=1_000_000,
+        created_at_ms=900_000,
+    )
+    n2 = db_a.upsert_note(
+        note_id="note_pin",
+        title="Daily Focus",
+        content_md="- Ship v6.2.0 Smart Notes",
+        notebook="Work",
+        tags="work,priority",
+        pinned=True,
+        updated_at_ms=950_000,
+        created_at_ms=950_000,
+    )
+    assert n1["note_id"] == "note_phys" and n1["tags"] == ["physics", "exam"]
+    assert n2["pinned"] == 1 and n2["tags"] == ["work", "priority"]
+
+    listed = db_a.list_notes()
+    assert [n["note_id"] for n in listed] == ["note_pin", "note_phys"]  # pinned DESC first
+    assert db_a.find_note_by_title("physics lecture")["note_id"] == "note_phys"
+    assert db_a.find_note_by_title("Physics")["note_id"] == "note_phys"
+    assert [n["note_id"] for n in db_a.search_notes("Newton")] == ["note_phys"]
+    assert [n["note_id"] for n in db_a.search_notes("Study")] == ["note_phys"]
+
+    # 2) CRDT export_sync_snapshot exact wire keys + merge_sync_snapshot LWW & tombstones
+    snap_a = db_a.export_sync_snapshot()
+    assert "notes" in snap_a and len(snap_a["notes"]) == 2
+    expected_keys = {
+        "note_id",
+        "title",
+        "notebook",
+        "tags_json",
+        "content_md",
+        "pinned",
+        "archived",
+        "deleted",
+        "source_context",
+        "created_at_ms",
+        "updated_at_ms",
+    }
+    for row in snap_a["notes"]:
+        assert set(row.keys()) == expected_keys
+        assert row["pinned"] in (0, 1) and row["archived"] in (0, 1) and row["deleted"] in (0, 1)
+
+    res_merge = db_b.merge_sync_snapshot(snap_a)
+    assert res_merge["notes"] == 2
+    assert db_b.get_note("note_phys")["title"] == "Physics Lecture"
+
+    # Stale update rejected; newer update with `tags` list wins
+    stale = db_b.merge_sync_snapshot(
+        {
+            "notes": [
+                {
+                    "note_id": "note_phys",
+                    "title": "Stale Title",
+                    "content_md": "old",
+                    "tags": ["stale"],
+                    "updated_at_ms": 999_999,
+                }
+            ]
+        }
+    )
+    assert stale["notes"] == 0
+    assert db_b.get_note("note_phys")["title"] == "Physics Lecture"
+
+    newer = db_b.merge_sync_snapshot(
+        {
+            "notes": [
+                {
+                    "note_id": "note_phys",
+                    "title": "Physics Lecture Updated",
+                    "content_md": "Updated body",
+                    "notebook": "University",
+                    "tags": ["physics", "updated"],
+                    "pinned": 1,
+                    "updated_at_ms": 2_000_000,
+                }
+            ]
+        }
+    )
+    assert newer["notes"] == 1
+    got_b = db_b.get_note("note_phys")
+    assert got_b["title"] == "Physics Lecture Updated"
+    assert got_b["tags"] == ["physics", "updated"]
+    assert got_b["pinned"] == 1
+
+    # Soft-delete tombstone syncs cleanly
+    assert db_b.delete_note("note_pin", updated_at_ms=3_000_000) is True
+    assert db_b.get_note("note_pin") is None
+    res_tomb = db_a.merge_sync_snapshot(db_b.export_sync_snapshot())
+    assert res_tomb["notes"] >= 1
+    assert db_a.get_note("note_pin") is None
+
+    # 3) NotesManager: zero unsolicited files when mirror_dir is empty; mirroring + rename + tombstone delete
+    ui_events: list[dict] = []
+    sync_calls: list[int] = []
+
+    async def _emit(ev: dict) -> None:
+        ui_events.append(ev)
+
+    async def _push_sync() -> None:
+        sync_calls.append(1)
+
+    mgr = NotesManager(db=db_a, settings_store=store, emit_ui=_emit, push_mesh_sync=_push_sync)
+    mirror_dir = tmp_path / "obsidian_vault"
+    mirror_dir.mkdir()
+
+    # Empty mirror_dir -> zero files written
+    c0 = await mgr.create_note("Scratchpad", "- [ ] Buy milk\n- [ ] Charge battery", notebook="Inbox", tags=["todo"])
+    assert list(mirror_dir.glob("*.md")) == []
+    assert mgr.active_note_id == c0["note_id"]
+
+    # Configure local mirror dir -> YAML frontmatter .md written
+    store.update({"notes_mirror_dir": str(mirror_dir)})
+    toggled = await mgr.toggle_checkbox(c0["note_id"], 0)
+    assert toggled is not None
+    assert toggled["content_md"].splitlines()[0] == "- [x] Buy milk"
+    assert mgr.can_undo(c0["note_id"]) is True
+    assert any(ev.get("type") == "notes_updated" for ev in ui_events)
+    assert len(sync_calls) >= 2
+
+    md_files = list(mirror_dir.glob("*.md"))
+    assert len(md_files) == 1
+    md_txt = md_files[0].read_text(encoding="utf-8")
+    assert md_txt.startswith("---\n")
+    assert f"id: {c0['note_id']}" in md_txt
+    assert 'title: "Scratchpad"' in md_txt
+    assert 'notebook: "Inbox"' in md_txt
+    assert "- [x] Buy milk" in md_txt
+
+    # Rename removes old file and writes new slug
+    await mgr.update_note(c0["note_id"], title="Grocery Checklist", push_undo=True)
+    md_files_renamed = [p.name for p in mirror_dir.glob("*.md")]
+    assert md_files_renamed == ["Grocery-Checklist.md"]
+
+    # 4) 20-step Undo/Redo cap & full round-trip
+    for idx in range(25):
+        await mgr.update_note(c0["note_id"], content_md=f"Step {idx}", push_undo=True)
+    assert mgr.undo_depth(c0["note_id"]) == 20
+    ok_u, u_note, _ = await mgr.undo(c0["note_id"])
+    assert ok_u is True and u_note is not None and u_note["content_md"] == "Step 23"
+    assert mgr.can_redo(c0["note_id"]) is True
+    ok_r, r_note, _ = await mgr.redo(c0["note_id"])
+    assert ok_r is True and r_note is not None and r_note["content_md"] == "Step 24"
+
+    # Delete removes mirrored file cleanly
+    ok_del, _ = await mgr.delete_note(c0["note_id"])
+    assert ok_del is True
+    assert list(mirror_dir.glob("*.md")) == []
+
+    db_a.close()
+    db_b.close()
+
+
+@pytest.mark.asyncio
+async def test_v620_smart_notes_tools_capture_adapt_rest_and_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.2.0 Part 2: take_note (create/append/adapt/replace, screen+PrivacyShield, camera,
+    clipboard, last_reply), manage_notes (all actions), FastAPI REST routes, Live cap <= 40, Persona."""
+    import io
+    import json
+    from PIL import Image
+    from jarvis_win import APP_BUILD, BUILD_NUMBER, __version__
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools import notes as notes_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.notes import NotesManager, notes_tools
+
+    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
+
+    store = SettingsStore(tmp_path / "v620_tools_settings.json")
+    store.update({"gemini_api_key": "test-key-v620", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v620_tools.db")
+
+    ui_events: list[dict] = []
+
+    async def _emit(ev: dict) -> None:
+        ui_events.append(ev)
+
+    mgr = NotesManager(db=db, settings_store=store, emit_ui=_emit)
+    t_list = notes_tools(mgr)
+    by_name = {t.spec.name: t for t in t_list}
+    take_tool = by_name["take_note"]
+    manage_tool = by_name["manage_notes"]
+
+    def _make_jpg() -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (160, 90), (20, 30, 40)).save(buf, format="JPEG")
+        return buf.getvalue()
+
+    class FakeGemini:
+        def __init__(self) -> None:
+            self.vision_calls: list[dict] = []
+            self.think_calls: list[dict] = []
+
+        async def analyze_images(self, images, prompt, system_instruction="", max_output_tokens=2048, **kw):
+            self.vision_calls.append({"images": images, "prompt": prompt, "max_output_tokens": max_output_tokens})
+            if "Camera" in str(images[0][0]):
+                return json.dumps(
+                    {
+                        "title": "Whiteboard Architecture",
+                        "markdown": "## System Diagram\n- API Gateway -> Worker Queue\n- Redis cache TTL 60s",
+                        "change_summary": "Captured 2 whiteboard points from camera",
+                        "tags": ["architecture", "whiteboard"],
+                    }
+                )
+            return json.dumps(
+                {
+                    "title": "Quantum Slides",
+                    "markdown": "## Key Facts\n- Wave-particle duality\n- Heisenberg uncertainty principle",
+                    "change_summary": "Added 2 key points from screen",
+                    "tags": ["physics", "quantum"],
+                }
+            )
+
+        async def deep_think(self, task, images=None, system_instruction="", max_output_tokens=4096):
+            self.think_calls.append({"task": task, "max_output_tokens": max_output_tokens})
+            return json.dumps(
+                {
+                    "markdown": "## Checklist\n- [x] Done task\n- [ ] Pending task\n\n## Key Facts\n- Wave-particle duality\n- Energy quantized: E = h * f",
+                    "change_summary": "Merged Planck formula while preserving checklist",
+                }
+            )
+
+    fake_gem = FakeGemini()
+
+    class FakeOrch:
+        last_assistant_reply = "The boiling point of water at 1 atm is 100 degrees Celsius."
+        _history: list = []
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda **kw: fake_gem,
+        phone_hub=None,
+        notify_ui=_emit,
+        orchestrator=FakeOrch(),
+        notes_manager=mgr,
+    )
+
+    # 1) take_note: create -> append (active working note) -> adapt -> replace
+    r_create = await take_tool.execute(
+        {
+            "mode": "create",
+            "source": "text",
+            "title": "Physics Notes",
+            "notebook": "Study",
+            "tags": "physics,exam",
+            "format_style": "checklist",
+            "content": "Done task\nPending task",
+        },
+        ctx,
+    )
+    assert r_create.success is True and r_create.data["window_open"] is True
+    nid = r_create.data["note"]["note_id"]
+    assert "- [ ] Done task" in r_create.data["note"]["content_md"]
+    await mgr.toggle_checkbox(nid, 0)  # Mark Done task [x]
+
+    r_append = await take_tool.execute(
+        {
+            "mode": "append",
+            "source": "text",
+            "content": "Wave-particle duality",
+            "format_style": "bullets",
+        },
+        ctx,
+    )
+    assert r_append.success is True
+    assert r_append.data["note"]["note_id"] == nid  # active working note continuity!
+    assert "- Wave-particle duality" in r_append.data["note"]["content_md"]
+
+    r_adapt = await take_tool.execute(
+        {
+            "mode": "adapt",
+            "source": "text",
+            "content": "Add Planck energy equation E = h * f",
+            "format_style": "study_notes",
+        },
+        ctx,
+    )
+    assert r_adapt.success is True and len(fake_gem.think_calls) == 1
+    assert fake_gem.think_calls[0]["max_output_tokens"] == 4096
+    assert "- [x] Done task" in r_adapt.data["note"]["content_md"]
+    assert "E = h * f" in r_adapt.data["note"]["content_md"]
+
+    r_replace = await take_tool.execute(
+        {"mode": "replace", "source": "text", "note_id": nid, "content": "Fresh summary line"},
+        ctx,
+    )
+    assert r_replace.success is True and "Fresh summary line" in r_replace.data["note"]["content_md"]
+    assert "Done task" not in r_replace.data["note"]["content_md"]
+
+    # 2) source='screen' (Privacy Shield + window visibility toggle + Vision capture)
+    monkeypatch.setattr(notes_mod, "get_foreground_window_title", lambda: "1Password Vault")
+    r_shield = await take_tool.execute({"source": "screen", "mode": "create"}, ctx)
+    assert r_shield.success is False and "Privacy Shield" in r_shield.output
+
+    monkeypatch.setattr(notes_mod, "get_foreground_window_title", lambda: "Physics Lecture PDF")
+    monkeypatch.setattr(
+        notes_mod, "capture_monitors_jpeg_sync", lambda mon="all", mw=1440: [("Monitor 1 (Primary)", _make_jpg())]
+    )
+    ui_events.clear()
+    r_screen = await take_tool.execute(
+        {"source": "screen", "mode": "create", "content": "Extract key physics facts"},
+        ctx,
+    )
+    assert r_screen.success is True
+    assert r_screen.data["note"]["title"] == "Quantum Slides"
+    assert "Heisenberg" in r_screen.data["note"]["content_md"]
+    vis_events = [e for e in ui_events if e.get("type") == "notes_window_visibility"]
+    assert [e["hidden"] for e in vis_events] == [True, False]
+
+    # 3) source='camera'
+    monkeypatch.setattr(
+        notes_mod, "capture_camera_jpegs_sync", lambda cam="0", mw=1280: [("Camera 0 (Webcam)", _make_jpg())]
+    )
+    r_cam = await take_tool.execute({"source": "camera", "mode": "create"}, ctx)
+    assert r_cam.success is True and r_cam.data["note"]["title"] == "Whiteboard Architecture"
+
+    # 4) source='clipboard' & source='last_reply'
+    monkeypatch.setattr(notes_mod, "get_windows_clipboard_sync", lambda: "Clipboard snippet: 42 km/h")
+    r_clip = await take_tool.execute({"source": "clipboard", "mode": "create", "title": "Clip Note"}, ctx)
+    assert r_clip.success is True and "42 km/h" in r_clip.data["note"]["content_md"]
+
+    r_reply = await take_tool.execute({"source": "last_reply", "mode": "create", "title": "Water Fact"}, ctx)
+    assert r_reply.success is True and "100 degrees Celsius" in r_reply.data["note"]["content_md"]
+
+    # 5) manage_notes (search, read, list, undo, redo, rename, pin, unpin, export, delete, open, close_window)
+    r_list = await manage_tool.execute({"action": "list"}, ctx)
+    assert r_list.success is True and len(r_list.data["notes"]) >= 5
+
+    r_search = await manage_tool.execute({"action": "search", "query": "Heisenberg"}, ctx)
+    assert r_search.success is True and any(n["title"] == "Quantum Slides" for n in r_search.data["notes"])
+
+    r_read = await manage_tool.execute({"action": "read", "title": "Quantum Slides"}, ctx)
+    assert r_read.success is True and "Wave-particle duality" in r_read.output
+
+    r_ren = await manage_tool.execute({"action": "rename", "title": "Water Fact", "new_title": "Boiling Point"}, ctx)
+    assert r_ren.success is True and r_ren.data["note"]["title"] == "Boiling Point"
+
+    r_undo = await manage_tool.execute({"action": "undo", "note_id": r_ren.data["note"]["note_id"]}, ctx)
+    assert r_undo.success is True and r_undo.data["note"]["title"] == "Water Fact"
+
+    r_redo = await manage_tool.execute({"action": "redo", "note_id": r_ren.data["note"]["note_id"]}, ctx)
+    assert r_redo.success is True and r_redo.data["note"]["title"] == "Boiling Point"
+
+    r_pin = await manage_tool.execute({"action": "pin", "title": "Boiling Point"}, ctx)
+    assert r_pin.success is True and r_pin.data["note"]["pinned"] == 1
+    r_unpin = await manage_tool.execute({"action": "unpin", "title": "Boiling Point"}, ctx)
+    assert r_unpin.success is True and r_unpin.data["note"]["pinned"] == 0
+
+    export_file = tmp_path / "exported_notes" / "boiling.md"
+    r_exp = await manage_tool.execute(
+        {"action": "export", "title": "Boiling Point", "export_path": str(export_file)}, ctx
+    )
+    assert r_exp.success is True and export_file.exists()
+    assert "100 degrees Celsius" in export_file.read_text(encoding="utf-8")
+
+    r_open = await manage_tool.execute(
+        {"action": "open", "title": "Boiling Point", "position": "bottom_right", "width": 460, "height": 520}, ctx
+    )
+    assert r_open.success is True and mgr.window_open is True and mgr.window_bounds["width"] == 460
+
+    r_cls = await manage_tool.execute({"action": "close_window"}, ctx)
+    assert r_cls.success is True and mgr.window_open is False
+
+    r_del = await manage_tool.execute({"action": "delete", "title": "Boiling Point"}, ctx)
+    assert r_del.success is True and db.find_note_by_title("Boiling Point") is None
+
+    # 6) Live tool cap <= 40 + Persona Doctrine #14 EN/DE + FastAPI REST endpoints
+    assert "take_note" in CURATED_LIVE_TOOL_NAMES
+    assert "manage_notes" in CURATED_LIVE_TOOL_NAMES
+    assert len(CURATED_LIVE_TOOL_NAMES) <= MAX_LIVE_TOOLS
+
+    persona = build_system_prompt(store.current, "CPU 12%", "Not connected.", [], [])
+    for kw in (
+        "take_note",
+        "manage_notes",
+        "Note down the most important facts from my screen",
+        "Notiere dir die wichtigsten Fakten von meinem Bildschirm",
+        "Add this to my notes",
+        "Adapt the notes to include this",
+        "remember_fact",
+    ):
+        assert kw in persona, f"Missing '{kw}' in system prompt"
+
+    monkeypatch.setenv("JARVIS_NOTES_EXPORT_DIR", str(tmp_path / "rest_exports"))
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        assert rt.registry.get("take_note") is not None
+        assert rt.registry.get("manage_notes") is not None
+        live_names = [sp.name for sp in select_live_tools(rt.registry.specs())]
+        assert len(live_names) <= MAX_LIVE_TOOLS
+        assert "take_note" in live_names and "manage_notes" in live_names
+
+        boot = client.get("/ui/bootstrap").json()
+        assert "notes" in boot and "notes_state" in boot
+
+        cr = client.post(
+            "/notes",
+            json={
+                "title": "REST Checklist",
+                "content_md": "- [ ] Item A\n- [ ] Item B",
+                "notebook": "Work",
+                "tags": ["rest", "test"],
+                "open_window": True,
+            },
+        )
+        assert cr.status_code == 200 and cr.json()["ok"] is True
+        rnid = cr.json()["note"]["note_id"]
+
+        ls = client.get("/notes").json()
+        assert ls["ok"] is True and any(n["note_id"] == rnid for n in ls["notes"])
+        assert ls["window_open"] is True
+
+        up = client.put(f"/notes/{rnid}", json={"title": "REST Checklist v2", "pinned": True})
+        assert up.status_code == 200 and up.json()["note"]["title"] == "REST Checklist v2"
+
+        tg = client.post(f"/notes/{rnid}/toggle-checkbox", json={"line_index": 0})
+        assert tg.status_code == 200 and "- [x] Item A" in tg.json()["note"]["content_md"]
+        assert tg.json()["state"]["can_undo"] is True
+
+        un = client.post(f"/notes/{rnid}/undo")
+        assert un.status_code == 200 and "- [ ] Item A" in un.json()["note"]["content_md"]
+
+        re_resp = client.post(f"/notes/{rnid}/redo")
+        assert re_resp.status_code == 200 and "- [x] Item A" in re_resp.json()["note"]["content_md"]
+
+        ex = client.post(f"/notes/{rnid}/export", json={})
+        assert ex.status_code == 200 and Path(ex.json()["path"]).exists()
+
+        ow = client.post(f"/notes/{rnid}/open-window", json={"position": "center", "width": 500, "height": 540})
+        assert ow.status_code == 200 and ow.json()["state"]["bounds"]["width"] == 500
+
+        bn = client.post("/notes-window/bounds", json={"x": 80, "y": 60, "width": 440, "height": 480, "pinned": False})
+        assert bn.status_code == 200 and bn.json()["bounds"]["pinned"] is False
+
+        cl = client.post("/notes-window/close")
+        assert cl.status_code == 200 and cl.json()["window_open"] is False
+
+        dl = client.delete(f"/notes/{rnid}")
+        assert dl.status_code == 200 and dl.json()["ok"] is True
+
     db.close()

@@ -35,6 +35,15 @@ contextBridge.exposeInMainWorld("jarvisDesktop", {
     ipcRenderer.invoke("webApp:setBounds", { windowId, bounds }),
   webAppSetAlwaysOnTop: (windowId: string, pinned: boolean) =>
     ipcRenderer.invoke("webApp:setAlwaysOnTop", { windowId, pinned }),
+  notesWindowOpenOrUpdate: (payload?: Record<string, unknown>) =>
+    ipcRenderer.invoke("notesWindow:openOrUpdate", payload),
+  notesWindowClose: () => ipcRenderer.invoke("notesWindow:close"),
+  notesWindowSetBounds: (bounds: Record<string, unknown>) =>
+    ipcRenderer.invoke("notesWindow:setBounds", bounds),
+  notesWindowSetAlwaysOnTop: (pinned: boolean) =>
+    ipcRenderer.invoke("notesWindow:setAlwaysOnTop", Boolean(pinned)),
+  notesWindowSetTemporaryHidden: (hidden: boolean) =>
+    ipcRenderer.invoke("notesWindow:setTemporaryHidden", Boolean(hidden)),
   onOpenQr: (cb: () => void) => {
     const handler = () => cb();
     ipcRenderer.on("hud:openQr", handler);

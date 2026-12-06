@@ -201,6 +201,8 @@ export interface JarvisSettings {
   alexa_voice_monkey_token: string;
   alexa_default_device: string;
   alexa_webhook_url: string;
+  notes_auto_show_window?: boolean;
+  notes_mirror_dir?: string;
   has_gemini_key: boolean;
   has_open_ai_key?: boolean;
   has_home_assistant: boolean;
@@ -533,6 +535,50 @@ export interface WebAppMeta {
   updated_at_ms?: number;
 }
 
+export interface SmartNote {
+  note_id: string;
+  title: string;
+  notebook: string;
+  tags_json: string;
+  tags: string[];
+  content_md: string;
+  pinned: number;
+  archived: number;
+  deleted: number;
+  source_context: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  can_undo?: boolean;
+  can_redo?: boolean;
+  undo_depth?: number;
+  redo_depth?: number;
+}
+
+export interface NotesWindowBounds {
+  x?: number | null;
+  y?: number | null;
+  width: number;
+  height: number;
+  position?: VisualPosition | string;
+  pinned?: boolean;
+  bounds_seq?: number;
+}
+
+export interface NotesStatePayload {
+  notes: SmartNote[];
+  active_note: SmartNote | null;
+  active_note_id: string | null;
+  window_open: boolean;
+  bounds: NotesWindowBounds;
+  change_summary?: string;
+  highlight?: boolean;
+  last_highlight_note_id?: string | null;
+  can_undo?: boolean;
+  can_redo?: boolean;
+  undo_depth?: number;
+  redo_depth?: number;
+}
+
 declare global {
   interface Window {
     jarvisDesktop?: {
@@ -565,6 +611,11 @@ declare global {
         bounds: Partial<WebAppBounds>
       ) => Promise<void>;
       webAppSetAlwaysOnTop: (windowId: string, pinned: boolean) => Promise<boolean>;
+      notesWindowOpenOrUpdate: (payload?: Partial<NotesStatePayload> & { title?: string }) => Promise<void>;
+      notesWindowClose: () => Promise<void>;
+      notesWindowSetBounds: (bounds: Partial<NotesWindowBounds>) => Promise<void>;
+      notesWindowSetAlwaysOnTop: (pinned: boolean) => Promise<boolean>;
+      notesWindowSetTemporaryHidden: (hidden: boolean) => Promise<void>;
       onOpenQr: (cb: () => void) => () => void;
     };
   }

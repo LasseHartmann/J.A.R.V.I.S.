@@ -90,6 +90,8 @@ object AmbientPillStateResolver {
             lower.contains("control_image_window") -> "Image window"
             lower.contains("open_web_app_window") -> "Opening web app"
             lower.contains("control_web_app_window") -> "Web app window"
+            lower.contains("take_note") -> "Taking note"
+            lower.contains("manage_notes") -> "Managing notes"
             lower.contains("look_with_camera") -> "Using camera"
             lower.contains("deep_think_specialist") -> "Deep thinking"
             lower.contains("end_conversation") -> "Standing by"

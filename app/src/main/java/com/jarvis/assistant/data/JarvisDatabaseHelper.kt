@@ -64,6 +64,7 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
         createRemindersTable(db)
         createMeshTables(db)
         createTokenUsageTable(db)
+        createNotesTable(db)
         seedDefaultProtocols(db)
     }
 
@@ -77,6 +78,9 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 4) {
             createTokenUsageTable(db)
+        }
+        if (oldVersion < 5) {
+            createNotesTable(db)
         }
         seedDefaultProtocols(db)
     }
@@ -177,6 +181,29 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun createNotesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_NOTES (
+                note_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                notebook TEXT NOT NULL DEFAULT 'Inbox',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                content_md TEXT NOT NULL DEFAULT '',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                source_context TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_notes_active_updated ON $TABLE_NOTES (deleted, pinned DESC, updated_at_ms DESC)"
+        )
+    }
+
     private fun seedDefaultProtocols(db: SQLiteDatabase) {
         val defaults = listOf(
             arrayOf(
@@ -248,7 +275,7 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "jarvis_core.db"
-        const val DB_VERSION = 4
+        const val DB_VERSION = 5
 
         const val TABLE_MESSAGES = "chat_messages"
         const val TABLE_MEMORIES = "memories"
@@ -258,5 +285,6 @@ class JarvisDatabaseHelper(context: Context) : SQLiteOpenHelper(
         const val TABLE_MESH_DEVICES = "mesh_devices"
         const val TABLE_MESH_GLOBAL_CONFIG = "mesh_global_config"
         const val TABLE_MESH_TOKEN_USAGE = "mesh_token_usage"
+        const val TABLE_NOTES = "notes"
     }
 }

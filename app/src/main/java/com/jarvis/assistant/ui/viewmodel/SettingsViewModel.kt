@@ -10,6 +10,7 @@ import com.jarvis.assistant.agent.AuditLogEntry
 import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisMemory
+import com.jarvis.assistant.agent.JarvisNote
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
@@ -88,6 +89,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val settings: StateFlow<JarvisSettings> = container.settingsStore.settings
     val telemetry: StateFlow<DeviceTelemetry> = container.telemetryMonitor.telemetry
     val memories: StateFlow<List<JarvisMemory>> = container.repository.memories
+    val notes: StateFlow<List<JarvisNote>> = container.repository.notesFlow
     val auditLogs: StateFlow<List<AuditLogEntry>> = container.repository.auditLogs
     val protocols: StateFlow<List<JarvisProtocol>> = container.repository.protocols
     val reminders: StateFlow<List<JarvisReminder>> = container.repository.reminders
@@ -466,6 +468,66 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteMemory(id: Long) {
         container.repository.deleteMemoryById(id)
+    }
+
+    fun saveNote(
+        noteId: String?,
+        title: String,
+        contentMd: String,
+        notebook: String,
+        tags: List<String>,
+        pinned: Boolean = false
+    ): JarvisNote {
+        val cleanId = noteId?.trim().orEmpty()
+        val existing = if (cleanId.isNotEmpty()) container.repository.getNote(cleanId) else null
+        return if (existing != null) {
+            container.notesManager.recordUndoSnapshot(existing)
+            val saved = container.repository.upsertNote(
+                existing.copy(
+                    title = title.trim().ifBlank { existing.title },
+                    contentMd = contentMd,
+                    notebook = notebook.trim().ifBlank { "Inbox" },
+                    tags = JarvisNote.normalizeTagsList(tags),
+                    pinned = pinned
+                ),
+                triggerSync = true
+            )
+            container.notesManager.refreshWindowForNote(saved, statusBanner = "Updated in app", openIfClosed = false)
+            saved
+        } else {
+            container.repository.upsertNote(
+                JarvisNote(
+                    noteId = cleanId,
+                    title = title.trim().ifBlank { "Untitled Note" },
+                    notebook = notebook.trim().ifBlank { "Inbox" },
+                    tags = JarvisNote.normalizeTagsList(tags),
+                    contentMd = contentMd,
+                    pinned = pinned,
+                    sourceContext = "app"
+                ),
+                triggerSync = true
+            )
+        }
+    }
+
+    fun toggleNoteCheckbox(noteId: String, lineIndex: Int) {
+        container.notesManager.toggleCheckbox(noteId, lineIndex)
+    }
+
+    fun toggleNotePin(noteId: String) {
+        val existing = container.repository.getNote(noteId) ?: return
+        val saved = container.repository.upsertNote(existing.copy(pinned = !existing.pinned), triggerSync = true)
+        container.notesManager.refreshWindowForNote(saved, openIfClosed = false)
+    }
+
+    fun deleteNote(noteId: String) {
+        if (container.repository.deleteNote(noteId, triggerSync = true) && container.notesManager.activeNoteId == noteId) {
+            container.notesManager.closeWindow()
+        }
+    }
+
+    fun openNoteFloatingWindow(noteId: String) {
+        container.notesManager.openWindow(noteId = noteId)
     }
 
     fun deleteProtocol(id: Long) {

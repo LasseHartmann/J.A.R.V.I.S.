@@ -164,6 +164,8 @@ class JarvisOrchestrator:
         self._reminder_task: asyncio.Task | None = None
         self.image_canvas_manager: Any = None
         self.web_app_manager: Any = None
+        self.notes_manager: Any = None
+        self.last_assistant_reply: str = ""
 
     def request_end_conversation(self) -> None:
         """Marks the current voice conversation to close cleanly after the spoken sign-off."""
@@ -492,6 +494,7 @@ class JarvisOrchestrator:
             is_live_voice=False,
             image_canvas_manager=self.image_canvas_manager,
             web_app_manager=self.web_app_manager,
+            notes_manager=self.notes_manager,
         )
         self._sound_fx.play(StarkCue.EXECUTE)
         try:
@@ -555,6 +558,7 @@ class JarvisOrchestrator:
             is_live_voice=False,
             image_canvas_manager=self.image_canvas_manager,
             web_app_manager=self.web_app_manager,
+            notes_manager=self.notes_manager,
         )
         self._sound_fx.play(StarkCue.EXECUTE)
         try:
@@ -678,6 +682,8 @@ class JarvisOrchestrator:
                             reply = reply or f"Completed on {target_name}."
                         if speak and reply:
                             await self._speak_text_locally(reply, language_hint=clean)
+                        if reply:
+                            self.last_assistant_reply = reply
                         await self._emit_ui({"type": "transcript", "user": clean, "assistant": reply})
                         return reply
                     except asyncio.CancelledError:
@@ -965,6 +971,7 @@ class JarvisOrchestrator:
             is_live_voice=True,
             image_canvas_manager=self.image_canvas_manager,
             web_app_manager=self.web_app_manager,
+            notes_manager=self.notes_manager,
         )
 
         live_lang = "de" if (s.language_mode or "BILINGUAL_EN_DE").upper() == "GERMAN_ONLY" else "en"
@@ -1021,6 +1028,8 @@ class JarvisOrchestrator:
                 return True, None
 
             last_user_txt = turn_res.user_transcript
+            if turn_res.assistant_transcript:
+                self.last_assistant_reply = turn_res.assistant_transcript
             if turn_res.assistant_transcript or turn_res.user_transcript:
                 if s.conversation_continuity_enabled and self._phone_hub:
                     try:
@@ -1090,6 +1099,8 @@ class JarvisOrchestrator:
                     break
                 follow_turns += 1
                 last_user_txt = f_res.user_transcript or last_user_txt
+                if f_res.assistant_transcript:
+                    self.last_assistant_reply = f_res.assistant_transcript
                 if f_res.assistant_transcript or f_res.user_transcript:
                     await self._emit_ui(
                         {
@@ -1148,6 +1159,7 @@ class JarvisOrchestrator:
             is_live_voice=False,
             image_canvas_manager=self.image_canvas_manager,
             web_app_manager=self.web_app_manager,
+            notes_manager=self.notes_manager,
         )
 
         # Check custom/built-in Stark protocol shortcuts for typed directives
@@ -1215,6 +1227,8 @@ class JarvisOrchestrator:
                         )
                     except Exception as exc:
                         log.debug("Could not publish conversation continuity tail: %s", exc)
+                if reply:
+                    self.last_assistant_reply = reply
                 await self._emit_ui({"type": "transcript", "user": user_text, "assistant": reply})
                 return reply
 
@@ -1539,6 +1553,8 @@ class JarvisOrchestrator:
                 except Exception as exc:
                     log.debug("Could not publish conversation continuity tail: %s", exc)
 
+            if final_reply:
+                self.last_assistant_reply = final_reply
             await self._emit_ui({"type": "transcript", "user": user_text, "assistant": final_reply})
             return final_reply
         finally:

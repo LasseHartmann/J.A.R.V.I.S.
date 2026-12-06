@@ -14,6 +14,7 @@ import com.jarvis.assistant.assist.ImageCanvasManager
 import com.jarvis.assistant.assist.JarvisAmbientIndicator
 import com.jarvis.assistant.assist.JarvisTaskCoordinator
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
+import com.jarvis.assistant.assist.NotesManager
 import com.jarvis.assistant.assist.WebAppWindowManager
 import com.jarvis.assistant.data.JarvisDatabaseHelper
 import com.jarvis.assistant.data.JarvisRepository
@@ -43,6 +44,7 @@ class JarvisAppContainer(context: Context) {
     val visualOverlayManager = JarvisVisualOverlayManager(settingsStore)
     val imageCanvasManager = ImageCanvasManager(appContext = appContext, settingsStore = settingsStore)
     val webAppWindowManager = WebAppWindowManager(appContext = appContext, settingsStore = settingsStore)
+    val notesManager = NotesManager(store = repository, appContext = appContext, settingsStore = settingsStore)
 
     lateinit var taskCoordinator: JarvisTaskCoordinator
         private set
@@ -91,8 +93,21 @@ class JarvisAppContainer(context: Context) {
         },
         visualOverlayManager = visualOverlayManager,
         imageCanvasManager = imageCanvasManager,
-        webAppWindowManager = webAppWindowManager
+        webAppWindowManager = webAppWindowManager,
+        notesManager = notesManager,
+        lastAssistantReplyProvider = {
+            if (::orchestratorRef.isInitialized && orchestratorRef.lastAssistantReply.isNotBlank()) {
+                orchestratorRef.lastAssistantReply
+            } else {
+                repository.messages.value
+                    .lastOrNull { it.role == com.jarvis.assistant.agent.MessageRole.ASSISTANT && it.content.isNotBlank() }
+                    ?.content
+                    .orEmpty()
+            }
+        }
     )
+
+    private lateinit var orchestratorRef: JarvisOrchestrator
 
     val orchestrator = JarvisOrchestrator(
         toolExecutor = toolRegistry,
@@ -124,6 +139,7 @@ class JarvisAppContainer(context: Context) {
     )
 
     init {
+        orchestratorRef = orchestrator
         taskCoordinator = JarvisTaskCoordinator(
             orchestrator = orchestrator,
             repository = repository,
@@ -152,6 +168,7 @@ class JarvisAppContainer(context: Context) {
             pcLinkClient.tryForwardConfirmationToLaptop(pending)
         }
         taskCoordinator.onTurnCompleted = { userText, assistantReply ->
+            orchestrator.recordLastAssistantReply(assistantReply)
             pcLinkClient.recordCompletedTurn(userText, assistantReply)
         }
         orchestrator.onSendRemoteConfirmBanner = { confirmId, toolName, summary, originDeviceId ->
@@ -212,7 +229,36 @@ class JarvisAppContainer(context: Context) {
             com.jarvis.assistant.widget.JarvisHudWidgetProvider.requestUpdate(appContext)
         }
         repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
+        repository.onNotesRemotelyUpdated = { updatedNotes -> notesManager.onRemoteNotesSynced(updatedNotes) }
         repository.setActiveMeshId(settingsStore.current().meshId)
+        notesManager.onQuickScreenCaptureRequested = { noteId ->
+            val res = toolRegistry.execute(
+                com.jarvis.assistant.agent.ToolCall(
+                    id = "note_quick_screen",
+                    name = "take_note",
+                    arguments = org.json.JSONObject()
+                        .put("note_id", noteId)
+                        .put("source", "screen")
+                        .put("mode", "adapt")
+                        .put("show_window", true)
+                )
+            )
+            res.success to res.output
+        }
+        notesManager.onQuickCameraCaptureRequested = { noteId ->
+            val res = toolRegistry.execute(
+                com.jarvis.assistant.agent.ToolCall(
+                    id = "note_quick_camera",
+                    name = "take_note",
+                    arguments = org.json.JSONObject()
+                        .put("note_id", noteId)
+                        .put("source", "camera")
+                        .put("mode", "adapt")
+                        .put("show_window", true)
+                )
+            )
+            res.success to res.output
+        }
         visualOverlayManager.onPromoteToWindowRequested = {
             val res = toolRegistry.execute(
                 com.jarvis.assistant.agent.ToolCall(

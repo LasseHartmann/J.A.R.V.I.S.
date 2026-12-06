@@ -9,6 +9,7 @@ struct SyncMergeOutcome: Equatable, Sendable {
     var devicesChanged: Bool = false
     var remindersChanged: Bool = false
     var tokenUsageChanged: Bool = false
+    var notesChanged: Bool = false
 }
 
 struct MeshTokenModelBreakdown: Codable, Equatable, Sendable {
@@ -284,9 +285,10 @@ final class JarvisStore: @unchecked Sendable {
         var globalConfig: EncryptedGlobalConfig? = nil
         var conversationTail: EncryptedConversationTail? = nil
         var tokenUsage: [String: MeshTokenUsageRecord] = [:]
+        var notes: [String: JarvisNote] = [:]
 
         enum CodingKeys: String, CodingKey {
-            case memories, protocols, reminders, audits, devices, globalConfig, conversationTail, tokenUsage
+            case memories, protocols, reminders, audits, devices, globalConfig, conversationTail, tokenUsage, notes
         }
 
         init() {}
@@ -301,6 +303,7 @@ final class JarvisStore: @unchecked Sendable {
             globalConfig = try c.decodeIfPresent(EncryptedGlobalConfig.self, forKey: .globalConfig)
             conversationTail = try c.decodeIfPresent(EncryptedConversationTail.self, forKey: .conversationTail)
             tokenUsage = try c.decodeIfPresent([String: MeshTokenUsageRecord].self, forKey: .tokenUsage) ?? [:]
+            notes = try c.decodeIfPresent([String: JarvisNote].self, forKey: .notes) ?? [:]
         }
     }
 
@@ -311,6 +314,7 @@ final class JarvisStore: @unchecked Sendable {
     var onSelfDeviceMerged: ((MeshDeviceRecord) -> Void)?
     var onGlobalConfigMerged: ((EncryptedGlobalConfig) -> Void)?
     var onConversationTailMerged: ((EncryptedConversationTail) -> Void)?
+    var onNotesMerged: (() -> Void)?
 
     init(fileURL: URL? = nil) {
         if let custom = fileURL {
@@ -574,6 +578,226 @@ final class JarvisStore: @unchecked Sendable {
         lock.unlock()
         onMutation?()
         return rec
+    }
+
+    // MARK: - Smart Notes (CRDT Mesh-Synced Markdown Notes)
+
+    @discardableResult
+    func upsertNote(
+        noteId: String? = nil,
+        title: String,
+        contentMd: String,
+        notebook: String? = nil,
+        tags: [String]? = nil,
+        pinned: Bool? = nil,
+        archived: Bool? = nil,
+        sourceContext: String? = nil,
+        updatedAtMs: Int64? = nil
+    ) -> JarvisNote {
+        let rawId = (noteId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedId = rawId.isEmpty ? "note_\(UUID().uuidString.prefix(12).lowercased())" : rawId
+
+        lock.lock()
+        let existing = state.notes[resolvedId]
+        let now = nowMs()
+        let ts: Int64
+        if let explicitTs = updatedAtMs {
+            ts = explicitTs
+        } else if let prev = existing {
+            ts = max(prev.updatedAtMs + 1, now)
+        } else {
+            ts = now
+        }
+        let createdTs: Int64
+        if let prev = existing, prev.createdAtMs > 0 {
+            createdTs = prev.createdAtMs
+        } else {
+            createdTs = ts
+        }
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = cleanTitle.isEmpty ? (existing?.title ?? "Untitled Note") : cleanTitle
+
+        let resolvedNotebook: String
+        if let nb = notebook?.trimmingCharacters(in: .whitespacesAndNewlines), !nb.isEmpty {
+            resolvedNotebook = nb
+        } else if let prevNb = existing?.notebook, !prevNb.isEmpty {
+            resolvedNotebook = prevNb
+        } else {
+            resolvedNotebook = "Inbox"
+        }
+
+        let resolvedTags: [String]
+        if let explicitTags = tags {
+            resolvedTags = JarvisNote.normalizeTags(explicitTags)
+        } else if let prevTags = existing?.tags {
+            resolvedTags = prevTags
+        } else {
+            resolvedTags = []
+        }
+
+        let resolvedPinned = pinned ?? existing?.pinned ?? false
+        let resolvedArchived = archived ?? existing?.archived ?? false
+        let resolvedSource = sourceContext ?? existing?.sourceContext ?? ""
+
+        let rec = JarvisNote(
+            noteId: resolvedId,
+            title: finalTitle,
+            notebook: resolvedNotebook,
+            tags: resolvedTags,
+            contentMd: contentMd,
+            pinned: resolvedPinned,
+            archived: resolvedArchived,
+            deleted: false,
+            sourceContext: resolvedSource,
+            createdAtMs: createdTs,
+            updatedAtMs: ts
+        )
+        state.notes[resolvedId] = rec
+        persistLocked()
+        lock.unlock()
+        onMutation?()
+        return rec
+    }
+
+    func getNote(noteId: String, includeDeleted: Bool = false) -> JarvisNote? {
+        let cleanId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let rec = state.notes[cleanId] else { return nil }
+        if !includeDeleted && rec.deleted { return nil }
+        return rec
+    }
+
+    func findNoteByTitle(_ title: String, includeArchived: Bool = false) -> JarvisNote? {
+        let q = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let candidates = state.notes.values.filter { !$0.deleted && (includeArchived || !$0.archived) }
+        if let exact = candidates
+            .filter({ $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == q })
+            .sorted(by: { $0.updatedAtMs > $1.updatedAtMs })
+            .first {
+            return exact
+        }
+        return candidates
+            .filter { $0.title.lowercased().contains(q) }
+            .sorted { a, b in
+                if a.pinned != b.pinned { return a.pinned && !b.pinned }
+                return a.updatedAtMs > b.updatedAtMs
+            }
+            .first
+    }
+
+    func listNotes(
+        notebook: String? = nil,
+        query: String? = nil,
+        includeArchived: Bool = false
+    ) -> [JarvisNote] {
+        let cleanNb = (notebook ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanQ = (query ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        lock.lock()
+        defer { lock.unlock() }
+        return state.notes.values
+            .filter { note in
+                guard !note.deleted else { return false }
+                if !includeArchived && note.archived { return false }
+                if !cleanNb.isEmpty && cleanNb != "all" && note.notebook.lowercased() != cleanNb {
+                    return false
+                }
+                if !cleanQ.isEmpty {
+                    let hayTitle = note.title.lowercased()
+                    let hayBody = note.contentMd.lowercased()
+                    let hayNb = note.notebook.lowercased()
+                    let hayTags = note.tags.joined(separator: " ").lowercased()
+                    if !hayTitle.contains(cleanQ)
+                        && !hayBody.contains(cleanQ)
+                        && !hayNb.contains(cleanQ)
+                        && !hayTags.contains(cleanQ) {
+                        return false
+                    }
+                }
+                return true
+            }
+            .sorted { a, b in
+                if a.pinned != b.pinned { return a.pinned && !b.pinned }
+                if a.updatedAtMs != b.updatedAtMs { return a.updatedAtMs > b.updatedAtMs }
+                return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            }
+    }
+
+    func searchNotes(query: String, includeArchived: Bool = false) -> [JarvisNote] {
+        let cleanQ = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanQ.isEmpty else {
+            return listNotes(includeArchived: includeArchived)
+        }
+        let tokens = cleanQ.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { !$0.isEmpty }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var scored: [(note: JarvisNote, score: Int)] = []
+        for note in state.notes.values {
+            guard !note.deleted, (includeArchived || !note.archived) else { continue }
+            let titleLow = note.title.lowercased()
+            let nbLow = note.notebook.lowercased()
+            let tagsLow = note.tags.joined(separator: " ").lowercased()
+            let bodyLow = note.contentMd.lowercased()
+
+            var score = 0
+            if titleLow == cleanQ { score += 100 }
+            else if titleLow.contains(cleanQ) { score += 60 }
+            if tagsLow.contains(cleanQ) { score += 40 }
+            if nbLow.contains(cleanQ) { score += 25 }
+            if bodyLow.contains(cleanQ) { score += 30 }
+
+            if tokens.count > 1 {
+                var matchedAll = true
+                for tok in tokens {
+                    if titleLow.contains(tok) {
+                        score += 18
+                    } else if tagsLow.contains(tok) {
+                        score += 12
+                    } else if nbLow.contains(tok) {
+                        score += 8
+                    } else if bodyLow.contains(tok) {
+                        score += 6
+                    } else {
+                        matchedAll = false
+                    }
+                }
+                if matchedAll { score += 25 }
+            }
+
+            if score > 0 {
+                scored.append((note: note, score: score))
+            }
+        }
+
+        return scored.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            if a.note.pinned != b.note.pinned { return a.note.pinned && !b.note.pinned }
+            return a.note.updatedAtMs > b.note.updatedAtMs
+        }.map(\.note)
+    }
+
+    @discardableResult
+    func deleteNote(noteId: String) -> Bool {
+        let cleanId = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        lock.lock()
+        guard var existing = state.notes[cleanId], !existing.deleted else {
+            lock.unlock()
+            return false
+        }
+        existing.deleted = true
+        existing.updatedAtMs = max(existing.updatedAtMs + 1, nowMs())
+        state.notes[cleanId] = existing
+        persistLocked()
+        lock.unlock()
+        onMutation?()
+        return true
     }
 
     // MARK: - Audit Logs
@@ -1070,12 +1294,14 @@ final class JarvisStore: @unchecked Sendable {
         }
         let devs: [[String: Any]] = state.devices.values.map { $0.toWireDict() }
         let tokenRows: [[String: Any]] = state.tokenUsage.values.map { $0.toWireDict() }
+        let noteRows: [[String: Any]] = state.notes.values.map { $0.toWireDict() }
         var out: [String: Any] = [
             "memories": mems,
             "protocols": protos,
             "reminders": rems,
             "devices": devs,
-            "token_usage": tokenRows
+            "token_usage": tokenRows,
+            "notes": noteRows
         ]
         if let gc = state.globalConfig {
             out["global_config"] = gc.toWireDict()
@@ -1316,10 +1542,27 @@ final class JarvisStore: @unchecked Sendable {
             }
         }
 
+        if let rawNotes = snapshot["notes"] as? [[String: Any]] {
+            for item in rawNotes {
+                guard let remote = JarvisNote.fromWireDict(item) else { continue }
+                if let local = state.notes[remote.noteId] {
+                    guard remote.updatedAtMs > local.updatedAtMs else { continue }
+                    state.notes[remote.noteId] = remote
+                    outcome.changedCount += 1
+                    outcome.notesChanged = true
+                } else {
+                    state.notes[remote.noteId] = remote
+                    outcome.changedCount += 1
+                    outcome.notesChanged = true
+                }
+            }
+        }
+
         if outcome.changedCount > 0 { persistLocked() }
         let selfCb = onSelfDeviceMerged
         let gcCb = onGlobalConfigMerged
         let tailCb = onConversationTailMerged
+        let notesCb = onNotesMerged
         lock.unlock()
 
         if let updatedSelf = outcome.updatedSelfDevice {
@@ -1330,6 +1573,9 @@ final class JarvisStore: @unchecked Sendable {
         }
         if let updatedTail = outcome.updatedConversationTail {
             tailCb?(updatedTail)
+        }
+        if outcome.notesChanged {
+            notesCb?()
         }
         return outcome
     }

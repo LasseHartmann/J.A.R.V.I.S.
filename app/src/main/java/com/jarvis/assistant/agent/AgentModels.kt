@@ -366,6 +366,131 @@ data class JarvisReminder(
     val dismissedAtMs: Long = 0L
 )
 
+data class JarvisNote(
+    val noteId: String,
+    val title: String,
+    val notebook: String = "Inbox",
+    val tags: List<String> = emptyList(),
+    val contentMd: String = "",
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val deleted: Boolean = false,
+    val sourceContext: String = "",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = createdAtMs
+) {
+    fun toWireJson(): JSONObject = JSONObject().apply {
+        put("note_id", noteId)
+        put("title", title)
+        put("notebook", notebook.ifBlank { "Inbox" })
+        put("tags_json", org.json.JSONArray(tags).toString())
+        put("content_md", contentMd)
+        put("pinned", if (pinned) 1 else 0)
+        put("archived", if (archived) 1 else 0)
+        put("deleted", if (deleted) 1 else 0)
+        put("source_context", sourceContext)
+        put("created_at_ms", createdAtMs)
+        put("updated_at_ms", updatedAtMs)
+    }
+
+    companion object {
+        fun normalizeTagsList(raw: Any?): List<String> {
+            val collected = mutableListOf<String>()
+            when (raw) {
+                null -> Unit
+                is org.json.JSONArray -> {
+                    for (i in 0 until raw.length()) {
+                        collected.add(raw.optString(i, ""))
+                    }
+                }
+                is Iterable<*> -> {
+                    raw.forEach { if (it != null) collected.add(it.toString()) }
+                }
+                is Array<*> -> {
+                    raw.forEach { if (it != null) collected.add(it.toString()) }
+                }
+                is String -> {
+                    val trimmed = raw.trim()
+                    if (trimmed.startsWith("[")) {
+                        val parsed = runCatching { org.json.JSONArray(trimmed) }.getOrNull()
+                        if (parsed != null) {
+                            for (i in 0 until parsed.length()) {
+                                collected.add(parsed.optString(i, ""))
+                            }
+                        } else {
+                            collected.addAll(trimmed.split(',', ';', '\n'))
+                        }
+                    } else if (trimmed.isNotEmpty()) {
+                        collected.addAll(trimmed.split(',', ';', '\n'))
+                    }
+                }
+                else -> collected.add(raw.toString())
+            }
+            val seen = LinkedHashSet<String>()
+            for (item in collected) {
+                val clean = item.trim()
+                    .removePrefix("#")
+                    .trim()
+                    .lowercase()
+                    .replace(Regex("\\s+"), "-")
+                    .replace(Regex("[^a-z0-9äöüß_-]"), "")
+                    .trim('-', '_')
+                if (clean.isNotEmpty()) {
+                    seen.add(clean.take(32))
+                    if (seen.size >= 12) break
+                }
+            }
+            return seen.toList()
+        }
+
+        private fun parseWireFlag(obj: JSONObject, key: String, defaultValue: Boolean = false): Boolean {
+            if (!obj.has(key) || obj.isNull(key)) return defaultValue
+            return when (val v = obj.opt(key)) {
+                is Boolean -> v
+                is Number -> v.toInt() != 0
+                is String -> {
+                    val norm = v.trim().lowercase()
+                    norm == "1" || norm == "true" || norm == "yes"
+                }
+                else -> defaultValue
+            }
+        }
+
+        fun fromWireJson(obj: JSONObject, nowMs: Long = System.currentTimeMillis()): JarvisNote? {
+            val id = obj.optString("note_id", "").trim()
+            if (id.isBlank()) return null
+            val title = obj.optString("title", "").trim().ifBlank { "Untitled Note" }
+            val notebook = obj.optString("notebook", "Inbox").trim().ifBlank { "Inbox" }
+            val rawTags: Any? = when {
+                obj.has("tags_json") && !obj.isNull("tags_json") -> obj.opt("tags_json")
+                obj.has("tags") && !obj.isNull("tags") -> obj.opt("tags")
+                else -> null
+            }
+            val tags = normalizeTagsList(rawTags)
+            val contentMd = obj.optString("content_md", "")
+            val pinned = parseWireFlag(obj, "pinned", false)
+            val archived = parseWireFlag(obj, "archived", false)
+            val deleted = parseWireFlag(obj, "deleted", false)
+            val sourceContext = obj.optString("source_context", "").trim()
+            val updatedAt = obj.optLong("updated_at_ms", nowMs).let { if (it > 0L) it else nowMs }
+            val createdAt = obj.optLong("created_at_ms", updatedAt).let { if (it > 0L) it else updatedAt }
+            return JarvisNote(
+                noteId = id,
+                title = title,
+                notebook = notebook,
+                tags = tags,
+                contentMd = contentMd,
+                pinned = pinned,
+                archived = archived,
+                deleted = deleted,
+                sourceContext = sourceContext,
+                createdAtMs = createdAt,
+                updatedAtMs = updatedAt
+            )
+        }
+    }
+}
+
 data class JarvisSettings(
     val provider: AiProvider = AiProvider.GEMINI,
     val geminiApiKey: String = "",
@@ -421,6 +546,7 @@ data class JarvisSettings(
     val meshSecret: String = "",
     val liveClipboardAutoSync: Boolean = false,
     val conversationContinuityEnabled: Boolean = true,
+    val notesAutoShowWindow: Boolean = true,
     val meshGlobalConfigUpdatedAtMs: Long = 0L
 ) {
     fun effectiveMeshToken(): String = pcBridgeToken.trim().ifBlank { meshSecret.trim() }

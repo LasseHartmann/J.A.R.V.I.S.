@@ -59,6 +59,7 @@ import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.agent.JarvisMemory
+import com.jarvis.assistant.agent.JarvisNote
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
@@ -88,6 +89,7 @@ fun JarvisSettingsScreen(
     settings: JarvisSettings,
     telemetry: DeviceTelemetry,
     memories: List<JarvisMemory>,
+    notes: List<JarvisNote> = emptyList(),
     auditLogs: List<AuditLogEntry>,
     protocols: List<JarvisProtocol> = emptyList(),
     reminders: List<JarvisReminder> = emptyList(),
@@ -122,6 +124,13 @@ fun JarvisSettingsScreen(
     onResolveLocalConfirm: (Boolean) -> Unit = {},
     onCheckForUpdates: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
+    onSaveNote: (String?, String, String, String, List<String>, Boolean) -> JarvisNote = { id, title, md, nb, tags, pinned ->
+        JarvisNote(noteId = id.orEmpty(), title = title, contentMd = md, notebook = nb, tags = tags, pinned = pinned)
+    },
+    onToggleNoteCheckbox: (String, Int) -> Unit = { _, _ -> },
+    onToggleNotePin: (String) -> Unit = {},
+    onDeleteNote: (String) -> Unit = {},
+    onOpenNoteFloatingWindow: (String) -> Unit = {},
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
     onClearAuditLogs: () -> Unit,
@@ -674,6 +683,36 @@ fun JarvisSettingsScreen(
             }
         }
 
+        // GROUP 5: SMART NOTES (v6.2.0)
+        item {
+            val pinnedCount = notes.count { it.pinned }
+            val notesSummary = when {
+                notes.isEmpty() -> "Empty"
+                pinnedCount > 0 -> "${notes.size} saved · $pinnedCount pinned"
+                else -> "${notes.size} saved"
+            }
+            SettingsGroup(title = "Notes") {
+                NavigationRow(
+                    icon = JarvisIcons.Note,
+                    title = "Smart Notes",
+                    value = notesSummary,
+                    valueColor = if (notes.isNotEmpty()) accent else JarvisPalette.TextSecondary,
+                    onClick = { activeSheet = ActiveSettingsSheet.NOTES }
+                )
+                GroupDivider()
+                ToggleRowWithSubtitle(
+                    icon = JarvisIcons.Eye,
+                    title = "Auto-show floating note window",
+                    subtitle = "Open live Note Studio over any app when Jarvis takes notes",
+                    checked = settings.notesAutoShowWindow,
+                    accent = accent,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(notesAutoShowWindow = enabled) }
+                    }
+                )
+            }
+        }
+
         // GROUP 4: DATA
         item {
             SettingsGroup(title = "Data") {
@@ -715,6 +754,7 @@ fun JarvisSettingsScreen(
             settings = settings,
             telemetry = telemetry,
             memories = memories,
+            notes = notes,
             auditLogs = auditLogs,
             protocols = protocols,
             reminders = reminders,
@@ -744,6 +784,11 @@ fun JarvisSettingsScreen(
             onLeaveMesh = onLeaveMesh,
             onCheckForUpdates = onCheckForUpdates,
             onDeleteMemory = onDeleteMemory,
+            onSaveNote = onSaveNote,
+            onToggleNoteCheckbox = onToggleNoteCheckbox,
+            onToggleNotePin = onToggleNotePin,
+            onDeleteNote = onDeleteNote,
+            onOpenNoteFloatingWindow = onOpenNoteFloatingWindow,
             onDeleteProtocol = onDeleteProtocol,
             onCancelReminder = onCancelReminder,
             onClearAuditLogs = onClearAuditLogs

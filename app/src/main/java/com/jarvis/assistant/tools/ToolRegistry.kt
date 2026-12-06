@@ -6,6 +6,7 @@ import com.jarvis.assistant.agent.ToolCall
 import com.jarvis.assistant.agent.ToolResult
 import com.jarvis.assistant.assist.ImageCanvasManager
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
+import com.jarvis.assistant.assist.NotesManager
 import com.jarvis.assistant.assist.WebAppWindowManager
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
@@ -33,7 +34,9 @@ class ToolRegistry(
     private val clearRemoteControlTarget: () -> Unit = {},
     visualOverlayManager: JarvisVisualOverlayManager? = null,
     imageCanvasManager: ImageCanvasManager? = null,
-    webAppWindowManager: WebAppWindowManager? = null
+    webAppWindowManager: WebAppWindowManager? = null,
+    notesManager: NotesManager? = null,
+    private val lastAssistantReplyProvider: () -> String = { "" }
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
@@ -42,6 +45,7 @@ class ToolRegistry(
         val resolvedVisualOverlayManager = visualOverlayManager ?: JarvisVisualOverlayManager()
         val resolvedImageCanvasManager = imageCanvasManager ?: ImageCanvasManager(appContext = context)
         val resolvedWebAppWindowManager = webAppWindowManager ?: WebAppWindowManager(appContext = context)
+        val resolvedNotesManager = notesManager ?: NotesManager(store = store, appContext = context)
         val list: List<JarvisTool> = listOf(
             // System Hardware & OS Controls
             EndConversationTool(),
@@ -69,6 +73,23 @@ class ToolRegistry(
             // Floating Movable & Resizable Interactive Web App Windows (v6.1.0)
             OpenWebAppWindowTool(resolvedWebAppWindowManager, settingsProvider),
             ControlWebAppWindowTool(resolvedWebAppWindowManager, settingsProvider),
+            // Persistent CRDT Smart Notes, One-Shot Screen/Camera/Clipboard/Reply Capture & Floating Note Studio (v6.2.0)
+            TakeNoteTool(
+                context = context,
+                store = store,
+                notesManager = resolvedNotesManager,
+                settingsProvider = settingsProvider,
+                prepareScreenForPilot = prepareScreenForPilot,
+                lastReplyProvider = lastAssistantReplyProvider,
+                extraOverlayHider = { block ->
+                    resolvedImageCanvasManager.withTemporarilyHidden {
+                        resolvedWebAppWindowManager.withTemporarilyHidden {
+                            block()
+                        }
+                    }
+                }
+            ),
+            ManageNotesTool(context = context, store = store, notesManager = resolvedNotesManager),
             // Live Web Grounding, GPS, Weather & Public Transit
             LiveWebAnswerTool(settingsProvider),
             FetchWebpageTool(),

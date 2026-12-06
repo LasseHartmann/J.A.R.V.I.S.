@@ -9,6 +9,7 @@ struct JarvisMainView: View {
 
     @State private var directiveInput: String = ""
     @State private var showSettings = false
+    @State private var showNotesBrowser = false
     @State private var showQrScanner = false
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
 
@@ -65,6 +66,17 @@ struct JarvisMainView: View {
                 theme: theme
             )
 
+            NotesWindowView(
+                store: orchestrator.notesWindowStore,
+                theme: theme,
+                onQuickCapture: { source, lens in
+                    orchestrator.captureToActiveNote(source: source, cameraLens: lens)
+                },
+                onOpenBrowser: {
+                    showNotesBrowser = true
+                }
+            )
+
             if !orchestrator.toastMessage.isEmpty {
                 VStack {
                     Text(orchestrator.toastMessage)
@@ -83,6 +95,12 @@ struct JarvisMainView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSettings) {
             SettingsSheetView(orchestrator: orchestrator)
+        }
+        .sheet(isPresented: $showNotesBrowser) {
+            NotesBrowserSheetView(
+                orchestrator: orchestrator,
+                notesStore: orchestrator.notesWindowStore
+            )
         }
         .sheet(isPresented: $showQrScanner) {
             QrScannerSheetView(accent: accent) { uri in
@@ -181,6 +199,12 @@ struct JarvisMainView: View {
                     .frame(width: 36, height: 36)
                     .background(Color.white.opacity(0.06), in: Circle())
             }
+
+            NotesTopBarButton(
+                store: orchestrator.notesWindowStore,
+                accent: accent,
+                onTap: { showNotesBrowser = true }
+            )
 
             Button {
                 showQrScanner = true
@@ -654,5 +678,22 @@ struct JarvisMainView: View {
         guard !txt.isEmpty else { return }
         directiveInput = ""
         Task { _ = await orchestrator.runTextDirective(txt, speak: orchestrator.settings.ttsEnabled) }
+    }
+}
+
+private struct NotesTopBarButton: View {
+    @ObservedObject var store: NotesWindowStore
+    let accent: Color
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            Image(systemName: store.isWindowOpen ? "note.text.badge.plus" : "note.text")
+                .font(.system(size: 16))
+                .foregroundStyle(store.isWindowOpen ? accent : .white.opacity(0.80))
+                .frame(width: 36, height: 36)
+                .background(Color.white.opacity(0.06), in: Circle())
+        }
+        .accessibilityLabel("Smart Notes")
     }
 }

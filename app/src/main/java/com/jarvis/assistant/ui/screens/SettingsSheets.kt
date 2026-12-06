@@ -13,6 +13,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,6 +68,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,6 +79,7 @@ import com.jarvis.assistant.agent.CostCurrency
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisMemory
+import com.jarvis.assistant.agent.JarvisNote
 import com.jarvis.assistant.agent.JarvisProtocol
 import com.jarvis.assistant.agent.JarvisReminder
 import com.jarvis.assistant.agent.JarvisSettings
@@ -94,7 +97,10 @@ import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.agent.TokenUsageTracker
 import com.jarvis.assistant.agent.VoiceprintSensitivity
 import com.jarvis.assistant.agent.WakeWordModel
+import com.jarvis.assistant.assist.NoteMarkdownBlock
+import com.jarvis.assistant.assist.NotesManager
 import com.jarvis.assistant.device.DeviceTelemetry
+import com.jarvis.assistant.tools.ManageNotesTool
 import com.jarvis.assistant.device.DeviceSetupHelper
 import com.jarvis.assistant.device.OemBackgroundKind
 import com.jarvis.assistant.link.HostQrSession
@@ -122,6 +128,7 @@ enum class ActiveSettingsSheet {
     ECOSYSTEM,
     ROUTINES,
     PERMISSIONS,
+    NOTES,
     MEMORY,
     ACTIVITY,
     ABOUT
@@ -134,6 +141,7 @@ fun JarvisSheetHost(
     settings: JarvisSettings,
     telemetry: DeviceTelemetry,
     memories: List<JarvisMemory>,
+    notes: List<JarvisNote> = emptyList(),
     auditLogs: List<AuditLogEntry>,
     protocols: List<JarvisProtocol> = emptyList(),
     reminders: List<JarvisReminder> = emptyList(),
@@ -163,6 +171,13 @@ fun JarvisSheetHost(
     onLeaveMesh: () -> Unit = {},
     onCheckForUpdates: () -> Unit = {},
     onDeleteMemory: (Long) -> Unit,
+    onSaveNote: (String?, String, String, String, List<String>, Boolean) -> JarvisNote = { id, title, md, nb, tags, pinned ->
+        JarvisNote(noteId = id.orEmpty(), title = title, contentMd = md, notebook = nb, tags = tags, pinned = pinned)
+    },
+    onToggleNoteCheckbox: (String, Int) -> Unit = { _, _ -> },
+    onToggleNotePin: (String) -> Unit = {},
+    onDeleteNote: (String) -> Unit = {},
+    onOpenNoteFloatingWindow: (String) -> Unit = {},
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
     onClearAuditLogs: () -> Unit
@@ -244,6 +259,20 @@ fun JarvisSheetHost(
                 )
                 ActiveSettingsSheet.ROUTINES -> RoutinesSheetContent(protocols, reminders, onDeleteProtocol, onCancelReminder)
                 ActiveSettingsSheet.PERMISSIONS -> PermissionsSheetContent(telemetry, accent, onRequestRuntimePermissions)
+                ActiveSettingsSheet.NOTES -> NotesSheetContent(
+                    notes = notes,
+                    settings = settings,
+                    accent = accent,
+                    onUpdateSettings = onUpdateSettings,
+                    onSaveNote = onSaveNote,
+                    onToggleCheckbox = onToggleNoteCheckbox,
+                    onTogglePin = onToggleNotePin,
+                    onDeleteNote = onDeleteNote,
+                    onPopOutWindow = { noteId ->
+                        onOpenNoteFloatingWindow(noteId)
+                        onDismiss()
+                    }
+                )
                 ActiveSettingsSheet.MEMORY -> MemorySheetContent(memories, onDeleteMemory)
                 ActiveSettingsSheet.ACTIVITY -> ActivitySheetContent(auditLogs, onClearAuditLogs)
                 ActiveSettingsSheet.ABOUT -> AboutJarvisSheetContent(
@@ -2401,6 +2430,667 @@ private fun PermissionsSheetContent(
         SheetDivider()
         PermRow("App info", "Allow restricted settings if needed", null) {
             DeviceSetupHelper.openAppDetailsSettings(context)
+        }
+    }
+}
+
+@Composable
+private fun NotesSheetContent(
+    notes: List<JarvisNote>,
+    settings: JarvisSettings,
+    accent: Color,
+    onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onSaveNote: (String?, String, String, String, List<String>, Boolean) -> JarvisNote,
+    onToggleCheckbox: (String, Int) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onDeleteNote: (String) -> Unit,
+    onPopOutWindow: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val dateFmt = remember { SimpleDateFormat("MMM d · HH:mm", Locale.getDefault()) }
+
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf("ALL") } // "ALL", "PINNED", or notebook name
+    var selectedNoteId by remember { mutableStateOf<String?>(null) }
+    var creatingNew by remember { mutableStateOf(false) }
+    var editingMode by remember { mutableStateOf(false) }
+    var statusNotice by remember { mutableStateOf("") }
+
+    // Editor draft fields
+    var draftTitle by remember { mutableStateOf("") }
+    var draftNotebook by remember { mutableStateOf("Inbox") }
+    var draftTags by remember { mutableStateOf("") }
+    var draftContent by remember { mutableStateOf("") }
+    var draftPinned by remember { mutableStateOf(false) }
+
+    val openNote = remember(notes, selectedNoteId) {
+        selectedNoteId?.let { id -> notes.firstOrNull { it.noteId == id } }
+    }
+
+    fun startEditingExisting(note: JarvisNote) {
+        draftTitle = note.title
+        draftNotebook = note.notebook
+        draftTags = note.tags.joinToString(", ")
+        draftContent = note.contentMd
+        draftPinned = note.pinned
+        editingMode = true
+        creatingNew = false
+        statusNotice = ""
+    }
+
+    fun startCreatingNew() {
+        selectedNoteId = null
+        draftTitle = ""
+        draftNotebook = if (selectedFilter != "ALL" && selectedFilter != "PINNED") selectedFilter else "Inbox"
+        draftTags = ""
+        draftContent = ""
+        draftPinned = false
+        creatingNew = true
+        editingMode = true
+        statusNotice = ""
+    }
+
+    fun shareNoteMd(note: JarvisNote) {
+        val md = ManageNotesTool.formatExportMarkdown(note)
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/markdown"
+                putExtra(Intent.EXTRA_SUBJECT, note.title)
+                putExtra(Intent.EXTRA_TEXT, md)
+            }
+            context.startActivity(Intent.createChooser(sendIntent, "Share ${note.title}.md"))
+        }.onFailure {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(note.title, md))
+            statusNotice = "Copied Markdown to clipboard."
+        }
+    }
+
+    fun copyNoteMd(note: JarvisNote) {
+        val md = ManageNotesTool.formatExportMarkdown(note)
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(note.title, md))
+        statusNotice = "Copied Markdown to clipboard."
+    }
+
+    if (creatingNew || openNote != null) {
+        // ----- NOTE DETAIL / EDITOR VIEW -----
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(
+                onClick = {
+                    selectedNoteId = null
+                    creatingNew = false
+                    editingMode = false
+                    statusNotice = ""
+                },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                Text("← All notes", color = accent, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (openNote != null) {
+                    PresetChip(
+                        label = if (editingMode) "Preview" else "Edit",
+                        selected = editingMode,
+                        accent = accent,
+                        onClick = {
+                            if (editingMode) {
+                                editingMode = false
+                            } else {
+                                startEditingExisting(openNote)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        if (editingMode || creatingNew) {
+            SheetHeading(
+                title = if (creatingNew) "New note" else "Edit note",
+                subtitle = "Markdown checklists (- [ ] item) become clickable across all mesh devices."
+            )
+            Spacer(Modifier.height(12.dp))
+            MinimalTextField(
+                value = draftTitle,
+                onValueChange = { draftTitle = it },
+                label = "Title",
+                placeholder = "Meeting notes, Physics formulas..."
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    MinimalTextField(
+                        value = draftNotebook,
+                        onValueChange = { draftNotebook = it },
+                        label = "Notebook",
+                        placeholder = "Inbox"
+                    )
+                }
+                Box(modifier = Modifier.weight(1f)) {
+                    MinimalTextField(
+                        value = draftTags,
+                        onValueChange = { draftTags = it },
+                        label = "Tags",
+                        placeholder = "study, work"
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            MinimalTextField(
+                value = draftContent,
+                onValueChange = { draftContent = it },
+                label = "Markdown content",
+                placeholder = "## Key Points\n- [ ] Action item\n- Important fact",
+                singleLine = false
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    val saved = onSaveNote(
+                        openNote?.noteId,
+                        draftTitle.ifBlank { "Untitled Note" },
+                        draftContent,
+                        draftNotebook.ifBlank { "Inbox" },
+                        NotesManager.normalizeTags(draftTags),
+                        openNote?.pinned ?: draftPinned
+                    )
+                    selectedNoteId = saved.noteId
+                    creatingNew = false
+                    editingMode = false
+                    statusNotice = "Saved & synced to mesh."
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+            ) {
+                Text("Save note", fontWeight = FontWeight.Medium, fontSize = 14.5.sp)
+            }
+        } else if (openNote != null) {
+            Text(
+                text = (if (openNote.pinned) "★ " else "") + openNote.title,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = JarvisPalette.TextPrimary
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = accent.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(0.6.dp, accent.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = openNote.notebook,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = accent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+                openNote.tags.forEach { tag ->
+                    Surface(
+                        color = JarvisPalette.Elevated,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.5.dp, JarvisPalette.HairlineStrong)
+                    ) {
+                        Text(
+                            text = "#$tag",
+                            fontSize = 11.sp,
+                            color = JarvisPalette.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = dateFmt.format(Date(openNote.updatedAtMs)),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = JarvisPalette.TextTertiary,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // Primary Pop-Out Floating Window CTA
+            Button(
+                onClick = { onPopOutWindow(openNote.noteId) },
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+            ) {
+                Text("Pop Out Floating Window", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Compact secondary actions: Pin, Share .md, Copy, Delete
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PresetChip(
+                    label = if (openNote.pinned) "Unpin" else "Pin",
+                    selected = openNote.pinned,
+                    accent = accent,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onTogglePin(openNote.noteId) }
+                )
+                PresetChip(
+                    label = "Share .md",
+                    selected = false,
+                    accent = accent,
+                    modifier = Modifier.weight(1f),
+                    onClick = { shareNoteMd(openNote) }
+                )
+                PresetChip(
+                    label = "Copy",
+                    selected = false,
+                    accent = accent,
+                    modifier = Modifier.weight(1f),
+                    onClick = { copyNoteMd(openNote) }
+                )
+                PresetChip(
+                    label = "Delete",
+                    selected = false,
+                    accent = JarvisPalette.Danger,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onDeleteNote(openNote.noteId)
+                        selectedNoteId = null
+                    }
+                )
+            }
+
+            if (statusNotice.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(statusNotice, fontSize = 12.sp, color = accent)
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Rendered Markdown & Interactive Checkboxes Preview Card
+            SheetGroupBox {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    val blocks = remember(openNote.contentMd) {
+                        NotesManager.extractMarkdownPreviewBlocks(openNote.contentMd)
+                    }
+                    if (blocks.isEmpty()) {
+                        Text(
+                            text = "Empty note. Tap Edit to add Markdown or ask Jarvis to take notes from your screen.",
+                            fontSize = 13.sp,
+                            color = JarvisPalette.TextSecondary
+                        )
+                    } else {
+                        blocks.forEach { block ->
+                            when (block) {
+                                is NoteMarkdownBlock.Heading -> {
+                                    Text(
+                                        text = block.text,
+                                        fontSize = when (block.level) {
+                                            1 -> 17.sp
+                                            2 -> 15.5.sp
+                                            else -> 14.sp
+                                        },
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (block.level <= 2) JarvisPalette.TextPrimary else accent,
+                                        modifier = Modifier.padding(top = 8.dp, bottom = 3.dp)
+                                    )
+                                }
+
+                                is NoteMarkdownBlock.Checkbox -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onToggleCheckbox(openNote.noteId, block.lineIndex) }
+                                            .padding(
+                                                start = (block.indentLevel * 12).dp,
+                                                top = 5.dp,
+                                                bottom = 5.dp
+                                            ),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Text(
+                                            text = if (block.checked) "☑" else "☐",
+                                            fontSize = 16.sp,
+                                            color = if (block.checked) accent else JarvisPalette.TextSecondary,
+                                            modifier = Modifier.padding(end = 9.dp)
+                                        )
+                                        Text(
+                                            text = block.text,
+                                            fontSize = 13.5.sp,
+                                            color = if (block.checked) JarvisPalette.TextTertiary else JarvisPalette.TextPrimary,
+                                            textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+
+                                is NoteMarkdownBlock.Bullet -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = (block.indentLevel * 12).dp, top = 3.dp, bottom = 3.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Text("•", fontSize = 14.sp, color = accent, modifier = Modifier.padding(end = 8.dp))
+                                        Text(block.text, fontSize = 13.5.sp, color = JarvisPalette.TextPrimary, modifier = Modifier.weight(1f))
+                                    }
+                                }
+
+                                is NoteMarkdownBlock.Numbered -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = (block.indentLevel * 12).dp, top = 3.dp, bottom = 3.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Text(
+                                            text = block.number,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = accent,
+                                            modifier = Modifier.padding(end = 7.dp)
+                                        )
+                                        Text(block.text, fontSize = 13.5.sp, color = JarvisPalette.TextPrimary, modifier = Modifier.weight(1f))
+                                    }
+                                }
+
+                                is NoteMarkdownBlock.Quote -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(3.dp)
+                                                .height(18.dp)
+                                                .background(accent.copy(alpha = 0.75f))
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(block.text, fontSize = 13.sp, color = JarvisPalette.TextSecondary)
+                                    }
+                                }
+
+                                is NoteMarkdownBlock.CodeLine -> {
+                                    Text(
+                                        text = block.text,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        color = JarvisPalette.TextSecondary,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(JarvisPalette.Obsidian.copy(alpha = 0.6f))
+                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+
+                                is NoteMarkdownBlock.TableRow -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (block.isHeader) accent.copy(alpha = 0.14f) else Color.Transparent)
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        block.cells.forEach { cell ->
+                                            Text(
+                                                text = cell,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = if (block.isHeader) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (block.isHeader) accent else JarvisPalette.TextPrimary,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                is NoteMarkdownBlock.Divider -> {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        thickness = 0.6.dp,
+                                        color = JarvisPalette.HairlineStrong
+                                    )
+                                }
+
+                                is NoteMarkdownBlock.Paragraph -> {
+                                    Text(
+                                        text = block.text,
+                                        fontSize = 13.5.sp,
+                                        color = JarvisPalette.TextPrimary,
+                                        modifier = Modifier.padding(vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // ----- NOTES BROWSER LIST VIEW -----
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            SheetHeading("Smart Notes", "CRDT mesh-synced Markdown notes & live floating studio.")
+        }
+        Spacer(Modifier.width(8.dp))
+        Button(
+            onClick = { startCreatingNew() },
+            colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text("+ New", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    // Auto-show Floating Note Window setting toggle
+    SheetGroupBox {
+        SheetToggleRow(
+            title = "Auto-show Floating Note Window",
+            subtitle = "Automatically display & update floating Note Studio when Jarvis takes notes",
+            checked = settings.notesAutoShowWindow,
+            accent = accent,
+            onCheckedChange = { enabled ->
+                onUpdateSettings { it.copy(notesAutoShowWindow = enabled) }
+            }
+        )
+    }
+
+    Spacer(Modifier.height(12.dp))
+
+    MinimalTextField(
+        value = searchQuery,
+        onValueChange = { searchQuery = it },
+        label = "Search notes",
+        placeholder = "Filter by title, tag, notebook, or text..."
+    )
+
+    Spacer(Modifier.height(10.dp))
+
+    val notebooks = remember(notes) {
+        notes.map { it.notebook.ifBlank { "Inbox" } }.distinct().sorted()
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        PresetChip(
+            label = "All (${notes.size})",
+            selected = selectedFilter == "ALL",
+            accent = accent,
+            onClick = { selectedFilter = "ALL" }
+        )
+        val pinnedCount = notes.count { it.pinned }
+        PresetChip(
+            label = "★ Pinned ($pinnedCount)",
+            selected = selectedFilter == "PINNED",
+            accent = accent,
+            onClick = { selectedFilter = "PINNED" }
+        )
+        notebooks.forEach { nb ->
+            PresetChip(
+                label = nb,
+                selected = selectedFilter.equals(nb, ignoreCase = true),
+                accent = accent,
+                onClick = { selectedFilter = nb }
+            )
+        }
+    }
+
+    Spacer(Modifier.height(14.dp))
+
+    val filteredNotes = remember(notes, searchQuery, selectedFilter) {
+        val q = searchQuery.trim().lowercase()
+        notes.filter { n ->
+            val filterMatch = when (selectedFilter) {
+                "ALL" -> true
+                "PINNED" -> n.pinned
+                else -> n.notebook.equals(selectedFilter, ignoreCase = true)
+            }
+            val queryMatch = q.isBlank() ||
+                n.title.lowercase().contains(q) ||
+                n.contentMd.lowercase().contains(q) ||
+                n.notebook.lowercase().contains(q) ||
+                n.tags.any { it.lowercase().contains(q) }
+            filterMatch && queryMatch
+        }
+    }
+
+    if (filteredNotes.isEmpty()) {
+        Text(
+            text = if (notes.isEmpty()) {
+                "No notes saved yet. Say \"Hey Jarvis, take notes from my screen\" or tap + New above."
+            } else {
+                "No notes match your filter."
+            },
+            fontSize = 13.5.sp,
+            color = JarvisPalette.TextSecondary
+        )
+    } else {
+        SheetGroupBox {
+            filteredNotes.forEachIndexed { idx, note ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            selectedNoteId = note.noteId
+                            editingMode = false
+                            creatingNew = false
+                            statusNotice = ""
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (note.pinned) {
+                                Text("★ ", fontSize = 13.sp, color = accent)
+                            }
+                            Text(
+                                text = note.title,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = JarvisPalette.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        val snippet = note.contentMd
+                            .lines()
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .take(2)
+                            .joinToString(" · ")
+                            .ifBlank { "(Empty note)" }
+                        Text(
+                            text = snippet,
+                            fontSize = 12.sp,
+                            color = JarvisPalette.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = note.notebook,
+                                fontSize = 11.sp,
+                                color = accent
+                            )
+                            if (note.tags.isNotEmpty()) {
+                                Text(
+                                    text = note.tags.take(3).joinToString(" ") { "#$it" },
+                                    fontSize = 11.sp,
+                                    color = JarvisPalette.TextTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = dateFmt.format(Date(note.updatedAtMs)),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                color = JarvisPalette.TextTertiary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    IconButton(
+                        onClick = { onPopOutWindow(note.noteId) },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Text("⤢", fontSize = 15.sp, color = accent)
+                    }
+                    IconButton(
+                        onClick = { onDeleteNote(note.noteId) },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            JarvisIcons.Trash,
+                            contentDescription = "Delete note",
+                            tint = JarvisPalette.TextSecondary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+                if (idx < filteredNotes.lastIndex) SheetDivider()
+            }
         }
     }
 }

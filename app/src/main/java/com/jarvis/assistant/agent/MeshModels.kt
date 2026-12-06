@@ -328,6 +328,7 @@ object MeshCrypto {
         put("custom_system_notes", settings.customSystemNotes)
         put("max_agent_steps", settings.maxAgentSteps.coerceIn(2, 50))
         put("cost_currency", settings.costCurrency.code)
+        put("notes_auto_show_window", settings.notesAutoShowWindow)
     }
 
     fun applyGlobalConfigPlaintext(
@@ -404,6 +405,13 @@ object MeshCrypto {
         val costCurrency = plaintext.optString("cost_currency").trim().takeIf { it.isNotEmpty() }?.let {
             CostCurrency.fromCode(it)
         } ?: current.costCurrency
+        val notesAutoShowWindow = if (
+            plaintext.has("notes_auto_show_window") && !plaintext.isNull("notes_auto_show_window")
+        ) {
+            plaintext.optBoolean("notes_auto_show_window", current.notesAutoShowWindow)
+        } else {
+            current.notesAutoShowWindow
+        }
 
         return current.copy(
             provider = provider,
@@ -432,6 +440,7 @@ object MeshCrypto {
             customSystemNotes = optKey("custom_system_notes", current.customSystemNotes),
             maxAgentSteps = maxAgentSteps,
             costCurrency = costCurrency,
+            notesAutoShowWindow = notesAutoShowWindow,
             meshGlobalConfigUpdatedAtMs = maxOf(current.meshGlobalConfigUpdatedAtMs, updatedAtMs)
         )
     }
@@ -462,7 +471,8 @@ object MeshCrypto {
             prev.alexaWebhookUrl != next.alexaWebhookUrl ||
             prev.customSystemNotes != next.customSystemNotes ||
             prev.maxAgentSteps != next.maxAgentSteps ||
-            prev.costCurrency != next.costCurrency
+            prev.costCurrency != next.costCurrency ||
+            prev.notesAutoShowWindow != next.notesAutoShowWindow
 
     fun hasPerDeviceSettingsDifference(prev: JarvisSettings, next: JarvisSettings): Boolean =
         prev.deviceName != next.deviceName ||
@@ -696,5 +706,43 @@ object MeshCrdtMerge {
             }
         }
         return ReminderMergeResult(byId.values.toList(), dismissedIds)
+    }
+
+    data class NotesMergeResult(
+        val merged: Map<String, JarvisNote>,
+        val changedIds: Set<String>
+    )
+
+    /**
+     * Pure-Kotlin LWW CRDT merge helper for Smart Notes (`notes` wire array).
+     * Resolves conflicts strictly by Last-Write-Wins on `updated_at_ms`, preserving soft-delete
+     * tombstones (`deleted = true`) so deletions propagate reliably across all mesh devices.
+     */
+    fun mergeNotes(
+        localById: Map<String, JarvisNote>,
+        remotePayload: JSONArray,
+        nowMs: Long = System.currentTimeMillis()
+    ): NotesMergeResult {
+        val result = localById.toMutableMap()
+        val changed = mutableSetOf<String>()
+        for (i in 0 until remotePayload.length()) {
+            val obj = remotePayload.optJSONObject(i) ?: continue
+            val remote = JarvisNote.fromWireJson(obj, nowMs = nowMs) ?: continue
+            val existing = result[remote.noteId]
+            val shouldAdopt = existing == null || remote.updatedAtMs > existing.updatedAtMs
+            if (shouldAdopt) {
+                val mergedNote = if (existing != null) {
+                    remote.copy(
+                        createdAtMs = minOf(existing.createdAtMs, remote.createdAtMs).takeIf { it > 0L }
+                            ?: remote.createdAtMs
+                    )
+                } else {
+                    remote
+                }
+                result[remote.noteId] = mergedNote
+                changed.add(remote.noteId)
+            }
+        }
+        return NotesMergeResult(result, changed)
     }
 }

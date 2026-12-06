@@ -25,6 +25,7 @@ final class ToolRuntimeContext: @unchecked Sendable {
     let isLiveVoice: Bool
     let remoteSessionHandler: (String, String?) async -> (Bool, String)
     let onEndConversationRequested: @Sendable () -> Void
+    let lastAssistantReplyProvider: @Sendable () -> String
 
     init(
         keychain: KeychainStore,
@@ -54,7 +55,8 @@ final class ToolRuntimeContext: @unchecked Sendable {
         remoteSessionHandler: @escaping (String, String?) async -> (Bool, String) = { _, _ in
             (false, "Remote control session unavailable.")
         },
-        onEndConversationRequested: @escaping @Sendable () -> Void = {}
+        onEndConversationRequested: @escaping @Sendable () -> Void = {},
+        lastAssistantReplyProvider: @escaping @Sendable () -> String = { "" }
     ) {
         self.keychain = keychain
         self.store = store
@@ -72,6 +74,7 @@ final class ToolRuntimeContext: @unchecked Sendable {
         self.isLiveVoice = isLiveVoice
         self.remoteSessionHandler = remoteSessionHandler
         self.onEndConversationRequested = onEndConversationRequested
+        self.lastAssistantReplyProvider = lastAssistantReplyProvider
     }
 }
 

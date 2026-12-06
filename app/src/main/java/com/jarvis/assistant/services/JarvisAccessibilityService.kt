@@ -38,6 +38,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.let { wm ->
                 container?.imageCanvasManager?.attachWindowHost(wm, this, isAccessibilityHost = true)
                 container?.webAppWindowManager?.attachWindowHost(wm, this, isAccessibilityHost = true)
+                container?.notesManager?.attachWindowHost(wm, this, isAccessibilityHost = true)
             }
         }
         Log.i(TAG, "JarvisAccessibilityService connected (canPerformGestures=true)")
@@ -61,6 +62,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             container?.visualOverlayManager?.detachHost(this)
             container?.imageCanvasManager?.detachWindowHost(this)
             container?.webAppWindowManager?.detachWindowHost(this)
+            container?.notesManager?.detachWindowHost(this)
         }
         if (instance === this) {
             instance = null

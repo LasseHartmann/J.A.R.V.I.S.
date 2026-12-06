@@ -77,6 +77,17 @@ class JarvisOrchestrator(
     @Volatile
     var onSendRemoteConfirmBanner: ((confirmId: String, toolName: String, summary: String, originDeviceId: String) -> Unit)? = null
 
+    @Volatile
+    var lastAssistantReply: String = ""
+        private set
+
+    fun recordLastAssistantReply(reply: String) {
+        val clean = reply.trim()
+        if (clean.isNotEmpty()) {
+            lastAssistantReply = clean
+        }
+    }
+
     fun setStateExternal(newState: JarvisState, detail: String = newState.label) {
         _state.value = newState
         _statusDetail.value = detail
@@ -419,6 +430,7 @@ class JarvisOrchestrator(
                             }
                         }
                     }
+                    recordLastAssistantReply(finalReply)
                     transition(JarvisState.IDLE, "Standby")
                     return OrchestratorOutcome(reply = finalReply, traces = traces, replyLanguage = replyLang)
                 }
@@ -538,6 +550,7 @@ class JarvisOrchestrator(
                     }
                 }
                 val reply = localPlan.composeReply(results, settings.userTitle)
+                recordLastAssistantReply(reply)
                 if (isRemoteDirective) {
                     appendRemoteSessionTurn(remoteSessionKey, effectiveInput, reply)
                 }
@@ -711,6 +724,7 @@ class JarvisOrchestrator(
                     if (isRemoteDirective) {
                         appendRemoteSessionTurn(remoteSessionKey, effectiveInput, finalReply)
                     }
+                    recordLastAssistantReply(finalReply)
                     transition(JarvisState.IDLE, "Standby")
                     return OrchestratorOutcome(reply = finalReply, traces = traces, replyLanguage = replyLang)
                 }

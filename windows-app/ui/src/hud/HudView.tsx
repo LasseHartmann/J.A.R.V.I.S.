@@ -2,11 +2,17 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bell,
+  Check,
   ChevronDown,
   Coins,
   Copy,
   Cpu,
+  Download,
+  Edit3,
   ExternalLink,
+  Eye,
+  FileText,
+  FolderOpen,
   Home,
   Info,
   Laptop,
@@ -16,15 +22,20 @@ import {
   Monitor,
   Network,
   Pencil,
+  Pin,
+  PinOff,
+  Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
   Settings,
   Shield,
   Smartphone,
   Sparkles,
   Square,
+  Star,
   Tablet,
   Trash2,
   Tv,
@@ -33,6 +44,7 @@ import {
   Zap,
 } from "lucide-react";
 import { FibonacciOrb } from "../components/FibonacciOrb";
+import { MarkdownNoteView } from "../components/MarkdownNoteView";
 import { HudThemeKey, resolveFinish, STARK_FINISHES } from "../theme/starkTheme";
 import {
   AboutInfo,
@@ -44,6 +56,7 @@ import {
   MemoryItem,
   MeshDevice,
   MeshTokenUsageSummary,
+  NotesStatePayload,
   PairingQrPayload,
   PendingConfirmation,
   PerDeviceSettings,
@@ -52,6 +65,7 @@ import {
   RelayProgressEvent,
   ReminderItem,
   RemoteSessionState,
+  SmartNote,
   TelemetryData,
   UpdateCheckResult,
 } from "../types";
@@ -123,7 +137,7 @@ function renderDeviceIcon(dt: string) {
   }
 }
 
-type NavTab = "overview" | "core" | "security" | "ecosystem" | "routines" | "about";
+type NavTab = "overview" | "notes" | "core" | "security" | "ecosystem" | "routines" | "about";
 
 const BASE = window.jarvisDesktop?.backendBaseUrl || "http://127.0.0.1:8765";
 const WS_URL = window.jarvisDesktop?.backendWsUrl || "ws://127.0.0.1:8765/ws/ui";
@@ -182,7 +196,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("6.1.0");
+  const [appVersion, setAppVersion] = useState("6.2.0");
   const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
   const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
   const [resettingTokens, setResettingTokens] = useState(false);
@@ -208,6 +222,19 @@ export const HudView: React.FC = () => {
   const [protoName, setProtoName] = useState("");
   const [protoTrigger, setProtoTrigger] = useState("");
   const [protoPrompt, setProtoPrompt] = useState("");
+
+  // Smart Notes tab state (v6.2.0)
+  const [notes, setNotes] = useState<SmartNote[]>([]);
+  const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
+  const [noteSearch, setNoteSearch] = useState("");
+  const [noteNotebookFilter, setNoteNotebookFilter] = useState("All");
+  const [noteEditMode, setNoteEditMode] = useState(false);
+  const [noteTitleDraft, setNoteTitleDraft] = useState("");
+  const [noteNotebookDraft, setNoteNotebookDraft] = useState("Inbox");
+  const [noteTagsDraft, setNoteTagsDraft] = useState("");
+  const [noteContentDraft, setNoteContentDraft] = useState("");
+  const [noteBusy, setNoteBusy] = useState(false);
+  const [notesMirrorDirDraft, setNotesMirrorDirDraft] = useState("");
 
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -252,6 +279,19 @@ export const HudView: React.FC = () => {
           void window.jarvisDesktop.webAppOpenOrUpdate(wa);
         }
       }
+      if (Array.isArray(data.notes)) {
+        setNotes(data.notes);
+        const preferredId: string | null =
+          data.notes_state?.active_note_id || (data.notes[0]?.note_id ?? null);
+        setSelectedNoteId((cur) => {
+          if (cur && data.notes.some((n: SmartNote) => n.note_id === cur)) return cur;
+          return preferredId;
+        });
+      }
+      if (data.notes_state?.window_open && window.jarvisDesktop?.notesWindowOpenOrUpdate) {
+        void window.jarvisDesktop.notesWindowOpenOrUpdate(data.notes_state as NotesStatePayload);
+      }
+      setNotesMirrorDirDraft(data.settings?.notes_mirror_dir || "");
       setWakeRunning(Boolean(data.wake_word_running));
       setWakeError(data.wake_word_error || "");
       setMemories(data.memories || []);
@@ -407,6 +447,37 @@ export const HudView: React.FC = () => {
                 void window.jarvisDesktop.webAppOpenOrUpdate(wa);
               }
             }
+            if (Array.isArray(msg.notes)) {
+              setNotes(msg.notes);
+              setSelectedNoteId((cur) => {
+                if (cur && msg.notes.some((n: SmartNote) => n.note_id === cur)) return cur;
+                return msg.notes_state?.active_note_id || msg.notes[0]?.note_id || null;
+              });
+            }
+            if (msg.settings?.notes_mirror_dir !== undefined) {
+              setNotesMirrorDirDraft(msg.settings.notes_mirror_dir || "");
+            }
+            if (msg.notes_state?.window_open && window.jarvisDesktop?.notesWindowOpenOrUpdate) {
+              void window.jarvisDesktop.notesWindowOpenOrUpdate(msg.notes_state as NotesStatePayload);
+            }
+          } else if (msg.type === "notes_updated") {
+            if (Array.isArray(msg.notes)) {
+              setNotes(msg.notes);
+              setSelectedNoteId((cur) => {
+                if (msg.highlight && msg.active_note?.note_id) return msg.active_note.note_id;
+                if (cur && msg.notes.some((n: SmartNote) => n.note_id === cur)) return cur;
+                return msg.active_note?.note_id || msg.notes[0]?.note_id || null;
+              });
+            }
+            if (msg.window_open && window.jarvisDesktop?.notesWindowOpenOrUpdate) {
+              void window.jarvisDesktop.notesWindowOpenOrUpdate(msg as NotesStatePayload);
+            } else if (msg.window_open === false && window.jarvisDesktop?.notesWindowClose) {
+              void window.jarvisDesktop.notesWindowClose();
+            }
+          } else if (msg.type === "notes_window_visibility") {
+            if (window.jarvisDesktop?.notesWindowSetTemporaryHidden) {
+              void window.jarvisDesktop.notesWindowSetTemporaryHidden(Boolean(msg.hidden));
+            }
           } else if (msg.type === "image_canvas_updated") {
             if (msg.canvas && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
               void window.jarvisDesktop.imageCanvasOpenOrUpdate(msg.canvas);
@@ -476,6 +547,9 @@ export const HudView: React.FC = () => {
             void refreshBootstrap();
           } else if (msg.type === "settings") {
             setSettings(msg.settings);
+            if (msg.settings?.notes_mirror_dir !== undefined) {
+              setNotesMirrorDirDraft(msg.settings.notes_mirror_dir || "");
+            }
             if (msg.settings?.device_name) setSelfNameDraft(msg.settings.device_name);
             if (msg.settings?.device_type) setSelfTypeDraft(msg.settings.device_type);
             if (msg.settings?.max_agent_steps != null) {
@@ -913,6 +987,15 @@ export const HudView: React.FC = () => {
             onClick={() => setTab("overview")}
           >
             <Laptop size={16} /> Overview & Link
+          </button>
+          <button
+            className={`nav-item ${tab === "notes" ? "active" : ""}`}
+            onClick={() => setTab("notes")}
+          >
+            <FileText size={16} /> Notes
+            {notes.length > 0 && (
+              <span className="nav-count-badge">{notes.length}</span>
+            )}
           </button>
           <button
             className={`nav-item ${tab === "core" ? "active" : ""}`}
@@ -1588,6 +1671,428 @@ export const HudView: React.FC = () => {
               </div>
             </>
           )}
+
+          {tab === "notes" && (() => {
+            const notebooks = [
+              "All",
+              ...Array.from(new Set(notes.map((n) => n.notebook || "Inbox"))).sort(),
+            ];
+            const q = noteSearch.trim().toLowerCase();
+            const filteredNotes = notes.filter((n) => {
+              if (noteNotebookFilter !== "All" && (n.notebook || "Inbox") !== noteNotebookFilter) {
+                return false;
+              }
+              if (!q) return true;
+              const hay = `${n.title} ${n.notebook} ${(n.tags || []).join(" ")} ${n.content_md}`.toLowerCase();
+              return hay.includes(q);
+            });
+            const selectedNote =
+              notes.find((n) => n.note_id === selectedNoteId) || filteredNotes[0] || null;
+
+            const startEditingNote = (n: SmartNote) => {
+              setSelectedNoteId(n.note_id);
+              setNoteTitleDraft(n.title || "");
+              setNoteNotebookDraft(n.notebook || "Inbox");
+              setNoteTagsDraft((n.tags || []).join(", "));
+              setNoteContentDraft(n.content_md || "");
+              setNoteEditMode(true);
+            };
+
+            const handleCreateHudNote = async () => {
+              if (noteBusy) return;
+              setNoteBusy(true);
+              try {
+                const res = await api("/notes", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    title: "Untitled Note",
+                    content_md: "",
+                    notebook: noteNotebookFilter !== "All" ? noteNotebookFilter : "Inbox",
+                    open_window: false,
+                  }),
+                });
+                if (res.note) {
+                  if (Array.isArray(res.state?.notes)) setNotes(res.state.notes);
+                  startEditingNote(res.note);
+                  showToast("Created new note");
+                }
+              } finally {
+                setNoteBusy(false);
+              }
+            };
+
+            const handleSaveHudNote = async () => {
+              if (!selectedNote || noteBusy) return;
+              setNoteBusy(true);
+              try {
+                const tags = noteTagsDraft
+                  .split(",")
+                  .map((t) => t.trim())
+                  .filter(Boolean);
+                const res = await api(`/notes/${encodeURIComponent(selectedNote.note_id)}`, {
+                  method: "PUT",
+                  body: JSON.stringify({
+                    title: noteTitleDraft.trim() || "Untitled Note",
+                    notebook: noteNotebookDraft.trim() || "Inbox",
+                    tags,
+                    content_md: noteContentDraft,
+                  }),
+                });
+                if (res.ok) {
+                  if (Array.isArray(res.state?.notes)) setNotes(res.state.notes);
+                  setNoteEditMode(false);
+                  showToast("Note saved & synced");
+                }
+              } finally {
+                setNoteBusy(false);
+              }
+            };
+
+            const handlePopOutNote = async (noteId?: string) => {
+              const target = noteId || selectedNote?.note_id || "active";
+              const res = await api(`/notes/${encodeURIComponent(target)}/open-window`, {
+                method: "POST",
+                body: JSON.stringify({}),
+              });
+              if (res.state && window.jarvisDesktop?.notesWindowOpenOrUpdate) {
+                void window.jarvisDesktop.notesWindowOpenOrUpdate(res.state);
+              }
+              showToast("Opened Floating Note Studio");
+            };
+
+            const handleToggleHudCheckbox = async (lineIdx: number) => {
+              if (!selectedNote || noteBusy) return;
+              const res = await api(
+                `/notes/${encodeURIComponent(selectedNote.note_id)}/toggle-checkbox`,
+                {
+                  method: "POST",
+                  body: JSON.stringify({ line_index: lineIdx }),
+                }
+              );
+              if (res.ok && Array.isArray(res.state?.notes)) {
+                setNotes(res.state.notes);
+              }
+            };
+
+            const handleExportHudNote = async () => {
+              if (!selectedNote || noteBusy) return;
+              const res = await api(`/notes/${encodeURIComponent(selectedNote.note_id)}/export`, {
+                method: "POST",
+                body: JSON.stringify({}),
+              });
+              if (res.ok && res.path) {
+                showToast(`Exported to ${res.path}`);
+              } else {
+                showToast(res.detail || "Export failed");
+              }
+            };
+
+            const handleTogglePinHudNote = async () => {
+              if (!selectedNote || noteBusy) return;
+              const nextPinned = !Boolean(selectedNote.pinned);
+              const res = await api(`/notes/${encodeURIComponent(selectedNote.note_id)}`, {
+                method: "PUT",
+                body: JSON.stringify({ pinned: nextPinned }),
+              });
+              if (res.ok && Array.isArray(res.state?.notes)) {
+                setNotes(res.state.notes);
+                showToast(nextPinned ? "Pinned note" : "Unpinned note");
+              }
+            };
+
+            const handleDeleteHudNote = async () => {
+              if (!selectedNote || noteBusy) return;
+              const res = await api(`/notes/${encodeURIComponent(selectedNote.note_id)}`, {
+                method: "DELETE",
+              });
+              if (res.ok) {
+                setNoteEditMode(false);
+                if (Array.isArray(res.state?.notes)) {
+                  setNotes(res.state.notes);
+                  setSelectedNoteId(res.state.notes[0]?.note_id || null);
+                }
+                showToast("Note deleted across mesh");
+              }
+            };
+
+            return (
+              <>
+                <section className="card">
+                  <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <div className="card-title">
+                      <FileText size={16} color="var(--accent)" /> Smart Notes Studio
+                      <span className="mesh-chip">{notes.length} synced</span>
+                    </div>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        className="btn"
+                        disabled={noteBusy}
+                        onClick={() => void handleCreateHudNote()}
+                      >
+                        <Plus size={14} /> New Note
+                      </button>
+                      <button
+                        className="btn primary"
+                        onClick={() => void handlePopOutNote(selectedNote?.note_id)}
+                      >
+                        <ExternalLink size={14} /> Pop Out Floating Window
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="notes-hud-split">
+                    <div className="notes-hud-list-pane">
+                      <div className="notes-hud-search-wrap">
+                        <Search size={13} color="var(--text-secondary)" />
+                        <input
+                          className="notes-hud-search"
+                          placeholder="Search notes, tags, notebooks..."
+                          value={noteSearch}
+                          onChange={(e) => setNoteSearch(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="notes-hud-filter-row">
+                        {notebooks.map((nb) => (
+                          <button
+                            key={nb}
+                            type="button"
+                            className={`notes-hud-filter-chip ${noteNotebookFilter === nb ? "active" : ""}`}
+                            onClick={() => setNoteNotebookFilter(nb)}
+                          >
+                            {nb}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="notes-hud-list">
+                        {filteredNotes.length === 0 ? (
+                          <div className="notes-hud-empty-list">
+                            No notes match yet. Say &ldquo;Note down the most important facts from my screen&rdquo; or click <strong>+ New Note</strong>.
+                          </div>
+                        ) : (
+                          filteredNotes.map((n) => {
+                            const isSelected = selectedNote?.note_id === n.note_id;
+                            return (
+                              <button
+                                key={n.note_id}
+                                type="button"
+                                className={`notes-hud-item ${isSelected ? "active" : ""}`}
+                                onClick={() => {
+                                  setSelectedNoteId(n.note_id);
+                                  setNoteEditMode(false);
+                                }}
+                              >
+                                <div className="notes-hud-item-top">
+                                  <span className="notes-hud-item-title">
+                                    {Boolean(n.pinned) && (
+                                      <Star size={11} color="var(--accent)" style={{ marginRight: 5 }} />
+                                    )}
+                                    {n.title}
+                                  </span>
+                                  <span className="notes-hud-item-nb">{n.notebook}</span>
+                                </div>
+                                <div className="notes-hud-item-snippet">
+                                  {(n.content_md || "").replace(/\s+/g, " ").trim().slice(0, 90) || "(Empty note)"}
+                                </div>
+                                {(n.tags || []).length > 0 && (
+                                  <div className="notes-hud-item-tags">
+                                    {(n.tags || []).slice(0, 4).map((t) => (
+                                      <span key={t} className="ns-tag-chip">#{t}</span>
+                                    ))}
+                                  </div>
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="notes-hud-detail-pane">
+                      {selectedNote ? (
+                        <>
+                          <div className="notes-hud-detail-header">
+                            <div style={{ minWidth: 0 }}>
+                              <div className="notes-hud-detail-title">{selectedNote.title}</div>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+                                <span className="ns-meta-chip">{selectedNote.notebook || "Inbox"}</span>
+                                {(selectedNote.tags || []).map((t) => (
+                                  <span key={t} className="ns-tag-chip">#{t}</span>
+                                ))}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                              <button
+                                className="btn"
+                                style={{ padding: "5px 9px", fontSize: 11.5 }}
+                                onClick={() =>
+                                  noteEditMode
+                                    ? setNoteEditMode(false)
+                                    : startEditingNote(selectedNote)
+                                }
+                              >
+                                {noteEditMode ? <Eye size={13} /> : <Edit3 size={13} />}
+                                {noteEditMode ? "Preview" : "Edit"}
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ padding: "5px 9px", fontSize: 11.5 }}
+                                onClick={() => void handleTogglePinHudNote()}
+                                title={selectedNote.pinned ? "Unpin note" : "Pin note"}
+                              >
+                                {selectedNote.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ padding: "5px 9px", fontSize: 11.5 }}
+                                onClick={() => void handleExportHudNote()}
+                                title="Export as .md"
+                              >
+                                <Download size={13} /> Export .md
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ padding: "5px 9px", fontSize: 11.5, color: "#fca5a5" }}
+                                onClick={() => void handleDeleteHudNote()}
+                                title="Delete note"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {noteEditMode ? (
+                            <div className="notes-hud-editor">
+                              <input
+                                className="input"
+                                value={noteTitleDraft}
+                                onChange={(e) => setNoteTitleDraft(e.target.value)}
+                                placeholder="Note title"
+                              />
+                              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                                <input
+                                  className="input"
+                                  value={noteNotebookDraft}
+                                  onChange={(e) => setNoteNotebookDraft(e.target.value)}
+                                  placeholder="Notebook"
+                                />
+                                <input
+                                  className="input"
+                                  value={noteTagsDraft}
+                                  onChange={(e) => setNoteTagsDraft(e.target.value)}
+                                  placeholder="Tags (comma-separated)"
+                                />
+                              </div>
+                              <textarea
+                                className="notes-hud-textarea"
+                                value={noteContentDraft}
+                                onChange={(e) => setNoteContentDraft(e.target.value)}
+                                placeholder="Write Markdown notes..."
+                              />
+                              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                                <button
+                                  className="btn"
+                                  onClick={() => setNoteEditMode(false)}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  className="btn primary"
+                                  disabled={noteBusy}
+                                  onClick={() => void handleSaveHudNote()}
+                                >
+                                  <Check size={13} /> Save Note
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="notes-hud-preview-scroll">
+                              <MarkdownNoteView
+                                markdown={selectedNote.content_md}
+                                onToggleCheckbox={(idx) => void handleToggleHudCheckbox(idx)}
+                                disabled={noteBusy}
+                              />
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="notes-hud-empty-detail">
+                          Select a note or click <strong>+ New Note</strong> to start taking structured, mesh-synced Markdown notes.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">
+                      <FolderOpen size={16} color="var(--accent)" /> Smart Notes &amp; Local Vault Mirror
+                    </div>
+                  </div>
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-label">Auto-show Floating Note Window</div>
+                      <div className="setting-desc">
+                        Automatically open and highlight the floating Note Studio window whenever J.A.R.V.I.S. takes or adapts a note.
+                      </div>
+                    </div>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        checked={settings?.notes_auto_show_window ?? true}
+                        onChange={(e) => void patchSettings({ notes_auto_show_window: e.target.checked })}
+                      />
+                      <span className="slider" />
+                    </label>
+                  </div>
+                  <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                    <div>
+                      <div className="setting-label">Local .md / Obsidian Vault Mirror Folder (Device-Local, Optional)</div>
+                      <div className="setting-desc">
+                        When set to an existing folder, every note is automatically mirrored as a YAML-frontmatter <code>.md</code> file. Leave blank to keep zero files on disk.
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input"
+                        style={{ flex: 1 }}
+                        value={notesMirrorDirDraft}
+                        onChange={(e) => setNotesMirrorDirDraft(e.target.value)}
+                        placeholder="Optional folder path (e.g. C:\Obsidian\JarvisNotes) — empty disables mirroring"
+                      />
+                      <button
+                        className="btn primary"
+                        onClick={async () => {
+                          await patchSettings({ notes_mirror_dir: notesMirrorDirDraft.trim() });
+                          showToast(
+                            notesMirrorDirDraft.trim()
+                              ? "Mirror folder saved & synced."
+                              : "Local .md folder mirroring disabled."
+                          );
+                        }}
+                      >
+                        Save
+                      </button>
+                      {notesMirrorDirDraft.trim() && (
+                        <button
+                          className="btn"
+                          onClick={async () => {
+                            setNotesMirrorDirDraft("");
+                            await patchSettings({ notes_mirror_dir: "" });
+                            showToast("Local .md folder mirroring disabled.");
+                          }}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              </>
+            );
+          })()}
 
           {tab === "core" && settings && (
             <>
@@ -2461,7 +2966,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 39}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 41}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">

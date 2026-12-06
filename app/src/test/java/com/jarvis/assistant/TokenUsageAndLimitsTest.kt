@@ -350,7 +350,7 @@ class TokenUsageAndLimitsTest {
 
     @Test
     fun crdtMeshTokenLedgerRecordsMergesIdempotentlyIsolatesMeshesAndPropagatesResetEpoch() {
-        assertEquals(4, JarvisDatabaseHelper.DB_VERSION)
+        assertEquals(5, JarvisDatabaseHelper.DB_VERSION)
         assertEquals("mesh_token_usage", JarvisDatabaseHelper.TABLE_MESH_TOKEN_USAGE)
 
         val meshA = "mesh_alpha"

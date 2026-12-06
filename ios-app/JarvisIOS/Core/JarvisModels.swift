@@ -642,7 +642,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
     var batteryPct: Int = -1
     var charging: Bool = false
     var online: Bool = false
-    var appVersion: String = "6.1.0"
+    var appVersion: String = "6.2.0"
     var lastSeenMs: Int64 = 0
     var updatedAtMs: Int64 = 0
     var revoked: Bool = false
@@ -677,7 +677,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct: Int = -1,
         charging: Bool = false,
         online: Bool = false,
-        appVersion: String = "6.1.0",
+        appVersion: String = "6.2.0",
         lastSeenMs: Int64 = 0,
         updatedAtMs: Int64 = 0,
         revoked: Bool = false
@@ -718,7 +718,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
         charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
-        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "6.1.0"
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "6.2.0"
         lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
         updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         if let b = try? c.decode(Bool.self, forKey: .revoked) {
@@ -799,7 +799,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
             batteryPct: batt,
             charging: boolVal("charging"),
             online: boolVal("online"),
-            appVersion: (dict["app_version"] as? String) ?? "6.1.0",
+            appVersion: (dict["app_version"] as? String) ?? "6.2.0",
             lastSeenMs: int64Val("last_seen_ms"),
             updatedAtMs: int64Val("updated_at_ms"),
             revoked: boolVal("revoked")
@@ -979,6 +979,7 @@ struct JarvisSettings: Codable, Equatable, Sendable {
 
     var maxAgentSteps: Int = 14
     var costCurrency: CostCurrency = .eur
+    var notesAutoShowWindow: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case provider, geminiModel, thinkingLevel, autoEscalateStrongModel, strongModel
@@ -989,7 +990,7 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         case foregroundWakeEnabled, wakePhrase, pcBridgeUrl, homeAssistantUrl, alexaDefaultDevice
         case alexaWebhookUrl, deviceId, deviceName, deviceType, meshId
         case liveClipboardAutoSync, conversationContinuityEnabled, meshGlobalConfigUpdatedAtMs
-        case maxAgentSteps, costCurrency
+        case maxAgentSteps, costCurrency, notesAutoShowWindow
     }
 
     init() {}
@@ -1049,6 +1050,7 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         } else {
             costCurrency = .eur
         }
+        notesAutoShowWindow = try c.decodeIfPresent(Bool.self, forKey: .notesAutoShowWindow) ?? true
     }
 
     func resolveVoice(for language: SpokenLanguage) -> VoiceProfile {
@@ -1067,6 +1069,261 @@ struct JarvisMemory: Codable, Identifiable, Equatable, Sendable {
     var category: String
     var updatedAtMs: Int64
     var deleted: Bool = false
+}
+
+/// Persistent CRDT mesh-synced Markdown note wire-compatible with Windows & Android (`v6.2.0`).
+struct JarvisNote: Identifiable, Codable, Equatable, Sendable {
+    var id: String { noteId }
+    var noteId: String
+    var title: String
+    var notebook: String = "Inbox"
+    var tags: [String] = []
+    var contentMd: String
+    var pinned: Bool = false
+    var archived: Bool = false
+    var deleted: Bool = false
+    var sourceContext: String = ""
+    var createdAtMs: Int64
+    var updatedAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case noteId = "note_id"
+        case title
+        case notebook
+        case tags
+        case tagsJson = "tags_json"
+        case contentMd = "content_md"
+        case pinned
+        case archived
+        case deleted
+        case sourceContext = "source_context"
+        case createdAtMs = "created_at_ms"
+        case updatedAtMs = "updated_at_ms"
+    }
+
+    init(
+        noteId: String,
+        title: String,
+        notebook: String = "Inbox",
+        tags: [String] = [],
+        contentMd: String,
+        pinned: Bool = false,
+        archived: Bool = false,
+        deleted: Bool = false,
+        sourceContext: String = "",
+        createdAtMs: Int64,
+        updatedAtMs: Int64
+    ) {
+        self.noteId = noteId
+        self.title = title
+        let cleanNb = notebook.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.notebook = cleanNb.isEmpty ? "Inbox" : cleanNb
+        self.tags = Self.normalizeTags(tags)
+        self.contentMd = contentMd
+        self.pinned = pinned
+        self.archived = archived
+        self.deleted = deleted
+        self.sourceContext = sourceContext
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        noteId = try c.decode(String.self, forKey: .noteId)
+        let decodedTitle = try c.decodeIfPresent(String.self, forKey: .title) ?? "Untitled Note"
+        title = decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Note" : decodedTitle
+        let decodedNb = try c.decodeIfPresent(String.self, forKey: .notebook) ?? "Inbox"
+        notebook = decodedNb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Inbox" : decodedNb
+        if let arr = try? c.decode([String].self, forKey: .tags) {
+            tags = Self.normalizeTags(arr)
+        } else if let rawJson = try c.decodeIfPresent(String.self, forKey: .tagsJson) {
+            tags = Self.parseTagsJson(rawJson)
+        } else {
+            tags = []
+        }
+        contentMd = try c.decodeIfPresent(String.self, forKey: .contentMd) ?? ""
+        if let b = try? c.decode(Bool.self, forKey: .pinned) {
+            pinned = b
+        } else if let n = try? c.decode(Int.self, forKey: .pinned) {
+            pinned = n != 0
+        } else {
+            pinned = false
+        }
+        if let b = try? c.decode(Bool.self, forKey: .archived) {
+            archived = b
+        } else if let n = try? c.decode(Int.self, forKey: .archived) {
+            archived = n != 0
+        } else {
+            archived = false
+        }
+        if let b = try? c.decode(Bool.self, forKey: .deleted) {
+            deleted = b
+        } else if let n = try? c.decode(Int.self, forKey: .deleted) {
+            deleted = n != 0
+        } else {
+            deleted = false
+        }
+        sourceContext = try c.decodeIfPresent(String.self, forKey: .sourceContext) ?? ""
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        let decodedCreated = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+        createdAtMs = decodedCreated > 0 ? decodedCreated : updatedAtMs
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(noteId, forKey: .noteId)
+        try c.encode(title, forKey: .title)
+        try c.encode(notebook, forKey: .notebook)
+        try c.encode(tags, forKey: .tags)
+        try c.encode(Self.encodeTagsJson(tags), forKey: .tagsJson)
+        try c.encode(contentMd, forKey: .contentMd)
+        try c.encode(pinned, forKey: .pinned)
+        try c.encode(archived, forKey: .archived)
+        try c.encode(deleted, forKey: .deleted)
+        try c.encode(sourceContext, forKey: .sourceContext)
+        try c.encode(createdAtMs, forKey: .createdAtMs)
+        try c.encode(updatedAtMs, forKey: .updatedAtMs)
+    }
+
+    static func normalizeTags(_ raw: [String]) -> [String] {
+        var seen: Set<String> = []
+        var out: [String] = []
+        for item in raw {
+            let clean = item
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            guard !clean.isEmpty else { continue }
+            let key = clean.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                out.append(clean)
+            }
+        }
+        return out
+    }
+
+    static func encodeTagsJson(_ tags: [String]) -> String {
+        let cleaned = normalizeTags(tags)
+        guard let data = try? JSONSerialization.data(withJSONObject: cleaned, options: []),
+              let str = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return str
+    }
+
+    static func parseTagsJson(_ raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if let data = trimmed.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+            let strs = parsed.compactMap { $0 as? String }
+            return normalizeTags(strs)
+        }
+        let parts = trimmed.split(separator: ",").map { String($0) }
+        return normalizeTags(parts)
+    }
+
+    func toWireDict() -> [String: Any] {
+        let out: [String: Any] = [
+            "note_id": noteId,
+            "title": title,
+            "notebook": notebook,
+            "tags_json": Self.encodeTagsJson(tags),
+            "content_md": contentMd,
+            "pinned": pinned ? 1 : 0,
+            "archived": archived ? 1 : 0,
+            "deleted": deleted ? 1 : 0,
+            "source_context": sourceContext,
+            "created_at_ms": createdAtMs,
+            "updated_at_ms": updatedAtMs
+        ]
+        return out
+    }
+
+    static func fromWireDict(_ dict: [String: Any]) -> JarvisNote? {
+        var rawNoteId = ""
+        if let s = dict["note_id"] as? String {
+            rawNoteId = s
+        } else if let s = dict["id"] as? String {
+            rawNoteId = s
+        }
+        let cleanId = rawNoteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+
+        func int64Val(_ key: String) -> Int64 {
+            guard let raw = dict[key] else { return 0 }
+            if let v = raw as? Int64 { return v }
+            if let v = raw as? Int { return Int64(v) }
+            if let n = raw as? NSNumber { return n.int64Value }
+            if let s = raw as? String, let v = Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return v }
+            return 0
+        }
+
+        func boolVal(_ key: String) -> Bool {
+            guard let raw = dict[key] else { return false }
+            if let b = raw as? Bool { return b }
+            if let n = raw as? NSNumber { return n.intValue != 0 }
+            if let s = raw as? String {
+                let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return low == "1" || low == "true"
+            }
+            return false
+        }
+
+        var rawTitle = ""
+        if let s = dict["title"] as? String {
+            rawTitle = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let finalTitle = rawTitle.isEmpty ? "Untitled Note" : rawTitle
+
+        var rawNotebook = ""
+        if let s = dict["notebook"] as? String {
+            rawNotebook = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let finalNotebook = rawNotebook.isEmpty ? "Inbox" : rawNotebook
+
+        var parsedTags: [String] = []
+        if let rawJson = dict["tags_json"] as? String {
+            parsedTags = parseTagsJson(rawJson)
+        } else if let arr = dict["tags_json"] as? [String] {
+            parsedTags = normalizeTags(arr)
+        } else if let arr = dict["tags"] as? [String] {
+            parsedTags = normalizeTags(arr)
+        } else if let rawStr = dict["tags"] as? String {
+            parsedTags = parseTagsJson(rawStr)
+        }
+
+        var contentMd = ""
+        if let s = dict["content_md"] as? String {
+            contentMd = s
+        } else if let s = dict["content"] as? String {
+            contentMd = s
+        }
+
+        var sourceContext = ""
+        if let s = dict["source_context"] as? String {
+            sourceContext = s
+        }
+
+        let updatedMs = int64Val("updated_at_ms")
+        let rawCreatedMs = int64Val("created_at_ms")
+        let createdMs = rawCreatedMs > 0 ? rawCreatedMs : updatedMs
+
+        return JarvisNote(
+            noteId: cleanId,
+            title: finalTitle,
+            notebook: finalNotebook,
+            tags: parsedTags,
+            contentMd: contentMd,
+            pinned: boolVal("pinned"),
+            archived: boolVal("archived"),
+            deleted: boolVal("deleted"),
+            sourceContext: sourceContext,
+            createdAtMs: createdMs,
+            updatedAtMs: updatedMs
+        )
+    }
 }
 
 struct JarvisProtocol: Codable, Identifiable, Equatable, Sendable {
