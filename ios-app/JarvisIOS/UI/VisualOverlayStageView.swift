@@ -2036,7 +2036,8 @@ private struct DrawCalloutOverlayView: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 8)
-            .frame(width: boxRect.width, minHeight: boxRect.height, alignment: .topLeading)
+            .frame(width: boxRect.width, alignment: .topLeading)
+            .frame(minHeight: boxRect.height, alignment: .topLeading)
             .background(Color(red: 0.04, green: 0.06, blue: 0.11).opacity(0.92), in: RoundedRectangle(cornerRadius: CGFloat(cornerRadius)))
             .overlay(RoundedRectangle(cornerRadius: CGFloat(cornerRadius)).stroke(accent.opacity(0.90), lineWidth: 1.6))
             .offset(x: boxRect.minX, y: boxRect.minY)
