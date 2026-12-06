@@ -5274,7 +5274,7 @@ final class JarvisIOSTests: XCTestCase {
                 cfg.jarvisEnabled = true
             }
             orchestrator.visualOverlayStore.show(
-                VisualOverlayItem(kind: .projection, title: "Demo Overlay", html: "<p>Hi</p>")
+                VisualOverlayItem(kind: .project, title: "Demo Overlay", html: "<p>Hi</p>")
             )
             _ = orchestrator.imageCanvasStore.openImage(
                 ImageCanvasEngine.makeBlankCanvasImage(width: 64, height: 64),
