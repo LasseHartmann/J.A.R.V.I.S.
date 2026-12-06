@@ -4350,7 +4350,451 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.0.0")
+        XCTAssertEqual(devRec.appVersion, "6.1.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
+    }
+
+    // MARK: - v6.1.0 (Build 40) Post-Drawing Editing Upgrade + Floating Interactive Web App Windows Tests
+
+    func testV610PostDrawingEditingScaleAllBatchAndRestore() async throws {
+        // 1. VisualOverlayParser.applyShapePatches: single scale, scale shape_id="all", move/restyle "all", SVG scale & clamping
+        let initialShapesJson = """
+        [
+            {"id":"hat_brim","type":"rect","x1":300,"y1":300,"x2":500,"y2":360,"color":"amber"},
+            {"id":"hat_crown","type":"rect","x1":350,"y1":200,"x2":450,"y2":300,"color":"amber"},
+            {"id":"hat_curve","type":"svg_path","svg_path":"M 300 330 Q 400 280 500 330","color":"cyan"}
+        ]
+        """
+        let initialShapes = VisualOverlayParser.parseDrawShapes(raw: initialShapesJson, defaultBrush: .marker)
+        XCTAssertEqual(initialShapes.count, 3)
+
+        // Scale single shape around its center (hat_brim width 0.20 -> 0.30 at 1.5x, center stays 0.40)
+        let singleScalePatch: [[String: Any]] = [
+            ["action": "scale", "shape_id": "hat_brim", "scale_factor": 1.5]
+        ]
+        let scaledSingle = VisualOverlayParser.applyShapePatches(to: initialShapes, patches: singleScalePatch)
+        XCTAssertEqual(scaledSingle.modifiedCount, 1)
+        let brimScaled = scaledSingle.shapes[0]
+        XCTAssertEqual((brimScaled.x1 + brimScaled.x2) * 0.5, 0.40, accuracy: 0.002)
+        XCTAssertEqual(brimScaled.x2 - brimScaled.x1, 0.30, accuracy: 0.003)
+
+        // Scale entire drawing with shape_id="all" around combined bounding-box center & clamp inside 0..1
+        let allScalePatch: [[String: Any]] = [
+            ["action": "scale", "shape_id": "all", "scale_factor": 1.4]
+        ]
+        let scaledAll = VisualOverlayParser.applyShapePatches(to: initialShapes, patches: allScalePatch)
+        XCTAssertEqual(scaledAll.modifiedCount, 3)
+        XCTAssertGreaterThan(scaledAll.shapes[0].x2 - scaledAll.shapes[0].x1, 0.25)
+        XCTAssertGreaterThan(scaledAll.shapes[1].y2 - scaledAll.shapes[1].y1, 0.12)
+        XCTAssertTrue(scaledAll.shapes[2].svgPath.contains("M "))
+
+        // Huge scale factor still clamps cleanly inside 0..1
+        let clampScalePatch: [[String: Any]] = [
+            ["action": "scale", "shape_id": "all", "scale_factor": 5.0]
+        ]
+        let clampedAll = VisualOverlayParser.applyShapePatches(to: initialShapes, patches: clampScalePatch)
+        for shp in clampedAll.shapes {
+            XCTAssertGreaterThanOrEqual(shp.x1, 0.0)
+            XCTAssertLessThanOrEqual(shp.x2, 1.0)
+            XCTAssertGreaterThanOrEqual(shp.y1, 0.0)
+            XCTAssertLessThanOrEqual(shp.y2, 1.0)
+        }
+
+        // Move & Restyle entire drawing with shape_id="all" preserving relative geometry
+        let groupMoveRestyle: [[String: Any]] = [
+            ["action": "move", "shape_id": "all", "dx": 100, "dy": -50],
+            ["action": "restyle", "shape_id": "all", "color": "emerald", "brush": "neon"]
+        ]
+        let movedRestyled = VisualOverlayParser.applyShapePatches(to: initialShapes, patches: groupMoveRestyle)
+        XCTAssertEqual(movedRestyled.modifiedCount, 6)
+        XCTAssertEqual(movedRestyled.shapes[0].x1, 0.40, accuracy: 0.002)
+        XCTAssertEqual(movedRestyled.shapes[1].x1, 0.45, accuracy: 0.002)
+        for shp in movedRestyled.shapes {
+            XCTAssertEqual(shp.color, "emerald")
+            XCTAssertEqual(shp.brush, .neon)
+        }
+
+        // 2. ImageCanvasEngine.applyVectorPatches & ImageCanvasStore.applyVectorPatches scale + "all"
+        let vectorLayers: [[String: Any]] = [
+            ["op": "draw", "id": "box_a", "shape": "rect", "box": [200.0, 200.0, 400.0, 300.0], "color": "amber"],
+            ["op": "draw", "id": "ring_b", "shape": "circle", "cx": 500.0, "cy": 250.0, "rx": 50.0, "ry": 50.0, "color": "cyan"]
+        ]
+        let vecScalePatches: [[String: Any]] = [
+            ["action": "scale", "shape_id": "all", "scale_factor": 1.5],
+            ["action": "restyle", "shape_id": "all", "color": "pink"]
+        ]
+        let vecPatched = ImageCanvasEngine.applyVectorPatches(to: vectorLayers, patches: vecScalePatches)
+        XCTAssertEqual(vecPatched.modifiedCount, 4)
+        let scaledRingRx = ImageCanvasEngine.asDouble(vecPatched.layers[1]["rx"]) ?? 0.0
+        XCTAssertEqual(scaledRingRx, 75.0, accuracy: 0.5)
+        XCTAssertEqual(vecPatched.layers[0]["color"] as? String, "pink")
+        XCTAssertEqual(vecPatched.layers[1]["color"] as? String, "pink")
+
+        // 3. End-to-end ModifyDrawingTool v6.1: spec, scale, atomic batch + undo, screen & canvas archive/restore
+        let suite = "com.jarvis.tests.v610draw.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v610_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v610svc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let sampleImg = makeSyntheticCanvasTestImage(width: 240, height: 180)
+        let sharedJpeg = try XCTUnwrap(sampleImg.jpegData(compressionQuality: 0.90))
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { sharedJpeg },
+            onReminderChanged: {}
+        )
+
+        let overlayStore = await VisualOverlayStore()
+        let canvasStore = await ImageCanvasStore()
+        let drawTool = DrawOnScreenTool(store: overlayStore)
+        let modifyTool = ModifyDrawingTool(overlayStore: overlayStore, canvasStore: canvasStore)
+
+        let actionParam = try XCTUnwrap(modifyTool.spec.params.first(where: { $0.name == "action" }))
+        let actionEnums = actionParam.enumValues ?? []
+        for reqAction in ["refine", "inspect", "scale", "batch", "restore", "move", "restyle", "delete", "add", "undo", "redo"] {
+            XCTAssertTrue(actionEnums.contains(reqAction), "modify_drawing missing action '\(reqAction)'")
+        }
+        let paramNames = Set(modifyTool.spec.params.map { $0.name })
+        XCTAssertTrue(paramNames.contains("prompt"))
+        XCTAssertTrue(paramNames.contains("question"))
+        XCTAssertTrue(paramNames.contains("scale_factor"))
+        XCTAssertTrue(paramNames.contains("patches_json"))
+
+        // Draw shapes on screen
+        let drawRes = await drawTool.execute(
+            args: ["title": "Arch Sketch", "shapes_json": initialShapesJson],
+            ctx: ctx
+        )
+        XCTAssertTrue(drawRes.success)
+
+        // Scale "all" via modify_drawing
+        let scaleArgs: [String: Any] = ["action": "scale", "target": "screen", "shape_id": "all", "scale_factor": 1.25]
+        let scaleRes = await modifyTool.execute(args: scaleArgs, ctx: ctx)
+        XCTAssertTrue(scaleRes.success)
+
+        // Atomic batch via modify_drawing (1 single undo step!)
+        let undoCountBeforeBatch = await overlayStore.undoCount
+        let batchJson = """
+        [
+            {"action":"move","shape_id":"all","dx":40,"dy":20},
+            {"action":"restyle","shape_id":"all","color":"cyan"},
+            {"action":"scale","shape_id":"hat_brim","scale_factor":1.1}
+        ]
+        """
+        let batchArgs: [String: Any] = ["action": "batch", "target": "screen", "patches_json": batchJson]
+        let batchRes = await modifyTool.execute(args: batchArgs, ctx: ctx)
+        XCTAssertTrue(batchRes.success)
+        let undoCountAfterBatch = await overlayStore.undoCount
+        XCTAssertEqual(undoCountAfterBatch, undoCountBeforeBatch + 1, "Batch must be one atomic undo step")
+        let colorAfterBatch = await overlayStore.latestDrawOverlay()?.shapes.first?.color
+        XCTAssertEqual(colorAfterBatch, "cyan")
+
+        // Single undo reverts entire atomic batch
+        let undoBatchRes = await modifyTool.execute(args: ["action": "undo", "target": "screen"], ctx: ctx)
+        XCTAssertTrue(undoBatchRes.success)
+        let colorAfterUndo = await overlayStore.latestDrawOverlay()?.shapes.first?.color
+        XCTAssertEqual(colorAfterUndo, "amber")
+
+        // Dismiss screen drawing -> auto-archived -> restore brings it back immediately!
+        let dismissedCount = await overlayStore.dismiss(id: nil)
+        XCTAssertGreaterThan(dismissedCount, 0)
+        let activeAfterDismiss = await overlayStore.activeOverlays
+        XCTAssertTrue(activeAfterDismiss.isEmpty)
+        let archivedDraw = await overlayStore.lastArchivedDrawOverlay
+        XCTAssertNotNil(archivedDraw)
+        XCTAssertEqual(archivedDraw?.shapes.count, 3)
+
+        let restoreScreenRes = await modifyTool.execute(args: ["action": "restore", "target": "screen"], ctx: ctx)
+        XCTAssertTrue(restoreScreenRes.success)
+        let restoredScreen = await overlayStore.latestDrawOverlay()
+        let unwrappedRestoredScreen = try XCTUnwrap(restoredScreen)
+        XCTAssertEqual(unwrappedRestoredScreen.shapes.count, 3)
+
+        // ImageCanvasStore close -> archives lastClosedSession -> restore re-opens with rasterBaseData & vectorLayers intact!
+        _ = await canvasStore.openImage(
+            sampleImg,
+            title: "Vector Studio",
+            source: "shared",
+            initialVectorLayers: vectorLayers
+        )
+        let storeScalePatches: [[String: Any]] = [
+            ["action": "scale", "shape_id": "all", "scale_factor": 1.2]
+        ]
+        let appliedOnStore = await canvasStore.applyVectorPatches(patches: storeScalePatches)
+        XCTAssertEqual(appliedOnStore.modified, 2)
+
+        await canvasStore.close()
+        let closedSession = await canvasStore.session
+        XCTAssertNil(closedSession)
+        let hasArchivedCanvas = await canvasStore.hasArchivedSession
+        XCTAssertTrue(hasArchivedCanvas)
+
+        let restoreCanvasRes = await modifyTool.execute(args: ["action": "restore", "target": "image_window"], ctx: ctx)
+        XCTAssertTrue(restoreCanvasRes.success)
+        let restoredCanvas = await canvasStore.session
+        let unwrappedCanvas = try XCTUnwrap(restoredCanvas)
+        XCTAssertEqual(unwrappedCanvas.title, "Vector Studio")
+        XCTAssertEqual(unwrappedCanvas.vectorLayerCount, 2)
+        XCTAssertTrue(unwrappedCanvas.vectorLayerIds.contains("box_a"))
+        XCTAssertTrue(unwrappedCanvas.vectorLayerIds.contains("ring_b"))
+    }
+
+    func testV610WebAppPresetsCspSanitizationAndConfigInjection() throws {
+        // 1. All 10 built-in presets exist in catalog
+        let expectedKeys = [
+            "dice", "stopwatch", "timer", "pomodoro", "calculator",
+            "counter", "coin_flip", "unit_converter", "metronome", "notepad"
+        ]
+        XCTAssertEqual(WebAppPresets.catalog.count, 10)
+        XCTAssertEqual(WebAppPresets.allPresetKeys, expectedKeys)
+
+        // 2. Natural EN & DE alias resolution
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("D20"), "dice")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("würfel"), "dice")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("stoppuhr"), "stopwatch")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("countdown"), "timer")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("pomo"), "pomodoro")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("calc"), "calculator")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("scoreboard"), "counter")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("spin wheel"), "coin_flip")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("currency"), "unit_converter")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("bpm"), "metronome")
+        XCTAssertEqual(WebAppPresets.resolvePresetKey("todo"), "notepad")
+        XCTAssertNil(WebAppPresets.resolvePresetKey("nonexistent_xyz_app"))
+
+        // 3. Every preset builds valid offline sandboxed HTML with strict CSP & config injection
+        for key in expectedKeys {
+            let html = try XCTUnwrap(
+                WebAppPresets.buildPresetHtml(
+                    key: key,
+                    accentHex: "#52D6FC",
+                    configJson: "{\"demo\":true}"
+                ),
+                "Preset '\(key)' failed to build HTML"
+            )
+            XCTAssertTrue(html.contains("Content-Security-Policy"), "Preset '\(key)' missing CSP")
+            XCTAssertTrue(html.contains("default-src 'none'"), "Preset '\(key)' missing offline default-src")
+            XCTAssertTrue(html.contains("media-src data: blob:"), "Preset '\(key)' missing media-src")
+            XCTAssertTrue(html.contains("window.__JARVIS_CONFIG__ = {\"demo\":true};"), "Preset '\(key)' missing config injection")
+            XCTAssertTrue(html.contains("#52D6FC"), "Preset '\(key)' missing accent color")
+            XCTAssertFalse(html.lowercased().contains("<iframe"), "Preset '\(key)' must never include iframe")
+            XCTAssertFalse(html.lowercased().contains("https://"), "Preset '\(key)' must be 100% offline")
+        }
+
+        // 4. Config injection safely escapes </script> breakout and rejects malformed JSON
+        let trickyCfg = "{\"label\":\"</script><script>alert(1)</script>\"}"
+        let safeCfg = WebAppPresets.sanitizeConfigJson(trickyCfg)
+        XCTAssertFalse(safeCfg.contains("</script>"))
+        XCTAssertTrue(safeCfg.contains("<\\/script>"))
+        XCTAssertEqual(WebAppPresets.sanitizeConfigJson("{bad json"), "{}")
+
+        // 5. HTML sanitizer strips dangerous tags & enforces 128 KB UTF-8 cap
+        let dirtyHtml = """
+        <div>Hello</div>
+        <iframe src="https://evil.example"></iframe>
+        <object data="https://evil.example/x.swf"></object>
+        <embed src="https://evil.example/x.swf">
+        <base href="https://evil.example/">
+        <meta http-equiv="refresh" content="0;url=https://evil.example">
+        <meta http-equiv="Content-Security-Policy" content="default-src *">
+        <script src="https://evil.example/steal.js"></script>
+        <p>Safe</p>
+        """
+        let wrappedDirty = WebAppPresets.wrapDocument(rawHtml: dirtyHtml)
+        let lowerDirty = wrappedDirty.lowercased()
+        XCTAssertFalse(lowerDirty.contains("<iframe"))
+        XCTAssertFalse(lowerDirty.contains("<object"))
+        XCTAssertFalse(lowerDirty.contains("<embed"))
+        XCTAssertFalse(lowerDirty.contains("<base"))
+        XCTAssertFalse(lowerDirty.contains("http-equiv=\"refresh\""))
+        XCTAssertFalse(lowerDirty.contains("steal.js"))
+        XCTAssertTrue(wrappedDirty.contains("<div>Hello</div>"))
+        XCTAssertTrue(wrappedDirty.contains("<p>Safe</p>"))
+        XCTAssertTrue(wrappedDirty.contains(WebAppPresets.strictOfflineCsp))
+
+        let hugePayload = String(repeating: "A", count: WebAppPresets.maxHtmlBytes + 8192)
+        let sanitizedHuge = WebAppPresets.sanitizeRawHtml(hugePayload)
+        XCTAssertLessThanOrEqual(sanitizedHuge.utf8.count, WebAppPresets.maxHtmlBytes)
+    }
+
+    func testV610WebAppStoreToolsLiveCapPersonaAndVersionParity() async throws {
+        // 1. WebAppWindowStore lifecycle: openPreset, updateHtml, switchPreset, undo, move, resize, reload, minimize, close
+        let appStore = await WebAppWindowStore()
+        await appStore.updateWorkspaceSize(CGSize(width: 900.0, height: 700.0))
+
+        let opened = await appStore.openPreset(
+            preset: "dice",
+            configJson: "{\"sides\":20,\"count\":2,\"auto_roll\":true}",
+            position: "top_right"
+        )
+        let unwrappedOpened = try XCTUnwrap(opened)
+        XCTAssertEqual(unwrappedOpened.presetKey, "dice")
+        XCTAssertEqual(unwrappedOpened.revision, 1)
+        XCTAssertFalse(unwrappedOpened.canUndo)
+        XCTAssertGreaterThanOrEqual(unwrappedOpened.bounds.width, WebAppWindowStore.minWidth)
+        XCTAssertGreaterThanOrEqual(unwrappedOpened.bounds.height, WebAppWindowStore.minHeight)
+
+        let updatedOk = await appStore.updateHtml("<div>Custom V2</div>", title: "Custom V2")
+        XCTAssertTrue(updatedOk)
+        let revAfterUpdate = await appStore.session?.revision
+        let undoCount1 = await appStore.session?.undoCount
+        XCTAssertEqual(revAfterUpdate, 2)
+        XCTAssertEqual(undoCount1, 1)
+
+        let switchedOk = await appStore.switchPreset("pomodoro", configJson: "{\"focus_min\":30}")
+        XCTAssertTrue(switchedOk)
+        let presetAfterSwitch = await appStore.session?.presetKey
+        let undoCount2 = await appStore.session?.undoCount
+        XCTAssertEqual(presetAfterSwitch, "pomodoro")
+        XCTAssertEqual(undoCount2, 2)
+
+        let undoOk = await appStore.undo()
+        XCTAssertTrue(undoOk)
+        let titleAfterUndo = await appStore.session?.title
+        let undoCountAfterUndo = await appStore.session?.undoCount
+        XCTAssertEqual(titleAfterUndo, "Custom V2")
+        XCTAssertEqual(undoCountAfterUndo, 1)
+
+        await appStore.moveWindow(position: "bottom_left")
+        let movedX = await appStore.session?.bounds.x ?? 999.0
+        XCTAssertLessThan(movedX, 50.0)
+
+        await appStore.resizeWindow(width: 120.0, height: 120.0)
+        let clampedW = await appStore.session?.bounds.width ?? 0.0
+        let clampedH = await appStore.session?.bounds.height ?? 0.0
+        XCTAssertGreaterThanOrEqual(clampedW, WebAppWindowStore.minWidth)
+        XCTAssertGreaterThanOrEqual(clampedH, WebAppWindowStore.minHeight)
+
+        let revBeforeReload = await appStore.session?.revision ?? 0
+        await appStore.reload()
+        let revAfterReload = await appStore.session?.revision ?? 0
+        XCTAssertEqual(revAfterReload, revBeforeReload + 1)
+
+        await appStore.toggleMinimized()
+        let isMin = await appStore.session?.isMinimized
+        XCTAssertEqual(isMin, true)
+
+        await appStore.close()
+        let afterClose = await appStore.session
+        XCTAssertNil(afterClose)
+
+        // 2. OpenWebAppWindowTool & ControlWebAppWindowTool end-to-end
+        let suite = "com.jarvis.tests.v610web.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v610web_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v610websvc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {}
+        )
+
+        let openTool = OpenWebAppWindowTool(store: appStore)
+        let controlTool = ControlWebAppWindowTool(store: appStore)
+        XCTAssertEqual(openTool.spec.name, "open_web_app_window")
+        XCTAssertEqual(openTool.spec.riskLevel, .safe)
+        XCTAssertEqual(controlTool.spec.name, "control_web_app_window")
+        XCTAssertEqual(controlTool.spec.riskLevel, .safe)
+
+        let openArgs: [String: Any] = [
+            "preset": "timer",
+            "config_json": "{\"minutes\":5,\"label\":\"Tea\",\"auto_start\":false}",
+            "position": "top_left",
+            "width": 360,
+            "height": 440
+        ]
+        let openOut = await openTool.execute(args: openArgs, ctx: ctx)
+        XCTAssertTrue(openOut.success)
+        XCTAssertTrue(openOut.message.contains("timer"))
+
+        let listOut = await controlTool.execute(args: ["action": "list"], ctx: ctx)
+        XCTAssertTrue(listOut.success)
+        XCTAssertTrue(listOut.message.contains("metronome"))
+        XCTAssertTrue(listOut.message.contains("unit_converter"))
+
+        let switchOut = await controlTool.execute(args: ["action": "switch_preset", "preset": "wheel"], ctx: ctx)
+        XCTAssertTrue(switchOut.success)
+        let presetNow = await appStore.session?.presetKey
+        XCTAssertEqual(presetNow, "coin_flip")
+
+        let directUpdateOut = await controlTool.execute(
+            args: ["action": "update", "html": "<h1>Live Updated</h1>"],
+            ctx: ctx
+        )
+        XCTAssertTrue(directUpdateOut.success)
+
+        let undoToolOut = await controlTool.execute(args: ["action": "undo"], ctx: ctx)
+        XCTAssertTrue(undoToolOut.success)
+
+        let moveToolOut = await controlTool.execute(args: ["action": "move", "position": "center"], ctx: ctx)
+        XCTAssertTrue(moveToolOut.success)
+
+        let resizeToolOut = await controlTool.execute(args: ["action": "resize", "size": "large"], ctx: ctx)
+        XCTAssertTrue(resizeToolOut.success)
+
+        let closeToolOut = await controlTool.execute(args: ["action": "close_all"], ctx: ctx)
+        XCTAssertTrue(closeToolOut.success)
+        let finalSession = await appStore.session
+        XCTAssertNil(finalSession)
+
+        // 3. Default registration, Live tool cap <= 32, Persona doctrine & v6.1.0 semver parity
+        let overlayStore = await VisualOverlayStore()
+        let canvasStore = await ImageCanvasStore()
+        let defaultTools = await JarvisOrchestrator.makeDefaultTools(
+            overlayStore: overlayStore,
+            imageCanvasStore: canvasStore,
+            webAppStore: appStore
+        )
+        let registry = ToolRegistry(list: defaultTools, keychain: keychain) { JarvisSettings() }
+        XCTAssertNotNil(registry.tool(named: "open_web_app_window"))
+        XCTAssertNotNil(registry.tool(named: "control_web_app_window"))
+        XCTAssertNotNil(registry.tool(named: "modify_drawing"))
+
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertTrue(curatedNames.contains("open_web_app_window"))
+        XCTAssertTrue(curatedNames.contains("control_web_app_window"))
+        XCTAssertTrue(curatedNames.contains("modify_drawing"))
+
+        let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
+        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
+        XCTAssertTrue(curatedSpecNames.contains("open_web_app_window"))
+        XCTAssertTrue(curatedSpecNames.contains("control_web_app_window"))
+
+        let personaPrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: false
+        )
+        XCTAssertTrue(personaPrompt.contains("open_web_app_window"))
+        XCTAssertTrue(personaPrompt.contains("control_web_app_window"))
+        XCTAssertTrue(personaPrompt.contains("unit_converter"))
+        XCTAssertTrue(personaPrompt.contains("metronome"))
+        XCTAssertTrue(personaPrompt.contains("coin_flip"))
+        XCTAssertTrue(personaPrompt.contains("pomodoro"))
+        XCTAssertTrue(personaPrompt.contains("action='refine'"))
+        XCTAssertTrue(personaPrompt.contains("action='restore'"))
+
+        let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.1.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 }

@@ -182,7 +182,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("6.0.0");
+  const [appVersion, setAppVersion] = useState("6.1.0");
   const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
   const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
   const [resettingTokens, setResettingTokens] = useState(false);
@@ -245,6 +245,11 @@ export const HudView: React.FC = () => {
       if (Array.isArray(data.image_canvases) && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
         for (const c of data.image_canvases) {
           void window.jarvisDesktop.imageCanvasOpenOrUpdate(c);
+        }
+      }
+      if (Array.isArray(data.web_apps) && window.jarvisDesktop?.webAppOpenOrUpdate) {
+        for (const wa of data.web_apps) {
+          void window.jarvisDesktop.webAppOpenOrUpdate(wa);
         }
       }
       setWakeRunning(Boolean(data.wake_word_running));
@@ -397,6 +402,11 @@ export const HudView: React.FC = () => {
                 void window.jarvisDesktop.imageCanvasOpenOrUpdate(c);
               }
             }
+            if (Array.isArray(msg.web_apps) && window.jarvisDesktop?.webAppOpenOrUpdate) {
+              for (const wa of msg.web_apps) {
+                void window.jarvisDesktop.webAppOpenOrUpdate(wa);
+              }
+            }
           } else if (msg.type === "image_canvas_updated") {
             if (msg.canvas && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
               void window.jarvisDesktop.imageCanvasOpenOrUpdate(msg.canvas);
@@ -410,6 +420,16 @@ export const HudView: React.FC = () => {
           } else if (msg.type === "image_canvas_visibility") {
             if (window.jarvisDesktop?.imageCanvasSetTemporaryHidden) {
               void window.jarvisDesktop.imageCanvasSetTemporaryHidden(Boolean(msg.hidden));
+            }
+          } else if (msg.type === "web_app_updated") {
+            if (msg.app && window.jarvisDesktop?.webAppOpenOrUpdate) {
+              void window.jarvisDesktop.webAppOpenOrUpdate(msg.app);
+            }
+          } else if (msg.type === "web_app_closed") {
+            if (window.jarvisDesktop?.webAppClose) {
+              void window.jarvisDesktop.webAppClose(
+                msg.window_id ? String(msg.window_id) : undefined
+              );
             }
           } else if (msg.type === "state") {
             const nextState = (msg.state || "IDLE") as JarvisState;

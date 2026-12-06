@@ -163,6 +163,7 @@ class JarvisOrchestrator:
         self._lock = asyncio.Lock()
         self._reminder_task: asyncio.Task | None = None
         self.image_canvas_manager: Any = None
+        self.web_app_manager: Any = None
 
     def request_end_conversation(self) -> None:
         """Marks the current voice conversation to close cleanly after the spoken sign-off."""
@@ -490,6 +491,7 @@ class JarvisOrchestrator:
             orchestrator=self,
             is_live_voice=False,
             image_canvas_manager=self.image_canvas_manager,
+            web_app_manager=self.web_app_manager,
         )
         self._sound_fx.play(StarkCue.EXECUTE)
         try:
@@ -552,6 +554,7 @@ class JarvisOrchestrator:
             orchestrator=self,
             is_live_voice=False,
             image_canvas_manager=self.image_canvas_manager,
+            web_app_manager=self.web_app_manager,
         )
         self._sound_fx.play(StarkCue.EXECUTE)
         try:
@@ -961,6 +964,7 @@ class JarvisOrchestrator:
             orchestrator=self,
             is_live_voice=True,
             image_canvas_manager=self.image_canvas_manager,
+            web_app_manager=self.web_app_manager,
         )
 
         live_lang = "de" if (s.language_mode or "BILINGUAL_EN_DE").upper() == "GERMAN_ONLY" else "en"
@@ -1143,6 +1147,7 @@ class JarvisOrchestrator:
             orchestrator=self,
             is_live_voice=False,
             image_canvas_manager=self.image_canvas_manager,
+            web_app_manager=self.web_app_manager,
         )
 
         # Check custom/built-in Stark protocol shortcuts for typed directives

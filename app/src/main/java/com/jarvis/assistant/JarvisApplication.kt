@@ -14,6 +14,7 @@ import com.jarvis.assistant.assist.ImageCanvasManager
 import com.jarvis.assistant.assist.JarvisAmbientIndicator
 import com.jarvis.assistant.assist.JarvisTaskCoordinator
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
+import com.jarvis.assistant.assist.WebAppWindowManager
 import com.jarvis.assistant.data.JarvisDatabaseHelper
 import com.jarvis.assistant.data.JarvisRepository
 import com.jarvis.assistant.data.SecureSettingsStore
@@ -41,6 +42,7 @@ class JarvisAppContainer(context: Context) {
     val geminiLiveClient = GeminiLiveClient()
     val visualOverlayManager = JarvisVisualOverlayManager(settingsStore)
     val imageCanvasManager = ImageCanvasManager(appContext = appContext, settingsStore = settingsStore)
+    val webAppWindowManager = WebAppWindowManager(appContext = appContext, settingsStore = settingsStore)
 
     lateinit var taskCoordinator: JarvisTaskCoordinator
         private set
@@ -88,7 +90,8 @@ class JarvisAppContainer(context: Context) {
             }
         },
         visualOverlayManager = visualOverlayManager,
-        imageCanvasManager = imageCanvasManager
+        imageCanvasManager = imageCanvasManager,
+        webAppWindowManager = webAppWindowManager
     )
 
     val orchestrator = JarvisOrchestrator(

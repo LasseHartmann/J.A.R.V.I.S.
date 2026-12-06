@@ -28,6 +28,13 @@ contextBridge.exposeInMainWorld("jarvisDesktop", {
     ipcRenderer.invoke("imageCanvas:setTemporaryHidden", Boolean(hidden)),
   imageCanvasCopyPng: (payload: { windowId?: string; dataUrl?: string } | string) =>
     ipcRenderer.invoke("imageCanvas:copyPng", payload),
+  webAppOpenOrUpdate: (app: Record<string, unknown>) =>
+    ipcRenderer.invoke("webApp:openOrUpdate", app),
+  webAppClose: (windowId?: string) => ipcRenderer.invoke("webApp:close", windowId),
+  webAppSetBounds: (windowId: string, bounds: Record<string, unknown>) =>
+    ipcRenderer.invoke("webApp:setBounds", { windowId, bounds }),
+  webAppSetAlwaysOnTop: (windowId: string, pinned: boolean) =>
+    ipcRenderer.invoke("webApp:setAlwaysOnTop", { windowId, pinned }),
   onOpenQr: (cb: () => void) => {
     const handler = () => cb();
     ipcRenderer.on("hud:openQr", handler);

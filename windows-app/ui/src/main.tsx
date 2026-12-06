@@ -5,11 +5,14 @@ import { HudView } from "./hud/HudView";
 import { ImageCanvasView } from "./overlay/ImageCanvasView";
 import { OverlayView } from "./overlay/OverlayView";
 import { VisualStageView } from "./overlay/VisualStageView";
+import { WebAppView } from "./overlay/WebAppView";
 
 const params = new URLSearchParams(window.location.search);
 const view = params.get("view");
 const rootView =
-  view === "image-canvas" ? (
+  view === "web-app" ? (
+    <WebAppView />
+  ) : view === "image-canvas" ? (
     <ImageCanvasView />
   ) : view === "visual" ? (
     <VisualStageView />

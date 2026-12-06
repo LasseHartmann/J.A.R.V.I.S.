@@ -74,6 +74,11 @@ from .tools.visual_overlay import (
     promote_screen_drawing_to_window,
     visual_overlay_tools,
 )
+from .tools.web_app_window import (
+    WebAppWindowManager,
+    resolve_theme_accent_hex,
+    web_app_tools,
+)
 from .tools.windows_apps import app_window_tools
 from .tools.windows_camera import camera_tools
 from .tools.windows_core import _show_windows_toast_sync, core_windows_tools
@@ -200,12 +205,13 @@ class ImageCanvasStrokeRequest(BaseModel):
 
 
 class ImageCanvasModifyShapeRequest(BaseModel):
-    action: str = "move"  # "move" | "restyle" | "delete" | "erase"
+    action: str = "move"  # "move" | "scale" | "restyle" | "delete" | "erase"
     shape_id: str | None = None
     dx: float | None = None
     dy: float | None = None
     x: float | None = None
     y: float | None = None
+    scale_factor: float | None = None
     radius: float | None = None
     color: str | None = None
     brush: str | None = None
@@ -255,6 +261,23 @@ class ImageCanvasBoundsRequest(BaseModel):
     broadcast: bool = False
 
 
+class WebAppPresetRequest(BaseModel):
+    preset: str
+    config: dict[str, Any] | None = None
+    title: str | None = None
+
+
+class WebAppBoundsRequest(BaseModel):
+    x: int | None = None
+    y: int | None = None
+    width: int | None = None
+    height: int | None = None
+    position: str | None = None
+    size: str | None = None
+    pinned: bool | None = None
+    broadcast: bool = False
+
+
 class JarvisRuntime:
     def __init__(self, settings_store: SettingsStore | None = None, db: JarvisDatabase | None = None) -> None:
         self.settings_store = settings_store or SettingsStore()
@@ -269,6 +292,7 @@ class JarvisRuntime:
         self.sync_engine = SyncEngine(self.db)
         self.visual_manager = VisualOverlayManager(emit_ui=self.broadcast_ui)
         self.image_canvas_manager = ImageCanvasManager(emit_ui=self.broadcast_ui)
+        self.web_app_manager = WebAppWindowManager(emit_ui=self.broadcast_ui)
 
         self.registry = ToolRegistry()
         self.registry.register_many(core_windows_tools())
@@ -283,6 +307,7 @@ class JarvisRuntime:
         self.registry.register_many(visual_overlay_tools(self.visual_manager))
         self.registry.register_many(image_canvas_tools(self.image_canvas_manager))
         self.registry.register(ModifyDrawingTool(self.visual_manager, self.image_canvas_manager))
+        self.registry.register_many(web_app_tools(self.web_app_manager))
 
         self.phone_hub = PhoneLinkHub(
             settings_store=self.settings_store,
@@ -328,6 +353,7 @@ class JarvisRuntime:
         self.phone_hub._orchestrator = self.orchestrator
         self.orchestrator.visual_manager = self.visual_manager
         self.orchestrator.image_canvas_manager = self.image_canvas_manager
+        self.orchestrator.web_app_manager = self.web_app_manager
 
         self._telemetry_task: asyncio.Task | None = None
         self._clipboard_task: asyncio.Task | None = None
@@ -577,6 +603,7 @@ class JarvisRuntime:
             notify_ui=self.broadcast_ui,
             orchestrator=self.orchestrator,
             image_canvas_manager=self.image_canvas_manager,
+            web_app_manager=self.web_app_manager,
         )
         act = action.strip().lower()
 
@@ -775,6 +802,7 @@ class JarvisRuntime:
             self._token_sync_task.cancel()
         self.visual_manager.stop()
         self.image_canvas_manager.stop()
+        self.web_app_manager.stop()
         self.orchestrator.stop_background_tasks()
         self.cancel_monitor.stop()
         self.wake_service.stop()
@@ -965,6 +993,8 @@ def create_app(
                     "visual_can_undo": runtime.visual_manager.can_undo,
                     "visual_can_redo": runtime.visual_manager.can_redo,
                     "image_canvases": runtime.image_canvas_manager.list_sessions(),
+                    "web_apps": runtime.web_app_manager.list_sessions(),
+                    "web_app_presets": runtime.web_app_manager.preset_catalog(),
                     "token_usage": runtime.db.get_mesh_token_summary(cur_init.mesh_id, cur_init.cost_currency),
                 },
                 ensure_ascii=False,
@@ -1024,6 +1054,8 @@ def create_app(
             "tools_count": len(runtime.registry.names()),
             "visual_overlays": runtime.visual_manager.active_items(),
             "image_canvases": runtime.image_canvas_manager.list_sessions(),
+            "web_apps": runtime.web_app_manager.list_sessions(),
+            "web_app_presets": runtime.web_app_manager.preset_catalog(),
             "token_usage": runtime.db.get_mesh_token_summary(cur.mesh_id, cur.cost_currency),
         }
 
@@ -1508,6 +1540,89 @@ def create_app(
     async def image_canvas_close(window_id: str, request: Request) -> dict[str, Any]:
         _require_localhost(request)
         closed = await runtime.image_canvas_manager.close(window_id)
+        return {"ok": True, "closed": closed}
+
+    # --- Floating Movable & Resizable Interactive Web App Endpoints (v6.1.0) ---
+
+    @app.get("/web-app")
+    async def web_app_list(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return {
+            "ok": True,
+            "apps": runtime.web_app_manager.list_sessions(),
+            "presets": runtime.web_app_manager.preset_catalog(),
+        }
+
+    @app.get("/web-app/{window_id}/html")
+    async def web_app_html(window_id: str, request: Request) -> Response:
+        _require_localhost(request)
+        html = runtime.web_app_manager.get_html(window_id)
+        if html is None:
+            raise HTTPException(status_code=404, detail=f"Web app '{window_id}' not found.")
+        return Response(
+            content=html,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/web-app/{window_id}/preset")
+    async def web_app_switch_preset(
+        window_id: str, body: WebAppPresetRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        accent_hex = resolve_theme_accent_hex(runtime.settings_store.current.hud_color_theme)
+        meta, err = await runtime.web_app_manager.switch_preset(
+            window_id,
+            body.preset,
+            config=body.config,
+            title=body.title,
+            accent_hex=accent_hex,
+        )
+        if err or meta is None:
+            status_code = 404 if runtime.web_app_manager.get_session(window_id) is None else 400
+            raise HTTPException(status_code=status_code, detail=err or "Could not switch preset.")
+        return {"ok": True, "app": meta}
+
+    @app.post("/web-app/{window_id}/reload")
+    async def web_app_reload(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        meta, err = await runtime.web_app_manager.reload(window_id)
+        if err or meta is None:
+            raise HTTPException(status_code=404, detail=err or "Web app not found.")
+        return {"ok": True, "app": meta}
+
+    @app.post("/web-app/{window_id}/undo")
+    async def web_app_undo(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, meta, msg = await runtime.web_app_manager.undo(window_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail=msg)
+        return {"ok": ok, "app": meta, "message": msg}
+
+    @app.post("/web-app/{window_id}/bounds")
+    async def web_app_bounds(
+        window_id: str, body: WebAppBoundsRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        meta, err = await runtime.web_app_manager.update_bounds(
+            window_id,
+            x=body.x,
+            y=body.y,
+            width=body.width,
+            height=body.height,
+            position=body.position,
+            size=body.size,
+            pinned=body.pinned,
+            broadcast=body.broadcast,
+        )
+        if err or meta is None:
+            raise HTTPException(status_code=404, detail=err or "Web app not found.")
+        return {"ok": True, "app": meta}
+
+    @app.post("/web-app/{window_id}/close")
+    async def web_app_close(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        closed = await runtime.web_app_manager.close(window_id)
         return {"ok": True, "closed": closed}
 
     @app.post("/ui/directive")

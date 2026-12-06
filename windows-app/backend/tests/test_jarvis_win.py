@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "6.0.0"
-    assert is_newer_version("6.1.0", "6.0.0") is True
-    assert is_newer_version("7.0.0", "6.0.0") is True
-    assert is_newer_version("6.0.0", "6.0.0") is False
-    assert is_newer_version("5.9.0", "6.0.0") is False
+    assert __version__ == "6.1.0"
+    assert is_newer_version("6.2.0", "6.1.0") is True
+    assert is_newer_version("7.0.0", "6.1.0") is True
+    assert is_newer_version("6.1.0", "6.1.0") is False
+    assert is_newer_version("6.0.0", "6.1.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "6.0.0"
-        assert body["build"] == 39
+        assert body["version"] == "6.1.0"
+        assert body["build"] == 40
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -5725,7 +5725,7 @@ async def test_v590_image_canvas_manager_tools_vision_and_rest(
         image_canvas_tools,
     )
 
-    assert __version__ == "6.0.0" and APP_BUILD == 39 and BUILD_NUMBER == 39
+    assert __version__ == "6.1.0" and APP_BUILD == 40 and BUILD_NUMBER == 40
 
     def _make_jpeg(rgb: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
         buf = io.BytesIO()
@@ -6641,7 +6641,7 @@ async def test_v600_phase5_rest_endpoints_persona_and_version(
     from jarvis_win.tools import image_canvas as ic_mod
     from jarvis_win.tools import visual_overlay as vo_mod
 
-    assert __version__ == "6.0.0" and APP_BUILD == 39 and BUILD_NUMBER == 39
+    assert __version__ == "6.1.0" and APP_BUILD == 40 and BUILD_NUMBER == 40
 
     store = SettingsStore(tmp_path / "v600_p5_settings.json")
     store.update({"tts_enabled": False, "sound_effects_enabled": False})
@@ -6729,4 +6729,492 @@ async def test_v600_phase5_rest_endpoints_persona_and_version(
         assert prom_resp.status_code == 200 and prom_resp.json()["ok"] is True
         assert prom_resp.json()["canvas"]["vector_count"] >= 1
         assert client.get("/ui/visuals").json()["items"] == []
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v610_modify_drawing_scale_all_batch_refine_inspect_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.1.0 Part 1: scale (single & 'all'), move/restyle 'all', atomic batch + undo,
+    Vision-guided refine & inspect on screen & image canvas, and restore after dismiss/expiry/close."""
+    import io
+    import json
+    from PIL import Image
+    from jarvis_win.tools import image_canvas as ic_mod
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.drawing_primitives import apply_shape_patches, compute_shape_bbox_norm
+    from jarvis_win.tools.image_canvas import ImageCanvasManager
+    from jarvis_win.tools.visual_overlay import (
+        VALID_MODIFY_ACTIONS,
+        ModifyDrawingTool,
+        VisualOverlayManager,
+        _normalize_single_shape,
+    )
+
+    for act in ("refine", "inspect", "scale", "batch", "restore"):
+        assert act in VALID_MODIFY_ACTIONS
+
+    # 1) Unit test apply_shape_patches: single scale, group scale ('all'), group move ('all'), group restyle ('all')
+    base_shapes = [
+        {"id": "box_a", "type": "rect", "x": 200.0, "y": 200.0, "width": 100.0, "height": 100.0, "color": "amber"},
+        {"id": "dot_b", "type": "circle", "x": 500.0, "y": 250.0, "rx": 50.0, "ry": 50.0, "radius": 50.0, "color": "cyan"},
+        {"id": "path_c", "type": "svg_path", "d": "M 200 400 L 400 400", "color": "emerald"},
+    ]
+    scaled_single, ap1 = apply_shape_patches(
+        base_shapes,
+        [{"op": "scale", "shape_id": "box_a", "scale_factor": 1.5}],
+        normalize_fn=lambda item, idx: _normalize_single_shape(item, stagger_index=idx),
+    )
+    assert ap1 and "scale" in ap1[0]
+    assert scaled_single[0]["width"] == 150.0 and scaled_single[0]["height"] == 150.0
+    assert scaled_single[0]["x"] == 175.0 and scaled_single[0]["y"] == 175.0  # centered at (250,250)
+
+    scaled_all, ap2 = apply_shape_patches(
+        base_shapes,
+        [{"op": "scale", "shape_id": "all", "scale_factor": 1.25}],
+        normalize_fn=lambda item, idx: _normalize_single_shape(item, stagger_index=idx),
+    )
+    assert any("all 3 shapes" in s for s in ap2)
+    assert scaled_all[0]["width"] == 125.0
+    assert scaled_all[1]["rx"] == 62.5
+    assert scaled_all[2]["d"] != base_shapes[2]["d"]
+    for sh in scaled_all:
+        bb = compute_shape_bbox_norm(sh)
+        assert bb is not None and 0.0 <= bb[0] <= bb[2] <= 1000.0 and 0.0 <= bb[1] <= bb[3] <= 1000.0
+
+    moved_restyle_all, ap3 = apply_shape_patches(
+        base_shapes,
+        [
+            {"op": "move", "shape_id": "all", "dx": 40, "dy": -20},
+            {"op": "restyle", "shape_id": "all", "color": "pink", "opacity": 0.8},
+        ],
+        normalize_fn=lambda item, idx: _normalize_single_shape(item, stagger_index=idx),
+    )
+    assert len(ap3) == 2
+    assert moved_restyle_all[0]["x"] == 240.0 and moved_restyle_all[0]["y"] == 180.0
+    assert moved_restyle_all[1]["x"] == 540.0 and moved_restyle_all[1]["y"] == 230.0
+    assert all(s["color"] == "pink" and s["opacity"] == 0.8 for s in moved_restyle_all)
+
+    # 2) Full ModifyDrawingTool test (screen + image_window): scale, batch, refine, inspect, restore
+    store = SettingsStore(tmp_path / "v610_draw_settings.json")
+    store.update({"gemini_api_key": "fake-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v610_draw.db")
+    vm = VisualOverlayManager()
+    cm = ImageCanvasManager()
+
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 400), (24, 34, 52)).save(buf, format="JPEG", quality=90)
+    fake_jpg = buf.getvalue()
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Desktop")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [("Monitor 1 (Primary, 640x400)", fake_jpg)],
+    )
+    monkeypatch.setattr(ic_mod, "capture_camera_jpegs_sync", lambda sel="0", max_width=1600: [("Camera 0", fake_jpg)])
+
+    vision_calls: list[dict[str, Any]] = []
+
+    class _FakeVisionClient:
+        async def analyze_images(
+            self,
+            images,
+            prompt,
+            system_instruction="",
+            max_output_tokens=2048,
+            response_mime_type=None,
+        ):
+            vision_calls.append(
+                {
+                    "n_images": len(images),
+                    "prompt": prompt,
+                    "max_output_tokens": max_output_tokens,
+                    "response_mime_type": response_mime_type,
+                }
+            )
+            if response_mime_type == "application/json":
+                return json.dumps(
+                    {
+                        "summary": "Shifted and enlarged drawing cleanly",
+                        "patches": [
+                            {"op": "move", "shape_id": "all", "dx": 25, "dy": -10},
+                            {"op": "restyle", "shape_id": "all", "color": "emerald"},
+                        ],
+                    }
+                )
+            return "Alignment looks clean: box_a is centered and well contrasted."
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda *a, **kw: _FakeVisionClient(),
+        phone_hub=None,
+        image_canvas_manager=cm,
+    )
+    tool = ModifyDrawingTool(vm, cm)
+
+    # Show screen draw overlay
+    ov = await vm.show(
+        {
+            "kind": "draw",
+            "title": "Test Sketch",
+            "shapes": [
+                {"id": "hat_brim", "type": "rect", "x": 300, "y": 200, "width": 140, "height": 40, "color": "amber"},
+                {"id": "hat_top", "type": "rect", "x": 330, "y": 120, "width": 80, "height": 80, "color": "amber"},
+            ],
+            "duration_sec": 60.0,
+        },
+        replace=True,
+    )
+    assert len(ov["shapes"]) == 2
+
+    # Scale whole screen drawing
+    r_sc = await tool.execute({"action": "scale", "target": "screen", "shape_id": "all", "scale_factor": 1.2}, ctx)
+    assert r_sc.success is True
+    assert r_sc.data["overlay"]["shapes"][0]["width"] == 168.0
+
+    # Atomic batch on screen drawing + single undo reverts whole batch
+    r_batch = await tool.execute(
+        {
+            "action": "batch",
+            "target": "screen",
+            "patches_json": json.dumps(
+                [
+                    {"op": "restyle", "shape_id": "all", "color": "cyan"},
+                    {"op": "add", "shape": {"id": "star_badge", "type": "badge_icon", "icon": "star", "x": 460, "y": 140}},
+                ]
+            ),
+        },
+        ctx,
+    )
+    assert r_batch.success is True
+    assert len(r_batch.data["overlay"]["shapes"]) == 3
+    assert r_batch.data["overlay"]["shapes"][0]["color"] == "cyan"
+
+    r_undo = await tool.execute({"action": "undo", "target": "screen"}, ctx)
+    assert r_undo.success is True
+    cur_ov = vm.get_latest_draw_overlay()
+    assert cur_ov is not None and len(cur_ov["shapes"]) == 2 and cur_ov["shapes"][0]["color"] == "amber"
+
+    # Vision-guided refine on screen drawing
+    r_ref = await tool.execute(
+        {"action": "refine", "target": "screen", "prompt": "Shift slightly right and make emerald"},
+        ctx,
+    )
+    assert r_ref.success is True
+    assert r_ref.data["overlay"]["shapes"][0]["color"] == "emerald"
+    assert vision_calls[-1]["n_images"] == 1
+    assert vision_calls[-1]["response_mime_type"] == "application/json"
+    assert vision_calls[-1]["max_output_tokens"] == 4096
+
+    # Vision-guided inspect on screen drawing
+    r_insp = await tool.execute(
+        {"action": "inspect", "target": "screen", "question": "Is the hat aligned?"},
+        ctx,
+    )
+    assert r_insp.success is True
+    assert "Alignment looks clean" in r_insp.output
+
+    # Dismiss screen drawing -> archive -> restore!
+    await vm.dismiss()
+    assert vm.get_latest_draw_overlay() is None
+    assert vm.has_archived_drawing is True
+    r_rest = await tool.execute({"action": "restore", "target": "screen"}, ctx)
+    assert r_rest.success is True
+    restored_ov = vm.get_latest_draw_overlay()
+    assert restored_ov is not None and len(restored_ov["shapes"]) == 2
+
+    # Verify expiry also archives screen drawing
+    await vm.show(
+        {
+            "kind": "draw",
+            "title": "Short TTL",
+            "shapes": [{"id": "exp_circle", "type": "circle", "x": 400, "y": 400, "radius": 40, "color": "red"}],
+            "duration_sec": 0.02,
+        },
+        replace=True,
+    )
+    await asyncio.sleep(0.06)
+    assert vm.get_latest_draw_overlay() is None
+    restored_exp = await vm.restore_last_drawing()
+    assert restored_exp is not None and restored_exp["shapes"][0]["id"] == "exp_circle"
+
+    # 3) Floating Image Canvas: rendered_image, batch, refine, inspect, close -> restore intact!
+    meta_c, err_c = await cm.capture(source="camera", title="Portrait Studio")
+    assert err_c is None and meta_c is not None
+    cwid = meta_c["window_id"]
+    await cm.add_shape(
+        cwid,
+        {"id": "crown_1", "type": "polygon", "x": 300, "y": 180, "radius": 50, "sides": 5, "color": "amber"},
+    )
+    sess = cm.get_session(cwid)
+    assert sess is not None and sess.rendered_image().size == (640, 400)
+
+    r_cref = await tool.execute(
+        {"action": "refine", "target": "image_window", "window_id": cwid, "prompt": "Move right and make green"},
+        ctx,
+    )
+    assert r_cref.success is True
+    assert r_cref.data["canvas"]["vector_layers"][0]["color"] == "emerald"
+
+    r_cinsp = await tool.execute(
+        {"action": "inspect", "target": "image_window", "window_id": cwid, "question": "Check the crown"},
+        ctx,
+    )
+    assert r_cinsp.success is True and "Alignment looks clean" in r_cinsp.output
+
+    # Close canvas and restore with vector_layers & raster_base intact!
+    closed_n = await cm.close(cwid)
+    assert closed_n == 1 and cm.get_session(cwid) is None and cm.has_closed_snapshot is True
+    r_crest = await tool.execute({"action": "restore", "target": "image_window"}, ctx)
+    assert r_crest.success is True
+    assert r_crest.data["canvas"]["vector_count"] == 1
+    assert r_crest.data["canvas"]["vector_layers"][0]["id"] == "crown_1"
+    assert r_crest.data["canvas"]["width"] == 640 and r_crest.data["canvas"]["height"] == 400
+
+    vm.stop()
+    cm.stop()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v610_web_app_presets_sanitization_tools_and_rest(tmp_path: Path) -> None:
+    """v6.1.0 Part 2: 10 offline presets + config injection, CSP sanitization,
+    open_web_app_window & control_web_app_window, REST endpoints, Live cap <= 40, and persona."""
+    import json
+    from jarvis_win import APP_BUILD, BUILD_NUMBER, __version__
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.web_app_presets import (
+        VALID_WEB_APP_PRESETS,
+        WEB_APP_CSP,
+        WEB_APP_PRESET_CATALOG,
+        render_preset_html,
+        resolve_preset_key,
+    )
+    from jarvis_win.tools.web_app_window import (
+        ControlWebAppWindowTool,
+        OpenWebAppWindowTool,
+        WebAppWindowManager,
+        sanitize_web_app_html,
+        wrap_sandboxed_web_app_html,
+    )
+
+    assert __version__ == "6.1.0" and APP_BUILD == 40 and BUILD_NUMBER == 40
+
+    # 1) All 10 built-in presets + aliases + config injection + CSP
+    assert len(WEB_APP_PRESET_CATALOG) == 10
+    assert set(VALID_WEB_APP_PRESETS) == {
+        "dice",
+        "stopwatch",
+        "timer",
+        "pomodoro",
+        "calculator",
+        "counter",
+        "coin_flip",
+        "unit_converter",
+        "metronome",
+        "notepad",
+    }
+    assert resolve_preset_key("d20") == "dice"
+    assert resolve_preset_key("Stoppuhr") == "stopwatch"
+    assert resolve_preset_key("spin_wheel") == "coin_flip"
+    assert resolve_preset_key("todo") == "notepad"
+
+    for pid in VALID_WEB_APP_PRESETS:
+        html = render_preset_html(pid, config={"test_flag": True}, accent_hex="#7DD3FC")
+        assert "<!DOCTYPE html>" in html
+        assert WEB_APP_CSP in html
+        assert "--accent:#7DD3FC" in html
+        assert 'window.__JARVIS_CONFIG__={"test_flag":true}' in html
+
+    # 2) HTML sanitization blocks unsafe tags & enforces strict offline CSP
+    dirty = (
+        '```html\n<meta http-equiv="refresh" content="0;url=https://evil.test">'
+        '<base href="https://evil.test/"><iframe src="https://evil.test">bad</iframe>'
+        '<object data="x"></object><embed src="y"><div>Safe App</div>\n```'
+    )
+    cleaned = sanitize_web_app_html(dirty)
+    assert "<iframe" not in cleaned.lower()
+    assert "<object" not in cleaned.lower()
+    assert "<embed" not in cleaned.lower()
+    assert "<base" not in cleaned.lower()
+    assert "refresh" not in cleaned.lower()
+    assert "<div>Safe App</div>" in cleaned
+
+    wrapped = wrap_sandboxed_web_app_html(dirty, accent_hex="#F0B44C")
+    assert WEB_APP_CSP in wrapped
+    assert "<div>Safe App</div>" in wrapped
+    assert "--accent:#F0B44C" in wrapped
+
+    # 3) Tools: open_web_app_window & control_web_app_window
+    store = SettingsStore(tmp_path / "v610_wa_settings.json")
+    store.update({"gemini_api_key": "fake-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v610_wa.db")
+    events: list[dict[str, Any]] = []
+
+    async def _emit(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    wm = WebAppWindowManager(emit_ui=_emit)
+    open_tool = OpenWebAppWindowTool(wm)
+    ctrl_tool = ControlWebAppWindowTool(wm)
+
+    ai_prompts: list[str] = []
+
+    class _FakeAppGenClient:
+        async def analyze_images(
+            self,
+            images,
+            prompt,
+            system_instruction="",
+            max_output_tokens=2048,
+            response_mime_type=None,
+        ):
+            ai_prompts.append(prompt)
+            assert max_output_tokens >= 8192
+            if "Modify the following" in prompt:
+                return json.dumps({"title": "Chess Clock v2", "html": "<div><h1>Chess Clock v2</h1></div>"})
+            return json.dumps({"title": "Chess Clock", "width": 410, "height": 340, "html": "<div><h1>Chess Clock</h1></div>"})
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda *a, **kw: _FakeAppGenClient(),
+        phone_hub=None,
+        web_app_manager=wm,
+    )
+
+    # Open preset with config_json
+    r_pre = await open_tool.execute(
+        {"preset": "dice", "config_json": '{"sides":20,"count":2,"auto_roll":true}', "position": "bottom_right"},
+        ctx,
+    )
+    assert r_pre.success is True
+    wid1 = r_pre.data["window_id"]
+    assert r_pre.data["app"]["preset_id"] == "dice"
+    assert '"sides":20' in (wm.get_html(wid1) or "")
+
+    # Open custom AI mini-app via prompt
+    r_ai = await open_tool.execute({"prompt": "Create a chess clock for two players"}, ctx)
+    assert r_ai.success is True
+    wid2 = r_ai.data["window_id"]
+    assert r_ai.data["app"]["title"] == "Chess Clock"
+    assert "Chess Clock</h1>" in (wm.get_html(wid2) or "")
+
+    # Open direct HTML mini-app
+    r_html = await open_tool.execute({"html": "<section>Direct Mini App</section>", "title": "Direct"}, ctx)
+    assert r_html.success is True
+    wid3 = r_html.data["window_id"]
+    assert "Direct Mini App" in (wm.get_html(wid3) or "")
+
+    # Control actions: update (AI), undo, move, resize, switch_preset, reload, list, close, close_all
+    r_upd = await ctrl_tool.execute({"action": "update", "window_id": wid2, "prompt": "Add increment timer"}, ctx)
+    assert r_upd.success is True and r_upd.data["app"]["title"] == "Chess Clock v2"
+    assert r_upd.data["app"]["can_undo"] is True
+
+    r_un = await ctrl_tool.execute({"action": "undo", "window_id": wid2}, ctx)
+    assert r_un.success is True and r_un.data["app"]["title"] == "Chess Clock"
+
+    r_mv = await ctrl_tool.execute({"action": "move", "window_id": wid1, "position": "top_left"}, ctx)
+    assert r_mv.success is True and r_mv.data["app"]["bounds"]["position"] == "top_left"
+
+    r_sz = await ctrl_tool.execute({"action": "resize", "window_id": wid1, "size": "large"}, ctx)
+    assert r_sz.success is True and r_sz.data["app"]["bounds"]["width"] == 560
+
+    r_sw = await ctrl_tool.execute(
+        {"action": "switch_preset", "window_id": wid1, "preset": "timer", "config_json": '{"minutes":3}'},
+        ctx,
+    )
+    assert r_sw.success is True and r_sw.data["app"]["preset_id"] == "timer"
+
+    rev_before = r_sw.data["app"]["revision"]
+    r_rl = await ctrl_tool.execute({"action": "reload", "window_id": wid1}, ctx)
+    assert r_rl.success is True and r_rl.data["app"]["revision"] == rev_before + 1
+
+    r_ls = await ctrl_tool.execute({"action": "list"}, ctx)
+    assert r_ls.success is True and len(r_ls.data["apps"]) == 3
+
+    r_cl = await ctrl_tool.execute({"action": "close", "window_id": wid3}, ctx)
+    assert r_cl.success is True and r_cl.data["closed"] == 1
+
+    r_ca = await ctrl_tool.execute({"action": "close_all"}, ctx)
+    assert r_ca.success is True and r_ca.data["closed"] == 2
+    assert wm.list_sessions() == []
+
+    # 4) FastAPI REST endpoints + Live curation <= 40 + Persona doctrine
+    assert "open_web_app_window" in CURATED_LIVE_TOOL_NAMES
+    assert "control_web_app_window" in CURATED_LIVE_TOOL_NAMES
+    assert len(CURATED_LIVE_TOOL_NAMES) <= MAX_LIVE_TOOLS
+
+    persona = build_system_prompt(store.current, "CPU 12%", "Not connected.", [], [])
+    for kw in (
+        "open_web_app_window",
+        "control_web_app_window",
+        "dice",
+        "stopwatch",
+        "pomodoro",
+        "metronome",
+        "refine",
+        "restore",
+        "shape_id='all'",
+    ):
+        assert kw in persona, f"Missing '{kw}' in system prompt"
+
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        assert rt.registry.get("open_web_app_window") is not None
+        assert rt.registry.get("control_web_app_window") is not None
+        live_names = [sp.name for sp in select_live_tools(rt.registry.specs())]
+        assert len(live_names) <= MAX_LIVE_TOOLS
+        assert "open_web_app_window" in live_names
+        assert "control_web_app_window" in live_names
+
+        meta_r, err_r = await rt.web_app_manager.open_preset("pomodoro", config={"focus_min": 30})
+        assert err_r is None and meta_r is not None
+        rwid = meta_r["window_id"]
+
+        boot = client.get("/ui/bootstrap").json()
+        assert isinstance(boot.get("web_apps"), list) and len(boot["web_apps"]) == 1
+
+        list_resp = client.get("/web-app")
+        assert list_resp.status_code == 200
+        lbody = list_resp.json()
+        assert len(lbody["apps"]) == 1 and len(lbody["presets"]) == 10
+
+        html_resp = client.get(f"/web-app/{rwid}/html")
+        assert html_resp.status_code == 200
+        assert "text/html" in html_resp.headers["content-type"]
+        assert html_resp.headers.get("cache-control") == "no-store"
+        assert WEB_APP_CSP in html_resp.text
+
+        pre_resp = client.post(f"/web-app/{rwid}/preset", json={"preset": "calculator"})
+        assert pre_resp.status_code == 200
+        assert pre_resp.json()["app"]["preset_id"] == "calculator"
+        assert pre_resp.json()["app"]["can_undo"] is True
+
+        undo_resp = client.post(f"/web-app/{rwid}/undo")
+        assert undo_resp.status_code == 200
+        assert undo_resp.json()["app"]["preset_id"] == "pomodoro"
+
+        rel_resp = client.post(f"/web-app/{rwid}/reload")
+        assert rel_resp.status_code == 200
+
+        bnd_resp = client.post(
+            f"/web-app/{rwid}/bounds",
+            json={"x": 120, "y": 90, "width": 440, "height": 500, "pinned": False, "broadcast": True},
+        )
+        assert bnd_resp.status_code == 200
+        assert bnd_resp.json()["app"]["bounds"]["width"] == 440
+        assert bnd_resp.json()["app"]["bounds"]["pinned"] is False
+
+        cls_resp = client.post(f"/web-app/{rwid}/close")
+        assert cls_resp.status_code == 200 and cls_resp.json()["closed"] == 1
+        assert client.get(f"/web-app/{rwid}/html").status_code == 404
+
+    wm.stop()
     db.close()

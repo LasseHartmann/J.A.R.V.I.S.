@@ -210,10 +210,10 @@ class DrawingStudioV6Test {
 
         assertEquals("modify_drawing", modifyTool.spec.name)
         assertEquals(RiskLevel.SAFE, modifyTool.spec.defaultRisk)
-        assertEquals(
-            listOf("move", "restyle", "delete", "add", "undo", "redo", "pin", "unpin", "promote_to_window", "list_shapes"),
-            modifyTool.spec.params.first { it.name == "action" }.enumValues
-        )
+        val modifyActions = modifyTool.spec.params.first { it.name == "action" }.enumValues.orEmpty()
+        for (expectedAction in listOf("move", "restyle", "delete", "add", "undo", "redo", "pin", "unpin", "promote_to_window", "list_shapes", "refine", "inspect", "scale", "batch", "restore")) {
+            assertTrue("Missing modify_drawing action '$expectedAction'", expectedAction in modifyActions)
+        }
 
         val dRes = drawTool.execute(
             JSONObject().put(
@@ -549,8 +549,8 @@ class DrawingStudioV6Test {
 
         assertTrue(regSrc.contains("ModifyDrawingTool("))
         assertTrue(appSrc.contains("visualOverlayManager.onPromoteToWindowRequested"))
-        assertTrue(gradleSrc.contains("\"6.0.0\""))
-        assertTrue(gradleSrc.contains("?: 39"))
+        assertTrue(gradleSrc.contains("\"6.1.0\""))
+        assertTrue(gradleSrc.contains("?: 40"))
     }
 
     private fun newJvmImageCanvasManager(): ImageCanvasManager = ImageCanvasManager(

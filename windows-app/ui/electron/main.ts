@@ -29,6 +29,8 @@ const imageCanvasWindows = new Map<string, BrowserWindow>();
 const imageCanvasBoundsSeq = new Map<string, number>();
 const imageCanvasTempHidden = new Set<string>();
 let isImageCanvasTempHidden = false;
+const webAppWindows = new Map<string, BrowserWindow>();
+const webAppBoundsSeq = new Map<string, number>();
 let tray: Tray | null = null;
 let backendProc: ChildProcess | null = null;
 let currentHotkey = "Alt+Space";
@@ -197,7 +199,10 @@ async function ensureBackendRunning(): Promise<void> {
   await waitForBackend(18000);
 }
 
-function viewUrl(view: "hud" | "overlay" | "visual" | "image-canvas", id?: string): string {
+function viewUrl(
+  view: "hud" | "overlay" | "visual" | "image-canvas" | "web-app",
+  id?: string
+): string {
   const qs = id ? `view=${view}&id=${encodeURIComponent(id)}` : `view=${view}`;
   if (DEV_VITE_URL) {
     return `${DEV_VITE_URL}/?${qs}`;
@@ -559,6 +564,202 @@ function closeImageCanvasWindow(windowId?: string): void {
   }
 }
 
+interface WebAppBoundsInput {
+  x?: number | null;
+  y?: number | null;
+  width?: number | null;
+  height?: number | null;
+  position?: string | null;
+  pinned?: boolean;
+  bounds_seq?: number;
+}
+
+interface WebAppMetaInput {
+  window_id: string;
+  title?: string;
+  bounds?: WebAppBoundsInput;
+}
+
+function computeWebAppBounds(
+  bounds?: WebAppBoundsInput,
+  existingWin?: BrowserWindow | null,
+  cascadeIndex = 0
+): Electron.Rectangle {
+  const display =
+    existingWin && !existingWin.isDestroyed()
+      ? screen.getDisplayMatching(existingWin.getBounds())
+      : screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) || screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const maxW = Math.max(260, Math.min(1280, area.width - 24));
+  const maxH = Math.max(220, Math.min(960, area.height - 24));
+  const curBounds = existingWin && !existingWin.isDestroyed() ? existingWin.getBounds() : null;
+
+  const width = Math.round(
+    clampNum(
+      typeof bounds?.width === "number" && Number.isFinite(bounds.width)
+        ? bounds.width
+        : curBounds?.width || 380,
+      260,
+      maxW
+    )
+  );
+  const height = Math.round(
+    clampNum(
+      typeof bounds?.height === "number" && Number.isFinite(bounds.height)
+        ? bounds.height
+        : curBounds?.height || 440,
+      220,
+      maxH
+    )
+  );
+
+  let x: number;
+  let y: number;
+  if (
+    typeof bounds?.x === "number" &&
+    Number.isFinite(bounds.x) &&
+    typeof bounds?.y === "number" &&
+    Number.isFinite(bounds.y)
+  ) {
+    x = Math.round(bounds.x);
+    y = Math.round(bounds.y);
+  } else {
+    const pos = String(bounds?.position || "top_right").toLowerCase();
+    const margin = 24;
+    const cascade = (cascadeIndex % 4) * 28;
+    if (pos === "top_left") {
+      x = area.x + margin + cascade;
+      y = area.y + margin + cascade;
+    } else if (pos === "bottom_right") {
+      x = area.x + area.width - width - margin - cascade;
+      y = area.y + area.height - height - margin - cascade;
+    } else if (pos === "bottom_left") {
+      x = area.x + margin + cascade;
+      y = area.y + area.height - height - margin - cascade;
+    } else if (pos === "center") {
+      x = area.x + Math.round((area.width - width) / 2) + cascade;
+      y = area.y + Math.round((area.height - height) / 2) + cascade;
+    } else {
+      x = area.x + area.width - width - margin - cascade;
+      y = area.y + margin + cascade;
+    }
+  }
+
+  x = Math.round(clampNum(x, area.x, area.x + Math.max(0, area.width - width)));
+  y = Math.round(clampNum(y, area.y, area.y + Math.max(0, area.height - height)));
+  return { x, y, width, height };
+}
+
+function openOrUpdateWebAppWindow(meta: WebAppMetaInput): void {
+  const windowId = String(meta?.window_id || "").trim();
+  if (!windowId) return;
+
+  const pinned = meta?.bounds?.pinned !== false;
+  const incomingSeq = Number(meta?.bounds?.bounds_seq || 1);
+  const existing = webAppWindows.get(windowId);
+
+  if (existing && !existing.isDestroyed()) {
+    if (meta.title) {
+      existing.setTitle(meta.title);
+    }
+    existing.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+    const lastSeq = webAppBoundsSeq.get(windowId) || 0;
+    if (incomingSeq > lastSeq) {
+      webAppBoundsSeq.set(windowId, incomingSeq);
+      const nextBounds = computeWebAppBounds(meta.bounds, existing, 0);
+      existing.setBounds(nextBounds);
+    }
+    if (!existing.isVisible()) {
+      existing.showInactive();
+    }
+    return;
+  }
+
+  const cascadeIdx = webAppWindows.size;
+  const initialBounds = computeWebAppBounds(meta.bounds, null, cascadeIdx);
+  const win = new BrowserWindow({
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    minWidth: 260,
+    minHeight: 220,
+    frame: false,
+    resizable: true,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: pinned,
+    skipTaskbar: false,
+    backgroundColor: "#070a10",
+    hasShadow: true,
+    show: false,
+    title: meta.title || "J.A.R.V.I.S. Mini-App",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  win.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+  webAppWindows.set(windowId, win);
+  webAppBoundsSeq.set(windowId, incomingSeq);
+
+  let boundsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleBoundsSync = () => {
+    if (boundsSyncTimer) clearTimeout(boundsSyncTimer);
+    boundsSyncTimer = setTimeout(() => {
+      if (win.isDestroyed()) return;
+      const b = win.getBounds();
+      void httpPostJson(`${BASE_URL}/web-app/${encodeURIComponent(windowId)}/bounds`, {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        broadcast: false,
+      });
+    }, 320);
+  };
+  win.on("moved", scheduleBoundsSync);
+  win.on("resized", scheduleBoundsSync);
+
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed()) {
+      win.showInactive();
+    }
+  });
+
+  win.on("closed", () => {
+    if (boundsSyncTimer) clearTimeout(boundsSyncTimer);
+    webAppWindows.delete(windowId);
+    webAppBoundsSeq.delete(windowId);
+  });
+
+  win.loadURL(viewUrl("web-app", windowId));
+}
+
+function closeWebAppWindow(windowId?: string): void {
+  const cleanId = String(windowId || "").trim();
+  if (cleanId) {
+    const win = webAppWindows.get(cleanId);
+    webAppWindows.delete(cleanId);
+    webAppBoundsSeq.delete(cleanId);
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+    return;
+  }
+  for (const [wid, win] of Array.from(webAppWindows.entries())) {
+    webAppWindows.delete(wid);
+    webAppBoundsSeq.delete(wid);
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+  }
+}
+
 function showHudWindow(): void {
   if (!hudWindow || hudWindow.isDestroyed()) {
     hudWindow = createHudWindow();
@@ -834,6 +1035,37 @@ ipcMain.handle(
   }
 );
 
+ipcMain.handle("webApp:openOrUpdate", (_e, meta: WebAppMetaInput) => {
+  openOrUpdateWebAppWindow(meta);
+});
+
+ipcMain.handle("webApp:close", (_e, windowId?: string) => {
+  closeWebAppWindow(windowId);
+});
+
+ipcMain.handle(
+  "webApp:setBounds",
+  (_e, payload: { windowId: string; bounds: WebAppBoundsInput }) => {
+    const wid = String(payload?.windowId || "").trim();
+    const win = webAppWindows.get(wid);
+    if (!win || win.isDestroyed()) return;
+    const next = computeWebAppBounds(payload?.bounds, win, 0);
+    win.setBounds(next);
+  }
+);
+
+ipcMain.handle(
+  "webApp:setAlwaysOnTop",
+  (_e, payload: { windowId: string; pinned: boolean }) => {
+    const wid = String(payload?.windowId || "").trim();
+    const win = webAppWindows.get(wid);
+    const pinned = Boolean(payload?.pinned);
+    if (!win || win.isDestroyed()) return pinned;
+    win.setAlwaysOnTop(pinned, pinned ? "floating" : "normal");
+    return win.isAlwaysOnTop();
+  }
+);
+
 app.whenReady().then(async () => {
   await ensureBackendRunning();
   overlayWindow = createOverlayWindow();
@@ -868,6 +1100,7 @@ app.on("before-quit", () => {
   isQuitting = true;
   globalShortcut.unregisterAll();
   closeImageCanvasWindow();
+  closeWebAppWindow();
   if (backendProc && !backendProc.killed) {
     try {
       backendProc.kill();

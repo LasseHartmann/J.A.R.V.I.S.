@@ -2151,6 +2151,10 @@ class ImageCanvasSession:
         self._composed_cache = (self.revision, comp)
         return comp
 
+    def rendered_image(self) -> Image.Image:
+        """Returns a fresh RGB copy of the current composed image (`raster_base` + `vector_layers`)."""
+        return self.current.copy()
+
     def push_undo_snapshot(self) -> None:
         self.undo_stack.append((self.raster_base.copy(), copy.deepcopy(self.vector_layers)))
         if len(self.undo_stack) > MAX_HISTORY_STEPS:
@@ -2244,6 +2248,36 @@ class ImageCanvasManager:
         self._lock = threading.RLock()
         self._sessions: dict[str, ImageCanvasSession] = {}
         self._active_window_id: str | None = None
+        self._last_closed_snapshot: dict[str, Any] | None = None
+
+    @property
+    def has_closed_snapshot(self) -> bool:
+        with self._lock:
+            return self._last_closed_snapshot is not None
+
+    @property
+    def last_closed_at_ms(self) -> int:
+        with self._lock:
+            if self._last_closed_snapshot is None:
+                return 0
+            return int(self._last_closed_snapshot.get("closed_at_ms") or 0)
+
+    def _archive_session_locked(self, sess: ImageCanvasSession) -> None:
+        self._last_closed_snapshot = {
+            "window_id": sess.window_id,
+            "title": sess.title,
+            "source": sess.source,
+            "source_detail": sess.source_detail,
+            "camera_selector": sess.camera_selector,
+            "monitor_selector": sess.monitor_selector,
+            "region_box": list(sess.region_box) if sess.region_box else None,
+            "original": sess.original.copy(),
+            "raster_base": sess.raster_base.copy(),
+            "vector_layers": copy.deepcopy(sess.vector_layers),
+            "bounds": dict(sess.bounds),
+            "last_saved_path": sess.last_saved_path,
+            "closed_at_ms": int(time.time() * 1000),
+        }
 
     async def _broadcast(self, payload: dict[str, Any]) -> None:
         if self._emit_ui is None:
@@ -2318,6 +2352,7 @@ class ImageCanvasManager:
         with self._lock:
             while len(self._sessions) >= MAX_CANVAS_WINDOWS:
                 oldest = min(self._sessions.values(), key=lambda s: s.updated_at_ms)
+                self._archive_session_locked(oldest)
                 del self._sessions[oldest.window_id]
                 evicted_ids.append(oldest.window_id)
             wid = f"canvas_{uuid.uuid4().hex[:8]}"
@@ -2449,6 +2484,7 @@ class ImageCanvasManager:
             else:
                 while len(self._sessions) >= MAX_CANVAS_WINDOWS:
                     oldest = min(self._sessions.values(), key=lambda s: s.updated_at_ms)
+                    self._archive_session_locked(oldest)
                     del self._sessions[oldest.window_id]
                     evicted_ids.append(oldest.window_id)
                 wid = target_id or f"canvas_{uuid.uuid4().hex[:8]}"
@@ -2819,12 +2855,22 @@ class ImageCanvasManager:
         with self._lock:
             wid = str(window_id or "").strip()
             if wid:
-                if wid in self._sessions:
+                sess = self._sessions.get(wid)
+                if sess is not None:
+                    self._archive_session_locked(sess)
                     del self._sessions[wid]
                     closed_ids.append(wid)
                     if self._active_window_id == wid:
                         self._active_window_id = next(iter(self._sessions.keys()), None)
             else:
+                if self._sessions:
+                    latest = (
+                        self._sessions.get(self._active_window_id)
+                        if self._active_window_id and self._active_window_id in self._sessions
+                        else max(self._sessions.values(), key=lambda s: s.updated_at_ms)
+                    )
+                    if latest is not None:
+                        self._archive_session_locked(latest)
                 closed_ids = list(self._sessions.keys())
                 self._sessions.clear()
                 self._active_window_id = None
@@ -2833,10 +2879,51 @@ class ImageCanvasManager:
             await self._broadcast({"type": "image_canvas_closed", "window_id": cid})
         return len(closed_ids)
 
+    async def restore_last_closed(self) -> dict[str, Any] | None:
+        """Re-opens the most recently closed Image Canvas with its raster_base and vector_layers intact."""
+        evicted_ids: list[str] = []
+        with self._lock:
+            snap = self._last_closed_snapshot
+            if snap is None:
+                return None
+            while len(self._sessions) >= MAX_CANVAS_WINDOWS:
+                oldest = min(self._sessions.values(), key=lambda s: s.updated_at_ms)
+                del self._sessions[oldest.window_id]
+                evicted_ids.append(oldest.window_id)
+
+            orig_wid = str(snap.get("window_id") or "").strip()
+            wid = orig_wid if (orig_wid and orig_wid not in self._sessions) else f"canvas_{uuid.uuid4().hex[:8]}"
+            restored_bounds = dict(snap.get("bounds") or {})
+            restored_bounds["bounds_seq"] = int(restored_bounds.get("bounds_seq", 1)) + 1
+            sess = ImageCanvasSession(
+                window_id=wid,
+                image=snap["raster_base"].copy(),
+                source=str(snap.get("source") or "screen"),
+                source_detail=str(snap.get("source_detail") or "Restored Canvas"),
+                title=str(snap.get("title") or "Restored Canvas"),
+                camera_selector=snap.get("camera_selector"),
+                monitor_selector=snap.get("monitor_selector"),
+                region_box=snap.get("region_box"),
+                bounds=restored_bounds,
+                vector_layers=copy.deepcopy(snap.get("vector_layers") or []),
+            )
+            sess.original = snap["original"].copy()
+            sess.last_saved_path = snap.get("last_saved_path")
+            sess.last_action = f"Restored closed canvas ({len(sess.vector_layers)} vector shape(s))"
+            self._sessions[wid] = sess
+            self._active_window_id = wid
+            meta = sess.to_meta()
+
+        for eid in evicted_ids:
+            await self._broadcast({"type": "image_canvas_closed", "window_id": eid})
+        await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
+        return meta
+
     def stop(self) -> None:
         with self._lock:
             self._sessions.clear()
             self._active_window_id = None
+            self._last_closed_snapshot = None
 
 
 def _build_routed_gemini_client(ctx: ToolContext, model: str, thinking_level: str) -> Any:

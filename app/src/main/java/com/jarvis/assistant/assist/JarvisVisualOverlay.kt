@@ -1742,6 +1742,9 @@ class JarvisVisualOverlayManager(
     private val redoStack = ArrayDeque<List<VisualOverlayItem>>()
     private val expiryJobs = mutableMapOf<String, Job>()
 
+    private var _lastArchivedDrawItem: VisualOverlayItem? = null
+    val lastArchivedDrawItem: VisualOverlayItem? get() = synchronized(lock) { _lastArchivedDrawItem }
+
     private val whiteboardPalette = listOf("amber", "red", "cyan", "emerald", "yellow", "pink", "white", "black")
     @Volatile
     private var whiteboardColorIndex: Int = 0
@@ -1825,6 +1828,13 @@ class JarvisVisualOverlayManager(
         }
     }
 
+    private fun archiveDrawOverlayLocked(candidates: List<VisualOverlayItem>) {
+        val lastDraw = candidates.lastOrNull { it.kind == VisualOverlayKind.DRAW && it.shapes.isNotEmpty() }
+        if (lastDraw != null) {
+            _lastArchivedDrawItem = lastDraw
+        }
+    }
+
     fun show(item: VisualOverlayItem, replace: Boolean = true): VisualOverlayItem {
         val nowMs = clock()
         val clampedDuration = item.durationSec.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
@@ -1854,19 +1864,23 @@ class JarvisVisualOverlayManager(
                 redoStack.clear()
             }
             val baseList = if (replace) {
+                archiveDrawOverlayLocked(_activeOverlays.value)
                 expiryJobs.values.forEach { it.cancel() }
                 expiryJobs.clear()
                 mutableListOf()
             } else {
                 val kept = mutableListOf<VisualOverlayItem>()
+                val removed = mutableListOf<VisualOverlayItem>()
                 for (existing in _activeOverlays.value) {
                     val expired = !existing.pinned && existing.expiresAtMs in 1..nowMs
                     if (expired || existing.id == normalized.id) {
                         expiryJobs.remove(existing.id)?.cancel()
+                        removed.add(existing)
                     } else {
                         kept.add(existing)
                     }
                 }
+                archiveDrawOverlayLocked(removed)
                 kept
             }
 
@@ -1874,6 +1888,9 @@ class JarvisVisualOverlayManager(
             while (baseList.size > MAX_ACTIVE_OVERLAYS) {
                 val dropped = baseList.removeAt(0)
                 expiryJobs.remove(dropped.id)?.cancel()
+                if (dropped.kind == VisualOverlayKind.DRAW && dropped.shapes.isNotEmpty()) {
+                    _lastArchivedDrawItem = dropped
+                }
             }
 
             _activeOverlays.value = baseList.toList()
@@ -1888,6 +1905,41 @@ class JarvisVisualOverlayManager(
         }
 
         return normalized
+    }
+
+    /**
+     * Brings back the most recently dismissed, replaced, or expired `DRAW` overlay immediately.
+     */
+    fun restoreLastDrawing(): VisualOverlayItem? {
+        val nowMs = clock()
+        synchronized(lock) {
+            val archived = _lastArchivedDrawItem?.takeIf { it.shapes.isNotEmpty() } ?: return null
+            val before = _activeOverlays.value
+            pushUndoSnapshotLocked(before)
+            redoStack.clear()
+
+            val dur = if (archived.durationSec > 0f) {
+                archived.durationSec.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
+            } else {
+                DEFAULT_DRAW_DURATION_SEC
+            }
+            val expires = if (archived.pinned || dur <= 0f) 0L else nowMs + (dur * 1000f).toLong().coerceAtLeast(1L)
+            val restored = archived.copy(
+                createdAtMs = nowMs,
+                durationSec = dur,
+                expiresAtMs = expires
+            )
+
+            val updated = before.filterNot { it.id == restored.id }.toMutableList()
+            updated.add(restored)
+            while (updated.size > MAX_ACTIVE_OVERLAYS) {
+                val dropped = updated.removeAt(0)
+                expiryJobs.remove(dropped.id)?.cancel()
+            }
+            _activeOverlays.value = updated.toList()
+            rescheduleExpiryJobsLocked(updated, nowMs)
+            return restored
+        }
     }
 
     fun setPinned(overlayId: String? = null, pinned: Boolean): Pair<Boolean, String> {
@@ -2042,8 +2094,8 @@ class JarvisVisualOverlayManager(
     }
 
     /**
-     * Surgically modifies active screen drawing shapes (`move`, `restyle`, `delete`, `add`)
-     * while recording a 20-step Undo snapshot.
+     * Surgically modifies active screen drawing shapes (`move`, `scale`, `restyle`, `delete`, `add`)
+     * — including `shape_id="all"` whole-drawing transforms — while recording a single atomic Undo snapshot.
      */
     fun modifyShapes(
         overlayId: String? = null,
@@ -2064,10 +2116,59 @@ class JarvisVisualOverlayManager(
             val mutable = before.toMutableList()
             var totalApplied = 0
             for (patch in patches) {
+                val applyToAllLayers = cleanId.isEmpty() && DrawingStudioHelper.isAllShapeTarget(patch.shapeId) && drawIndices.size > 1
+                if (applyToAllLayers) {
+                    val allShapes = drawIndices.flatMap { mutable[it].shapes }
+                    if (allShapes.isNotEmpty()) {
+                        val effectivePatch = if ((patch.action == "move" && (patch.x != null || patch.y != null)) || patch.action == "scale") {
+                            val combined = DrawingStudioHelper.computeCombinedDrawBounds01(allShapes)
+                            val cx = (combined[0] + combined[2]) * 0.5f
+                            val cy = (combined[1] + combined[3]) * 0.5f
+                            if (patch.action == "move") {
+                                patch.copy(
+                                    x = null,
+                                    y = null,
+                                    dx = if (patch.x != null) patch.x - cx else 0f,
+                                    dy = if (patch.y != null) patch.y - cy else 0f
+                                )
+                            } else {
+                                // Scale each layer around the shared combined bounding-box center
+                                val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: 1f
+                                for (idx in drawIndices) {
+                                    val item = mutable[idx]
+                                    if (item.shapes.isEmpty()) continue
+                                    val scaled = item.shapes.map { DrawingStudioHelper.scaleDrawShape(it, factor, cx, cy) }
+                                    totalApplied += scaled.size
+                                    val nextExpires = if (item.pinned || item.durationSec <= 0f) 0L
+                                    else nowMs + (item.durationSec * 1000f).toLong().coerceAtLeast(1L)
+                                    mutable[idx] = item.copy(shapes = scaled, expiresAtMs = nextExpires)
+                                }
+                                continue
+                            }
+                        } else patch
+
+                        for (idx in drawIndices) {
+                            val item = mutable[idx]
+                            val (nextShapes, count) = DrawingStudioHelper.applyPatchesToDrawShapes(
+                                existing = item.shapes,
+                                patches = listOf(effectivePatch),
+                                defaultBrush = defaultBrush
+                            )
+                            if (count > 0) {
+                                totalApplied += count
+                                val nextExpires = if (item.pinned || item.durationSec <= 0f) 0L
+                                else nowMs + (item.durationSec * 1000f).toLong().coerceAtLeast(1L)
+                                mutable[idx] = item.copy(shapes = nextShapes, expiresAtMs = nextExpires)
+                            }
+                        }
+                    }
+                    continue
+                }
+
                 val targetIdx = when {
                     cleanId.isNotEmpty() -> drawIndices.first()
                     patch.action == "add" -> drawIndices.last()
-                    patch.shapeId.isNotBlank() -> drawIndices.lastOrNull { idx ->
+                    patch.shapeId.isNotBlank() && !DrawingStudioHelper.isAllShapeTarget(patch.shapeId) -> drawIndices.lastOrNull { idx ->
                         mutable[idx].shapes.any { s ->
                             s.id.equals(patch.shapeId, ignoreCase = true) ||
                                 s.id.contains(patch.shapeId, ignoreCase = true) ||
@@ -2094,12 +2195,45 @@ class JarvisVisualOverlayManager(
             pushUndoSnapshotLocked(before)
             redoStack.clear()
             val cleaned = mutable.filterNot { it.kind == VisualOverlayKind.DRAW && it.shapes.isEmpty() }
+            if (cleaned.none { it.kind == VisualOverlayKind.DRAW }) {
+                archiveDrawOverlayLocked(before)
+            }
             _activeOverlays.value = cleaned
             rescheduleExpiryJobsLocked(cleaned, nowMs)
             val remainingIds = cleaned.filter { it.kind == VisualOverlayKind.DRAW }
                 .flatMap { it.shapes }
                 .mapNotNull { it.id.takeIf(String::isNotBlank) }
             return totalApplied to remainingIds
+        }
+    }
+
+    /**
+     * Atomically replaces all shapes of the active screen drawing in one undoable step (used by `modify_drawing(action="refine")` when `replace_all` is returned).
+     */
+    fun replaceDrawShapes(
+        overlayId: String? = null,
+        newShapes: List<DrawShape>
+    ): Pair<Int, List<String>> {
+        if (newShapes.isEmpty()) return 0 to emptyList()
+        val nowMs = clock()
+        val cleanId = overlayId?.trim().orEmpty()
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val targetIdx = before.indexOfLast { it.kind == VisualOverlayKind.DRAW && (cleanId.isEmpty() || it.id == cleanId) }
+            if (targetIdx < 0) return 0 to emptyList()
+            pushUndoSnapshotLocked(before)
+            redoStack.clear()
+            val target = before[targetIdx]
+            val nextExpires = if (target.pinned || target.durationSec <= 0f) 0L
+            else nowMs + (target.durationSec * 1000f).toLong().coerceAtLeast(1L)
+            val stamped = newShapes.take(VisualOverlayParser.MAX_DRAW_SHAPES).map { it.copy(delayMs = 0L) }
+            val updated = before.toMutableList().apply {
+                this[targetIdx] = target.copy(shapes = stamped, expiresAtMs = nextExpires)
+            }.toList()
+            _activeOverlays.value = updated
+            rescheduleExpiryJobsLocked(updated, nowMs)
+            val ids = stamped.mapNotNull { it.id.takeIf(String::isNotBlank) }
+            return stamped.size to ids
         }
     }
 
@@ -2148,10 +2282,12 @@ class JarvisVisualOverlayManager(
         synchronized(lock) {
             expiryJobs.remove(cleanId)?.cancel()
             val before = _activeOverlays.value
+            val removedItems = before.filter { it.id == cleanId }
             val after = before.filterNot { it.id == cleanId }
             val removed = before.size - after.size
             if (removed > 0) {
-                if (before.any { it.id == cleanId && it.kind == VisualOverlayKind.DRAW }) {
+                archiveDrawOverlayLocked(removedItems)
+                if (removedItems.any { it.kind == VisualOverlayKind.DRAW }) {
                     pushUndoSnapshotLocked(before)
                     redoStack.clear()
                 }
@@ -2172,6 +2308,7 @@ class JarvisVisualOverlayManager(
             expiryJobs.clear()
             _whiteboardMode.value = false
             if (count > 0) {
+                archiveDrawOverlayLocked(before)
                 if (before.any { it.kind == VisualOverlayKind.DRAW }) {
                     pushUndoSnapshotLocked(before)
                     redoStack.clear()
@@ -2185,6 +2322,7 @@ class JarvisVisualOverlayManager(
     fun clearDrawOverlays(): Int {
         synchronized(lock) {
             val before = _activeOverlays.value
+            val removedItems = before.filter { it.kind == VisualOverlayKind.DRAW }
             val after = before.filterNot { item ->
                 val isDraw = item.kind == VisualOverlayKind.DRAW
                 if (isDraw) expiryJobs.remove(item.id)?.cancel()
@@ -2193,6 +2331,7 @@ class JarvisVisualOverlayManager(
             val removed = before.size - after.size
             _whiteboardMode.value = false
             if (removed > 0) {
+                archiveDrawOverlayLocked(removedItems)
                 pushUndoSnapshotLocked(before)
                 redoStack.clear()
                 _activeOverlays.value = after
@@ -2221,13 +2360,18 @@ class JarvisVisualOverlayManager(
         val nowMs = clock()
         synchronized(lock) {
             val before = _activeOverlays.value
+            val expiredItems = mutableListOf<VisualOverlayItem>()
             val after = before.filter { item ->
                 val expired = !item.pinned && item.expiresAtMs in 1..nowMs
-                if (expired) expiryJobs.remove(item.id)?.cancel()
+                if (expired) {
+                    expiryJobs.remove(item.id)?.cancel()
+                    expiredItems.add(item)
+                }
                 !expired
             }
             val removed = before.size - after.size
             if (removed > 0) {
+                archiveDrawOverlayLocked(expiredItems)
                 _activeOverlays.value = after
             }
             return removed

@@ -70,6 +70,7 @@ class ToolContext:
     orchestrator: Any = None
     is_live_voice: bool = False
     image_canvas_manager: Any = None
+    web_app_manager: Any = None
 
 
 class JarvisTool:

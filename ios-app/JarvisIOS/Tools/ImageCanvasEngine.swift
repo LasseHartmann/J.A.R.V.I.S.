@@ -84,7 +84,7 @@ struct ImageCanvasApplyResult {
     let skipped: [String]
 }
 
-/// Pure CoreImage + CoreGraphics / UIKit image editing & studio vector engine for J.A.R.V.I.S. v6.0.0.
+/// Pure CoreImage + CoreGraphics / UIKit image editing & studio vector engine for J.A.R.V.I.S. v6.1.0.
 /// Supports 25+ geometry, tone, filter, privacy-region, caption, calibration-grid grounding,
 /// 2-pass visual self-verification, 8 studio brushes, SVG Bézier paths, and non-destructive vector layers.
 enum ImageCanvasEngine {
@@ -708,7 +708,206 @@ enum ImageCanvasEngine {
         return copy
     }
 
-    /// Surgically applies `move`, `restyle`, `delete`, `add`, or `replace_all` patches to non-destructive vector layers.
+    /// Scales all coordinate and size fields of a vector layer dictionary around `(pivotX01, pivotY01)`
+    /// in normalized `0..1` space, clamping cleanly inside `0..1000` / `0..1`.
+    static func scaleVectorDict(
+        _ dict: [String: Any],
+        factor: Double,
+        pivotX01: Double,
+        pivotY01: Double
+    ) -> [String: Any] {
+        var copy = dict
+        let clampedFactor = clampDouble(factor.isFinite ? factor : 1.0, min: 0.15, max: 5.0)
+        let pivotX1000 = pivotX01 * 1000.0
+        let pivotY1000 = pivotY01 * 1000.0
+
+        func scaleScalar(_ val: Double, pivot01: Double, pivot1000: Double, use1000: Bool) -> Double {
+            if use1000 {
+                return clampDouble(pivot1000 + (val - pivot1000) * clampedFactor, min: 0.0, max: 1000.0)
+            }
+            return clampDouble(pivot01 + (val - pivot01) * clampedFactor, min: 0.0, max: 1.0)
+        }
+
+        func scaleExtent(_ val: Double, use1000: Bool) -> Double {
+            if use1000 {
+                return clampDouble(val * clampedFactor, min: 5.0, max: 1000.0)
+            }
+            return clampDouble(val * clampedFactor, min: 0.005, max: 1.0)
+        }
+
+        if let rawPts = copy["points"] as? [Any] {
+            let unitPts = parseNormalizedPoints(rawPts, imageSize: CGSize(width: 1000.0, height: 1000.0))
+            if !unitPts.isEmpty {
+                let scaled: [[Double]] = unitPts.map { (pt: CGPoint) -> [Double] in
+                    [
+                        clampDouble(pivotX1000 + (Double(pt.x) - pivotX1000) * clampedFactor, min: 0.0, max: 1000.0),
+                        clampDouble(pivotY1000 + (Double(pt.y) - pivotY1000) * clampedFactor, min: 0.0, max: 1000.0)
+                    ]
+                }
+                copy["points"] = scaled
+            }
+        }
+
+        if let boxRaw = copy["box"], let rect = parseNormalizedBox(boxRaw, imageSize: CGSize(width: 1000.0, height: 1000.0)) {
+            let nx1 = clampDouble(pivotX1000 + (Double(rect.minX) - pivotX1000) * clampedFactor, min: 0.0, max: 1000.0)
+            let ny1 = clampDouble(pivotY1000 + (Double(rect.minY) - pivotY1000) * clampedFactor, min: 0.0, max: 1000.0)
+            let nx2 = clampDouble(pivotX1000 + (Double(rect.maxX) - pivotX1000) * clampedFactor, min: 0.0, max: 1000.0)
+            let ny2 = clampDouble(pivotY1000 + (Double(rect.maxY) - pivotY1000) * clampedFactor, min: 0.0, max: 1000.0)
+            copy["box"] = [min(nx1, nx2), min(ny1, ny2), max(nx1, nx2), max(ny1, ny2)]
+        }
+
+        if let box2d = copy["box_2d"] as? [Any], box2d.count >= 4 {
+            let vals = box2d.prefix(4).compactMap { asDouble($0) }
+            if vals.count == 4 {
+                let use1000 = (vals.map { abs($0) }.max() ?? 0.0) > 1.0
+                let ny1 = scaleScalar(vals[0], pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000)
+                let nx1 = scaleScalar(vals[1], pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000)
+                let ny2 = scaleScalar(vals[2], pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000)
+                let nx2 = scaleScalar(vals[3], pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000)
+                copy["box_2d"] = [min(ny1, ny2), min(nx1, nx2), max(ny1, ny2), max(nx1, nx2)]
+            }
+        }
+
+        if let x1 = asDouble(copy["x1"]), let y1 = asDouble(copy["y1"]) {
+            let x2 = asDouble(copy["x2"])
+            let y2 = asDouble(copy["y2"])
+            let maxV = max(max(abs(x1), abs(y1)), max(abs(x2 ?? 0.0), abs(y2 ?? 0.0)))
+            let use1000 = maxV > 1.0
+            copy["x1"] = scaleScalar(x1, pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000)
+            copy["y1"] = scaleScalar(y1, pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000)
+            if let x2v = x2 { copy["x2"] = scaleScalar(x2v, pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000) }
+            if let y2v = y2 { copy["y2"] = scaleScalar(y2v, pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000) }
+        }
+
+        if let cx = asDouble(copy["cx"]), let cy = asDouble(copy["cy"]) {
+            let use1000 = max(abs(cx), abs(cy)) > 1.0
+            copy["cx"] = scaleScalar(cx, pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000)
+            copy["cy"] = scaleScalar(cy, pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000)
+        }
+
+        if let x = asDouble(copy["x"]), let y = asDouble(copy["y"]) {
+            let use1000 = max(abs(x), abs(y)) > 1.0
+            copy["x"] = scaleScalar(x, pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000)
+            copy["y"] = scaleScalar(y, pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000)
+        }
+
+        for rKey in ["rx", "ry", "radius", "r", "inner_radius"] {
+            if let rv = asDouble(copy[rKey]), rv > 0.0 {
+                let use1000 = rv > 1.0
+                let maxR = use1000 ? 500.0 : 0.5
+                let minR = use1000 ? 5.0 : 0.005
+                copy[rKey] = clampDouble(rv * clampedFactor, min: minR, max: maxR)
+            }
+        }
+
+        for dimKey in ["width", "w", "height", "h"] {
+            if let dv = asDouble(copy[dimKey]), dv > 0.0 {
+                let use1000 = dv > 1.0
+                copy[dimKey] = scaleExtent(dv, use1000: use1000)
+            }
+        }
+
+        let inferred = inferVectorShapeType(copy)
+        if inferred == "text", let fs = firstDouble(in: copy, keys: ["font_size", "text_size"]) {
+            copy["font_size"] = clampDouble(fs * clampedFactor, min: 10.0, max: 64.0)
+        }
+
+        if let tailArr = copy["tail"] as? [Any], tailArr.count >= 2,
+           let tx = asDouble(tailArr[0]), let ty = asDouble(tailArr[1]) {
+            let use1000 = max(abs(tx), abs(ty)) > 1.0
+            copy["tail"] = [
+                scaleScalar(tx, pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000),
+                scaleScalar(ty, pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000)
+            ]
+        } else if let tx = asDouble(copy["tail_x"]), let ty = asDouble(copy["tail_y"]) {
+            let use1000 = max(abs(tx), abs(ty)) > 1.0
+            copy["tail_x"] = scaleScalar(tx, pivot01: pivotX01, pivot1000: pivotX1000, use1000: use1000)
+            copy["tail_y"] = scaleScalar(ty, pivot01: pivotY01, pivot1000: pivotY1000, use1000: use1000)
+        }
+
+        for svgKey in ["svg_path", "svgPath", "d"] {
+            if let d = copy[svgKey] as? String, !d.isEmpty {
+                copy[svgKey] = VisualOverlayParser.scaleSvgPath(
+                    d,
+                    factor: clampedFactor,
+                    pivotX01: pivotX01,
+                    pivotY01: pivotY01
+                )
+            }
+        }
+
+        return copy
+    }
+
+    private static func combinedVectorCenter01(of layers: [[String: Any]], indices: [Int]) -> (cx: Double, cy: Double) {
+        var minX = 1.0
+        var minY = 1.0
+        var maxX = 0.0
+        var maxY = 0.0
+        var found = false
+        for idx in indices where idx >= 0 && idx < layers.count {
+            let b = vectorLayerBoundingBox01(layers[idx])
+            minX = min(minX, Double(b.minX))
+            minY = min(minY, Double(b.minY))
+            maxX = max(maxX, Double(b.maxX))
+            maxY = max(maxY, Double(b.maxY))
+            found = true
+        }
+        guard found else { return (0.5, 0.5) }
+        return ((minX + maxX) * 0.5, (minY + maxY) * 0.5)
+    }
+
+    /// Parses a `patches_json` payload (JSON array, `{"patches":[...]}`, `{"replace_all":[...]}`, or single patch dict).
+    static func parsePatchesJson(_ raw: String) -> [[String: Any]] {
+        let cleaned = stripCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+
+        func extract(from parsed: Any) -> [[String: Any]] {
+            if let arr = parsed as? [Any] {
+                return arr.compactMap { $0 as? [String: Any] }
+            }
+            if let dict = parsed as? [String: Any] {
+                if let replaceArr = dict["replace_all"] as? [Any], !replaceArr.isEmpty {
+                    let patch: [String: Any] = ["action": "replace_all", "shapes": replaceArr]
+                    return [patch]
+                }
+                if let patchesArr = dict["patches"] as? [Any] {
+                    return patchesArr.compactMap { $0 as? [String: Any] }
+                }
+                if let opsArr = dict["operations"] as? [Any] {
+                    return opsArr.compactMap { $0 as? [String: Any] }
+                }
+                if dict["action"] != nil || dict["op"] != nil || dict["operation"] != nil {
+                    return [dict]
+                }
+            }
+            return []
+        }
+
+        if let data = cleaned.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) {
+            let res = extract(from: parsed)
+            if !res.isEmpty { return res }
+        }
+        if let arrStr = extractJsonArray(from: cleaned),
+           let data = arrStr.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) {
+            let res = extract(from: parsed)
+            if !res.isEmpty { return res }
+        }
+        if let first = cleaned.firstIndex(of: "{"),
+           let last = cleaned.lastIndex(of: "}"),
+           first <= last {
+            let slice = String(cleaned[first...last])
+            if let data = slice.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) {
+                return extract(from: parsed)
+            }
+        }
+        return []
+    }
+
+    /// Surgically applies `move`, `scale`, `restyle`, `delete`, `add`, or `replace_all` patches to non-destructive vector layers.
     static func applyVectorPatches(
         to layers: [[String: Any]],
         patches: [[String: Any]],
@@ -775,15 +974,49 @@ enum ImageCanvasEngine {
                         modified += 1
                     }
                 } else if xRaw != nil || yRaw != nil {
-                    for idx in indices {
-                        let bbox = vectorLayerBoundingBox01(current[idx])
-                        let curX = Double(bbox.midX)
-                        let curY = Double(bbox.midY)
-                        let targetX: Double = xRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? curX
-                        let targetY: Double = yRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? curY
-                        current[idx] = translateVectorDict(current[idx], dx01: targetX - curX, dy01: targetY - curY)
-                        modified += 1
+                    if indices.count > 1 {
+                        let groupCenter = combinedVectorCenter01(of: current, indices: indices)
+                        let targetX: Double = xRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? groupCenter.cx
+                        let targetY: Double = yRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? groupCenter.cy
+                        let dx01 = targetX - groupCenter.cx
+                        let dy01 = targetY - groupCenter.cy
+                        for idx in indices {
+                            current[idx] = translateVectorDict(current[idx], dx01: dx01, dy01: dy01)
+                            modified += 1
+                        }
+                    } else {
+                        for idx in indices {
+                            let bbox = vectorLayerBoundingBox01(current[idx])
+                            let curX = Double(bbox.midX)
+                            let curY = Double(bbox.midY)
+                            let targetX: Double = xRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? curX
+                            let targetY: Double = yRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? curY
+                            current[idx] = translateVectorDict(current[idx], dx01: targetX - curX, dy01: targetY - curY)
+                            modified += 1
+                        }
                     }
+                }
+
+            case "scale", "resize":
+                let indices = matchingIndices(for: targetId)
+                guard !indices.isEmpty else { continue }
+                guard let rawFactor = firstDouble(in: patch, keys: ["scale_factor", "scale", "factor", "scaleFactor"]),
+                      rawFactor.isFinite, rawFactor > 0.0 else { continue }
+                let clampedFactor = clampDouble(rawFactor, min: 0.15, max: 5.0)
+                let groupPivot = combinedVectorCenter01(of: current, indices: indices)
+                for idx in indices {
+                    let pivotX: Double
+                    let pivotY: Double
+                    if indices.count > 1 {
+                        pivotX = groupPivot.cx
+                        pivotY = groupPivot.cy
+                    } else {
+                        let b = vectorLayerBoundingBox01(current[idx])
+                        pivotX = Double(b.midX)
+                        pivotY = Double(b.midY)
+                    }
+                    current[idx] = scaleVectorDict(current[idx], factor: clampedFactor, pivotX01: pivotX, pivotY01: pivotY)
+                    modified += 1
                 }
 
             case "restyle", "style", "update", "edit":

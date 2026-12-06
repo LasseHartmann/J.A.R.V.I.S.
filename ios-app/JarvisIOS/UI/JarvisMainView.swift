@@ -60,6 +60,11 @@ struct JarvisMainView: View {
                 }
             )
 
+            WebAppWindowView(
+                store: orchestrator.webAppStore,
+                theme: theme
+            )
+
             if !orchestrator.toastMessage.isEmpty {
                 VStack {
                     Text(orchestrator.toastMessage)

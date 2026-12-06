@@ -465,6 +465,96 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         return translated(dx01: x01 - curCenterX, dy01: y01 - curCenterY)
     }
 
+    func scaled(factor: Double, aroundX01: Double? = nil, aroundY01: Double? = nil) -> DrawShape {
+        let clampedFactor = max(0.15, min(5.0, factor.isFinite ? factor : 1.0))
+        let clamp = VisualOverlayParser.clamp01
+        let bbox = boundingBox01()
+        let pivotX = aroundX01 ?? ((bbox.minX + bbox.maxX) * 0.5)
+        let pivotY = aroundY01 ?? ((bbox.minY + bbox.maxY) * 0.5)
+
+        func scaleX(_ v: Double) -> Double {
+            clamp(pivotX + (v - pivotX) * clampedFactor)
+        }
+        func scaleY(_ v: Double) -> Double {
+            clamp(pivotY + (v - pivotY) * clampedFactor)
+        }
+
+        let scaledPts: [DrawPoint] = points.map { (pt: DrawPoint) -> DrawPoint in
+            DrawPoint(x: scaleX(pt.x), y: scaleY(pt.y))
+        }
+        let nextX1 = scaleX(x1)
+        let nextY1 = scaleY(y1)
+        let nextX2: Double
+        let nextY2: Double
+        if type == "textbox" {
+            let curRight = x2 > x1 ? x2 : min(1.0, x1 + 0.30)
+            nextX2 = max(min(1.0, nextX1 + 0.06), scaleX(curRight))
+            nextY2 = y2 <= 0.0 ? 0.0 : max(min(1.0, nextY1 + 0.04), scaleY(y2))
+        } else {
+            nextX2 = scaleX(x2)
+            nextY2 = scaleY(y2)
+        }
+        let nextRx = rx > 0.0 ? max(0.005, min(0.5, rx * clampedFactor)) : rx
+        let nextRy = ry > 0.0 ? max(0.005, min(0.5, ry * clampedFactor)) : ry
+        let nextInnerRadius = innerRadius > 0.0 ? max(0.003, min(0.5, innerRadius * clampedFactor)) : innerRadius
+        let nextTailX = tailX >= 0.0 ? scaleX(tailX) : tailX
+        let nextTailY = tailY >= 0.0 ? scaleY(tailY) : tailY
+        let nextSvg = svgPath.isEmpty
+            ? svgPath
+            : VisualOverlayParser.scaleSvgPath(svgPath, factor: clampedFactor, pivotX01: pivotX, pivotY01: pivotY)
+        let nextTextSize = type == "text"
+            ? max(10.0, min(64.0, textSize * clampedFactor))
+            : textSize
+
+        return DrawShape(
+            id: id,
+            type: type,
+            points: scaledPts,
+            x1: nextX1,
+            y1: nextY1,
+            x2: nextX2,
+            y2: nextY2,
+            rx: nextRx,
+            ry: nextRy,
+            cornerRadius: cornerRadius,
+            curve: curve,
+            text: text,
+            label: label,
+            color: color,
+            strokeWidth: strokeWidth,
+            brush: brush,
+            delayMs: delayMs,
+            smooth: smooth,
+            closed: closed,
+            fill: fill,
+            dashed: dashed,
+            badge: badge,
+            textSize: nextTextSize,
+            svgPath: nextSvg,
+            target: target,
+            fromTarget: fromTarget,
+            toTarget: toTarget,
+            title: title,
+            boxStyle: boxStyle,
+            textAlign: textAlign,
+            editable: editable,
+            opacity: opacity,
+            rotation: rotation,
+            fillGradient: fillGradient,
+            gradientType: gradientType,
+            shadow: shadow,
+            arrowHead: arrowHead,
+            tailX: nextTailX,
+            tailY: nextTailY,
+            calloutStyle: calloutStyle,
+            sides: sides,
+            innerRadius: nextInnerRadius,
+            braceStyle: braceStyle,
+            braceSide: braceSide,
+            iconName: iconName
+        )
+    }
+
     func restyled(
         color: String? = nil,
         brush: DrawBrush? = nil,
@@ -2769,7 +2859,127 @@ enum VisualOverlayParser {
         return parts.joined(separator: " ")
     }
 
-    /// Applies surgical `move`, `restyle`, `delete`, `add`, or `replace_all` patches to a list of `DrawShape`s.
+    /// Scales an SVG path `d` string around `(pivotX01, pivotY01)` in normalized `0..1` coordinates,
+    /// preserving `0..1000` vs `0..1` scale and clamping cleanly inside canvas bounds.
+    static func scaleSvgPath(
+        _ d: String,
+        factor: Double,
+        pivotX01: Double,
+        pivotY01: Double
+    ) -> String {
+        let commands = parseSvgPathCommands(d)
+        guard !commands.isEmpty else { return d }
+        let clampedFactor = max(0.15, min(5.0, factor.isFinite ? factor : 1.0))
+        var maxCoord = 0.0
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, _), .lineTo(let x, let y, _), .smoothQuadCurveTo(let x, let y, _):
+                maxCoord = max(maxCoord, max(abs(x), abs(y)))
+            case .horizontalLineTo(let x, _):
+                maxCoord = max(maxCoord, abs(x))
+            case .verticalLineTo(let y, _):
+                maxCoord = max(maxCoord, abs(y))
+            case .quadCurveTo(let cx, let cy, let x, let y, _), .smoothCubicCurveTo(let cx, let cy, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(cx), abs(cy)), max(abs(x), abs(y))))
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(c1x), abs(c1y)), max(max(abs(c2x), abs(c2y)), max(abs(x), abs(y)))))
+            case .closePath:
+                break
+            }
+        }
+        let scale: Double = maxCoord > 1.0 ? 1000.0 : 1.0
+        let px = pivotX01 * scale
+        let py = pivotY01 * scale
+        func clampS(_ v: Double) -> Double {
+            max(0.0, min(scale, v))
+        }
+        func sx(_ v: Double) -> Double {
+            clampS(px + (v - px) * clampedFactor)
+        }
+        func sy(_ v: Double) -> Double {
+            clampS(py + (v - py) * clampedFactor)
+        }
+        func fmt(_ v: Double) -> String {
+            scale > 1.0 ? String(format: "%.1f", v) : String(format: "%.4f", v)
+        }
+        var parts: [String] = []
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, let rel):
+                if rel {
+                    parts.append("m \(fmt(x * clampedFactor)) \(fmt(y * clampedFactor))")
+                } else {
+                    parts.append("M \(fmt(sx(x))) \(fmt(sy(y)))")
+                }
+            case .lineTo(let x, let y, let rel):
+                if rel {
+                    parts.append("l \(fmt(x * clampedFactor)) \(fmt(y * clampedFactor))")
+                } else {
+                    parts.append("L \(fmt(sx(x))) \(fmt(sy(y)))")
+                }
+            case .horizontalLineTo(let x, let rel):
+                if rel {
+                    parts.append("h \(fmt(x * clampedFactor))")
+                } else {
+                    parts.append("H \(fmt(sx(x)))")
+                }
+            case .verticalLineTo(let y, let rel):
+                if rel {
+                    parts.append("v \(fmt(y * clampedFactor))")
+                } else {
+                    parts.append("V \(fmt(sy(y)))")
+                }
+            case .quadCurveTo(let cx, let cy, let x, let y, let rel):
+                if rel {
+                    parts.append("q \(fmt(cx * clampedFactor)) \(fmt(cy * clampedFactor)) \(fmt(x * clampedFactor)) \(fmt(y * clampedFactor))")
+                } else {
+                    parts.append("Q \(fmt(sx(cx))) \(fmt(sy(cy))) \(fmt(sx(x))) \(fmt(sy(y)))")
+                }
+            case .smoothQuadCurveTo(let x, let y, let rel):
+                if rel {
+                    parts.append("t \(fmt(x * clampedFactor)) \(fmt(y * clampedFactor))")
+                } else {
+                    parts.append("T \(fmt(sx(x))) \(fmt(sy(y)))")
+                }
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, let rel):
+                if rel {
+                    parts.append("c \(fmt(c1x * clampedFactor)) \(fmt(c1y * clampedFactor)) \(fmt(c2x * clampedFactor)) \(fmt(c2y * clampedFactor)) \(fmt(x * clampedFactor)) \(fmt(y * clampedFactor))")
+                } else {
+                    parts.append("C \(fmt(sx(c1x))) \(fmt(sy(c1y))) \(fmt(sx(c2x))) \(fmt(sy(c2y))) \(fmt(sx(x))) \(fmt(sy(y)))")
+                }
+            case .smoothCubicCurveTo(let c2x, let c2y, let x, let y, let rel):
+                if rel {
+                    parts.append("s \(fmt(c2x * clampedFactor)) \(fmt(c2y * clampedFactor)) \(fmt(x * clampedFactor)) \(fmt(y * clampedFactor))")
+                } else {
+                    parts.append("S \(fmt(sx(c2x))) \(fmt(sy(c2y))) \(fmt(sx(x))) \(fmt(sy(y)))")
+                }
+            case .closePath:
+                parts.append("Z")
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// Computes combined normalized `0..1` bounding-box center across the given shape indices.
+    private static func combinedCenter01(of shapes: [DrawShape], indices: [Int]) -> (cx: Double, cy: Double) {
+        var minX = 1.0
+        var minY = 1.0
+        var maxX = 0.0
+        var maxY = 0.0
+        var found = false
+        for idx in indices where idx >= 0 && idx < shapes.count {
+            let b = shapes[idx].boundingBox01()
+            minX = min(minX, b.minX)
+            minY = min(minY, b.minY)
+            maxX = max(maxX, b.maxX)
+            maxY = max(maxY, b.maxY)
+            found = true
+        }
+        guard found else { return (0.5, 0.5) }
+        return ((minX + maxX) * 0.5, (minY + maxY) * 0.5)
+    }
+
+    /// Applies surgical `move`, `scale`, `restyle`, `delete`, `add`, or `replace_all` patches to a list of `DrawShape`s.
     static func applyShapePatches(
         to shapes: [DrawShape],
         patches: [[String: Any]],
@@ -2839,25 +3049,44 @@ enum VisualOverlayParser {
                         modified += 1
                     }
                 } else if xRaw != nil || yRaw != nil {
-                    for idx in indices {
-                        let bbox = current[idx].boundingBox01()
-                        let curX = (bbox.minX + bbox.maxX) * 0.5
-                        let curY = (bbox.minY + bbox.maxY) * 0.5
-                        let nx01: Double
-                        if let xv = xRaw {
-                            nx01 = clamp01(abs(xv) > 1.0 ? (xv / 1000.0) : xv)
-                        } else {
-                            nx01 = curX
+                    if indices.count > 1 {
+                        // Preserve relative layout when moving a whole group (e.g. shape_id == "all")
+                        let groupCenter = combinedCenter01(of: current, indices: indices)
+                        let nx01: Double = xRaw.map { clamp01(abs($0) > 1.0 ? ($0 / 1000.0) : $0) } ?? groupCenter.cx
+                        let ny01: Double = yRaw.map { clamp01(abs($0) > 1.0 ? ($0 / 1000.0) : $0) } ?? groupCenter.cy
+                        let dx01 = nx01 - groupCenter.cx
+                        let dy01 = ny01 - groupCenter.cy
+                        for idx in indices {
+                            current[idx] = current[idx].translated(dx01: dx01, dy01: dy01)
+                            modified += 1
                         }
-                        let ny01: Double
-                        if let yv = yRaw {
-                            ny01 = clamp01(abs(yv) > 1.0 ? (yv / 1000.0) : yv)
-                        } else {
-                            ny01 = curY
+                    } else {
+                        for idx in indices {
+                            let bbox = current[idx].boundingBox01()
+                            let curX = (bbox.minX + bbox.maxX) * 0.5
+                            let curY = (bbox.minY + bbox.maxY) * 0.5
+                            let nx01: Double = xRaw.map { clamp01(abs($0) > 1.0 ? ($0 / 1000.0) : $0) } ?? curX
+                            let ny01: Double = yRaw.map { clamp01(abs($0) > 1.0 ? ($0 / 1000.0) : $0) } ?? curY
+                            current[idx] = current[idx].movedTo(x01: nx01, y01: ny01)
+                            modified += 1
                         }
-                        current[idx] = current[idx].movedTo(x01: nx01, y01: ny01)
-                        modified += 1
                     }
+                }
+
+            case "scale", "resize":
+                let indices = matchingIndices(for: targetId)
+                guard !indices.isEmpty else { continue }
+                guard let rawFactor = firstDouble(in: patch, keys: ["scale_factor", "scale", "factor", "scaleFactor"]),
+                      rawFactor.isFinite, rawFactor > 0.0 else { continue }
+                let clampedFactor = max(0.15, min(5.0, rawFactor))
+                let pivot = combinedCenter01(of: current, indices: indices)
+                for idx in indices {
+                    current[idx] = current[idx].scaled(
+                        factor: clampedFactor,
+                        aroundX01: indices.count > 1 ? pivot.cx : nil,
+                        aroundY01: indices.count > 1 ? pivot.cy : nil
+                    )
+                    modified += 1
                 }
 
             case "restyle", "style", "update", "edit":
@@ -3318,6 +3547,7 @@ final class VisualOverlayStore: ObservableObject {
     static let maxUndoSteps = 20
 
     @Published private(set) var activeOverlays: [VisualOverlayItem] = []
+    @Published private(set) var lastArchivedDrawOverlay: VisualOverlayItem? = nil
     @Published private(set) var canUndo: Bool = false
     @Published private(set) var canRedo: Bool = false
     @Published private(set) var undoCount: Int = 0
@@ -3334,6 +3564,7 @@ final class VisualOverlayStore: ObservableObject {
             pushUndoSnapshot()
         }
         if replace {
+            archiveLatestDraw(from: activeOverlays)
             for task in dismissalTasks.values {
                 task.cancel()
             }
@@ -3342,18 +3573,54 @@ final class VisualOverlayStore: ObservableObject {
         } else {
             dismissalTasks[item.id]?.cancel()
             dismissalTasks.removeValue(forKey: item.id)
+            if let overwritten = activeOverlays.last(where: { $0.id == item.id && $0.kind == .draw && !$0.shapes.isEmpty }) {
+                lastArchivedDrawOverlay = overwritten
+            }
             activeOverlays.removeAll { (existing: VisualOverlayItem) -> Bool in
                 existing.id == item.id
             }
             activeOverlays.append(item)
             while activeOverlays.count > Self.maxActiveOverlays {
                 let dropped = activeOverlays.removeFirst()
+                if dropped.kind == .draw && !dropped.shapes.isEmpty {
+                    lastArchivedDrawOverlay = dropped
+                }
                 dismissalTasks[dropped.id]?.cancel()
                 dismissalTasks.removeValue(forKey: dropped.id)
             }
         }
 
         scheduleAutoDismissIfNeeded(for: item)
+    }
+
+    /// Restores the last dismissed, replaced, or expired `.draw` overlay back onto the active screen stage immediately.
+    @discardableResult
+    func restoreLastDrawing() -> VisualOverlayItem? {
+        guard let archived = lastArchivedDrawOverlay, !archived.shapes.isEmpty else {
+            return nil
+        }
+        let now = Date()
+        let freshDuration = archived.durationSec > 0.0 ? max(60.0, archived.durationSec) : 0.0
+        let restored = VisualOverlayItem(
+            id: archived.id,
+            kind: .draw,
+            projectionMode: archived.projectionMode,
+            title: archived.title,
+            html: archived.html,
+            shapes: archived.shapes,
+            modelUsed: archived.modelUsed,
+            position: archived.position,
+            accentColor: archived.accentColor,
+            cardWidth: archived.cardWidth,
+            cardHeight: archived.cardHeight,
+            durationSec: freshDuration,
+            createdAt: now,
+            expiresAt: archived.pinned ? nil : (freshDuration > 0.0 ? now.addingTimeInterval(freshDuration) : nil),
+            attachToSharedImage: archived.attachToSharedImage,
+            pinned: archived.pinned
+        )
+        show(restored, replace: false)
+        return restored
     }
 
     @discardableResult
@@ -3538,6 +3805,9 @@ final class VisualOverlayStore: ObservableObject {
             clearAll()
             return count
         }
+        if let dyingDraw = activeOverlays.last(where: { $0.id == cleanId && $0.kind == .draw && !$0.shapes.isEmpty }) {
+            lastArchivedDrawOverlay = dyingDraw
+        }
         dismissalTasks[cleanId]?.cancel()
         dismissalTasks.removeValue(forKey: cleanId)
         let before = activeOverlays.count
@@ -3548,11 +3818,18 @@ final class VisualOverlayStore: ObservableObject {
     }
 
     func clearAll() {
+        archiveLatestDraw(from: activeOverlays)
         for task in dismissalTasks.values {
             task.cancel()
         }
         dismissalTasks.removeAll()
         activeOverlays.removeAll()
+    }
+
+    private func archiveLatestDraw(from items: [VisualOverlayItem]) {
+        if let latest = items.last(where: { $0.kind == .draw && !$0.shapes.isEmpty }) {
+            lastArchivedDrawOverlay = latest
+        }
     }
 
     // MARK: - Internal History & Timer Helpers

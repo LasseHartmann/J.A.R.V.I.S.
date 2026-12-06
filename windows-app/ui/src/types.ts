@@ -498,6 +498,41 @@ export interface ImageCanvasMeta {
   updated_at_ms?: number;
 }
 
+export interface WebAppBounds {
+  x?: number | null;
+  y?: number | null;
+  width: number;
+  height: number;
+  position?: VisualPosition | string;
+  pinned?: boolean;
+  bounds_seq?: number;
+}
+
+export interface WebAppPresetInfo {
+  id: string;
+  title: string;
+  short_label: string;
+  category: string;
+  default_width: number;
+  default_height: number;
+  aliases?: string[];
+}
+
+export interface WebAppMeta {
+  window_id: string;
+  title: string;
+  kind: "preset" | "custom" | string;
+  preset_id?: string | null;
+  revision: number;
+  can_undo: boolean;
+  undo_depth: number;
+  bounds: WebAppBounds;
+  model_used?: string;
+  last_action?: string;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+}
+
 declare global {
   interface Window {
     jarvisDesktop?: {
@@ -523,6 +558,13 @@ declare global {
       imageCanvasSetAlwaysOnTop: (windowId: string, pinned: boolean) => Promise<boolean>;
       imageCanvasSetTemporaryHidden: (hidden: boolean) => Promise<void>;
       imageCanvasCopyPng: (payload: { windowId?: string; dataUrl?: string } | string) => Promise<boolean>;
+      webAppOpenOrUpdate: (app: WebAppMeta) => Promise<void>;
+      webAppClose: (windowId?: string) => Promise<void>;
+      webAppSetBounds: (
+        windowId: string,
+        bounds: Partial<WebAppBounds>
+      ) => Promise<void>;
+      webAppSetAlwaysOnTop: (windowId: string, pinned: boolean) => Promise<boolean>;
       onOpenQr: (cb: () => void) => () => void;
     };
   }

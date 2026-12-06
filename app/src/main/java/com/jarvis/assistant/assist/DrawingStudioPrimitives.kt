@@ -17,12 +17,13 @@ import kotlin.math.sin
  * Pure-JVM surgical patch applied to an active screen drawing or floating image canvas vector layer.
  */
 data class DrawingShapePatch(
-    val action: String, // "move", "restyle", "delete", "add"
+    val action: String, // "move", "scale", "restyle", "delete", "add"
     val shapeId: String = "",
     val dx: Float? = null,
     val dy: Float? = null,
     val x: Float? = null,
     val y: Float? = null,
+    val scaleFactor: Float? = null,
     val color: String? = null,
     val brush: String? = null,
     val strokeWidth: Float? = null,
@@ -283,13 +284,26 @@ object DrawingStudioHelper {
         }
     }
 
+    fun isAllShapeTarget(shapeId: String?): Boolean {
+        val clean = shapeId?.trim()?.lowercase(Locale.US).orEmpty()
+        return clean == "all" || clean == "*" || clean == "everything" || clean == "entire" || clean == "drawing"
+    }
+
     /**
-     * Parses Pass-2 Vision critique JSON response:
-     * `{"ok": true}` OR `{"ok": false, "patches": [...], "replace_all": [...]}`.
+     * Parses Pass-2 Vision critique or post-drawing refine JSON response:
+     * `{"ok": true}` OR `{"ok": false, "patches": [...], "replace_all": [...]}` OR direct patch array `[...]`.
      */
     fun parseVerificationCritique(raw: String): DrawingVerificationCritique {
         val cleaned = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
         if (cleaned.isEmpty()) return DrawingVerificationCritique(ok = true)
+        if (cleaned.startsWith("[")) {
+            val directPatches = parsePatchesArrayJson(cleaned)
+            return if (directPatches.isEmpty()) {
+                DrawingVerificationCritique(ok = true)
+            } else {
+                DrawingVerificationCritique(ok = false, patches = directPatches)
+            }
+        }
         val jsonStr = if (cleaned.startsWith("{")) cleaned else {
             Regex("\\{.*\\}", RegexOption.DOT_MATCHES_ALL).find(cleaned)?.value ?: return DrawingVerificationCritique(ok = true)
         }
@@ -323,10 +337,40 @@ object DrawingStudioHelper {
         }
     }
 
+    /**
+     * Parses a JSON array (or `{"patches":[...]}` wrapper or single patch object) into typed [DrawingShapePatch]es.
+     */
+    fun parsePatchesArrayJson(raw: String): List<DrawingShapePatch> {
+        val cleaned = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
+        if (cleaned.isEmpty()) return emptyList()
+        val arr: JSONArray? = when {
+            cleaned.startsWith("[") -> runCatching { JSONArray(cleaned) }.getOrNull()
+            cleaned.startsWith("{") -> {
+                val obj = runCatching { JSONObject(cleaned) }.getOrNull()
+                if (obj == null) null
+                else obj.optJSONArray("patches")
+                    ?: obj.optJSONArray("edits")
+                    ?: obj.optJSONArray("fixes")
+                    ?: JSONArray().put(obj)
+            }
+            else -> {
+                val match = Regex("\\[.*\\]", RegexOption.DOT_MATCHES_ALL).find(cleaned)?.value
+                match?.let { runCatching { JSONArray(it) }.getOrNull() }
+            }
+        }
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val pObj = arr.optJSONObject(i) ?: continue
+                parsePatchObject(pObj)?.let { add(it) }
+            }
+        }
+    }
+
     fun parsePatchObject(obj: JSONObject): DrawingShapePatch? {
         val action = obj.optString("action", "").ifBlank { obj.optString("op", "") }
             .trim().lowercase(Locale.US).replace('-', '_')
-        if (action !in setOf("move", "restyle", "delete", "add")) return null
+        if (action !in setOf("move", "scale", "restyle", "delete", "add")) return null
 
         fun optD(vararg keys: String): Double? {
             for (k in keys) {
@@ -361,6 +405,7 @@ object DrawingStudioHelper {
             dy = normalizeDeltaOrCoord(optD("dy")),
             x = normalizeDeltaOrCoord(optD("x")),
             y = normalizeDeltaOrCoord(optD("y")),
+            scaleFactor = optD("scale_factor", "scaleFactor", "scale")?.toFloat()?.coerceIn(0.1f, 5.0f),
             color = optS("color", "accent_color"),
             brush = optS("brush"),
             strokeWidth = optD("stroke_width", "strokeWidth")?.toFloat()?.coerceIn(1f, 56f),
@@ -429,6 +474,143 @@ object DrawingStudioHelper {
         return translateDrawShape(shape, dx, dy)
     }
 
+    fun computeCombinedDrawBounds01(shapes: List<DrawShape>): FloatArray {
+        if (shapes.isEmpty()) return floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f)
+        var minL = 1f; var minT = 1f; var maxR = 0f; var maxB = 0f
+        for (s in shapes) {
+            val b = computeDrawShapeBounds01(s)
+            if (b[0] < minL) minL = b[0]
+            if (b[1] < minT) minT = b[1]
+            if (b[2] > maxR) maxR = b[2]
+            if (b[3] > maxB) maxB = b[3]
+        }
+        return floatArrayOf(minL.coerceIn(0f, 1f), minT.coerceIn(0f, 1f), maxR.coerceIn(0f, 1f), maxB.coerceIn(0f, 1f))
+    }
+
+    fun computeCombinedNormalizedBounds01(shapes: List<NormalizedCanvasShape>): FloatArray {
+        if (shapes.isEmpty()) return floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f)
+        var minL = 1f; var minT = 1f; var maxR = 0f; var maxB = 0f
+        for (s in shapes) {
+            val b = computeNormalizedShapeBounds01(s)
+            if (b[0] < minL) minL = b[0]
+            if (b[1] < minT) minT = b[1]
+            if (b[2] > maxR) maxR = b[2]
+            if (b[3] > maxB) maxB = b[3]
+        }
+        return floatArrayOf(minL.coerceIn(0f, 1f), minT.coerceIn(0f, 1f), maxR.coerceIn(0f, 1f), maxB.coerceIn(0f, 1f))
+    }
+
+    /**
+     * Scales a [DrawShape] by [scaleFactor] around normalized pivot `(pivotX01, pivotY01)`,
+     * clamping every output coordinate cleanly inside `0..1`.
+     */
+    fun scaleDrawShape(shape: DrawShape, scaleFactor: Float, pivotX01: Float, pivotY01: Float): DrawShape {
+        val factor = scaleFactor.coerceIn(0.1f, 5.0f)
+        fun sx(v: Float): Float = (pivotX01 + (v - pivotX01) * factor).coerceIn(0f, 1f)
+        fun sy(v: Float): Float = (pivotY01 + (v - pivotY01) * factor).coerceIn(0f, 1f)
+        return when (shape.type) {
+            "freehand", "polygon", "star" -> {
+                val scaledPts = shape.points.map { (px, py) -> sx(px) to sy(py) }
+                shape.copy(
+                    points = scaledPts,
+                    x1 = if (shape.x1 != 0f || shape.y1 != 0f) sx(shape.x1) else shape.x1,
+                    y1 = if (shape.x1 != 0f || shape.y1 != 0f) sy(shape.y1) else shape.y1,
+                    rx = (shape.rx * factor).coerceIn(0.008f, 0.5f),
+                    ry = (shape.ry * factor).coerceIn(0.008f, 0.5f)
+                )
+            }
+            "line", "arrow", "rect", "bracket", "brace" -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                x2 = sx(shape.x2),
+                y2 = sy(shape.y2)
+            )
+            "textbox" -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                x2 = if (shape.x2 > 0f) sx(shape.x2) else shape.x2,
+                y2 = if (shape.y2 > 0f) sy(shape.y2) else shape.y2,
+                textSizeSp = (shape.textSizeSp * factor).coerceIn(9f, 56f)
+            )
+            "callout" -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                x2 = if (shape.x2 > 0f) sx(shape.x2) else shape.x2,
+                y2 = if (shape.y2 > 0f) sy(shape.y2) else shape.y2,
+                tailX = if (!shape.tailX.isNaN()) sx(shape.tailX) else Float.NaN,
+                tailY = if (!shape.tailY.isNaN()) sy(shape.tailY) else Float.NaN,
+                textSizeSp = (shape.textSizeSp * factor).coerceIn(9f, 56f)
+            )
+            "circle", "badge_icon" -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                rx = (shape.rx * factor).coerceIn(0.008f, 0.5f),
+                ry = (shape.ry * factor).coerceIn(0.008f, 0.5f)
+            )
+            "text" -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                textSizeSp = (shape.textSizeSp * factor).coerceIn(9f, 56f)
+            )
+            "svg_path" -> shape.copy(
+                svgPath = scaleSvgPath(shape.svgPath, factor, pivotX01, pivotY01)
+            )
+            else -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                x2 = if (shape.x2 > 0f) sx(shape.x2) else shape.x2,
+                y2 = if (shape.y2 > 0f) sy(shape.y2) else shape.y2
+            )
+        }
+    }
+
+    /**
+     * Scales an SVG path string in `0..1000` (or `0..1`) space around normalized pivot `(pivotX01, pivotY01)`.
+     */
+    fun scaleSvgPath(d: String, scaleFactor: Float, pivotX01: Float, pivotY01: Float): String {
+        val cmds = SvgPathHelper.tokenizeSvgPath(d)
+        if (cmds.isEmpty()) return d
+        val factor = scaleFactor.coerceIn(0.1f, 5.0f)
+        var maxAbs = 0f
+        for (c in cmds) for (v in c.args) maxAbs = max(maxAbs, abs(v))
+        val coordScale = if (maxAbs > 1.0f) 1000f else 1f
+        val px = pivotX01 * coordScale
+        val py = pivotY01 * coordScale
+        val sb = StringBuilder()
+
+        fun fmtAbs(v: Float): String = if (coordScale > 1f) v.coerceIn(0f, 1000f).roundToInt().toString()
+        else String.format(Locale.US, "%.4f", v.coerceIn(0f, 1f))
+
+        fun fmtRel(v: Float): String = if (coordScale > 1f) v.coerceIn(-1000f, 1000f).roundToInt().toString()
+        else String.format(Locale.US, "%.4f", v.coerceIn(-1f, 1f))
+
+        fun sx(v: Float): Float = px + (v - px) * factor
+        fun sy(v: Float): Float = py + (v - py) * factor
+
+        for (c in cmds) {
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(c.cmd)
+            val a = c.args
+            when (c.cmd) {
+                'M', 'L', 'T' -> sb.append(' ').append(fmtAbs(sx(a[0]))).append(' ').append(fmtAbs(sy(a[1])))
+                'H' -> sb.append(' ').append(fmtAbs(sx(a[0])))
+                'V' -> sb.append(' ').append(fmtAbs(sy(a[0])))
+                'Q', 'S' -> sb.append(' ').append(fmtAbs(sx(a[0]))).append(' ').append(fmtAbs(sy(a[1])))
+                    .append(' ').append(fmtAbs(sx(a[2]))).append(' ').append(fmtAbs(sy(a[3])))
+                'C' -> sb.append(' ').append(fmtAbs(sx(a[0]))).append(' ').append(fmtAbs(sy(a[1])))
+                    .append(' ').append(fmtAbs(sx(a[2]))).append(' ').append(fmtAbs(sy(a[3])))
+                    .append(' ').append(fmtAbs(sx(a[4]))).append(' ').append(fmtAbs(sy(a[5])))
+                'Z', 'z' -> Unit
+                else -> {
+                    for (v in a) {
+                        sb.append(' ').append(fmtRel(v * factor))
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
+
     fun applyPatchesToDrawShapes(
         existing: List<DrawShape>,
         patches: List<DrawingShapePatch>,
@@ -450,44 +632,103 @@ object DrawingStudioHelper {
             }
         }
 
+        fun restyleOne(cur: DrawShape, patch: DrawingShapePatch): DrawShape = cur.copy(
+            color = patch.color?.let { VisualOverlayParser.normalizeAccentColor(it) } ?: cur.color,
+            brush = patch.brush?.let { DrawBrush.fromWire(it, cur.brush) } ?: cur.brush,
+            strokeWidth = patch.strokeWidth ?: cur.strokeWidth,
+            opacity = patch.opacity?.coerceIn(0.05f, 1f) ?: cur.opacity,
+            rotation = patch.rotation ?: cur.rotation,
+            fill = patch.fill ?: cur.fill,
+            text = patch.text ?: cur.text,
+            title = patch.title ?: cur.title,
+            label = patch.label ?: cur.label
+        )
+
         for (patch in patches) {
+            val applyToAll = isAllShapeTarget(patch.shapeId)
             when (patch.action) {
                 "delete" -> {
-                    val idx = findIdx(patch.shapeId)
-                    if (idx >= 0) {
-                        list.removeAt(idx)
-                        applied++
+                    if (applyToAll) {
+                        if (list.isNotEmpty()) {
+                            applied += list.size
+                            list.clear()
+                        }
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            list.removeAt(idx)
+                            applied++
+                        }
                     }
                 }
                 "move" -> {
-                    val idx = findIdx(patch.shapeId)
-                    if (idx >= 0) {
-                        val cur = list[idx]
-                        val moved = if (patch.x != null || patch.y != null) {
-                            moveDrawShapeTo(cur, patch.x, patch.y)
-                        } else {
-                            translateDrawShape(cur, patch.dx ?: 0f, patch.dy ?: 0f)
+                    if (applyToAll) {
+                        if (list.isNotEmpty()) {
+                            val (dx, dy) = if (patch.x != null || patch.y != null) {
+                                val combined = computeCombinedDrawBounds01(list)
+                                val cx = (combined[0] + combined[2]) * 0.5f
+                                val cy = (combined[1] + combined[3]) * 0.5f
+                                (if (patch.x != null) patch.x - cx else 0f) to (if (patch.y != null) patch.y - cy else 0f)
+                            } else {
+                                (patch.dx ?: 0f) to (patch.dy ?: 0f)
+                            }
+                            for (i in list.indices) {
+                                list[i] = translateDrawShape(list[i], dx, dy)
+                            }
+                            applied += list.size
                         }
-                        list[idx] = moved
-                        applied++
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            val cur = list[idx]
+                            val moved = if (patch.x != null || patch.y != null) {
+                                moveDrawShapeTo(cur, patch.x, patch.y)
+                            } else {
+                                translateDrawShape(cur, patch.dx ?: 0f, patch.dy ?: 0f)
+                            }
+                            list[idx] = moved
+                            applied++
+                        }
+                    }
+                }
+                "scale" -> {
+                    val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: continue
+                    if (applyToAll) {
+                        if (list.isNotEmpty()) {
+                            val combined = computeCombinedDrawBounds01(list)
+                            val cx = (combined[0] + combined[2]) * 0.5f
+                            val cy = (combined[1] + combined[3]) * 0.5f
+                            for (i in list.indices) {
+                                list[i] = scaleDrawShape(list[i], factor, cx, cy)
+                            }
+                            applied += list.size
+                        }
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            val cur = list[idx]
+                            val b = computeDrawShapeBounds01(cur)
+                            val cx = (b[0] + b[2]) * 0.5f
+                            val cy = (b[1] + b[3]) * 0.5f
+                            list[idx] = scaleDrawShape(cur, factor, cx, cy)
+                            applied++
+                        }
                     }
                 }
                 "restyle" -> {
-                    val idx = findIdx(patch.shapeId)
-                    if (idx >= 0) {
-                        val cur = list[idx]
-                        list[idx] = cur.copy(
-                            color = patch.color?.let { VisualOverlayParser.normalizeAccentColor(it) } ?: cur.color,
-                            brush = patch.brush?.let { DrawBrush.fromWire(it, cur.brush) } ?: cur.brush,
-                            strokeWidth = patch.strokeWidth ?: cur.strokeWidth,
-                            opacity = patch.opacity?.coerceIn(0.05f, 1f) ?: cur.opacity,
-                            rotation = patch.rotation ?: cur.rotation,
-                            fill = patch.fill ?: cur.fill,
-                            text = patch.text ?: cur.text,
-                            title = patch.title ?: cur.title,
-                            label = patch.label ?: cur.label
-                        )
-                        applied++
+                    if (applyToAll) {
+                        if (list.isNotEmpty()) {
+                            for (i in list.indices) {
+                                list[i] = restyleOne(list[i], patch)
+                            }
+                            applied += list.size
+                        }
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            list[idx] = restyleOne(list[idx], patch)
+                            applied++
+                        }
                     }
                 }
                 "add" -> {
@@ -868,6 +1109,61 @@ object DrawingStudioHelper {
         }
     }
 
+    fun scaleNormalizedShape(
+        shape: NormalizedCanvasShape,
+        scaleFactor: Float,
+        pivotX01: Float,
+        pivotY01: Float
+    ): NormalizedCanvasShape {
+        val factor = scaleFactor.coerceIn(0.1f, 5.0f)
+        fun sx(v: Float): Float = (pivotX01 + (v - pivotX01) * factor).coerceIn(0f, 1f)
+        fun sy(v: Float): Float = (pivotY01 + (v - pivotY01) * factor).coerceIn(0f, 1f)
+        return when (shape.type) {
+            "freehand", "polygon", "star" -> shape.copy(
+                points = shape.points.map { (px, py) -> sx(px) to sy(py) },
+                x1 = if (shape.x1 != 0f || shape.y1 != 0f) sx(shape.x1) else shape.x1,
+                y1 = if (shape.x1 != 0f || shape.y1 != 0f) sy(shape.y1) else shape.y1,
+                rx = (shape.rx * factor).coerceIn(0.008f, 0.5f),
+                ry = (shape.ry * factor).coerceIn(0.008f, 0.5f)
+            )
+            "line", "arrow", "rect", "rounded_rect", "bracket", "brace" -> shape.copy(
+                x1 = sx(shape.x1), y1 = sy(shape.y1), x2 = sx(shape.x2), y2 = sy(shape.y2)
+            )
+            "textbox" -> shape.copy(
+                x1 = sx(shape.x1), y1 = sy(shape.y1),
+                x2 = if (shape.x2 > 0f) sx(shape.x2) else shape.x2,
+                y2 = if (shape.y2 > 0f) sy(shape.y2) else shape.y2,
+                fontSize = (shape.fontSize * factor).coerceIn(10f, 72f)
+            )
+            "callout" -> shape.copy(
+                x1 = sx(shape.x1), y1 = sy(shape.y1),
+                x2 = if (shape.x2 > 0f) sx(shape.x2) else shape.x2,
+                y2 = if (shape.y2 > 0f) sy(shape.y2) else shape.y2,
+                tailX = if (!shape.tailX.isNaN()) sx(shape.tailX) else Float.NaN,
+                tailY = if (!shape.tailY.isNaN()) sy(shape.tailY) else Float.NaN,
+                fontSize = (shape.fontSize * factor).coerceIn(10f, 72f)
+            )
+            "circle", "ellipse", "badge_icon" -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                rx = (shape.rx * factor).coerceIn(0.008f, 0.5f),
+                ry = (shape.ry * factor).coerceIn(0.008f, 0.5f)
+            )
+            "text" -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                fontSize = (shape.fontSize * factor).coerceIn(10f, 72f)
+            )
+            "svg_path" -> shape.copy(svgPath = scaleSvgPath(shape.svgPath, factor, pivotX01, pivotY01))
+            else -> shape.copy(
+                x1 = sx(shape.x1),
+                y1 = sy(shape.y1),
+                x2 = if (shape.x2 > 0f) sx(shape.x2) else shape.x2,
+                y2 = if (shape.y2 > 0f) sy(shape.y2) else shape.y2
+            )
+        }
+    }
+
     fun applyPatchToNormalizedShape(shape: NormalizedCanvasShape, patch: DrawingShapePatch): NormalizedCanvasShape =
         when (patch.action) {
             "move" -> {
@@ -883,6 +1179,13 @@ object DrawingStudioHelper {
                 } else {
                     translateNormalizedShape(shape, patch.dx ?: 0f, patch.dy ?: 0f)
                 }
+            }
+            "scale" -> {
+                val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: return shape
+                val b = computeNormalizedShapeBounds01(shape)
+                val cx = (b[0] + b[2]) * 0.5f
+                val cy = (b[1] + b[3]) * 0.5f
+                scaleNormalizedShape(shape, factor, cx, cy)
             }
             "restyle" -> shape.copy(
                 color = patch.color ?: shape.color,
@@ -900,6 +1203,7 @@ object DrawingStudioHelper {
 
     /**
      * Applies a list of [DrawingShapePatch]es onto a list of vector-layer `JSONObject`s.
+     * Supports single-shape targeting AND `shape_id="all"` group `move`, `scale`, `restyle`, and `delete`.
      */
     fun applyPatchesToVectorLayerJson(
         existingLayers: List<JSONObject>,
@@ -923,19 +1227,80 @@ object DrawingStudioHelper {
         }
 
         for (patch in patches) {
+            val applyToAll = isAllShapeTarget(patch.shapeId)
             when (patch.action) {
                 "delete" -> {
-                    val idx = findIdx(patch.shapeId)
-                    if (idx >= 0) {
-                        normalized.removeAt(idx)
-                        applied++
+                    if (applyToAll) {
+                        if (normalized.isNotEmpty()) {
+                            applied += normalized.size
+                            normalized.clear()
+                        }
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            normalized.removeAt(idx)
+                            applied++
+                        }
                     }
                 }
-                "move", "restyle" -> {
-                    val idx = findIdx(patch.shapeId)
-                    if (idx >= 0) {
-                        normalized[idx] = applyPatchToNormalizedShape(normalized[idx], patch)
-                        applied++
+                "move" -> {
+                    if (applyToAll) {
+                        if (normalized.isNotEmpty()) {
+                            val (dx, dy) = if (patch.x != null || patch.y != null) {
+                                val combined = computeCombinedNormalizedBounds01(normalized)
+                                val cx = (combined[0] + combined[2]) * 0.5f
+                                val cy = (combined[1] + combined[3]) * 0.5f
+                                (if (patch.x != null) patch.x - cx else 0f) to (if (patch.y != null) patch.y - cy else 0f)
+                            } else {
+                                (patch.dx ?: 0f) to (patch.dy ?: 0f)
+                            }
+                            for (i in normalized.indices) {
+                                normalized[i] = translateNormalizedShape(normalized[i], dx, dy)
+                            }
+                            applied += normalized.size
+                        }
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            normalized[idx] = applyPatchToNormalizedShape(normalized[idx], patch)
+                            applied++
+                        }
+                    }
+                }
+                "scale" -> {
+                    val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: continue
+                    if (applyToAll) {
+                        if (normalized.isNotEmpty()) {
+                            val combined = computeCombinedNormalizedBounds01(normalized)
+                            val cx = (combined[0] + combined[2]) * 0.5f
+                            val cy = (combined[1] + combined[3]) * 0.5f
+                            for (i in normalized.indices) {
+                                normalized[i] = scaleNormalizedShape(normalized[i], factor, cx, cy)
+                            }
+                            applied += normalized.size
+                        }
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            normalized[idx] = applyPatchToNormalizedShape(normalized[idx], patch)
+                            applied++
+                        }
+                    }
+                }
+                "restyle" -> {
+                    if (applyToAll) {
+                        if (normalized.isNotEmpty()) {
+                            for (i in normalized.indices) {
+                                normalized[i] = applyPatchToNormalizedShape(normalized[i], patch)
+                            }
+                            applied += normalized.size
+                        }
+                    } else {
+                        val idx = findIdx(patch.shapeId)
+                        if (idx >= 0) {
+                            normalized[idx] = applyPatchToNormalizedShape(normalized[idx], patch)
+                            applied++
+                        }
                     }
                 }
                 "add" -> {

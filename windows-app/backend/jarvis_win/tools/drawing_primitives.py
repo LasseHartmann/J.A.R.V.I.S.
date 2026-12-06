@@ -1,6 +1,7 @@
 """
-J.A.R.V.I.S. v6.0.0 — Shared Drawing Studio Primitives, Calibration Grid,
-2-Pass Visual Verification, Semantic Shape IDs, Tapered Ribbons & Full SVG Path Parser.
+J.A.R.V.I.S. v6.1.0 — Shared Drawing Studio Primitives, Calibration Grid,
+2-Pass Visual Verification, Post-Drawing Vision Refinement, Semantic Shape IDs,
+Group Scale/Move/Restyle Patches, Tapered Ribbons & Full SVG Path Parser.
 
 Imported by both `tools/visual_overlay.py` (live screen overlays) and
 `tools/image_canvas.py` (floating movable/resizable Image Canvas windows).
@@ -244,13 +245,8 @@ def should_verify_drawing(
     return False
 
 
-def build_verification_prompt(
-    user_prompt: str,
-    shapes: list[dict[str, Any]],
-    *,
-    surface_label: str = "screen",
-) -> str:
-    """Builds the Pass 2 visual critique & surgical patch prompt for Gemini Vision."""
+def compact_shapes_for_vision(shapes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Builds a compact JSON-serializable summary of current shapes for Vision critique/refinement."""
     compact_shapes: list[dict[str, Any]] = []
     for sh in shapes[:MAX_DRAW_SHAPES]:
         brief: dict[str, Any] = {"id": sh.get("id", ""), "type": sh.get("type", "")}
@@ -272,8 +268,10 @@ def build_verification_prompt(
             "title",
             "points",
             "d",
+            "stroke_width",
             "opacity",
             "rotation",
+            "fill",
             "icon",
         ):
             if k in sh and sh[k] not in (None, "", []):
@@ -285,7 +283,17 @@ def build_verification_prompt(
                 else:
                     brief[k] = val
         compact_shapes.append(brief)
+    return compact_shapes
 
+
+def build_verification_prompt(
+    user_prompt: str,
+    shapes: list[dict[str, Any]],
+    *,
+    surface_label: str = "screen",
+) -> str:
+    """Builds the Pass 2 visual critique & surgical patch prompt for Gemini Vision."""
+    compact_shapes = compact_shapes_for_vision(shapes)
     shapes_json = json.dumps(compact_shapes, ensure_ascii=False, separators=(",", ":"))
     return (
         f"Visual Self-Verification Pass (Pass 2) for {surface_label} drawing.\n"
@@ -300,13 +308,64 @@ def build_verification_prompt(
         "Return ONLY ONE single-line minified JSON object (NO markdown fences):\n"
         '- If the drawing already looks accurate, well-aligned, and legible: {"ok":true}\n'
         '- If adjustments are needed: {"ok":false,"issues":"brief note","patches":[...]}\n'
-        "Supported patch objects inside 'patches':\n"
-        '  {"action":"move","shape_id":"<id>","dx":20,"dy":-15}  (or absolute "x":...,"y":...)\n'
-        '  {"action":"restyle","shape_id":"<id>","color":"cyan","stroke_width":7,"opacity":0.9,"text":"...","brush":"marker"}\n'
-        '  {"action":"delete","shape_id":"<id>"}\n'
-        '  {"action":"add","shape":{...}}\n'
-        '  {"action":"replace_all","shapes":[...]}\n'
-        "Prefer small targeted 'move'/'restyle'/'delete'/'add' patches over 'replace_all'. Keep response compact."
+        "Supported patch objects inside 'patches' (shape_id may be a specific shape id OR \"all\"):\n"
+        '  {"op":"move","shape_id":"<id or all>","dx":20,"dy":-15}  (or absolute "x":...,"y":...)\n'
+        '  {"op":"scale","shape_id":"<id or all>","scale_factor":1.25}\n'
+        '  {"op":"restyle","shape_id":"<id or all>","color":"cyan","stroke_width":7,"opacity":0.9,"text":"...","brush":"marker"}\n'
+        '  {"op":"delete","shape_id":"<id>"}\n'
+        '  {"op":"add","shape":{...}}\n'
+        '  {"op":"replace_all","shapes":[...]}\n'
+        "Prefer small targeted 'move'/'scale'/'restyle'/'delete'/'add' patches over 'replace_all'. Keep response compact."
+    )
+
+
+def build_post_edit_refine_prompt(
+    user_prompt: str,
+    shapes: list[dict[str, Any]],
+    *,
+    surface_label: str = "screen overlay",
+) -> str:
+    """Builds the Vision-guided post-drawing refinement prompt for `modify_drawing(action='refine')`."""
+    compact_shapes = compact_shapes_for_vision(shapes)
+    shapes_json = json.dumps(compact_shapes, ensure_ascii=False, separators=(",", ":"))
+    return (
+        f"Vision-Guided Post-Drawing Edit Request for {surface_label}.\n"
+        f"User Edit Instruction: {user_prompt}\n"
+        f"Current Shapes (0..1000 coords): {shapes_json}\n\n"
+        "The attached image shows the CURRENT finished drawing composited onto the live background "
+        "(with faint 100..900 edge coordinate ticks for exact measurement ONLY — never redraw those ticks).\n"
+        "Plan the exact surgical multi-shape patch list to fulfill the user's edit instruction cleanly while preserving "
+        "everything else in the drawing.\n\n"
+        "Return ONLY ONE single-line minified JSON object (NO markdown fences):\n"
+        '{"summary":"brief note of changes","patches":[...]}\n'
+        "Supported patch operations inside 'patches' (use shape_id=\"all\" to shift/scale/recolor the entire drawing as a group):\n"
+        '  {"op":"move","shape_id":"<id or all>","dx":20,"dy":-15}  (or absolute "x":...,"y":...)\n'
+        '  {"op":"scale","shape_id":"<id or all>","scale_factor":1.25}\n'
+        '  {"op":"restyle","shape_id":"<id or all>","color":"cyan","stroke_width":7,"opacity":0.9,"rotation":15,"fill":true,"text":"...","brush":"marker"}\n'
+        '  {"op":"delete","shape_id":"<id>"}\n'
+        '  {"op":"add","shape":{...}}\n'
+        '  {"op":"replace_all","shapes":[...]}\n'
+        "Prefer minimal, accurate surgical patches ('move', 'scale', 'restyle', 'delete', 'add') over 'replace_all'."
+    )
+
+
+def build_post_edit_inspect_prompt(
+    question: str,
+    shapes: list[dict[str, Any]],
+    *,
+    surface_label: str = "screen overlay",
+) -> str:
+    """Builds the Vision inspection prompt for `modify_drawing(action='inspect')`."""
+    compact_shapes = compact_shapes_for_vision(shapes)
+    shapes_json = json.dumps(compact_shapes, ensure_ascii=False, separators=(",", ":"))
+    return (
+        f"Post-Drawing Visual Inspection ({surface_label}).\n"
+        f"Question: {question}\n"
+        f"Current Vector Shapes (0..1000 coords): {shapes_json}\n\n"
+        "The attached image shows the finished drawing composited onto the live background "
+        "(with faint 100..900 edge coordinate ticks for measurement ONLY).\n"
+        "Answer the question concisely and specifically, referencing shape IDs and exact coordinate adjustments "
+        "if any alignment, overlap, proportion, or contrast issue is visible."
     )
 
 
@@ -583,6 +642,150 @@ def translate_svg_path_d(d: str, dx: float, dy: float) -> str:
     return " ".join(out)
 
 
+def scale_svg_path_d(d: str, scale_factor: float, pivot_x: float, pivot_y: float) -> str:
+    """Scales an SVG path `d` string in 0..1000 coordinates around `(pivot_x, pivot_y)` by `scale_factor`."""
+    tokens = _SVG_TOKEN_RE.findall(str(d or ""))
+    if not tokens:
+        return str(d or "")
+    f = _clamp(scale_factor, 0.1, 5.0)
+    out: list[str] = []
+    idx = 0
+    cmd = ""
+    first_move_done = False
+
+    def _is_cmd(tok: str) -> bool:
+        return len(tok) == 1 and tok.isalpha()
+
+    def _num(tok: str) -> float:
+        return float(tok)
+
+    def _sx(v: float) -> str:
+        return f"{round(_clamp(pivot_x + (v - pivot_x) * f, 0.0, 1000.0), 2):g}"
+
+    def _sy(v: float) -> str:
+        return f"{round(_clamp(pivot_y + (v - pivot_y) * f, 0.0, 1000.0), 2):g}"
+
+    def _sd(v: float) -> str:
+        return f"{round(_clamp(v * f, -1000.0, 1000.0), 2):g}"
+
+    while idx < len(tokens):
+        if _is_cmd(tokens[idx]):
+            cmd = tokens[idx]
+            out.append(cmd)
+            idx += 1
+            if cmd in ("Z", "z"):
+                continue
+
+        if not cmd:
+            idx += 1
+            continue
+
+        if cmd in ("M", "L", "T"):
+            if idx + 1 < len(tokens) and not _is_cmd(tokens[idx]) and not _is_cmd(tokens[idx + 1]):
+                out.append(_sx(_num(tokens[idx])))
+                out.append(_sy(_num(tokens[idx + 1])))
+                idx += 2
+                first_move_done = True
+            else:
+                idx += 1
+        elif cmd == "m" and not first_move_done:
+            if idx + 1 < len(tokens) and not _is_cmd(tokens[idx]) and not _is_cmd(tokens[idx + 1]):
+                out.append(_sx(_num(tokens[idx])))
+                out.append(_sy(_num(tokens[idx + 1])))
+                idx += 2
+                first_move_done = True
+            else:
+                idx += 1
+        elif cmd in ("m", "l", "t"):
+            if idx + 1 < len(tokens) and not _is_cmd(tokens[idx]) and not _is_cmd(tokens[idx + 1]):
+                out.append(_sd(_num(tokens[idx])))
+                out.append(_sd(_num(tokens[idx + 1])))
+                idx += 2
+            else:
+                idx += 1
+        elif cmd == "H":
+            out.append(_sx(_num(tokens[idx])))
+            idx += 1
+        elif cmd == "V":
+            out.append(_sy(_num(tokens[idx])))
+            idx += 1
+        elif cmd in ("h", "v"):
+            out.append(_sd(_num(tokens[idx])))
+            idx += 1
+        elif cmd in ("Q", "S"):
+            if idx + 3 < len(tokens):
+                for pair in range(2):
+                    out.append(_sx(_num(tokens[idx + pair * 2])))
+                    out.append(_sy(_num(tokens[idx + pair * 2 + 1])))
+                idx += 4
+            else:
+                idx += 1
+        elif cmd in ("q", "s"):
+            if idx + 3 < len(tokens):
+                for k in range(4):
+                    out.append(_sd(_num(tokens[idx + k])))
+                idx += 4
+            else:
+                idx += 1
+        elif cmd == "C":
+            if idx + 5 < len(tokens):
+                for pair in range(3):
+                    out.append(_sx(_num(tokens[idx + pair * 2])))
+                    out.append(_sy(_num(tokens[idx + pair * 2 + 1])))
+                idx += 6
+            else:
+                idx += 1
+        elif cmd == "c":
+            if idx + 5 < len(tokens):
+                for k in range(6):
+                    out.append(_sd(_num(tokens[idx + k])))
+                idx += 6
+            else:
+                idx += 1
+        elif cmd == "A":
+            if idx + 6 < len(tokens):
+                out.append(f"{round(abs(_num(tokens[idx])) * f, 2):g}")
+                out.append(f"{round(abs(_num(tokens[idx + 1])) * f, 2):g}")
+                out.extend(tokens[idx + 2 : idx + 5])
+                out.append(_sx(_num(tokens[idx + 5])))
+                out.append(_sy(_num(tokens[idx + 6])))
+                idx += 7
+            else:
+                idx += 1
+        elif cmd == "a":
+            if idx + 6 < len(tokens):
+                out.append(f"{round(abs(_num(tokens[idx])) * f, 2):g}")
+                out.append(f"{round(abs(_num(tokens[idx + 1])) * f, 2):g}")
+                out.extend(tokens[idx + 2 : idx + 5])
+                out.append(_sd(_num(tokens[idx + 5])))
+                out.append(_sd(_num(tokens[idx + 6])))
+                idx += 7
+            else:
+                idx += 1
+        else:
+            out.append(tokens[idx])
+            idx += 1
+    return " ".join(out)
+
+
+def compute_combined_bbox_norm(shapes: list[dict[str, Any]]) -> tuple[float, float, float, float] | None:
+    """Computes the combined normalized 0..1000 bounding box across a list of shapes."""
+    x1s: list[float] = []
+    y1s: list[float] = []
+    x2s: list[float] = []
+    y2s: list[float] = []
+    for sh in shapes:
+        bb = compute_shape_bbox_norm(sh)
+        if bb is not None:
+            x1s.append(bb[0])
+            y1s.append(bb[1])
+            x2s.append(bb[2])
+            y2s.append(bb[3])
+    if not x1s:
+        return None
+    return (min(x1s), min(y1s), max(x2s), max(y2s))
+
+
 def compute_shape_bbox_norm(shape: dict[str, Any]) -> tuple[float, float, float, float] | None:
     """Computes normalized 0..1000 (x1, y1, x2, y2) bounding box for any shape."""
     st = str(shape.get("type") or "").strip().lower()
@@ -748,6 +951,161 @@ def move_shape_to_position(
     return translate_shape_in_place(shape, dx or 0.0, dy or 0.0)
 
 
+def scale_shape_in_place(
+    shape: dict[str, Any],
+    scale_factor: float,
+    *,
+    pivot_x: float | None = None,
+    pivot_y: float | None = None,
+) -> dict[str, Any]:
+    """
+    Uniformly scales a shape around `(pivot_x, pivot_y)` (defaulting to its own bounding-box center)
+    in normalized 0..1000 space, cleanly clamping all coordinates to 0..1000.
+    """
+    f = _clamp(scale_factor, 0.1, 5.0)
+    if abs(f - 1.0) < 1e-4:
+        return shape
+
+    if pivot_x is None or pivot_y is None:
+        bbox = compute_shape_bbox_norm(shape)
+        if bbox is not None:
+            px_default = (bbox[0] + bbox[2]) / 2.0
+            py_default = (bbox[1] + bbox[3]) / 2.0
+        else:
+            px_default = _coerce_float(shape.get("x") if shape.get("x") is not None else shape.get("cx"), 500.0) or 500.0
+            py_default = _coerce_float(shape.get("y") if shape.get("y") is not None else shape.get("cy"), 500.0) or 500.0
+        px = px_default if pivot_x is None else float(pivot_x)
+        py = py_default if pivot_y is None else float(pivot_y)
+    else:
+        px = float(pivot_x)
+        py = float(pivot_y)
+
+    def _sx(v: float) -> float:
+        return round(_clamp(px + (v - px) * f, 0.0, 1000.0), 2)
+
+    def _sy(v: float) -> float:
+        return round(_clamp(py + (v - py) * f, 0.0, 1000.0), 2)
+
+    st = str(shape.get("type") or "").strip().lower()
+
+    if st in ("rect", "rounded_rect", "textbox", "callout"):
+        if shape.get("x") is not None and shape.get("y") is not None:
+            xv = _coerce_float(shape.get("x"))
+            yv = _coerce_float(shape.get("y"))
+            w_key = "width" if shape.get("width") is not None else ("w" if shape.get("w") is not None else None)
+            h_key = "height" if shape.get("height") is not None else ("h" if shape.get("h") is not None else None)
+            wv = _coerce_float(shape.get(w_key)) if w_key else None
+            hv = _coerce_float(shape.get(h_key)) if h_key else None
+            if xv is not None and yv is not None:
+                nx1 = _sx(xv)
+                ny1 = _sy(yv)
+                shape["x"] = nx1
+                shape["y"] = ny1
+                if wv is not None:
+                    nx2 = _sx(xv + wv)
+                    min_w = 60.0 if st == "textbox" else 4.0
+                    shape[w_key or "width"] = round(_clamp(max(min_w, nx2 - nx1), min_w, 1000.0), 2)
+                if hv is not None:
+                    ny2 = _sy(yv + hv)
+                    min_h = 24.0 if st == "textbox" else 4.0
+                    shape[h_key or "height"] = round(_clamp(max(min_h, ny2 - ny1), min_h, 1000.0), 2)
+        if isinstance(shape.get("box"), (list, tuple)) and len(shape["box"]) == 4:
+            vals = [_coerce_float(v) for v in shape["box"]]
+            if all(v is not None for v in vals):
+                x1, y1, x2, y2 = [float(v) for v in vals]  # type: ignore[arg-type]
+                sx1, sx2 = _sx(x1), _sx(x2)
+                sy1, sy2 = _sy(y1), _sy(y2)
+                shape["box"] = [min(sx1, sx2), min(sy1, sy2), max(sx1, sx2), max(sy1, sy2)]
+        if isinstance(shape.get("box_2d"), (list, tuple)) and len(shape["box_2d"]) == 4:
+            vals = [_coerce_float(v) for v in shape["box_2d"]]
+            if all(v is not None for v in vals):
+                ymin, xmin, ymax, xmax = [float(v) for v in vals]  # type: ignore[arg-type]
+                sy1, sy2 = _sy(ymin), _sy(ymax)
+                sx1, sx2 = _sx(xmin), _sx(xmax)
+                shape["box_2d"] = [min(sy1, sy2), min(sx1, sx2), max(sy1, sy2), max(sx1, sx2)]
+        if isinstance(shape.get("tail"), (list, tuple)) and len(shape["tail"]) >= 2:
+            tx, ty = _coerce_float(shape["tail"][0]), _coerce_float(shape["tail"][1])
+            if tx is not None and ty is not None:
+                shape["tail"] = [_sx(tx), _sy(ty)]
+        if shape.get("size") is not None:
+            sz = _coerce_float(shape.get("size"))
+            if sz is not None:
+                shape["size"] = round(_clamp(sz * f, 10.0, 64.0), 1)
+        return shape
+
+    if st in ("circle", "ellipse"):
+        for k, fn in (("x", _sx), ("cx", _sx), ("y", _sy), ("cy", _sy)):
+            if shape.get(k) is not None:
+                v = _coerce_float(shape.get(k))
+                if v is not None:
+                    shape[k] = fn(v)
+        for rk in ("radius", "r", "rx", "ry"):
+            if shape.get(rk) is not None:
+                rv = _coerce_float(shape.get(rk))
+                if rv is not None:
+                    shape[rk] = round(_clamp(rv * f, 4.0, 500.0), 2)
+        if isinstance(shape.get("box_2d"), (list, tuple)) and len(shape["box_2d"]) == 4:
+            cx = _coerce_float(shape.get("x") if shape.get("x") is not None else shape.get("cx"))
+            cy = _coerce_float(shape.get("y") if shape.get("y") is not None else shape.get("cy"))
+            rx = _coerce_float(shape.get("rx"), _coerce_float(shape.get("radius"), 45.0))
+            ry = _coerce_float(shape.get("ry"), _coerce_float(shape.get("radius"), rx if rx is not None else 45.0))
+            if cx is not None and cy is not None and rx is not None and ry is not None:
+                shape["box_2d"] = [
+                    round(_clamp(cy - ry, 0.0, 1000.0), 2),
+                    round(_clamp(cx - rx, 0.0, 1000.0), 2),
+                    round(_clamp(cy + ry, 0.0, 1000.0), 2),
+                    round(_clamp(cx + rx, 0.0, 1000.0), 2),
+                ]
+        return shape
+
+    # General coordinate scaling for freehand, polygon, star, line, arrow, bracket, text, badge_icon, svg_path
+    for k, fn in (("x", _sx), ("cx", _sx), ("y", _sy), ("cy", _sy)):
+        if shape.get(k) is not None:
+            v = _coerce_float(shape.get(k))
+            if v is not None:
+                shape[k] = fn(v)
+
+    for rk in ("radius", "r", "inner_radius"):
+        if shape.get(rk) is not None:
+            rv = _coerce_float(shape.get(rk))
+            if rv is not None:
+                shape[rk] = round(_clamp(rv * f, 3.0, 500.0), 2)
+
+    for pt_key in ("from", "to", "tail"):
+        pt = shape.get(pt_key)
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            ptx, pty = _coerce_float(pt[0]), _coerce_float(pt[1])
+            if ptx is not None and pty is not None:
+                shape[pt_key] = [_sx(ptx), _sy(pty)]
+
+    if isinstance(shape.get("points"), list):
+        new_pts: list[list[float]] = []
+        for pt in shape["points"]:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                ptx, pty = _coerce_float(pt[0]), _coerce_float(pt[1])
+                if ptx is not None and pty is not None:
+                    new_pts.append([_sx(ptx), _sy(pty)])
+        shape["points"] = new_pts
+
+    if isinstance(shape.get("box_2d"), (list, tuple)) and len(shape["box_2d"]) == 4:
+        vals = [_coerce_float(v) for v in shape["box_2d"]]
+        if all(v is not None for v in vals):
+            ymin, xmin, ymax, xmax = [float(v) for v in vals]  # type: ignore[arg-type]
+            sy1, sy2 = _sy(ymin), _sy(ymax)
+            sx1, sx2 = _sx(xmin), _sx(xmax)
+            shape["box_2d"] = [min(sy1, sy2), min(sx1, sx2), max(sy1, sy2), max(sx1, sx2)]
+
+    if st in ("text", "badge_icon") and shape.get("size") is not None:
+        sz = _coerce_float(shape.get("size"))
+        if sz is not None:
+            shape["size"] = round(_clamp(sz * f, 10.0, 96.0), 1)
+
+    if st == "svg_path" and shape.get("d"):
+        shape["d"] = scale_svg_path_d(str(shape["d"]), f, px, py)
+
+    return shape
+
+
 def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
     vx, vy = x2 - x1, y2 - y1
     seg2 = vx * vx + vy * vy
@@ -807,6 +1165,70 @@ def _match_shape_index(shapes: list[dict[str, Any]], shape_id: str) -> int | Non
     return None
 
 
+def _apply_restyle_to_shape(sh: dict[str, Any], raw_patch: dict[str, Any]) -> bool:
+    changed = False
+    if raw_patch.get("color") is not None:
+        sh["color"] = str(raw_patch["color"]).strip()
+        changed = True
+    if raw_patch.get("brush") is not None:
+        b = str(raw_patch["brush"]).strip().lower()
+        if b in VALID_BRUSHES:
+            sh["brush"] = b
+            changed = True
+    if raw_patch.get("stroke_width") is not None:
+        sw = _coerce_float(raw_patch.get("stroke_width"))
+        if sw is not None:
+            sh["stroke_width"] = round(_clamp(sw, 1.0, 64.0), 2)
+            changed = True
+    if raw_patch.get("opacity") is not None:
+        op = _coerce_float(raw_patch.get("opacity"))
+        if op is not None:
+            sh["opacity"] = round(_clamp(op, 0.05, 1.0), 3)
+            changed = True
+    if raw_patch.get("rotation") is not None:
+        rot = _coerce_float(raw_patch.get("rotation"))
+        if rot is not None:
+            sh["rotation"] = round(rot % 360.0, 2)
+            changed = True
+    if "fill" in raw_patch and raw_patch["fill"] is not None:
+        sh["fill"] = raw_patch["fill"]
+        changed = True
+    if "fill_gradient" in raw_patch:
+        grad = normalize_fill_gradient(raw_patch.get("fill_gradient"))
+        if grad is not None:
+            sh["fill_gradient"] = grad
+            changed = True
+        elif raw_patch.get("fill_gradient") is None:
+            sh.pop("fill_gradient", None)
+            changed = True
+    if "shadow" in raw_patch and raw_patch["shadow"] is not None:
+        sh["shadow"] = bool(raw_patch["shadow"])
+        changed = True
+    if raw_patch.get("arrow_head") is not None:
+        ah = str(raw_patch["arrow_head"]).strip().lower()
+        if ah in VALID_ARROW_HEADS:
+            sh["arrow_head"] = ah
+            changed = True
+    if "dashed" in raw_patch and raw_patch["dashed"] is not None:
+        sh["dashed"] = bool(raw_patch["dashed"])
+        changed = True
+    if raw_patch.get("text") is not None:
+        sh["text"] = str(raw_patch["text"]).strip()[:1200]
+        changed = True
+    if raw_patch.get("label") is not None:
+        sh["label"] = str(raw_patch["label"]).strip()[:120]
+        changed = True
+    if raw_patch.get("title") is not None:
+        sh["title"] = str(raw_patch["title"]).strip()[:90]
+        changed = True
+    if raw_patch.get("size") is not None:
+        sz = _coerce_float(raw_patch.get("size"))
+        if sz is not None:
+            sh["size"] = round(_clamp(sz, 10.0, 96.0), 1)
+            changed = True
+    return changed
+
+
 def apply_shape_patches(
     shapes: list[dict[str, Any]],
     patches: list[dict[str, Any]],
@@ -815,8 +1237,9 @@ def apply_shape_patches(
     default_brush: str = "marker",
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
-    Applies a list of surgical shape patches (`move`, `restyle`, `delete`, `add`, `replace_all`)
+    Applies a list of surgical shape patches (`move`, `scale`, `restyle`, `delete`, `add`, `replace_all`)
     to a copy of `shapes` and returns (updated_shapes, applied_summaries).
+    `move`, `scale`, `restyle`, and `delete` all support `shape_id="all"` (or `"*"`) for group operations!
     """
     current = [copy.deepcopy(s) for s in shapes]
     current = ensure_semantic_shape_ids(current)
@@ -857,6 +1280,62 @@ def apply_shape_patches(
             continue
 
         sid = str(raw_patch.get("shape_id") or raw_patch.get("id") or "").strip()
+        is_all = sid.lower() in ("all", "*", "_all")
+
+        if is_all:
+            if not current:
+                continue
+            if act == "delete":
+                n_del = len(current)
+                current.clear()
+                applied.append(f"delete (all {n_del} shapes)")
+                continue
+            if act == "move":
+                dx_in = _coerce_float(raw_patch.get("dx"))
+                dy_in = _coerce_float(raw_patch.get("dy"))
+                x_in = _coerce_float(raw_patch.get("x"))
+                y_in = _coerce_float(raw_patch.get("y"))
+                if x_in is not None or y_in is not None:
+                    comb = compute_combined_bbox_norm(current)
+                    cx = ((comb[0] + comb[2]) / 2.0) if comb is not None else 500.0
+                    cy = ((comb[1] + comb[3]) / 2.0) if comb is not None else 500.0
+                    calc_dx = (x_in - cx) if x_in is not None else (dx_in or 0.0)
+                    calc_dy = (y_in - cy) if y_in is not None else (dy_in or 0.0)
+                else:
+                    calc_dx = dx_in or 0.0
+                    calc_dy = dy_in or 0.0
+                for sh in current:
+                    translate_shape_in_place(sh, calc_dx, calc_dy)
+                applied.append(f"move (all {len(current)} shapes)")
+                continue
+            if act == "scale":
+                sf = _coerce_float(
+                    raw_patch.get("scale_factor")
+                    if raw_patch.get("scale_factor") is not None
+                    else raw_patch.get("factor")
+                    if raw_patch.get("factor") is not None
+                    else raw_patch.get("scale")
+                )
+                if sf is None or sf <= 0.0:
+                    continue
+                sf = _clamp(sf, 0.1, 5.0)
+                comb = compute_combined_bbox_norm(current)
+                cx = ((comb[0] + comb[2]) / 2.0) if comb is not None else 500.0
+                cy = ((comb[1] + comb[3]) / 2.0) if comb is not None else 500.0
+                for sh in current:
+                    scale_shape_in_place(sh, sf, pivot_x=cx, pivot_y=cy)
+                applied.append(f"scale (all {len(current)} shapes x{sf:g})")
+                continue
+            if act == "restyle":
+                any_changed = False
+                for sh in current:
+                    if _apply_restyle_to_shape(sh, raw_patch):
+                        any_changed = True
+                if any_changed:
+                    applied.append(f"restyle (all {len(current)} shapes)")
+                continue
+            continue
+
         if not sid:
             continue
         idx = _match_shape_index(current, sid)
@@ -880,69 +1359,25 @@ def apply_shape_patches(
             applied.append(f"move ({sh.get('id', sid)})")
             continue
 
+        if act == "scale":
+            sf = _coerce_float(
+                raw_patch.get("scale_factor")
+                if raw_patch.get("scale_factor") is not None
+                else raw_patch.get("factor")
+                if raw_patch.get("factor") is not None
+                else raw_patch.get("scale")
+            )
+            if sf is None or sf <= 0.0:
+                continue
+            sf = _clamp(sf, 0.1, 5.0)
+            sh = current[idx]
+            scale_shape_in_place(sh, sf)
+            applied.append(f"scale ({sh.get('id', sid)} x{sf:g})")
+            continue
+
         if act == "restyle":
             sh = current[idx]
-            changed = False
-            if raw_patch.get("color") is not None:
-                sh["color"] = str(raw_patch["color"]).strip()
-                changed = True
-            if raw_patch.get("brush") is not None:
-                b = str(raw_patch["brush"]).strip().lower()
-                if b in VALID_BRUSHES:
-                    sh["brush"] = b
-                    changed = True
-            if raw_patch.get("stroke_width") is not None:
-                sw = _coerce_float(raw_patch.get("stroke_width"))
-                if sw is not None:
-                    sh["stroke_width"] = round(_clamp(sw, 1.0, 64.0), 2)
-                    changed = True
-            if raw_patch.get("opacity") is not None:
-                op = _coerce_float(raw_patch.get("opacity"))
-                if op is not None:
-                    sh["opacity"] = round(_clamp(op, 0.05, 1.0), 3)
-                    changed = True
-            if raw_patch.get("rotation") is not None:
-                rot = _coerce_float(raw_patch.get("rotation"))
-                if rot is not None:
-                    sh["rotation"] = round(rot % 360.0, 2)
-                    changed = True
-            if "fill" in raw_patch and raw_patch["fill"] is not None:
-                sh["fill"] = raw_patch["fill"]
-                changed = True
-            if "fill_gradient" in raw_patch:
-                grad = normalize_fill_gradient(raw_patch.get("fill_gradient"))
-                if grad is not None:
-                    sh["fill_gradient"] = grad
-                    changed = True
-                elif raw_patch.get("fill_gradient") is None:
-                    sh.pop("fill_gradient", None)
-                    changed = True
-            if "shadow" in raw_patch and raw_patch["shadow"] is not None:
-                sh["shadow"] = bool(raw_patch["shadow"])
-                changed = True
-            if raw_patch.get("arrow_head") is not None:
-                ah = str(raw_patch["arrow_head"]).strip().lower()
-                if ah in VALID_ARROW_HEADS:
-                    sh["arrow_head"] = ah
-                    changed = True
-            if "dashed" in raw_patch and raw_patch["dashed"] is not None:
-                sh["dashed"] = bool(raw_patch["dashed"])
-                changed = True
-            if raw_patch.get("text") is not None:
-                sh["text"] = str(raw_patch["text"]).strip()[:1200]
-                changed = True
-            if raw_patch.get("label") is not None:
-                sh["label"] = str(raw_patch["label"]).strip()[:120]
-                changed = True
-            if raw_patch.get("title") is not None:
-                sh["title"] = str(raw_patch["title"]).strip()[:90]
-                changed = True
-            if raw_patch.get("size") is not None:
-                sz = _coerce_float(raw_patch.get("size"))
-                if sz is not None:
-                    sh["size"] = round(_clamp(sz, 10.0, 96.0), 1)
-                    changed = True
-            if changed:
+            if _apply_restyle_to_shape(sh, raw_patch):
                 applied.append(f"restyle ({sh.get('id', sid)})")
             continue
 

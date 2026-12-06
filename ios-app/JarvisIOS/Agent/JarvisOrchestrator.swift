@@ -381,6 +381,7 @@ final class JarvisOrchestrator: ObservableObject {
     let voiceCapture: VoiceCaptureEngine
     let visualOverlayStore: VisualOverlayStore
     let imageCanvasStore: ImageCanvasStore
+    let webAppStore: WebAppWindowStore
     private(set) var registry: ToolRegistry!
     private(set) var pcLink: PcLinkClient!
 
@@ -407,9 +408,11 @@ final class JarvisOrchestrator: ObservableObject {
 
     static func makeDefaultTools(
         overlayStore: VisualOverlayStore,
-        imageCanvasStore: ImageCanvasStore? = nil
+        imageCanvasStore: ImageCanvasStore? = nil,
+        webAppStore: WebAppWindowStore? = nil
     ) -> [any JarvisTool] {
         let canvasStore = imageCanvasStore ?? ImageCanvasStore()
+        let appStore = webAppStore ?? WebAppWindowStore()
         return [
             GetDeviceDiagnosticsTool(),
             GetCalendarEventsTool(),
@@ -454,6 +457,8 @@ final class JarvisOrchestrator: ObservableObject {
             CaptureImageWindowTool(store: canvasStore),
             EditImageWindowTool(store: canvasStore),
             ControlImageWindowTool(store: canvasStore),
+            OpenWebAppWindowTool(store: appStore),
+            ControlWebAppWindowTool(store: appStore),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
             MeshRemoteTool(),
@@ -485,6 +490,8 @@ final class JarvisOrchestrator: ObservableObject {
         self.visualOverlayStore = overlayStore
         let canvasStore = ImageCanvasStore()
         self.imageCanvasStore = canvasStore
+        let appStore = WebAppWindowStore()
+        self.webAppStore = appStore
 
         self.voiceCapture.onMonitorStateChanged = { [weak self] active, status in
             Task { @MainActor [weak self] in
@@ -502,7 +509,11 @@ final class JarvisOrchestrator: ObservableObject {
             }
         }
 
-        let allTools = Self.makeDefaultTools(overlayStore: overlayStore, imageCanvasStore: canvasStore)
+        let allTools = Self.makeDefaultTools(
+            overlayStore: overlayStore,
+            imageCanvasStore: canvasStore,
+            webAppStore: appStore
+        )
         self.registry = ToolRegistry(list: allTools, keychain: keychain) { [keychain] in
             keychain.loadSettings()
         }

@@ -44,16 +44,34 @@ struct ImageCanvasHistoryEntry {
     let vectorLayers: [[String: Any]]
 }
 
+/// Snapshot archived automatically when a floating Image Canvas session is closed so `modify_drawing(action="restore")`
+/// can bring it back intact with its raster base, vector layers, and Undo/Redo stacks.
+struct ArchivedImageCanvasSession {
+    let windowId: String
+    let title: String
+    let source: String
+    let cameraLens: String
+    let bounds: ImageCanvasBounds
+    let originalSnapshot: Data?
+    let rasterBaseData: Data
+    let vectorLayers: [[String: Any]]
+    let undoStack: [ImageCanvasHistoryEntry]
+    let redoStack: [ImageCanvasHistoryEntry]
+    let lastSummary: String
+}
+
 /// MainActor observable state store owning the active floating movable & resizable image canvas,
-/// non-destructive editable vector layers, 20-step Undo/Redo history stack, Reset to Original,
-/// Before/After comparison, Photos export, and active-window capture.
+/// non-destructive editable vector layers, 20-step Undo/Redo history stack, post-close archive/restore,
+/// Reset to Original, Before/After comparison, Photos export, and active-window capture.
 @MainActor
 final class ImageCanvasStore: ObservableObject {
     @Published var session: ImageCanvasSessionState? = nil
     @Published var isTemporarilyHiddenForCapture: Bool = false
     @Published var statusToast: String = ""
     @Published private(set) var activeVectorLayers: [[String: Any]] = []
+    @Published private(set) var hasArchivedSession: Bool = false
 
+    private(set) var lastClosedSession: ArchivedImageCanvasSession? = nil
     private(set) var workspaceSize: CGSize = CGSize(width: 430.0, height: 860.0)
 
     private var originalSnapshot: Data? = nil
@@ -345,7 +363,22 @@ final class ImageCanvasStore: ObservableObject {
         return vectorLayers.last?["id"] as? String
     }
 
-    /// Surgically patches non-destructive `vectorLayers` (`move`, `restyle`, `delete`, `add`, `replace_all`)
+    /// Surgically patches non-destructive `vectorLayers` (`move`, `scale`, `restyle`, `delete`, `add`, `replace_all`)
+    /// and re-composites immediately over `rasterBaseData`.
+    @discardableResult
+    func applyVectorPatches(
+        patches: [[String: Any]],
+        defaultBrush: DrawBrush = .marker,
+        summaryOverride: String? = nil
+    ) -> (modified: Int, shapeIds: [String]) {
+        modifyVectorLayers(
+            patches: patches,
+            defaultBrush: defaultBrush,
+            summaryOverride: summaryOverride
+        )
+    }
+
+    /// Surgically patches non-destructive `vectorLayers` (`move`, `scale`, `restyle`, `delete`, `add`, `replace_all`)
     /// and re-composites immediately over `rasterBaseData`.
     @discardableResult
     func modifyVectorLayers(
@@ -701,6 +734,30 @@ final class ImageCanvasStore: ObservableObject {
     }
 
     func close() {
+        if let active = session {
+            let savedRaster: Data
+            if let existing = rasterBaseData, !existing.isEmpty {
+                savedRaster = existing
+            } else {
+                savedRaster = ImageCanvasEngine.encodeHistorySnapshot(active.currentImage) ?? Data()
+            }
+            if !savedRaster.isEmpty {
+                lastClosedSession = ArchivedImageCanvasSession(
+                    windowId: active.windowId,
+                    title: active.title,
+                    source: active.source,
+                    cameraLens: active.cameraLens,
+                    bounds: active.bounds,
+                    originalSnapshot: originalSnapshot,
+                    rasterBaseData: savedRaster,
+                    vectorLayers: vectorLayers,
+                    undoStack: undoStack,
+                    redoStack: redoStack,
+                    lastSummary: active.lastSummary
+                )
+                hasArchivedSession = true
+            }
+        }
         toastTask?.cancel()
         toastTask = nil
         session = nil
@@ -712,6 +769,101 @@ final class ImageCanvasStore: ObservableObject {
         undoStack.removeAll()
         redoStack.removeAll()
         statusToast = ""
+    }
+
+    /// Restores the last closed floating Image Canvas session with its raster base, editable vector layers, and history intact.
+    @discardableResult
+    func restoreLastSession() -> ImageCanvasSessionState? {
+        guard let archived = lastClosedSession,
+              let baseImg = ImageCanvasEngine.decodeHistorySnapshot(archived.rasterBaseData) else {
+            return nil
+        }
+        originalSnapshot = archived.originalSnapshot
+        rasterBaseData = archived.rasterBaseData
+        vectorLayers = archived.vectorLayers
+        activeVectorLayers = archived.vectorLayers
+        undoStack = archived.undoStack
+        redoStack = archived.redoStack
+        dragSnapshotEntry = nil
+
+        let origImg: UIImage? = archived.originalSnapshot.flatMap { ImageCanvasEngine.decodeHistorySnapshot($0) }
+        let composited = archived.vectorLayers.isEmpty
+            ? baseImg
+            : ImageCanvasEngine.compositeVectorLayers(archived.vectorLayers, onto: baseImg, originalImage: origImg)
+        let px = ImageCanvasEngine.pixelSize(of: composited)
+        let clampedBounds = ImageCanvasEngine.clampWindowBounds(
+            archived.bounds,
+            workspaceWidth: Double(workspaceSize.width),
+            workspaceHeight: Double(workspaceSize.height)
+        )
+        let layerIds = archived.vectorLayers.compactMap { ($0["id"] as? String) }.filter { !$0.isEmpty }
+        let restored = ImageCanvasSessionState(
+            windowId: archived.windowId,
+            title: archived.title,
+            source: archived.source,
+            cameraLens: archived.cameraLens,
+            currentImage: composited,
+            imageRevision: 1,
+            imagePixelWidth: px.width,
+            imagePixelHeight: px.height,
+            canUndo: !undoStack.isEmpty,
+            canRedo: !redoStack.isEmpty,
+            undoCount: undoStack.count,
+            redoCount: redoStack.count,
+            bounds: clampedBounds,
+            isMinimized: false,
+            lastSummary: "Restored \(archived.title) (\(archived.vectorLayers.count) layer(s))",
+            vectorLayerCount: archived.vectorLayers.count,
+            vectorLayerIds: layerIds,
+            hasOriginalComparison: !undoStack.isEmpty || !archived.vectorLayers.isEmpty
+        )
+        session = restored
+        showStatusToast("Restored \(restored.title)")
+        return restored
+    }
+
+    /// Renders the active floating image canvas composited with its vector layers and light coordinate edge ticks for Vision inspection/refinement.
+    func renderCurrentCompositeForVision(lightEdgeTicksOnly: Bool = true) -> Data? {
+        guard let cur = session else { return nil }
+        if !vectorLayers.isEmpty,
+           let baseData = rasterBaseData,
+           let baseImg = ImageCanvasEngine.decodeHistorySnapshot(baseData) {
+            let resized = ImageCanvasEngine.normalizeWorkingImage(baseImg, maxDim: 1024.0)
+            let origImg = originalSnapshot.flatMap { ImageCanvasEngine.decodeHistorySnapshot($0) }
+            let composited = ImageCanvasEngine.compositeVectorLayers(vectorLayers, onto: resized, originalImage: origImg)
+            let gridded = ImageCanvasEngine.overlayCalibrationGrid(on: composited, lightEdgeTicksOnly: lightEdgeTicksOnly)
+            return gridded.jpegData(compressionQuality: 0.84)
+        }
+        let gridded = ImageCanvasEngine.overlayCalibrationGrid(on: cur.currentImage, lightEdgeTicksOnly: lightEdgeTicksOnly)
+        return gridded.jpegData(compressionQuality: 0.84)
+    }
+
+    /// Serializes active non-destructive vector layers into compact JSON for Vision-guided post-drawing refinement.
+    func currentVectorLayersJson() -> String {
+        let rows: [[String: Any]] = vectorLayers.prefix(ImageCanvasEngine.maxShapes).map { (layer: [String: Any]) -> [String: Any] in
+            let b = ImageCanvasEngine.vectorLayerBoundingBox01(layer)
+            let x1i = Int((Double(b.minX) * 1000.0).rounded())
+            let y1i = Int((Double(b.minY) * 1000.0).rounded())
+            let x2i = Int((Double(b.maxX) * 1000.0).rounded())
+            let y2i = Int((Double(b.maxY) * 1000.0).rounded())
+            var entry: [String: Any] = [
+                "id": ImageCanvasEngine.firstString(in: layer, keys: ["id", "shape_id"]),
+                "type": ImageCanvasEngine.firstString(in: layer, keys: ["shape", "type"]),
+                "box": [x1i, y1i, x2i, y2i],
+                "color": ImageCanvasEngine.firstString(in: layer, keys: ["color"]),
+                "brush": ImageCanvasEngine.firstString(in: layer, keys: ["brush", "brush_style"])
+            ]
+            let lbl = ImageCanvasEngine.firstString(in: layer, keys: ["label"])
+            if !lbl.isEmpty { entry["label"] = lbl }
+            let txt = ImageCanvasEngine.firstString(in: layer, keys: ["text"])
+            if !txt.isEmpty { entry["text"] = String(txt.prefix(80)) }
+            return entry
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: rows),
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return jsonStr
     }
 
     // MARK: - Save to Photos, Vision Export & Active Window Snapshot
@@ -1429,8 +1581,10 @@ struct ControlImageWindowTool: JarvisTool {
     }
 }
 
-/// Unified conversational drawing modification tool (`modify_drawing`) operating seamlessly on BOTH
+/// Unified conversational post-drawing editing tool (`modify_drawing` v6.1) operating seamlessly on BOTH
 /// live screen overlays (`VisualOverlayStore`) AND floating image canvas vector layers (`ImageCanvasStore`).
+/// Supports Vision-guided `refine`, visual `inspect`, atomic `batch`, group/single `scale`, post-close/expiry `restore`,
+/// `move`, `restyle`, `delete`, `add`, `undo`/`redo`, `pin`/`unpin`, `promote_to_window`, and `list_shapes`.
 struct ModifyDrawingTool: JarvisTool {
     private let overlayStore: VisualOverlayStore
     private let canvasStore: ImageCanvasStore
@@ -1442,7 +1596,7 @@ struct ModifyDrawingTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "modify_drawing",
-        description: "Surgically modifies existing screen drawings or floating image window vector layers without redrawing from scratch: move, restyle, delete, add shapes, undo/redo, pin/unpin screen drawings (disabling auto-expiry), promote an active screen drawing into the editable floating image canvas window, or list active shape IDs.",
+        description: "Post-drawing editing tool for finished or active screen drawings and floating image window vector layers: Vision-guided 'refine' (inspects the composited finished drawing and applies multi-shape fixes in one undoable step), visual 'inspect', atomic 'batch' patches, 'scale' (single shape or shape_id='all'), 'move' & 'restyle' (single shape or 'all'), 'delete', 'add', 'restore' (brings back the last dismissed/expired screen drawing or closed image canvas), 'undo'/'redo', 'pin'/'unpin', 'promote_to_window', and 'list_shapes'.",
         riskLevel: .safe,
         params: [
             ToolParamSpec(
@@ -1450,7 +1604,10 @@ struct ModifyDrawingTool: JarvisTool {
                 "string",
                 "Modification action to perform.",
                 required: true,
-                enumValues: ["move", "restyle", "delete", "add", "undo", "redo", "pin", "unpin", "promote_to_window", "list_shapes"]
+                enumValues: [
+                    "refine", "inspect", "move", "scale", "restyle", "delete", "add",
+                    "batch", "restore", "undo", "redo", "pin", "unpin", "promote_to_window", "list_shapes"
+                ]
             ),
             ToolParamSpec(
                 "target",
@@ -1458,7 +1615,11 @@ struct ModifyDrawingTool: JarvisTool {
                 "Target surface: 'auto' (default), 'screen' (live screen overlay), or 'image_window' (floating image canvas vector layers).",
                 enumValues: ["auto", "screen", "image_window"]
             ),
-            ToolParamSpec("shape_id", "string", "Semantic ID of the shape to move/restyle/delete (e.g. 'top_hat_brim', 'arrow_1', 'last', or 'all')."),
+            ToolParamSpec("shape_id", "string", "Semantic ID of the shape to move/scale/restyle/delete (e.g. 'top_hat_brim', 'arrow_1', 'last', or 'all' to transform the entire finished drawing together)."),
+            ToolParamSpec("prompt", "string", "Natural-language Vision refinement instruction for action='refine' (e.g. 'Make the whole hat 20% bigger, shift it slightly right, and turn the arrow cyan')."),
+            ToolParamSpec("question", "string", "Visual question to answer about the composited finished drawing for action='inspect'."),
+            ToolParamSpec("scale_factor", "number", "Scale multiplier for action='scale' (e.g. 1.25 to enlarge 25%, 0.8 to shrink 20%; clamped 0.15..5.0)."),
+            ToolParamSpec("patches_json", "string", "JSON array of surgical patch objects (move, scale, restyle, delete, add, replace_all) applied atomically in one undoable step for action='batch'."),
             ToolParamSpec("dx", "number", "Horizontal shift in 0..1000 (or 0..1) units for action='move'."),
             ToolParamSpec("dy", "number", "Vertical shift in 0..1000 (or 0..1) units for action='move'."),
             ToolParamSpec("x", "number", "Absolute target center X in 0..1000 (or 0..1) units for action='move'."),
@@ -1495,6 +1656,15 @@ struct ModifyDrawingTool: JarvisTool {
         let windowIdArg = ImageCanvasEngine.firstString(in: args, keys: ["window_id"])
         let shapeIdArg = ImageCanvasEngine.firstString(in: args, keys: ["shape_id", "id"])
 
+        // Post-completion archive restore (works even when no drawing is currently active!)
+        if action == "restore" {
+            return await handleRestore(
+                rawTarget: rawTarget,
+                overlayId: overlayIdArg,
+                windowId: windowIdArg
+            )
+        }
+
         // Actions exclusive to screen overlays
         if action == "pin" || action == "unpin" {
             let shouldPin = (action == "pin")
@@ -1519,7 +1689,7 @@ struct ModifyDrawingTool: JarvisTool {
             shapeId: shapeIdArg
         )
         guard let targetSurface = resolvedTarget else {
-            return .fail("No active screen drawing or floating image window found.")
+            return .fail("No active screen drawing or floating image window found. Use action='restore' if a finished drawing was dismissed or closed.")
         }
 
         if action == "undo" {
@@ -1564,6 +1734,78 @@ struct ModifyDrawingTool: JarvisTool {
             }
         }
 
+        if action == "inspect" {
+            let rawQ = ImageCanvasEngine.firstString(in: args, keys: ["question", "prompt"])
+            let question = rawQ.isEmpty
+                ? "Inspect the finished drawing composited over the scene. Summarize what is drawn, its colors, placement, and any alignment or legibility issues."
+                : rawQ
+            return await handleInspect(
+                targetSurface: targetSurface,
+                overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
+                question: question,
+                ctx: ctx
+            )
+        }
+
+        if action == "refine" {
+            let prompt = ImageCanvasEngine.firstString(in: args, keys: ["prompt", "question"])
+            guard !prompt.isEmpty else {
+                return .fail("Provide a 'prompt' describing how to refine the drawing for action='refine'.")
+            }
+            let brushStr = ImageCanvasEngine.firstString(in: args, keys: ["brush"])
+            let defaultBrush = brushStr.isEmpty ? DrawBrush.marker : DrawBrush.fromWire(brushStr)
+            return await handleRefine(
+                targetSurface: targetSurface,
+                overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
+                prompt: prompt,
+                defaultBrush: defaultBrush,
+                ctx: ctx
+            )
+        }
+
+        if action == "batch" {
+            var patches: [[String: Any]] = []
+            if let arr = args["patches_json"] as? [Any] {
+                patches = arr.compactMap { $0 as? [String: Any] }
+            } else if let arr = args["patches"] as? [Any] {
+                patches = arr.compactMap { $0 as? [String: Any] }
+            } else {
+                let rawStr = ImageCanvasEngine.firstString(in: args, keys: ["patches_json", "patches"])
+                patches = ImageCanvasEngine.parsePatchesJson(rawStr)
+            }
+            guard !patches.isEmpty else {
+                return .fail("Provide a valid JSON array in 'patches_json' for action='batch'.")
+            }
+            let brushStr = ImageCanvasEngine.firstString(in: args, keys: ["brush"])
+            let defaultBrush = brushStr.isEmpty ? DrawBrush.marker : DrawBrush.fromWire(brushStr)
+            return await applyAtomicPatches(
+                targetSurface: targetSurface,
+                overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
+                patches: patches,
+                defaultBrush: defaultBrush,
+                actionLabel: "batch (\(patches.count) patch(es))"
+            )
+        }
+
+        if action == "scale" || action == "resize" {
+            guard let scaleFactor = ImageCanvasEngine.firstDouble(in: args, keys: ["scale_factor", "scale", "factor", "scaleFactor"]),
+                  scaleFactor.isFinite, scaleFactor > 0.0 else {
+                return .fail("Provide a positive numeric 'scale_factor' (e.g. 1.25 or 0.8) for action='scale'.")
+            }
+            var patch: [String: Any] = [
+                "action": "scale",
+                "scale_factor": scaleFactor
+            ]
+            if !shapeIdArg.isEmpty { patch["shape_id"] = shapeIdArg }
+            return await applyAtomicPatches(
+                targetSurface: targetSurface,
+                overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
+                patches: [patch],
+                defaultBrush: .marker,
+                actionLabel: "scale"
+            )
+        }
+
         // Build unified patch dictionary for move / restyle / delete / add
         var patch: [String: Any] = ["action": action]
         if !shapeIdArg.isEmpty { patch["shape_id"] = shapeIdArg }
@@ -1571,6 +1813,9 @@ struct ModifyDrawingTool: JarvisTool {
         if let dy = ImageCanvasEngine.firstDouble(in: args, keys: ["dy"]) { patch["dy"] = dy }
         if let x = ImageCanvasEngine.firstDouble(in: args, keys: ["x"]) { patch["x"] = x }
         if let y = ImageCanvasEngine.firstDouble(in: args, keys: ["y"]) { patch["y"] = y }
+        if let sf = ImageCanvasEngine.firstDouble(in: args, keys: ["scale_factor", "scale", "factor"]) {
+            patch["scale_factor"] = sf
+        }
         let colorStr = ImageCanvasEngine.firstString(in: args, keys: ["color"])
         if !colorStr.isEmpty { patch["color"] = colorStr }
         let brushStr = ImageCanvasEngine.firstString(in: args, keys: ["brush"])
@@ -1585,29 +1830,245 @@ struct ModifyDrawingTool: JarvisTool {
         else if let shapesArr = args["shapes"] { patch["shapes"] = shapesArr }
 
         let defaultBrush = brushStr.isEmpty ? DrawBrush.marker : DrawBrush.fromWire(brushStr)
+        return await applyAtomicPatches(
+            targetSurface: targetSurface,
+            overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
+            patches: [patch],
+            defaultBrush: defaultBrush,
+            actionLabel: action
+        )
+    }
 
+    private func applyAtomicPatches(
+        targetSurface: String,
+        overlayId: String?,
+        patches: [[String: Any]],
+        defaultBrush: DrawBrush,
+        actionLabel: String
+    ) async -> ToolExecutionOutput {
         if targetSurface == "image_window" {
-            let outcome = await canvasStore.modifyVectorLayers(
-                patches: [patch],
+            let outcome = await canvasStore.applyVectorPatches(
+                patches: patches,
                 defaultBrush: defaultBrush,
-                summaryOverride: "\(action.capitalized) vector layer"
+                summaryOverride: "\(actionLabel.capitalized) vector layer(s)"
             )
             guard outcome.modified > 0 else {
-                return .fail("Could not apply '\(action)' on floating image window (check shape_id='\(shapeIdArg)').")
+                return .fail("Could not apply '\(actionLabel)' on floating image window (check shape_id or patch arguments).")
             }
             let idsPreview = outcome.shapeIds.prefix(12).joined(separator: ", ")
-            return .ok("Applied '\(action)' to \(outcome.modified) image window vector layer(s) (shape_ids=[\(idsPreview)]).")
+            return .ok("Applied '\(actionLabel)' to \(outcome.modified) image window vector layer(s) (shape_ids=[\(idsPreview)]).")
         } else {
             let outcome = await overlayStore.modifyShapes(
-                overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
-                patches: [patch],
+                overlayId: overlayId,
+                patches: patches,
                 defaultBrush: defaultBrush
             )
             guard outcome.modifiedCount > 0 else {
-                return .fail("Could not apply '\(action)' on screen drawing (check shape_id='\(shapeIdArg)').")
+                return .fail("Could not apply '\(actionLabel)' on screen drawing (check shape_id or patch arguments).")
             }
             let idsPreview = outcome.shapeIds.prefix(12).joined(separator: ", ")
-            return .ok("Applied '\(action)' to \(outcome.modifiedCount) screen shape(s) (overlay_id=\(outcome.overlayId ?? ""), shape_ids=[\(idsPreview)]).")
+            return .ok("Applied '\(actionLabel)' to \(outcome.modifiedCount) screen shape(s) (overlay_id=\(outcome.overlayId ?? ""), shape_ids=[\(idsPreview)]).")
+        }
+    }
+
+    private func handleRestore(
+        rawTarget: String,
+        overlayId: String,
+        windowId: String
+    ) async -> ToolExecutionOutput {
+        let wantsWindow = (rawTarget == "image_window" || rawTarget == "window" || rawTarget == "canvas" || !windowId.isEmpty)
+        let wantsScreen = (rawTarget == "screen" || rawTarget == "overlay" || !overlayId.isEmpty)
+
+        if wantsWindow {
+            if let restored = await canvasStore.restoreLastSession() {
+                let idsPreview = restored.vectorLayerIds.prefix(12).joined(separator: ", ")
+                return .ok("Restored closed floating image window '\(restored.title)' (window_id=\(restored.windowId), \(restored.vectorLayerCount) vector layer(s), shape_ids=[\(idsPreview)]).")
+            }
+            return .fail("No closed floating image window is archived to restore.")
+        }
+
+        if wantsScreen {
+            if let restored = await overlayStore.restoreLastDrawing() {
+                let idsPreview = restored.shapes.prefix(12).map { $0.id }.joined(separator: ", ")
+                return .ok("Restored last screen drawing '\(restored.title.isEmpty ? restored.id : restored.title)' (\(restored.shapes.count) shape(s), overlay_id=\(restored.id), shape_ids=[\(idsPreview)]).")
+            }
+            return .fail("No dismissed or expired screen drawing is archived to restore.")
+        }
+
+        // Auto target: restore whichever inactive surface has an archive (prefer screen draw if inactive, then closed canvas)
+        let hasActiveScreen = (await overlayStore.latestDrawOverlay() != nil)
+        let hasArchivedScreen = (await overlayStore.lastArchivedDrawOverlay != nil)
+        let hasActiveWindow = (await canvasStore.session != nil)
+        let hasArchivedWindow = (await canvasStore.lastClosedSession != nil)
+
+        if !hasActiveScreen && hasArchivedScreen {
+            if let restored = await overlayStore.restoreLastDrawing() {
+                let idsPreview = restored.shapes.prefix(12).map { $0.id }.joined(separator: ", ")
+                return .ok("Restored last screen drawing '\(restored.title.isEmpty ? restored.id : restored.title)' (\(restored.shapes.count) shape(s), overlay_id=\(restored.id), shape_ids=[\(idsPreview)]).")
+            }
+        }
+        if !hasActiveWindow && hasArchivedWindow {
+            if let restored = await canvasStore.restoreLastSession() {
+                let idsPreview = restored.vectorLayerIds.prefix(12).joined(separator: ", ")
+                return .ok("Restored closed floating image window '\(restored.title)' (window_id=\(restored.windowId), \(restored.vectorLayerCount) vector layer(s), shape_ids=[\(idsPreview)]).")
+            }
+        }
+        if hasArchivedScreen, let restored = await overlayStore.restoreLastDrawing() {
+            let idsPreview = restored.shapes.prefix(12).map { $0.id }.joined(separator: ", ")
+            return .ok("Restored last screen drawing '\(restored.title.isEmpty ? restored.id : restored.title)' (\(restored.shapes.count) shape(s), overlay_id=\(restored.id), shape_ids=[\(idsPreview)]).")
+        }
+        if hasArchivedWindow, let restored = await canvasStore.restoreLastSession() {
+            let idsPreview = restored.vectorLayerIds.prefix(12).joined(separator: ", ")
+            return .ok("Restored closed floating image window '\(restored.title)' (window_id=\(restored.windowId), \(restored.vectorLayerCount) vector layer(s), shape_ids=[\(idsPreview)]).")
+        }
+        return .fail("No dismissed screen drawing or closed image canvas is archived to restore.")
+    }
+
+    private func renderCompositeAndShapesJson(
+        targetSurface: String,
+        overlayId: String?,
+        ctx: ToolRuntimeContext
+    ) async -> (jpeg: Data?, shapesJson: String, shapeCount: Int) {
+        if targetSurface == "image_window" {
+            let jpeg = await canvasStore.renderCurrentCompositeForVision(lightEdgeTicksOnly: true)
+            let json = await canvasStore.currentVectorLayersJson()
+            let count = await canvasStore.session?.vectorLayerCount ?? 0
+            return (jpeg, json, count)
+        } else {
+            let shapes = await overlayStore.allActiveDrawShapes(overlayId: overlayId)
+            let sharedJpeg = ctx.sharedImageProvider()
+            let jpeg = ImageCanvasEngine.renderShapesForVerification(shapes, baseJpeg: sharedJpeg)
+            let rows: [[String: Any]] = shapes.prefix(VisualOverlayParser.maxDrawShapes).map { (s: DrawShape) -> [String: Any] in
+                let b = s.boundingBox01()
+                let x1i = Int((b.minX * 1000.0).rounded())
+                let y1i = Int((b.minY * 1000.0).rounded())
+                let x2i = Int((b.maxX * 1000.0).rounded())
+                let y2i = Int((b.maxY * 1000.0).rounded())
+                var entry: [String: Any] = [
+                    "id": s.id,
+                    "type": s.type,
+                    "box": [x1i, y1i, x2i, y2i],
+                    "color": s.color.isEmpty ? "theme" : s.color,
+                    "brush": s.brush.rawValue
+                ]
+                if !s.label.isEmpty { entry["label"] = s.label }
+                if !s.text.isEmpty { entry["text"] = String(s.text.prefix(80)) }
+                return entry
+            }
+            let json: String
+            if let data = try? JSONSerialization.data(withJSONObject: rows),
+               let encoded = String(data: data, encoding: .utf8) {
+                json = encoded
+            } else {
+                json = "[]"
+            }
+            return (jpeg, json, shapes.count)
+        }
+    }
+
+    private func handleInspect(
+        targetSurface: String,
+        overlayId: String?,
+        question: String,
+        ctx: ToolRuntimeContext
+    ) async -> ToolExecutionOutput {
+        let snap = await renderCompositeAndShapesJson(targetSurface: targetSurface, overlayId: overlayId, ctx: ctx)
+        guard let compositeJpeg = snap.jpeg else {
+            return .fail("Could not render composite preview of the drawing for visual inspection.")
+        }
+        let inspectPrompt = """
+        Question: \(question)
+
+        Current drawing shapes (\(snap.shapeCount) total, 0..1000 reference ticks along edges ONLY for orientation):
+        \(snap.shapesJson)
+        """
+        do {
+            let answer = try await ctx.geminiFactory().analyzeImage(
+                jpegData: compositeJpeg,
+                prompt: inspectPrompt,
+                systemInstruction: "You are J.A.R.V.I.S. visual drawing inspector. Inspect the finished drawing composited over the scene and answer clearly and concisely in plain text. Reference shape IDs when helpful."
+            )
+            return .ok(answer)
+        } catch {
+            return .fail("Drawing visual inspection failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func handleRefine(
+        targetSurface: String,
+        overlayId: String?,
+        prompt: String,
+        defaultBrush: DrawBrush,
+        ctx: ToolRuntimeContext
+    ) async -> ToolExecutionOutput {
+        let apiKey = ctx.keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            return .fail("Gemini API key is required for Vision-guided drawing refinement. Add it in Settings -> AI Engine.")
+        }
+        let snap = await renderCompositeAndShapesJson(targetSurface: targetSurface, overlayId: overlayId, ctx: ctx)
+        guard let compositeJpeg = snap.jpeg else {
+            return .fail("Could not render composite preview of the current drawing for refinement.")
+        }
+
+        let route = ModelRouter.route(
+            text: prompt,
+            settings: ctx.settingsProvider(),
+            taskKind: .draw
+        )
+        let lowerModel = route.model.lowercased()
+        let refineThinking: ThinkingLevel = (lowerModel.contains("neon") || lowerModel.contains("carbon"))
+            ? .low
+            : route.thinkingLevel
+        let client = GeminiClient(
+            provider: .gemini,
+            apiKey: apiKey,
+            model: route.model,
+            thinkingLevel: refineThinking
+        )
+
+        let refinePrompt = """
+        Inspect this composited finished drawing (with light 100..900 edge ticks ONLY for coordinate reading) and apply the user's refinement request:
+        "\(prompt)"
+
+        Current shapes JSON:
+        \(snap.shapesJson)
+
+        Return STRICTLY compact single-line JSON (no markdown fences, no commentary) with surgical patches to apply atomically:
+        {"patches":[
+          {"action":"move","shape_id":"<id or all>","dx":0,"dy":-40},
+          {"action":"scale","shape_id":"<id or all>","scale_factor":1.2},
+          {"action":"restyle","shape_id":"<id or all>","color":"cyan","brush":"neon","stroke_width":5,"opacity":0.9,"rotation":10},
+          {"action":"delete","shape_id":"<id>"},
+          {"action":"add","shape":{"id":"new_1","type":"arrow","x1":200,"y1":300,"x2":500,"y2":400,"color":"amber","brush":"marker"}}
+        ]}
+        Or if the whole drawing needs to be redrawn from scratch:
+        {"replace_all":[...full array of shapes in 0..1000 coordinates...]}
+        NEVER draw the reference ticks or grid. Use exact existing shape_ids or "all" for group transforms.
+        """
+        let refineSystem = "You are J.A.R.V.I.S. Vision Post-Drawing Editor. Output strictly compact JSON containing a 'patches' array (move, scale, restyle, delete, add) or 'replace_all' array, with zero prose."
+
+        do {
+            let rawJson = try await client.generateDeepResponse(
+                prompt: refinePrompt,
+                imageJpeg: compositeJpeg,
+                systemInstruction: refineSystem,
+                maxOutputTokens: 4096,
+                responseMimeType: "application/json"
+            )
+            let patches = ImageCanvasEngine.parsePatchesJson(rawJson)
+            guard !patches.isEmpty else {
+                return .fail("Vision refinement did not return any actionable drawing patches for '\(prompt)'.")
+            }
+            let applied = await applyAtomicPatches(
+                targetSurface: targetSurface,
+                overlayId: overlayId,
+                patches: patches,
+                defaultBrush: defaultBrush,
+                actionLabel: "refine via \(route.model)"
+            )
+            return applied
+        } catch {
+            return .fail("Vision-guided drawing refinement failed: \(error.localizedDescription)")
         }
     }
 

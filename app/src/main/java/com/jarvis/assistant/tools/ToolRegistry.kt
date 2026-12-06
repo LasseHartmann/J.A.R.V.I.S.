@@ -6,6 +6,7 @@ import com.jarvis.assistant.agent.ToolCall
 import com.jarvis.assistant.agent.ToolResult
 import com.jarvis.assistant.assist.ImageCanvasManager
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
+import com.jarvis.assistant.assist.WebAppWindowManager
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.device.InstalledAppsRepository
@@ -31,7 +32,8 @@ class ToolRegistry(
     private val setRemoteControlTarget: (String, String) -> Unit = { _, _ -> },
     private val clearRemoteControlTarget: () -> Unit = {},
     visualOverlayManager: JarvisVisualOverlayManager? = null,
-    imageCanvasManager: ImageCanvasManager? = null
+    imageCanvasManager: ImageCanvasManager? = null,
+    webAppWindowManager: WebAppWindowManager? = null
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
@@ -39,6 +41,7 @@ class ToolRegistry(
     init {
         val resolvedVisualOverlayManager = visualOverlayManager ?: JarvisVisualOverlayManager()
         val resolvedImageCanvasManager = imageCanvasManager ?: ImageCanvasManager(appContext = context)
+        val resolvedWebAppWindowManager = webAppWindowManager ?: WebAppWindowManager(appContext = context)
         val list: List<JarvisTool> = listOf(
             // System Hardware & OS Controls
             EndConversationTool(),
@@ -53,16 +56,19 @@ class ToolRegistry(
             AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot),
             LookWithCameraTool(context, settingsProvider),
             DeepThinkSpecialistTool(context, settingsProvider, prepareScreenForPilot),
-            // Preset-Free Screen Marker, On-Screen Text Boxes, Surgical Editing & Holographic Projection (v5.6.0 - v6.0.0)
+            // Preset-Free Screen Marker, On-Screen Text Boxes, Surgical Editing & Holographic Projection (v5.6.0 - v6.1.0)
             DrawOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             AddTextBoxTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
-            ModifyDrawingTool(resolvedVisualOverlayManager, resolvedImageCanvasManager, prepareScreenForPilot),
+            ModifyDrawingTool(resolvedVisualOverlayManager, resolvedImageCanvasManager, prepareScreenForPilot, settingsProvider = settingsProvider),
             ProjectOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             DismissVisualOverlayTool(resolvedVisualOverlayManager),
-            // Floating Movable & Resizable Image Canvas Window (v5.9.0)
+            // Floating Movable & Resizable Image Canvas Window (v5.9.0 - v6.1.0)
             CaptureImageWindowTool(context, resolvedImageCanvasManager, settingsProvider, prepareScreenForPilot),
             EditImageWindowTool(resolvedImageCanvasManager, settingsProvider),
             ControlImageWindowTool(context, resolvedImageCanvasManager, settingsProvider),
+            // Floating Movable & Resizable Interactive Web App Windows (v6.1.0)
+            OpenWebAppWindowTool(resolvedWebAppWindowManager, settingsProvider),
+            ControlWebAppWindowTool(resolvedWebAppWindowManager, settingsProvider),
             // Live Web Grounding, GPS, Weather & Public Transit
             LiveWebAnswerTool(settingsProvider),
             FetchWebpageTool(),

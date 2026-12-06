@@ -221,7 +221,10 @@ class ImageCanvasManager(
     val activeCanvas: StateFlow<ImageCanvasSnapshot?> = _activeCanvas.asStateFlow()
 
     private var session: MutableSession? = null
+    private var lastClosedSession: MutableSession? = null
     private var statusClearJob: Job? = null
+
+    val hasArchivedSession: Boolean get() = synchronized(lock) { lastClosedSession != null }
 
     @Volatile
     private var hostContext: Context? = null
@@ -779,6 +782,57 @@ class ImageCanvasManager(
         )
     }
 
+    /**
+     * Atomically replaces all non-destructive vector layers on the active image canvas in one undoable step
+     * (used by `modify_drawing(action="refine")` when `replace_all` is returned).
+     */
+    suspend fun replaceVectorLayers(
+        newLayers: List<JSONObject>,
+        defaultBrush: DrawBrush = DrawBrush.MARKER,
+        windowId: String? = null
+    ): ImageCanvasActionResult = withContext(workerDispatcher) {
+        if (newLayers.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "No replacement vector shapes provided.")
+        }
+        val (raster, expectedId) = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return@withContext ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            s.rasterBaseBytes.copyOf() to s.windowId
+        }
+        val usedIds = mutableSetOf<String>()
+        val cleanLayers = newLayers.take(ImageCanvasEngine.MAX_DRAW_SHAPES_PER_OP).mapNotNull { raw ->
+            ImageCanvasEngine.normalizeShape(raw, defaultBrush, usedIds)
+                ?.let { DrawingStudioHelper.normalizedShapeToVectorJson(it) }
+        }
+        if (cleanLayers.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "Could not parse any valid replacement vector shapes.")
+        }
+        val themeArgb = activeThemePrimaryArgb()
+        val recomposed = composeDisplayBytes(raster, cleanLayers, defaultBrush, themeArgb) ?: raster
+
+        val snap = synchronized(lock) {
+            val s = session
+            if (s == null || s.windowId != expectedId) {
+                return@withContext ImageCanvasActionResult(false, "Active image canvas changed while replacing vector layer.")
+            }
+            pushUndoLocked(s, s.copyHistoryEntry())
+            s.redoStack.clear()
+            s.vectorLayers = cleanLayers.map { JSONObject(it.toString()) }.toMutableList()
+            s.currentBytes = recomposed.copyOf()
+            s.revision++
+            s.statusBanner = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(snap.vectorShapeIds)
+        ImageCanvasActionResult(
+            ok = true,
+            message = "Replaced vector layer with ${cleanLayers.size} refined shape${if (cleanLayers.size == 1) "" else "s"} in '${snap.title}' [rev=${snap.revision}].$idsNote",
+            snapshot = snap,
+            appliedOps = listOf("replace_all"),
+            drawnShapeIds = snap.vectorShapeIds
+        )
+    }
+
     fun listVectorShapes(windowId: String? = null): List<NormalizedCanvasShape> {
         val rawLayers = synchronized(lock) {
             resolveSessionLocked(windowId)?.vectorLayers?.map { JSONObject(it.toString()) }.orEmpty()
@@ -1074,12 +1128,79 @@ class ImageCanvasManager(
             if (!windowId.isNullOrBlank() && s.windowId != windowId.trim()) {
                 return false
             }
+            lastClosedSession = MutableSession(
+                windowId = s.windowId,
+                title = s.title,
+                source = s.source,
+                cameraLens = s.cameraLens,
+                originalBytes = s.originalBytes.copyOf(),
+                rasterBaseBytes = s.rasterBaseBytes.copyOf(),
+                currentBytes = s.currentBytes.copyOf(),
+                vectorLayers = s.vectorLayers.map { JSONObject(it.toString()) }.toMutableList(),
+                imageWidth = s.imageWidth,
+                imageHeight = s.imageHeight,
+                revision = s.revision,
+                xPx = s.xPx,
+                yPx = s.yPx,
+                widthPx = s.widthPx,
+                heightPx = s.heightPx,
+                minimized = false,
+                visible = true,
+                statusBanner = ""
+            ).also { archived ->
+                for (entry in s.undoStack) archived.undoStack.addLast(entry)
+                for (entry in s.redoStack) archived.redoStack.addLast(entry)
+            }
             session = null
             _activeCanvas.value = null
             true
         }
         statusClearJob?.cancel()
         return closed
+    }
+
+    /**
+     * Re-opens the most recently closed floating Image Canvas window with its `rasterBaseBytes`,
+     * `vectorLayers`, Undo/Redo history, and window bounds intact!
+     */
+    fun restoreLastClosed(): ImageCanvasActionResult {
+        val snap = synchronized(lock) {
+            val archived = lastClosedSession
+                ?: return ImageCanvasActionResult(false, "No recently closed floating image canvas to restore.")
+            val restored = MutableSession(
+                windowId = archived.windowId,
+                title = archived.title,
+                source = archived.source,
+                cameraLens = archived.cameraLens,
+                originalBytes = archived.originalBytes.copyOf(),
+                rasterBaseBytes = archived.rasterBaseBytes.copyOf(),
+                currentBytes = archived.currentBytes.copyOf(),
+                vectorLayers = archived.vectorLayers.map { JSONObject(it.toString()) }.toMutableList(),
+                imageWidth = archived.imageWidth,
+                imageHeight = archived.imageHeight,
+                revision = archived.revision + 1,
+                xPx = archived.xPx,
+                yPx = archived.yPx,
+                widthPx = archived.widthPx,
+                heightPx = archived.heightPx,
+                minimized = false,
+                visible = true,
+                statusBanner = ""
+            ).also { r ->
+                for (entry in archived.undoStack) r.undoStack.addLast(entry)
+                for (entry in archived.redoStack) r.redoStack.addLast(entry)
+            }
+            session = restored
+            restored.toSnapshot().also { _activeCanvas.value = it }
+        }
+        ensureFallbackHostIfAvailable()
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(snap.vectorShapeIds)
+        return ImageCanvasActionResult(
+            ok = true,
+            message = "Restored floating image canvas '${snap.title}' (${snap.vectorLayers.size} vector shape${if (snap.vectorLayers.size == 1) "" else "s"}) [window_id=${snap.windowId}].$idsNote",
+            snapshot = snap,
+            drawnShapeIds = snap.vectorShapeIds
+        )
     }
 
     /**

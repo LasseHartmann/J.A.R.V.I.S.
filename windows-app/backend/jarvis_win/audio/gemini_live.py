@@ -62,6 +62,8 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "capture_image_window",
     "edit_image_window",
     "control_image_window",
+    "open_web_app_window",
+    "control_web_app_window",
     "pc_locate_and_click",
     "pc_type_text",
     "pc_press_hotkey",
@@ -90,8 +92,6 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "mesh_remote_tool",
     "mesh_list_remote_tools",
     "mesh_remote_session",
-    "mesh_intercom_announce",
-    "mesh_handoff_media",
 )
 
 _TAG_LINE_RE = re.compile(r"(?im)^.*(?:\[DE\]|\[EN\]|CRITICAL LANGUAGE TAG).*$\n?")
