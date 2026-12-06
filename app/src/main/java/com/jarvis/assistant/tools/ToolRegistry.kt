@@ -53,9 +53,10 @@ class ToolRegistry(
             AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot),
             LookWithCameraTool(context, settingsProvider),
             DeepThinkSpecialistTool(context, settingsProvider, prepareScreenForPilot),
-            // Preset-Free Screen Marker, On-Screen Text Boxes & Scene-Aware Holographic Projection (v5.6.0 - v5.7.0)
+            // Preset-Free Screen Marker, On-Screen Text Boxes, Surgical Editing & Holographic Projection (v5.6.0 - v6.0.0)
             DrawOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             AddTextBoxTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
+            ModifyDrawingTool(resolvedVisualOverlayManager, resolvedImageCanvasManager, prepareScreenForPilot),
             ProjectOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),
             DismissVisualOverlayTool(resolvedVisualOverlayManager),
             // Floating Movable & Resizable Image Canvas Window (v5.9.0)

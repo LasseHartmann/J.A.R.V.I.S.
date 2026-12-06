@@ -450,6 +450,7 @@ final class JarvisOrchestrator: ObservableObject {
             AddTextBoxTool(store: overlayStore),
             ProjectOnScreenTool(store: overlayStore),
             DismissVisualOverlayTool(store: overlayStore),
+            ModifyDrawingTool(overlayStore: overlayStore, canvasStore: canvasStore),
             CaptureImageWindowTool(store: canvasStore),
             EditImageWindowTool(store: canvasStore),
             ControlImageWindowTool(store: canvasStore),
@@ -690,6 +691,55 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     // MARK: - Settings, Mesh State & Lifecycle
+
+    /// Promotes the active live screen drawing into the editable floating image canvas window
+    /// with live non-destructive `vectorLayers`, then dismisses the static screen overlay.
+    func promoteScreenDrawingToWindow() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let drawOverlay = self.visualOverlayStore.latestDrawOverlay() else {
+                self.showToast("No active screen drawing to promote.")
+                return
+            }
+            let shapes = self.visualOverlayStore.allActiveDrawShapes()
+            let fallbackColor = drawOverlay.accentColor == "theme" ? "amber" : drawOverlay.accentColor
+            let vectorDicts = shapes.map { $0.toVectorDict(defaultColor: fallbackColor) }
+
+            var baseImg: UIImage? = nil
+            var src = "screen"
+            if drawOverlay.attachToSharedImage,
+               let shared = self.pendingSharedImage,
+               let decoded = UIImage(data: shared) {
+                baseImg = decoded
+                src = "shared"
+            }
+            if baseImg == nil {
+                baseImg = await self.imageCanvasStore.captureActiveWindowSnapshot()
+            }
+            if baseImg == nil,
+               let shared = self.pendingSharedImage,
+               let decoded = UIImage(data: shared) {
+                baseImg = decoded
+                src = "shared"
+            }
+            let finalBase = baseImg ?? ImageCanvasEngine.makeBlankCanvasImage(width: 900, height: 640)
+            let title = drawOverlay.title.isEmpty ? "Promoted Drawing" : drawOverlay.title
+            _ = self.imageCanvasStore.openImage(
+                finalBase,
+                title: title,
+                source: src,
+                cameraLens: "back",
+                initialVectorLayers: vectorDicts
+            )
+            let drawIds = self.visualOverlayStore.activeOverlays
+                .filter { $0.kind == .draw }
+                .map { $0.id }
+            for did in drawIds {
+                _ = self.visualOverlayStore.dismiss(id: did)
+            }
+            self.showToast("Promoted \(vectorDicts.count) layer(s) to Studio window")
+        }
+    }
 
     /// Retakes or imports an image directly into the floating movable & resizable image canvas window.
     func retakeImageCanvas(source: String, cameraLens: String = "back") {

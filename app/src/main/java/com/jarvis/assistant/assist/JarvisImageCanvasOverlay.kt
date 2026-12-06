@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -20,8 +21,10 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -61,7 +64,20 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Immutable snapshot of the active floating Image Canvas session.
+ * Interactive drawing tools in the v6.0.0 Floating Image Canvas Studio.
+ */
+enum class CanvasDrawTool(val label: String) {
+    FREEHAND("Freehand"),
+    ARROW("Arrow"),
+    RECT("Rect"),
+    CIRCLE("Circle"),
+    TEXT("Text"),
+    ERASER("Eraser"),
+    SELECT("Select")
+}
+
+/**
+ * Immutable snapshot of the active floating Image Canvas session (v6.0.0: raster base + non-destructive vector layers).
  */
 data class ImageCanvasSnapshot(
     val windowId: String,
@@ -81,17 +97,22 @@ data class ImageCanvasSnapshot(
     val heightPx: Int,
     val minimized: Boolean,
     val visible: Boolean,
-    val statusBanner: String = ""
+    val statusBanner: String = "",
+    val rasterBaseBytes: ByteArray = currentBytes,
+    val vectorLayers: List<JSONObject> = emptyList()
 ) {
     val canUndo: Boolean get() = undoDepth > 0
     val canRedo: Boolean get() = redoDepth > 0
+    val vectorShapeIds: List<String>
+        get() = vectorLayers.mapNotNull { it.optString("id", "").trim().takeIf(String::isNotBlank) }
 }
 
 data class ImageCanvasActionResult(
     val ok: Boolean,
     val message: String,
     val snapshot: ImageCanvasSnapshot? = null,
-    val appliedOps: List<String> = emptyList()
+    val appliedOps: List<String> = emptyList(),
+    val drawnShapeIds: List<String> = emptyList()
 )
 
 data class ImageCanvasSaveResult(
@@ -130,17 +151,27 @@ class ImageCanvasManager(
         val bottomInsetPx: Int
     )
 
+    private data class CanvasHistoryEntry(
+        val rasterBaseBytes: ByteArray,
+        val currentBytes: ByteArray,
+        val vectorLayers: List<JSONObject>,
+        val imageWidth: Int,
+        val imageHeight: Int
+    )
+
     private class MutableSession(
         val windowId: String,
         var title: String,
         var source: String,
         var cameraLens: String,
         var originalBytes: ByteArray,
+        var rasterBaseBytes: ByteArray,
         var currentBytes: ByteArray,
+        var vectorLayers: MutableList<JSONObject> = mutableListOf(),
         var imageWidth: Int,
         var imageHeight: Int,
-        val undoStack: ArrayDeque<ByteArray> = ArrayDeque(),
-        val redoStack: ArrayDeque<ByteArray> = ArrayDeque(),
+        val undoStack: ArrayDeque<CanvasHistoryEntry> = ArrayDeque(),
+        val redoStack: ArrayDeque<CanvasHistoryEntry> = ArrayDeque(),
         var revision: Int = 1,
         var xPx: Int = 24,
         var yPx: Int = 140,
@@ -150,6 +181,14 @@ class ImageCanvasManager(
         var visible: Boolean = true,
         var statusBanner: String = ""
     ) {
+        fun copyHistoryEntry(): CanvasHistoryEntry = CanvasHistoryEntry(
+            rasterBaseBytes = rasterBaseBytes.copyOf(),
+            currentBytes = currentBytes.copyOf(),
+            vectorLayers = vectorLayers.map { JSONObject(it.toString()) },
+            imageWidth = imageWidth,
+            imageHeight = imageHeight
+        )
+
         fun toSnapshot(): ImageCanvasSnapshot = ImageCanvasSnapshot(
             windowId = windowId,
             title = title,
@@ -168,7 +207,9 @@ class ImageCanvasManager(
             heightPx = heightPx,
             minimized = minimized,
             visible = visible,
-            statusBanner = statusBanner
+            statusBanner = statusBanner,
+            rasterBaseBytes = rasterBaseBytes,
+            vectorLayers = vectorLayers.map { JSONObject(it.toString()) }
         )
     }
 
@@ -281,7 +322,8 @@ class ImageCanvasManager(
     }
 
     /**
-     * Opens a new image (or replaces the active window) in the floating canvas.
+     * Opens a new image (or replaces the active window) in the floating canvas, optionally
+     * initialized with live editable [initialVectorLayers] (e.g. promoted from screen marker overlay).
      */
     suspend fun openImage(
         imageBytes: ByteArray,
@@ -293,7 +335,8 @@ class ImageCanvasManager(
         heightDp: Int? = null,
         windowId: String? = null,
         initialCropBox: DoubleArray? = null,
-        initialCropYMinFirst: Boolean = false
+        initialCropYMinFirst: Boolean = false,
+        initialVectorLayers: List<JSONObject> = emptyList()
     ): ImageCanvasActionResult = withContext(workerDispatcher) {
         if (imageBytes.isEmpty()) {
             return@withContext ImageCanvasActionResult(false, "Cannot open empty image in canvas window.")
@@ -334,6 +377,18 @@ class ImageCanvasManager(
             imgH = processed.height
             normalizedBytes = ImageCanvasEngine.encodeSnapshotBytes(processed)
             processed.recycle()
+        }
+
+        val usedIds = mutableSetOf<String>()
+        val cleanLayers = initialVectorLayers.mapNotNull { raw ->
+            ImageCanvasEngine.normalizeShape(raw, DrawBrush.MARKER, usedIds)
+                ?.let { DrawingStudioHelper.normalizedShapeToVectorJson(it) }
+        }
+        val themeArgb = activeThemePrimaryArgb()
+        val displayBytes = if (cleanLayers.isNotEmpty()) {
+            composeDisplayBytes(normalizedBytes, cleanLayers, DrawBrush.MARKER, themeArgb) ?: normalizedBytes
+        } else {
+            normalizedBytes
         }
 
         val metrics = resolveScreenMetrics()
@@ -384,7 +439,9 @@ class ImageCanvasManager(
                 source = cleanSource,
                 cameraLens = cleanLens,
                 originalBytes = normalizedBytes.copyOf(),
-                currentBytes = normalizedBytes.copyOf(),
+                rasterBaseBytes = normalizedBytes.copyOf(),
+                currentBytes = displayBytes.copyOf(),
+                vectorLayers = cleanLayers.toMutableList(),
                 imageWidth = imgW,
                 imageHeight = imgH,
                 revision = 1,
@@ -401,15 +458,51 @@ class ImageCanvasManager(
         }
 
         ensureFallbackHostIfAvailable()
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(snap.vectorShapeIds)
         ImageCanvasActionResult(
             ok = true,
-            message = "Opened floating image canvas '${snap.title}' (${imgW}x${imgH}) [window_id=${snap.windowId}].",
-            snapshot = snap
+            message = "Opened floating image canvas '${snap.title}' (${imgW}x${imgH}) [window_id=${snap.windowId}].$idsNote",
+            snapshot = snap,
+            drawnShapeIds = snap.vectorShapeIds
         )
     }
 
+    private fun composeDisplayBytes(
+        rasterBytes: ByteArray,
+        vectorLayers: List<JSONObject>,
+        defaultBrush: DrawBrush,
+        themeArgb: Int
+    ): ByteArray? {
+        if (vectorLayers.isEmpty()) return rasterBytes.copyOf()
+        if (editBytesProcessor != null) {
+            return editBytesProcessor.invoke(rasterBytes, vectorLayers, defaultBrush, themeArgb)?.first ?: rasterBytes.copyOf()
+        }
+        val srcBmp = ImageCanvasEngine.decodeWorkingBitmap(rasterBytes, ImageCanvasEngine.MAX_WORKING_DIMENSION)
+            ?: return rasterBytes.copyOf()
+        val (outBmp, _) = try {
+            ImageCanvasEngine.applyOperations(
+                source = srcBmp,
+                ops = vectorLayers,
+                defaultBrush = defaultBrush,
+                themePrimaryArgb = themeArgb
+            )
+        } finally {
+            srcBmp.recycle()
+        }
+        val bytes = ImageCanvasEngine.encodeSnapshotBytes(outBmp)
+        outBmp.recycle()
+        return bytes
+    }
+
     /**
-     * Applies one or more editing operations onto the active canvas image and records an undo snapshot.
+     * Applies one or more editing operations onto the active canvas image with non-destructive
+     * vector layers (Phase 2):
+     * - Pure vector `draw` ops append onto `vectorLayers` and compose cleanly onto `rasterBaseBytes`
+     *   (never degrading underlying photo pixels; Eraser strokes remove intersecting vector shapes!).
+     * - Raster/geometry ops (`crop`, `rotate`, `blur`, filters, etc.) flatten existing `vectorLayers`
+     *   onto `rasterBaseBytes` first, apply the raster op, and keep any trailing `draw` ops as live
+     *   editable `vectorLayers`.
+     * Every batch pushes `(rasterBaseBytes, vectorLayers)` onto the 20-step Undo/Redo history stack!
      */
     suspend fun applyOperations(
         ops: List<JSONObject>,
@@ -420,51 +513,130 @@ class ImageCanvasManager(
             return@withContext ImageCanvasActionResult(false, "No image editing operations were provided.")
         }
 
-        val (beforeBytes, expectedId) = synchronized(lock) {
+        val (startRaster, startCurrent, startVectors, expectedId, startW, startH) = synchronized(lock) {
             val s = resolveSessionLocked(windowId)
                 ?: return@withContext ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
-            s.currentBytes.copyOf() to s.windowId
+            SessionWorkInput(
+                rasterBytes = s.rasterBaseBytes.copyOf(),
+                currentBytes = s.currentBytes.copyOf(),
+                vectorLayers = s.vectorLayers.map { JSONObject(it.toString()) },
+                windowId = s.windowId,
+                width = s.imageWidth,
+                height = s.imageHeight
+            )
         }
 
         val themeArgb = activeThemePrimaryArgb()
-        val editedBytes: ByteArray
-        val appliedOps: List<String>
-        val newW: Int
-        val newH: Int
+        var workingRaster = startRaster
+        var workingVectors = startVectors.toMutableList()
+        val appliedOps = mutableListOf<String>()
+        val newShapeIds = mutableListOf<String>()
+        val usedIds = workingVectors.mapNotNull { it.optString("id", "").trim().takeIf(String::isNotBlank) }.toMutableSet()
+        var rasterDirty = false
+        var vectorsDirty = false
+        var newW = startW
+        var newH = startH
 
-        if (editBytesProcessor != null) {
-            val result = editBytesProcessor.invoke(beforeBytes, ops, defaultBrush, themeArgb)
-                ?: return@withContext ImageCanvasActionResult(false, "No valid editing operations could be applied.")
-            editedBytes = result.first
-            appliedOps = result.second
-            if (appliedOps.isEmpty()) {
-                return@withContext ImageCanvasActionResult(false, "No valid editing operations could be applied.")
+        // Group consecutive raster ops vs draw ops so raster ops execute in a single pass
+        val pendingRasterOps = mutableListOf<JSONObject>()
+
+        fun flushPendingRaster(): Boolean {
+            if (pendingRasterOps.isEmpty()) return true
+            val batch = pendingRasterOps.toList()
+            pendingRasterOps.clear()
+
+            // Flatten live vectors onto workingRaster before applying raster/geometry ops
+            val baseForRaster = if (workingVectors.isNotEmpty()) {
+                val flattened = composeDisplayBytes(workingRaster, workingVectors, defaultBrush, themeArgb) ?: workingRaster
+                workingVectors.clear()
+                usedIds.clear()
+                vectorsDirty = true
+                flattened
+            } else {
+                workingRaster
             }
-            val dims = imageDimensionDecoder?.invoke(editedBytes)
-            newW = dims?.first ?: (session?.imageWidth ?: 1080)
-            newH = dims?.second ?: (session?.imageHeight ?: 1440)
-        } else {
-            val srcBmp = ImageCanvasEngine.decodeWorkingBitmap(beforeBytes, ImageCanvasEngine.MAX_WORKING_DIMENSION)
-                ?: return@withContext ImageCanvasActionResult(false, "Unable to decode current canvas image for editing.")
-            val (outBmp, applied) = try {
-                ImageCanvasEngine.applyOperations(
-                    source = srcBmp,
-                    ops = ops,
-                    defaultBrush = defaultBrush,
-                    themePrimaryArgb = themeArgb
-                )
-            } finally {
-                srcBmp.recycle()
-            }
-            if (applied.isEmpty()) {
+
+            if (editBytesProcessor != null) {
+                val res = editBytesProcessor.invoke(baseForRaster, batch, defaultBrush, themeArgb) ?: return false
+                if (res.second.isEmpty()) return false
+                workingRaster = res.first
+                appliedOps.addAll(res.second)
+                imageDimensionDecoder?.invoke(workingRaster)?.let { (w, h) -> newW = w; newH = h }
+                rasterDirty = true
+                return true
+            } else {
+                val srcBmp = ImageCanvasEngine.decodeWorkingBitmap(baseForRaster, ImageCanvasEngine.MAX_WORKING_DIMENSION)
+                    ?: return false
+                val (outBmp, applied) = try {
+                    ImageCanvasEngine.applyOperations(srcBmp, batch, defaultBrush, themeArgb)
+                } finally {
+                    srcBmp.recycle()
+                }
+                if (applied.isEmpty()) {
+                    outBmp.recycle()
+                    return false
+                }
+                newW = outBmp.width
+                newH = outBmp.height
+                workingRaster = ImageCanvasEngine.encodeSnapshotBytes(outBmp)
                 outBmp.recycle()
-                return@withContext ImageCanvasActionResult(false, "No valid editing operations could be applied.")
+                appliedOps.addAll(applied)
+                rasterDirty = true
+                return true
             }
-            newW = outBmp.width
-            newH = outBmp.height
-            editedBytes = ImageCanvasEngine.encodeSnapshotBytes(outBmp)
-            outBmp.recycle()
-            appliedOps = applied
+        }
+
+        for (rawOp in ops) {
+            val typed = ImageCanvasEngine.parseSingleTypedOp(rawOp, defaultBrush) ?: continue
+            if (typed is ImageEditOp.AiPaint) continue // handled asynchronously by EditImageWindowTool
+            if (typed is ImageEditOp.Draw) {
+                if (!flushPendingRaster()) {
+                    return@withContext ImageCanvasActionResult(false, "Unable to apply raster image operations.")
+                }
+                for (rawShape in typed.shapes) {
+                    if (rawShape.brush == DrawBrush.ERASER) {
+                        val pts = if (rawShape.points.isNotEmpty()) rawShape.points else listOf(rawShape.x1 to rawShape.y1)
+                        val beforeCount = workingVectors.size
+                        workingVectors = workingVectors.filterNot { vJson ->
+                            val norm = ImageCanvasEngine.normalizeShape(vJson, defaultBrush)
+                            norm != null && DrawingStudioHelper.eraserStrokeHitsNormalizedShape(pts, norm)
+                        }.toMutableList()
+                        if (workingVectors.size != beforeCount) {
+                            vectorsDirty = true
+                            appliedOps.add("erase")
+                        }
+                    } else if (workingVectors.size < ImageCanvasEngine.MAX_DRAW_SHAPES_PER_OP) {
+                        val uniqueId = ShapeIdGenerator.ensureSemanticId(
+                            rawId = rawShape.id,
+                            type = rawShape.type,
+                            label = rawShape.label,
+                            text = rawShape.text,
+                            title = rawShape.title,
+                            existingIds = usedIds
+                        )
+                        val stamped = rawShape.copy(id = uniqueId)
+                        workingVectors.add(DrawingStudioHelper.normalizedShapeToVectorJson(stamped))
+                        newShapeIds.add(uniqueId)
+                        vectorsDirty = true
+                        appliedOps.add("draw")
+                    }
+                }
+            } else {
+                pendingRasterOps.add(rawOp)
+            }
+        }
+        flushPendingRaster()
+
+        if (appliedOps.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "No valid editing operations could be applied.")
+        }
+
+        val finalDisplayBytes = if (workingVectors.isNotEmpty()) {
+            composeDisplayBytes(workingRaster, workingVectors, defaultBrush, themeArgb) ?: workingRaster
+        } else if (rasterDirty || vectorsDirty) {
+            workingRaster
+        } else {
+            startCurrent
         }
 
         val snap = synchronized(lock) {
@@ -472,9 +644,11 @@ class ImageCanvasManager(
             if (s == null || s.windowId != expectedId) {
                 return@withContext ImageCanvasActionResult(false, "Active image canvas changed while editing.")
             }
-            pushUndoLocked(s, s.currentBytes)
+            pushUndoLocked(s, s.copyHistoryEntry())
             s.redoStack.clear()
-            s.currentBytes = editedBytes
+            s.rasterBaseBytes = workingRaster.copyOf()
+            s.vectorLayers = workingVectors.map { JSONObject(it.toString()) }.toMutableList()
+            s.currentBytes = finalDisplayBytes.copyOf()
             s.imageWidth = newW
             s.imageHeight = newH
             s.revision++
@@ -482,12 +656,134 @@ class ImageCanvasManager(
             s.toSnapshot().also { _activeCanvas.value = it }
         }
 
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(newShapeIds)
         ImageCanvasActionResult(
             ok = true,
-            message = "Applied ${appliedOps.size} edit${if (appliedOps.size == 1) "" else "s"} (${appliedOps.distinct().joinToString(", ")}) [rev=${snap.revision}, ${newW}x${newH}].",
+            message = "Applied ${appliedOps.size} edit${if (appliedOps.size == 1) "" else "s"} (${appliedOps.distinct().joinToString(", ")}) [rev=${snap.revision}, ${newW}x${newH}].$idsNote",
             snapshot = snap,
-            appliedOps = appliedOps
+            appliedOps = appliedOps,
+            drawnShapeIds = newShapeIds
         )
+    }
+
+    /**
+     * Replaces the canvas raster base (flattening/clearing live vector layers) — used by Phase 4 `ai_paint`.
+     */
+    suspend fun replaceRasterImage(
+        newBytes: ByteArray,
+        appliedLabel: String = "ai_paint",
+        windowId: String? = null
+    ): ImageCanvasActionResult = withContext(workerDispatcher) {
+        if (newBytes.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "AI paint returned empty image bytes.")
+        }
+        val expectedId = synchronized(lock) {
+            resolveSessionLocked(windowId)?.windowId
+                ?: return@withContext ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+        }
+        val encodedBytes: ByteArray
+        val newW: Int
+        val newH: Int
+        if (editBytesProcessor != null) {
+            encodedBytes = newBytes
+            val dims = imageDimensionDecoder?.invoke(newBytes)
+                ?: ((session?.imageWidth ?: 1080) to (session?.imageHeight ?: 1440))
+            newW = dims.first; newH = dims.second
+        } else {
+            val bmp = ImageCanvasEngine.decodeWorkingBitmap(newBytes, ImageCanvasEngine.MAX_WORKING_DIMENSION)
+                ?: return@withContext ImageCanvasActionResult(false, "Failed to decode AI-painted image.")
+            newW = bmp.width; newH = bmp.height
+            encodedBytes = ImageCanvasEngine.encodeSnapshotBytes(bmp)
+            bmp.recycle()
+        }
+        val snap = synchronized(lock) {
+            val s = session
+            if (s == null || s.windowId != expectedId) {
+                return@withContext ImageCanvasActionResult(false, "Active image canvas changed during AI paint.")
+            }
+            pushUndoLocked(s, s.copyHistoryEntry())
+            s.redoStack.clear()
+            s.rasterBaseBytes = encodedBytes.copyOf()
+            s.vectorLayers.clear()
+            s.currentBytes = encodedBytes.copyOf()
+            s.imageWidth = newW
+            s.imageHeight = newH
+            s.revision++
+            s.statusBanner = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        ImageCanvasActionResult(
+            ok = true,
+            message = "Applied AI generative paint [rev=${snap.revision}, ${newW}x${newH}].",
+            snapshot = snap,
+            appliedOps = listOf(appliedLabel)
+        )
+    }
+
+    /**
+     * Surgically edits non-destructive vector layers (`move`, `restyle`, `delete`, `add`) on the
+     * active image canvas without degrading the underlying `rasterBaseBytes`, recording an Undo snapshot!
+     */
+    suspend fun modifyVectorLayer(
+        patches: List<DrawingShapePatch>,
+        defaultBrush: DrawBrush = DrawBrush.MARKER,
+        windowId: String? = null
+    ): ImageCanvasActionResult = withContext(workerDispatcher) {
+        if (patches.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "No vector drawing patches provided.")
+        }
+        val (raster, existingVectors, expectedId) = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return@withContext ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            Triple(
+                s.rasterBaseBytes.copyOf(),
+                s.vectorLayers.map { JSONObject(it.toString()) },
+                s.windowId
+            )
+        }
+        val (updatedVectors, appliedCount) = DrawingStudioHelper.applyPatchesToVectorLayerJson(
+            existingLayers = existingVectors,
+            patches = patches,
+            defaultBrush = defaultBrush
+        )
+        if (appliedCount == 0) {
+            return@withContext ImageCanvasActionResult(false, "No matching vector shape found to modify in image canvas.")
+        }
+        val themeArgb = activeThemePrimaryArgb()
+        val recomposed = if (updatedVectors.isNotEmpty()) {
+            composeDisplayBytes(raster, updatedVectors, defaultBrush, themeArgb) ?: raster
+        } else {
+            raster
+        }
+
+        val snap = synchronized(lock) {
+            val s = session
+            if (s == null || s.windowId != expectedId) {
+                return@withContext ImageCanvasActionResult(false, "Active image canvas changed while modifying vector layer.")
+            }
+            pushUndoLocked(s, s.copyHistoryEntry())
+            s.redoStack.clear()
+            s.vectorLayers = updatedVectors.map { JSONObject(it.toString()) }.toMutableList()
+            s.currentBytes = recomposed.copyOf()
+            s.revision++
+            s.statusBanner = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(snap.vectorShapeIds)
+        ImageCanvasActionResult(
+            ok = true,
+            message = "Modified $appliedCount vector shape${if (appliedCount == 1) "" else "s"} in '${snap.title}' [rev=${snap.revision}].$idsNote",
+            snapshot = snap,
+            appliedOps = patches.map { it.action },
+            drawnShapeIds = snap.vectorShapeIds
+        )
+    }
+
+    fun listVectorShapes(windowId: String? = null): List<NormalizedCanvasShape> {
+        val rawLayers = synchronized(lock) {
+            resolveSessionLocked(windowId)?.vectorLayers?.map { JSONObject(it.toString()) }.orEmpty()
+        }
+        return rawLayers.mapNotNull { ImageCanvasEngine.normalizeShape(it) }
     }
 
     /**
@@ -527,6 +823,27 @@ class ImageCanvasManager(
         }
     }
 
+    fun commitUserShape(shapeJson: JSONObject, brush: DrawBrush = DrawBrush.MARKER) {
+        workerScope.launch {
+            applyOperations(listOf(shapeJson), defaultBrush = brush)
+        }
+    }
+
+    fun commitUserVectorPatch(patch: DrawingShapePatch) {
+        workerScope.launch {
+            modifyVectorLayer(listOf(patch))
+        }
+    }
+
+    private data class SessionWorkInput(
+        val rasterBytes: ByteArray,
+        val currentBytes: ByteArray,
+        val vectorLayers: List<JSONObject>,
+        val windowId: String,
+        val width: Int,
+        val height: Int
+    )
+
     fun undo(windowId: String? = null): ImageCanvasActionResult {
         val snap = synchronized(lock) {
             val s = resolveSessionLocked(windowId)
@@ -535,9 +852,13 @@ class ImageCanvasManager(
                 return ImageCanvasActionResult(false, "Nothing to undo on '${s.title}'.", s.toSnapshot())
             }
             val prev = s.undoStack.removeLast()
-            pushRedoLocked(s, s.currentBytes)
-            s.currentBytes = prev
-            updateDimsFromBytesLocked(s, prev)
+            pushRedoLocked(s, s.copyHistoryEntry())
+            s.rasterBaseBytes = prev.rasterBaseBytes.copyOf()
+            s.vectorLayers = prev.vectorLayers.map { JSONObject(it.toString()) }.toMutableList()
+            s.currentBytes = prev.currentBytes.copyOf()
+            s.imageWidth = prev.imageWidth
+            s.imageHeight = prev.imageHeight
+            updateDimsFromBytesLocked(s, s.currentBytes)
             s.revision++
             s.statusBanner = ""
             s.toSnapshot().also { _activeCanvas.value = it }
@@ -557,9 +878,13 @@ class ImageCanvasManager(
                 return ImageCanvasActionResult(false, "Nothing to redo on '${s.title}'.", s.toSnapshot())
             }
             val next = s.redoStack.removeLast()
-            pushUndoLocked(s, s.currentBytes)
-            s.currentBytes = next
-            updateDimsFromBytesLocked(s, next)
+            pushUndoLocked(s, s.copyHistoryEntry())
+            s.rasterBaseBytes = next.rasterBaseBytes.copyOf()
+            s.vectorLayers = next.vectorLayers.map { JSONObject(it.toString()) }.toMutableList()
+            s.currentBytes = next.currentBytes.copyOf()
+            s.imageWidth = next.imageWidth
+            s.imageHeight = next.imageHeight
+            updateDimsFromBytesLocked(s, s.currentBytes)
             s.revision++
             s.statusBanner = ""
             s.toSnapshot().also { _activeCanvas.value = it }
@@ -575,11 +900,13 @@ class ImageCanvasManager(
         val snap = synchronized(lock) {
             val s = resolveSessionLocked(windowId)
                 ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
-            if (s.currentBytes.contentEquals(s.originalBytes) && s.undoStack.isEmpty()) {
+            if (s.currentBytes.contentEquals(s.originalBytes) && s.vectorLayers.isEmpty() && s.undoStack.isEmpty()) {
                 return ImageCanvasActionResult(true, "Image '${s.title}' is already at its original capture.", s.toSnapshot())
             }
-            pushUndoLocked(s, s.currentBytes)
+            pushUndoLocked(s, s.copyHistoryEntry())
             s.redoStack.clear()
+            s.rasterBaseBytes = s.originalBytes.copyOf()
+            s.vectorLayers.clear()
             s.currentBytes = s.originalBytes.copyOf()
             updateDimsFromBytesLocked(s, s.currentBytes)
             s.revision++
@@ -877,11 +1204,13 @@ class ImageCanvasManager(
 
             val updated = synchronized(lock) {
                 val s = session ?: return@withContext ImageCanvasActionResult(false, "Image canvas closed.")
-                pushUndoLocked(s, s.currentBytes)
+                pushUndoLocked(s, s.copyHistoryEntry())
                 s.redoStack.clear()
                 s.source = if (isScreen) "screen" else "camera"
                 s.cameraLens = nextLens
                 s.originalBytes = normalizedBytes.copyOf()
+                s.rasterBaseBytes = normalizedBytes.copyOf()
+                s.vectorLayers.clear()
                 s.currentBytes = normalizedBytes.copyOf()
                 s.imageWidth = imgW
                 s.imageHeight = imgH
@@ -913,18 +1242,18 @@ class ImageCanvasManager(
         }
     }
 
-    private fun pushUndoLocked(s: MutableSession, bytes: ByteArray) {
+    private fun pushUndoLocked(s: MutableSession, entry: CanvasHistoryEntry) {
         while (s.undoStack.size >= MAX_HISTORY_DEPTH) {
             s.undoStack.removeFirst()
         }
-        s.undoStack.addLast(bytes.copyOf())
+        s.undoStack.addLast(entry)
     }
 
-    private fun pushRedoLocked(s: MutableSession, bytes: ByteArray) {
+    private fun pushRedoLocked(s: MutableSession, entry: CanvasHistoryEntry) {
         while (s.redoStack.size >= MAX_HISTORY_DEPTH) {
             s.redoStack.removeFirst()
         }
-        s.redoStack.addLast(bytes.copyOf())
+        s.redoStack.addLast(entry)
     }
 
     private fun updateDimsFromBytesLocked(s: MutableSession, bytes: ByteArray) {
@@ -1151,11 +1480,14 @@ class ImageCanvasManager(
 }
 
 /**
- * Custom Stark dark-glass system-wide floating Image Canvas window:
- * - Drag top header bar OR image (when Draw Mode is OFF) to move smoothly anywhere on screen
+ * Custom Stark dark-glass system-wide floating Image Canvas Studio window (v6.0.0 Phase 5):
+ * - Drag top header bar OR image (when Draw Mode is OFF and zoom == 1x) to move smoothly anywhere on screen
  * - Drag tactile 32dp×32dp bottom-right corner handle to resize live
- * - Toggle Draw Mode + 6 color swatch pills to draw directly onto the image with live preview
- * - Compact toolbar: Draw, Rotate 90°, Undo, Redo, Retake, Front/Rear Lens switch, Save PNG, Minimize, Close
+ * - Pinch Zoom (1x..4x) + pan while zoomed + double-tap reset zoom
+ * - Before/After Compare (`👁`) toggle/hold to peek at the original unedited capture
+ * - Expanded Draw Studio Mode: interactive tools (`Freehand`, `Arrow`, `Rect`, `Circle`, `Text`, `Eraser`, `Select`),
+ *   brush picker (`Marker`, `Pen`, `Hi-Lite`, `Neon`, `Pencil`, `Airbrush`, `Calligraphy`), stroke size cycle,
+ *   8 color swatches, and direct vector shape selection, drag-to-move, & delete!
  * - Minimizes cleanly to a tiny draggable thumbnail pill; tap pill to expand back!
  */
 @SuppressLint("ViewConstructor")
@@ -1176,9 +1508,43 @@ class JarvisImageCanvasWindowView(
     private var currentTheme: HudColorTheme = HudColorTheme.JARVIS_AMBER
     private var lastDecodedRevision: Int = -1
     private var decodedBitmap: Bitmap? = null
+    private var decodedOriginalBitmap: Bitmap? = null
+    private var lastOriginalHash: Int = 0
 
     private var drawModeEnabled: Boolean = false
+    private var compareOriginalActive: Boolean = false
+    private var activeTool: CanvasDrawTool = CanvasDrawTool.FREEHAND
+    private var selectedBrushIndex: Int = 0
+    private var selectedStrokeIndex: Int = 1
     private var selectedColorIndex: Int = 0
+    private var selectedShapeId: String? = null
+    private var noteCounter: Int = 1
+
+    private val studioBrushes = listOf(
+        DrawBrush.MARKER to "Marker",
+        DrawBrush.PEN to "Pen",
+        DrawBrush.HIGHLIGHTER to "Hi-Lite",
+        DrawBrush.NEON to "Neon",
+        DrawBrush.PENCIL to "Pencil",
+        DrawBrush.AIRBRUSH to "Airbrush",
+        DrawBrush.CALLIGRAPHY to "Callig"
+    )
+    private val strokeSizes = listOf(
+        "S" to 3.2f,
+        "M" to 6.5f,
+        "L" to 13f,
+        "XL" to 24f
+    )
+    private val colorSwatches = listOf(
+        "#F0B44C" to "Amber",
+        "#EF4444" to "Red",
+        "#38BDF8" to "Cyan",
+        "#10B981" to "Emerald",
+        "#FDE047" to "Yellow",
+        "#F472B6" to "Pink",
+        "#F8FAFC" to "White",
+        "#0F172A" to "Black"
+    )
 
     // Full card container
     private val expandedCard: FrameLayout
@@ -1190,10 +1556,17 @@ class JarvisImageCanvasWindowView(
     private val sourceBadgeBg: GradientDrawable
     private val canvasImageView: InteractiveCanvasImageView
     private val statusPillView: TextView
-    private val swatchRow: LinearLayout
+    private val compareBadgeView: TextView
+    private val drawStudioContainer: LinearLayout
+    private val toolBtnMap = LinkedHashMap<CanvasDrawTool, Pair<TextView, GradientDrawable>>()
+    private val deleteSelectedBtn: TextView
+    private val brushCycleBtn: TextView
+    private val sizeCycleBtn: TextView
     private val swatchViews = mutableListOf<View>()
     private val drawToggleBtn: TextView
     private val drawToggleBg: GradientDrawable
+    private val compareBtn: TextView
+    private val compareBtnBg: GradientDrawable
     private val undoBtn: TextView
     private val redoBtn: TextView
     private val lensSwitchBtn: TextView
@@ -1204,15 +1577,6 @@ class JarvisImageCanvasWindowView(
     private val minimizedBg: GradientDrawable
     private val miniThumbView: ImageView
     private val miniTitleView: TextView
-
-    private val colorSwatches = listOf(
-        "#F0B44C" to "Amber",
-        "#EF4444" to "Red",
-        "#38BDF8" to "Cyan",
-        "#10B981" to "Emerald",
-        "#F8FAFC" to "White",
-        "#0F172A" to "Black"
-    )
 
     init {
         val pad = (2f * density).roundToInt()
@@ -1297,7 +1661,7 @@ class JarvisImageCanvasWindowView(
         headerBar.addView(closeBtn)
         contentCol.addView(headerBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // 2. Center Interactive Image Canvas Frame
+        // 2. Center Interactive Image Canvas Frame (supports Pinch Zoom 1x..4x, Compare, Vector Select/Drag, Shape Tools)
         val imageStage = FrameLayout(context).apply {
             setBackgroundColor(0xFF04060A.toInt())
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -1306,13 +1670,89 @@ class JarvisImageCanvasWindowView(
         canvasImageView = InteractiveCanvasImageView(
             context = context,
             isDrawModeProvider = { drawModeEnabled },
+            activeToolProvider = { activeTool },
             activeColorProvider = { ImageCanvasEngine.parseColorArgb(colorSwatches[selectedColorIndex].first) },
+            activeStrokeDpProvider = { currentStrokeWidthDp() },
+            vectorShapesProvider = { manager.listVectorShapes() },
+            selectedShapeIdProvider = { selectedShapeId },
+            onSelectShape = { id ->
+                selectedShapeId = id
+                refreshSelectionUi()
+            },
+            onMoveSelectedShape = { id, dx, dy ->
+                manager.commitUserVectorPatch(DrawingShapePatch(action = "move", shapeId = id, dx = dx, dy = dy))
+            },
             onStrokeCompleted = { pts ->
-                manager.commitUserStroke(pts, colorSwatches[selectedColorIndex].first, DrawBrush.MARKER, 6.5f)
+                val brush = if (activeTool == CanvasDrawTool.ERASER) DrawBrush.ERASER else studioBrushes[selectedBrushIndex].first
+                manager.commitUserStroke(pts, colorSwatches[selectedColorIndex].first, brush, currentStrokeWidthDp())
+            },
+            onTwoPointShapeCompleted = { tool, x1, y1, x2, y2 ->
+                val hex = colorSwatches[selectedColorIndex].first
+                val brush = studioBrushes[selectedBrushIndex].first
+                val sw = currentStrokeWidthDp().toDouble()
+                val sx = (x1 * 1000f).roundToInt(); val sy = (y1 * 1000f).roundToInt()
+                val ex = (x2 * 1000f).roundToInt(); val ey = (y2 * 1000f).roundToInt()
+                val shapeObj = when (tool) {
+                    CanvasDrawTool.ARROW -> JSONObject()
+                        .put("op", "draw").put("shape", "arrow")
+                        .put("x1", sx).put("y1", sy).put("x2", ex).put("y2", ey)
+                        .put("color", hex).put("brush", brush.wireName).put("stroke_width", sw)
+                    CanvasDrawTool.RECT -> JSONObject()
+                        .put("op", "draw").put("shape", "rounded_rect")
+                        .put("x1", sx).put("y1", sy).put("x2", ex).put("y2", ey)
+                        .put("color", hex).put("brush", brush.wireName).put("stroke_width", sw)
+                    CanvasDrawTool.CIRCLE -> {
+                        val cx = ((x1 + x2) * 500f).roundToInt()
+                        val cy = ((y1 + y2) * 500f).roundToInt()
+                        val rx = (abs(x2 - x1) * 500f).roundToInt().coerceAtLeast(24)
+                        val ry = (abs(y2 - y1) * 500f).roundToInt().coerceAtLeast(24)
+                        JSONObject()
+                            .put("op", "draw").put("shape", "ellipse")
+                            .put("x", cx).put("y", cy).put("rx", rx).put("ry", ry)
+                            .put("color", hex).put("brush", brush.wireName).put("stroke_width", sw)
+                    }
+                    else -> null
+                }
+                if (shapeObj != null) {
+                    manager.commitUserShape(shapeObj, brush)
+                }
+            },
+            onTextTapPlaced = { nx, ny ->
+                val hex = colorSwatches[selectedColorIndex].first
+                val idx = noteCounter++
+                val textObj = JSONObject()
+                    .put("op", "draw").put("shape", "text")
+                    .put("text", "Note $idx")
+                    .put("x", (nx * 1000f).roundToInt())
+                    .put("y", (ny * 1000f).roundToInt())
+                    .put("color", hex)
+                    .put("badge", true)
+                manager.commitUserShape(textObj, DrawBrush.MARKER)
             },
             dragFallbackListener = createWindowDragTouchListener(allowTapRestore = false)
         )
         imageStage.addView(canvasImageView, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        compareBadgeView = TextView(context).apply {
+            text = "ORIGINAL"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(0xFFFFF3D6.toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 10f * density
+                setColor(0xCC080C14.toInt())
+                setStroke((1f * density).roundToInt().coerceAtLeast(1), 0xCCF0B44C.toInt())
+            }
+            setPadding((8f * density).roundToInt(), (3f * density).roundToInt(), (8f * density).roundToInt(), (3f * density).roundToInt())
+            visibility = View.GONE
+            layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.START
+                leftMargin = (8f * density).roundToInt()
+                topMargin = (8f * density).roundToInt()
+            }
+        }
+        imageStage.addView(compareBadgeView)
 
         statusPillView = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
@@ -1334,17 +1774,74 @@ class JarvisImageCanvasWindowView(
         imageStage.addView(statusPillView)
         contentCol.addView(imageStage)
 
-        // 3. Draw Mode Color Swatch Strip (shown only when Draw Mode is ON)
-        swatchRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(0x28000000)
-            setPadding((8f * density).roundToInt(), (4f * density).roundToInt(), (8f * density).roundToInt(), (4f * density).roundToInt())
+        // 3. Expanded Draw Mode Studio Controls (2 compact rows, shown when Draw Mode is ON)
+        drawStudioContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0x32000000)
             visibility = View.GONE
         }
-        val swatchSize = (20f * density).roundToInt()
-        val swatchGap = (7f * density).roundToInt()
-        colorSwatches.forEachIndexed { idx, (hex, label) ->
+
+        // Row 3a: Interactive Tools (`Freehand`, `Arrow`, `Rect`, `Circle`, `Text`, `Eraser`, `Select`) + Selected Delete
+        val toolScroller = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val toolRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((6f * density).roundToInt(), (4f * density).roundToInt(), (6f * density).roundToInt(), (2f * density).roundToInt())
+        }
+        for (tool in CanvasDrawTool.entries) {
+            val bg = createToolbarChipBg(active = tool == activeTool)
+            val btn = createToolbarButton(tool.label, "Select ${tool.label} tool", bg) {
+                activeTool = tool
+                if (tool != CanvasDrawTool.SELECT) {
+                    selectedShapeId = null
+                }
+                refreshStudioToolUi()
+            }
+            toolBtnMap[tool] = btn to bg
+            toolRow.addView(btn)
+        }
+        deleteSelectedBtn = createToolbarButton("🗑", "Delete selected shape") {
+            val sid = selectedShapeId
+            if (!sid.isNullOrBlank()) {
+                selectedShapeId = null
+                refreshSelectionUi()
+                manager.commitUserVectorPatch(DrawingShapePatch(action = "delete", shapeId = sid))
+            }
+        }.apply {
+            visibility = View.GONE
+            setTextColor(0xFFFCA5A5.toInt())
+        }
+        toolRow.addView(deleteSelectedBtn)
+        toolScroller.addView(toolRow)
+        drawStudioContainer.addView(toolScroller)
+
+        // Row 3b: Brush picker + Stroke size cycle + 8 Color Swatches
+        val styleScroller = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val styleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((6f * density).roundToInt(), (2f * density).roundToInt(), (6f * density).roundToInt(), (4f * density).roundToInt())
+        }
+        brushCycleBtn = createToolbarButton("Marker", "Cycle studio brush") {
+            selectedBrushIndex = (selectedBrushIndex + 1) % studioBrushes.size
+            brushCycleBtn.text = studioBrushes[selectedBrushIndex].second
+        }
+        sizeCycleBtn = createToolbarButton("M", "Cycle stroke width") {
+            selectedStrokeIndex = (selectedStrokeIndex + 1) % strokeSizes.size
+            sizeCycleBtn.text = strokeSizes[selectedStrokeIndex].first
+        }
+        styleRow.addView(brushCycleBtn)
+        styleRow.addView(sizeCycleBtn)
+
+        val swatchSize = (18f * density).roundToInt()
+        val swatchGap = (5f * density).roundToInt()
+        colorSwatches.forEachIndexed { idx, (_, label) ->
             val v = View(context).apply {
                 contentDescription = "Ink color $label"
                 layoutParams = LinearLayout.LayoutParams(swatchSize, swatchSize).apply {
@@ -1357,12 +1854,14 @@ class JarvisImageCanvasWindowView(
                 }
             }
             swatchViews.add(v)
-            swatchRow.addView(v)
+            styleRow.addView(v)
         }
         refreshSwatchSelection()
-        contentCol.addView(swatchRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        styleScroller.addView(styleRow)
+        drawStudioContainer.addView(styleScroller)
+        contentCol.addView(drawStudioContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // 4. Compact Bottom Stark Toolbar (leaves 28dp right clearance for corner resize grip)
+        // 4. Compact Bottom Stark Toolbar (leaves 32dp right clearance for corner resize grip)
         val toolbarScroller = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -1375,10 +1874,23 @@ class JarvisImageCanvasWindowView(
         }
 
         drawToggleBg = createToolbarChipBg(active = false)
-        drawToggleBtn = createToolbarButton("Draw", "Toggle finger drawing", drawToggleBg) {
+        drawToggleBtn = createToolbarButton("Draw", "Toggle studio drawing tools", drawToggleBg) {
             drawModeEnabled = !drawModeEnabled
-            swatchRow.visibility = if (drawModeEnabled) View.VISIBLE else View.GONE
+            if (!drawModeEnabled) selectedShapeId = null
+            drawStudioContainer.visibility = if (drawModeEnabled) View.VISIBLE else View.GONE
             refreshDrawToggleVisual()
+            refreshStudioToolUi()
+        }
+        compareBtnBg = createToolbarChipBg(active = false)
+        compareBtn = createToolbarButton("👁", "Compare with original capture", compareBtnBg) {
+            compareOriginalActive = !compareOriginalActive
+            applyCompareDisplay()
+        }.apply {
+            setOnLongClickListener {
+                compareOriginalActive = true
+                applyCompareDisplay()
+                true
+            }
         }
         val rotateBtn = createToolbarButton("↻", "Rotate 90 degrees") { onRotate90Requested() }
         undoBtn = createToolbarButton("↶", "Undo") { manager.undo() }
@@ -1388,6 +1900,7 @@ class JarvisImageCanvasWindowView(
         val saveBtn = createToolbarButton("Save", "Save PNG to Gallery") { onSaveRequested() }
 
         toolbarRow.addView(drawToggleBtn)
+        toolbarRow.addView(compareBtn)
         toolbarRow.addView(rotateBtn)
         toolbarRow.addView(undoBtn)
         toolbarRow.addView(redoBtn)
@@ -1461,6 +1974,14 @@ class JarvisImageCanvasWindowView(
         minimizedPill.addView(expandHint)
         minimizedPill.addView(miniClose)
         addView(minimizedPill, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        refreshStudioToolUi()
+    }
+
+    private fun currentStrokeWidthDp(): Float {
+        val base = strokeSizes[selectedStrokeIndex].second
+        return if (studioBrushes[selectedBrushIndex].first == DrawBrush.HIGHLIGHTER) {
+            (base * 2.2f).coerceIn(14f, 44f)
+        } else base
     }
 
     fun renderSnapshot(snap: ImageCanvasSnapshot, theme: HudColorTheme) {
@@ -1477,6 +1998,7 @@ class JarvisImageCanvasWindowView(
         sourceBadgeView.setTextColor(highlight)
         resizeGripView.setAccentColor(accent)
         refreshDrawToggleVisual()
+        refreshStudioToolUi()
 
         titleView.text = snap.title
         miniTitleView.text = snap.title
@@ -1494,6 +2016,11 @@ class JarvisImageCanvasWindowView(
         redoBtn.alpha = if (snap.canRedo) 1f else 0.36f
         redoBtn.isEnabled = snap.canRedo
 
+        if (selectedShapeId != null && selectedShapeId !in snap.vectorShapeIds) {
+            selectedShapeId = null
+            refreshSelectionUi()
+        }
+
         if (snap.statusBanner.isNotBlank()) {
             statusPillView.text = snap.statusBanner
             statusPillView.visibility = View.VISIBLE
@@ -1509,6 +2036,19 @@ class JarvisImageCanvasWindowView(
             expandedCard.visibility = View.VISIBLE
         }
 
+        val origHash = snap.originalBytes.contentHashCode()
+        if (origHash != lastOriginalHash) {
+            lastOriginalHash = origHash
+            val nextOrig = runCatching {
+                BitmapFactory.decodeByteArray(snap.originalBytes, 0, snap.originalBytes.size)
+            }.getOrNull()
+            if (nextOrig != null) {
+                val oldOrig = decodedOriginalBitmap
+                decodedOriginalBitmap = nextOrig
+                if (oldOrig != null && oldOrig !== nextOrig && !oldOrig.isRecycled) oldOrig.recycle()
+            }
+        }
+
         if (snap.revision != lastDecodedRevision) {
             lastDecodedRevision = snap.revision
             val nextBmp = runCatching {
@@ -1517,12 +2057,30 @@ class JarvisImageCanvasWindowView(
             if (nextBmp != null) {
                 val old = decodedBitmap
                 decodedBitmap = nextBmp
-                canvasImageView.setDisplayBitmap(nextBmp)
                 miniThumbView.setImageBitmap(nextBmp)
+                applyCompareDisplay()
                 if (old != null && old !== nextBmp && !old.isRecycled) {
                     old.recycle()
                 }
             }
+        } else {
+            canvasImageView.invalidate()
+        }
+    }
+
+    private fun applyCompareDisplay() {
+        val accent = currentTheme.primaryArgb
+        if (compareOriginalActive && decodedOriginalBitmap != null) {
+            canvasImageView.setDisplayBitmap(decodedOriginalBitmap)
+            compareBadgeView.visibility = View.VISIBLE
+            compareBtnBg.setColor(ImageCanvasEngine.withAlpha(accent, 195))
+            compareBtn.setTextColor(0xFF080A0E.toInt())
+        } else {
+            compareOriginalActive = false
+            canvasImageView.setDisplayBitmap(decodedBitmap)
+            compareBadgeView.visibility = View.GONE
+            compareBtnBg.setColor(0x28FFFFFF)
+            compareBtn.setTextColor(0xFFF4F7FB.toInt())
         }
     }
 
@@ -1531,7 +2089,10 @@ class JarvisImageCanvasWindowView(
         miniThumbView.setImageBitmap(null)
         decodedBitmap?.let { if (!it.isRecycled) it.recycle() }
         decodedBitmap = null
+        decodedOriginalBitmap?.let { if (!it.isRecycled) it.recycle() }
+        decodedOriginalBitmap = null
         lastDecodedRevision = -1
+        lastOriginalHash = 0
     }
 
     private fun refreshDrawToggleVisual() {
@@ -1545,6 +2106,33 @@ class JarvisImageCanvasWindowView(
             drawToggleBg.setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x44FFFFFF)
             drawToggleBtn.setTextColor(0xFFF4F7FB.toInt())
         }
+    }
+
+    private fun refreshStudioToolUi() {
+        val accent = currentTheme.primaryArgb
+        for ((tool, pair) in toolBtnMap) {
+            val (btn, bg) = pair
+            val active = tool == activeTool
+            if (active) {
+                bg.setColor(ImageCanvasEngine.withAlpha(accent, 200))
+                bg.setStroke((1f * density).roundToInt().coerceAtLeast(1), currentTheme.accentArgb)
+                btn.setTextColor(0xFF080A0E.toInt())
+            } else {
+                bg.setColor(0x24FFFFFF)
+                bg.setStroke((0.8f * density).roundToInt().coerceAtLeast(1), 0x40FFFFFF)
+                btn.setTextColor(0xFFF4F7FB.toInt())
+            }
+        }
+        refreshSelectionUi()
+    }
+
+    private fun refreshSelectionUi() {
+        deleteSelectedBtn.visibility = if (drawModeEnabled && activeTool == CanvasDrawTool.SELECT && !selectedShapeId.isNullOrBlank()) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        canvasImageView.invalidate()
     }
 
     private fun refreshSwatchSelection() {
@@ -1600,12 +2188,12 @@ class JarvisImageCanvasWindowView(
         text = label
         contentDescription = desc
         gravity = Gravity.CENTER
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         setTextColor(0xFFF4F7FB.toInt())
         background = bg
-        minWidth = (28f * density).roundToInt()
-        setPadding((7f * density).roundToInt(), (4f * density).roundToInt(), (7f * density).roundToInt(), (4f * density).roundToInt())
+        minWidth = (26f * density).roundToInt()
+        setPadding((6.5f * density).roundToInt(), (3.5f * density).roundToInt(), (6.5f * density).roundToInt(), (3.5f * density).roundToInt())
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = (4f * density).roundToInt()
         }
@@ -1733,14 +2321,22 @@ class JarvisImageCanvasWindowView(
     }
 
     /**
-     * Renders the active canvas bitmap with exact FIT_CENTER geometry, live finger drawing preview
-     * when Draw Mode is ON, and transparent window-drag forwarding when Draw Mode is OFF.
+     * Renders the active canvas bitmap with Pinch Zoom (1x..4x), double-tap zoom reset, live shape &
+     * freehand preview, direct vector shape selection/drag bounding box, and window-drag fallback.
      */
     private class InteractiveCanvasImageView(
         context: Context,
         private val isDrawModeProvider: () -> Boolean,
+        private val activeToolProvider: () -> CanvasDrawTool,
         private val activeColorProvider: () -> Int,
+        private val activeStrokeDpProvider: () -> Float,
+        private val vectorShapesProvider: () -> List<NormalizedCanvasShape>,
+        private val selectedShapeIdProvider: () -> String?,
+        private val onSelectShape: (String?) -> Unit,
+        private val onMoveSelectedShape: (shapeId: String, dx01: Float, dy01: Float) -> Unit,
         private val onStrokeCompleted: (List<Pair<Float, Float>>) -> Unit,
+        private val onTwoPointShapeCompleted: (tool: CanvasDrawTool, x1: Float, y1: Float, x2: Float, y2: Float) -> Unit,
+        private val onTextTapPlaced: (nx: Float, ny: Float) -> Unit,
         private val dragFallbackListener: OnTouchListener
     ) : View(context) {
 
@@ -1754,9 +2350,60 @@ class JarvisImageCanvasWindowView(
             strokeJoin = Paint.Join.ROUND
             strokeWidth = 5.5f * density
         }
+        private val selectBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f * density
+            color = 0xFF38BDF8.toInt()
+            pathEffect = DashPathEffect(floatArrayOf(8f * density, 5f * density), 0f)
+        }
+
+        // Pinch Zoom (1x..4x) + pan state
+        private var zoomScale: Float = 1f
+        private var panX: Float = 0f
+        private var panY: Float = 0f
+        private var lastPanTouchX: Float = 0f
+        private var lastPanTouchY: Float = 0f
+        private var isPanningZoomed: Boolean = false
+
+        // Drawing / vector drag state
         private val activeNormPoints = mutableListOf<Pair<Float, Float>>()
         private val previewPath = Path()
         private var drawingActive = false
+        private var startNormX = 0f
+        private var startNormY = 0f
+        private var curNormX = 0f
+        private var curNormY = 0f
+        private var draggingSelectedShapeId: String? = null
+        private var dragDeltaNormX = 0f
+        private var dragDeltaNormY = 0f
+
+        private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val next = (zoomScale * detector.scaleFactor).coerceIn(1f, 4f)
+                zoomScale = next
+                if (zoomScale <= 1.02f) {
+                    zoomScale = 1f
+                    panX = 0f
+                    panY = 0f
+                } else {
+                    clampPan()
+                }
+                drawingActive = false
+                activeNormPoints.clear()
+                invalidate()
+                return true
+            }
+        })
+
+        private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                zoomScale = 1f
+                panX = 0f
+                panY = 0f
+                invalidate()
+                return true
+            }
+        })
 
         fun setDisplayBitmap(bmp: Bitmap?) {
             bitmap = bmp
@@ -1783,76 +2430,254 @@ class JarvisImageCanvasWindowView(
             val left = (width - dw) * 0.5f
             val top = (height - dh) * 0.5f
             imageDestRect.set(left, top, left + dw, top + dh)
+            clampPan()
+        }
+
+        private fun clampPan() {
+            val maxPanX = ((width * (zoomScale - 1f)) * 0.5f).coerceAtLeast(0f)
+            val maxPanY = ((height * (zoomScale - 1f)) * 0.5f).coerceAtLeast(0f)
+            panX = panX.coerceIn(-maxPanX, maxPanX)
+            panY = panY.coerceIn(-maxPanY, maxPanY)
+        }
+
+        private fun viewToNormalized(vx: Float, vy: Float): Pair<Float, Float> {
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val unzoomX = (vx - cx - panX) / zoomScale + cx
+            val unzoomY = (vy - cy - panY) / zoomScale + cy
+            val nx = ((unzoomX - imageDestRect.left) / imageDestRect.width()).coerceIn(0f, 1f)
+            val ny = ((unzoomY - imageDestRect.top) / imageDestRect.height()).coerceIn(0f, 1f)
+            return nx to ny
         }
 
         override fun onDraw(canvas: Canvas) {
             val bmp = bitmap
-            if (bmp != null && !bmp.isRecycled && !imageDestRect.isEmpty) {
-                canvas.drawBitmap(bmp, null, imageDestRect, bitmapPaint)
-            }
-            if (drawingActive && activeNormPoints.isNotEmpty() && !imageDestRect.isEmpty) {
-                previewPath.reset()
-                val p0 = activeNormPoints[0]
-                previewPath.moveTo(
-                    imageDestRect.left + p0.first * imageDestRect.width(),
-                    imageDestRect.top + p0.second * imageDestRect.height()
-                )
-                for (i in 1 until activeNormPoints.size) {
-                    val p = activeNormPoints[i]
-                    previewPath.lineTo(
-                        imageDestRect.left + p.first * imageDestRect.width(),
-                        imageDestRect.top + p.second * imageDestRect.height()
+            if (bmp == null || bmp.isRecycled || imageDestRect.isEmpty) return
+
+            canvas.save()
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            canvas.translate(cx + panX, cy + panY)
+            canvas.scale(zoomScale, zoomScale)
+            canvas.translate(-cx, -cy)
+
+            canvas.drawBitmap(bmp, null, imageDestRect, bitmapPaint)
+
+            // Selected vector shape bounding box overlay (Select/Move mode)
+            val selId = selectedShapeIdProvider()
+            if (isDrawModeProvider() && activeToolProvider() == CanvasDrawTool.SELECT && !selId.isNullOrBlank()) {
+                val target = vectorShapesProvider().firstOrNull { it.id == selId }
+                if (target != null) {
+                    val b = DrawingStudioHelper.computeNormalizedShapeBounds01(target)
+                    val dx = if (draggingSelectedShapeId == selId) dragDeltaNormX else 0f
+                    val dy = if (draggingSelectedShapeId == selId) dragDeltaNormY else 0f
+                    val r = RectF(
+                        imageDestRect.left + (b[0] + dx) * imageDestRect.width() - 4f * density,
+                        imageDestRect.top + (b[1] + dy) * imageDestRect.height() - 4f * density,
+                        imageDestRect.left + (b[2] + dx) * imageDestRect.width() + 4f * density,
+                        imageDestRect.top + (b[3] + dy) * imageDestRect.height() + 4f * density
                     )
+                    canvas.drawRoundRect(r, 6f * density, 6f * density, selectBoxPaint)
                 }
-                previewPaint.color = activeColorProvider()
-                canvas.drawPath(previewPath, previewPaint)
             }
+
+            // Live drawing preview
+            if (drawingActive) {
+                val tool = activeToolProvider()
+                previewPaint.strokeWidth = (activeStrokeDpProvider() * density * 0.65f).coerceIn(2f * density, 24f * density)
+                previewPaint.color = if (tool == CanvasDrawTool.ERASER) 0xAAEF4444.toInt() else activeColorProvider()
+                when (tool) {
+                    CanvasDrawTool.FREEHAND, CanvasDrawTool.ERASER -> {
+                        if (activeNormPoints.isNotEmpty()) {
+                            previewPath.reset()
+                            val p0 = activeNormPoints[0]
+                            previewPath.moveTo(
+                                imageDestRect.left + p0.first * imageDestRect.width(),
+                                imageDestRect.top + p0.second * imageDestRect.height()
+                            )
+                            for (i in 1 until activeNormPoints.size) {
+                                val p = activeNormPoints[i]
+                                previewPath.lineTo(
+                                    imageDestRect.left + p.first * imageDestRect.width(),
+                                    imageDestRect.top + p.second * imageDestRect.height()
+                                )
+                            }
+                            canvas.drawPath(previewPath, previewPaint)
+                        }
+                    }
+                    CanvasDrawTool.ARROW -> {
+                        val sx = imageDestRect.left + startNormX * imageDestRect.width()
+                        val sy = imageDestRect.top + startNormY * imageDestRect.height()
+                        val ex = imageDestRect.left + curNormX * imageDestRect.width()
+                        val ey = imageDestRect.top + curNormY * imageDestRect.height()
+                        canvas.drawLine(sx, sy, ex, ey, previewPaint)
+                    }
+                    CanvasDrawTool.RECT -> {
+                        val l = imageDestRect.left + min(startNormX, curNormX) * imageDestRect.width()
+                        val r = imageDestRect.left + kotlin.math.max(startNormX, curNormX) * imageDestRect.width()
+                        val t = imageDestRect.top + min(startNormY, curNormY) * imageDestRect.height()
+                        val b = imageDestRect.top + kotlin.math.max(startNormY, curNormY) * imageDestRect.height()
+                        canvas.drawRoundRect(RectF(l, t, r, b), 8f * density, 8f * density, previewPaint)
+                    }
+                    CanvasDrawTool.CIRCLE -> {
+                        val l = imageDestRect.left + min(startNormX, curNormX) * imageDestRect.width()
+                        val r = imageDestRect.left + kotlin.math.max(startNormX, curNormX) * imageDestRect.width()
+                        val t = imageDestRect.top + min(startNormY, curNormY) * imageDestRect.height()
+                        val b = imageDestRect.top + kotlin.math.max(startNormY, curNormY) * imageDestRect.height()
+                        canvas.drawOval(RectF(l, t, r, b), previewPaint)
+                    }
+                    else -> Unit
+                }
+            }
+            canvas.restore()
         }
 
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(event: MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(event)
+            gestureDetector.onTouchEvent(event)
+            if (scaleDetector.isInProgress || event.pointerCount >= 2) {
+                drawingActive = false
+                draggingSelectedShapeId = null
+                return true
+            }
+
             if (!isDrawModeProvider()) {
+                if (zoomScale > 1.02f) {
+                    // Pan inside zoomed canvas when Draw Mode is OFF
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            lastPanTouchX = event.x
+                            lastPanTouchY = event.y
+                            isPanningZoomed = true
+                            return true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (isPanningZoomed) {
+                                panX += event.x - lastPanTouchX
+                                panY += event.y - lastPanTouchY
+                                lastPanTouchX = event.x
+                                lastPanTouchY = event.y
+                                clampPan()
+                                invalidate()
+                            }
+                            return true
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            isPanningZoomed = false
+                            return true
+                        }
+                    }
+                    return true
+                }
                 return dragFallbackListener.onTouch(this, event)
             }
             if (imageDestRect.isEmpty) return true
 
-            val nx = ((event.x - imageDestRect.left) / imageDestRect.width()).coerceIn(0f, 1f)
-            val ny = ((event.y - imageDestRect.top) / imageDestRect.height()).coerceIn(0f, 1f)
+            val (nx, ny) = viewToNormalized(event.x, event.y)
+            val tool = activeToolProvider()
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    activeNormPoints.clear()
-                    activeNormPoints.add(nx to ny)
-                    drawingActive = true
-                    invalidate()
+                    startNormX = nx; startNormY = ny
+                    curNormX = nx; curNormY = ny
+                    when (tool) {
+                        CanvasDrawTool.SELECT -> {
+                            val hit = vectorShapesProvider().lastOrNull { s ->
+                                DrawingStudioHelper.hitTestNormalizedShape(s, nx, ny, tolerance = 0.055f)
+                            }
+                            onSelectShape(hit?.id)
+                            draggingSelectedShapeId = hit?.id
+                            dragDeltaNormX = 0f
+                            dragDeltaNormY = 0f
+                            invalidate()
+                        }
+                        CanvasDrawTool.TEXT -> {
+                            onTextTapPlaced(nx, ny)
+                        }
+                        CanvasDrawTool.FREEHAND, CanvasDrawTool.ERASER -> {
+                            activeNormPoints.clear()
+                            activeNormPoints.add(nx to ny)
+                            drawingActive = true
+                            invalidate()
+                        }
+                        CanvasDrawTool.ARROW, CanvasDrawTool.RECT, CanvasDrawTool.CIRCLE -> {
+                            drawingActive = true
+                            invalidate()
+                        }
+                    }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (drawingActive) {
-                        val last = activeNormPoints.lastOrNull()
-                        if (last == null || abs(last.first - nx) > 0.004f || abs(last.second - ny) > 0.004f) {
-                            if (activeNormPoints.size < ImageCanvasEngine.MAX_DRAW_POINTS) {
-                                activeNormPoints.add(nx to ny)
+                    curNormX = nx; curNormY = ny
+                    when (tool) {
+                        CanvasDrawTool.SELECT -> {
+                            if (draggingSelectedShapeId != null) {
+                                dragDeltaNormX = nx - startNormX
+                                dragDeltaNormY = ny - startNormY
+                                invalidate()
                             }
                         }
-                        invalidate()
+                        CanvasDrawTool.FREEHAND, CanvasDrawTool.ERASER -> {
+                            if (drawingActive) {
+                                val last = activeNormPoints.lastOrNull()
+                                if (last == null || abs(last.first - nx) > 0.004f || abs(last.second - ny) > 0.004f) {
+                                    if (activeNormPoints.size < ImageCanvasEngine.MAX_DRAW_POINTS) {
+                                        activeNormPoints.add(nx to ny)
+                                    }
+                                }
+                                invalidate()
+                            }
+                        }
+                        CanvasDrawTool.ARROW, CanvasDrawTool.RECT, CanvasDrawTool.CIRCLE -> {
+                            if (drawingActive) invalidate()
+                        }
+                        else -> Unit
                     }
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (drawingActive) {
-                        activeNormPoints.add(nx to ny)
-                        val committed = activeNormPoints.toList()
-                        activeNormPoints.clear()
-                        drawingActive = false
-                        invalidate()
-                        onStrokeCompleted(committed)
+                    curNormX = nx; curNormY = ny
+                    when (tool) {
+                        CanvasDrawTool.SELECT -> {
+                            val sid = draggingSelectedShapeId
+                            if (sid != null && (abs(dragDeltaNormX) > 0.008f || abs(dragDeltaNormY) > 0.008f)) {
+                                onMoveSelectedShape(sid, dragDeltaNormX, dragDeltaNormY)
+                            }
+                            draggingSelectedShapeId = null
+                            dragDeltaNormX = 0f
+                            dragDeltaNormY = 0f
+                            invalidate()
+                        }
+                        CanvasDrawTool.FREEHAND, CanvasDrawTool.ERASER -> {
+                            if (drawingActive) {
+                                activeNormPoints.add(nx to ny)
+                                val committed = activeNormPoints.toList()
+                                activeNormPoints.clear()
+                                drawingActive = false
+                                invalidate()
+                                onStrokeCompleted(committed)
+                            }
+                        }
+                        CanvasDrawTool.ARROW, CanvasDrawTool.RECT, CanvasDrawTool.CIRCLE -> {
+                            if (drawingActive) {
+                                drawingActive = false
+                                invalidate()
+                                if (hypot((curNormX - startNormX).toDouble(), (curNormY - startNormY).toDouble()) > 0.015) {
+                                    onTwoPointShapeCompleted(tool, startNormX, startNormY, curNormX, curNormY)
+                                }
+                            }
+                        }
+                        else -> Unit
                     }
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     activeNormPoints.clear()
                     drawingActive = false
+                    draggingSelectedShapeId = null
+                    dragDeltaNormX = 0f
+                    dragDeltaNormY = 0f
                     invalidate()
                     return true
                 }

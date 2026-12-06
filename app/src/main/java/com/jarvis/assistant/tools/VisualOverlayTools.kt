@@ -11,6 +11,8 @@ import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.assist.DrawBrush
 import com.jarvis.assistant.assist.DrawShape
+import com.jarvis.assistant.assist.DrawingStudioHelper
+import com.jarvis.assistant.assist.ImageCanvasEngine
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
 import com.jarvis.assistant.assist.ProjectionMode
 import com.jarvis.assistant.assist.TextBoxStyle
@@ -370,16 +372,19 @@ object DrawTargetGrounder {
         val prompt = """
             Locate ALL of the following UI elements on this smartphone screenshot in ONE single JSON response:
             $targetListText
+            A translucent 10x10 0..1000 calibration grid (lines & edge ticks at 100..900) is overlaid onto this copy ONLY to help you read exact 0..1000 coordinates.
             Return ONLY a single compact JSON object with NO markdown fences:
             {"targets": {"<exact target name>": {"found": true, "box_2d": [ymin, xmin, ymax, xmax]}}}
             Rules:
             - Keys inside "targets" MUST match each requested target name verbatim.
-            - box_2d is [ymin, xmin, ymax, xmax] normalized from 0 to 1000 (tight bounding box around each element).
+            - box_2d is [ymin, xmin, ymax, xmax] read straight off the 0..1000 calibration grid (tight bounding box around each element).
+            - Ignore the calibration grid lines and tick numbers themselves.
             - If a target is not visible on screen, set {"found": false}.
         """.trimIndent()
 
+        val griddedJpeg = ImageCanvasEngine.overlayCalibrationGridJpeg(jpeg)
         val raw = client.analyzeImage(
-            jpegBytes = jpeg,
+            jpegBytes = griddedJpeg,
             prompt = prompt,
             systemInstruction = "You are a pixel-accurate mobile UI multi-target bounding-box locator. Return strictly valid JSON only."
         )
@@ -450,12 +455,13 @@ class DrawOnScreenTool(
     private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
     private val prepareScreenForPilot: suspend () -> Unit = {},
     private val screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)? = null,
-    private val visionGeneratorOverride: (suspend (decision: ModelRouteDecision, jpeg: ByteArray?, prompt: String, systemInstruction: String) -> String)? = null
+    private val visionGeneratorOverride: (suspend (decision: ModelRouteDecision, jpeg: ByteArray?, prompt: String, systemInstruction: String) -> String)? = null,
+    private val verifyGeneratorOverride: (suspend (previewJpeg: ByteArray, critiquePrompt: String, systemInstruction: String) -> String)? = null
 ) : JarvisTool {
 
     override val spec = ToolSpec(
         name = "draw_on_screen",
-        description = "Draw directly over ANY app on screen with real marker, translucent chisel-tip highlighter, precision pen, or glowing Stark neon brushes (100% click-through, staggered hand-drawn reveal). Pass 'prompt' (with inspect_screen=true) for Vision Scene Marker Artist mode where J.A.R.V.I.S. inspects the live screen and draws scene-aligned circles, underlines, arrows, sketches, or diagrams (automatically routing simple marks to Gemini 4 Hydrogen and complex sketches to Gemini 4 Neon / Carbon), OR pass direct 'shapes_json' for instant 0ms vector drawing with optional target/from_target/to_target Vision grounding.",
+        description = "Draw directly over ANY app on screen with 8 studio brushes (marker, translucent highlighter, precision pen, Stark neon, graphite pencil, soft airbrush, angled calligraphy, eraser) and rich primitives (freehand, arrow, line, rect, circle, text, textbox, callout, polygon, star, bracket/brace, badge_icon, svg_path) — 100% click-through with staggered hand-drawn reveal, calibration-grid Vision precision, semantic shape IDs for follow-up modify_drawing edits, and automatic 2-pass visual self-verification ('Draw -> Inspect -> Refine') on complex drawings. Pass 'prompt' (with inspect_screen=true) for Vision Scene Marker Artist mode OR pass direct 'shapes_json' for instant 0ms vector drawing.",
         params = listOf(
             ToolParam(
                 name = "prompt",
@@ -466,15 +472,15 @@ class DrawOnScreenTool(
             ToolParam(
                 name = "shapes_json",
                 type = "string",
-                description = "Optional direct JSON array (or {\"shapes\":[...]}) of up to 48 shapes for instant 0ms drawing: 'freehand', 'arrow', 'line', 'rect', 'circle', 'text', 'textbox', 'svg_path' in 0..1000 coordinates or with target/from_target/to_target. Supports per-shape 'brush', 'color', 'stroke_width', 'delay_ms', 'dashed', 'fill', 'label', 'box_style', 'title', 'align'.",
+                description = "Optional direct JSON array (or {\"shapes\":[...]}) of up to 96 shapes for instant 0ms drawing: 'freehand', 'arrow', 'line', 'rect', 'circle', 'text', 'textbox', 'callout', 'polygon', 'star', 'bracket'/'brace', 'badge_icon', 'svg_path' in 0..1000 coordinates or with target/from_target/to_target. Supports semantic 'id', 'brush', 'color', 'stroke_width', 'opacity', 'rotation', 'fill', 'fill_gradient', 'shadow', 'arrow_head', 'delay_ms', 'dashed', 'label', 'box_style', 'title', 'align'.",
                 required = false
             ),
             ToolParam(
                 name = "brush",
                 type = "string",
-                description = "Default drawing brush: 'marker' (bold felt-tip, default), 'highlighter' (wide semi-transparent chisel-tip keeping underlying text readable), 'pen' (crisp precision ink), or 'neon' (glowing Stark holographic laser).",
+                description = "Default drawing brush: 'marker' (bold felt-tip, default), 'highlighter' (wide translucent chisel-tip), 'pen' (crisp precision ink), 'neon' (glowing Stark laser), 'pencil' (textured graphite), 'airbrush' (soft feathered shading), 'calligraphy' (angled chisel-nib), or 'eraser'.",
                 required = false,
-                enumValues = listOf("marker", "highlighter", "pen", "neon")
+                enumValues = listOf("marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser")
             ),
             ToolParam(
                 name = "inspect_screen",
@@ -488,6 +494,12 @@ class DrawOnScreenTool(
                 description = "Model tier hint for prompt mode: 'auto' (default: Hydrogen for quick marks, Neon for sketches/diagrams, Carbon for frontier), 'simple', 'complex', or 'frontier'.",
                 required = false,
                 enumValues = listOf("auto", "simple", "complex", "frontier")
+            ),
+            ToolParam(
+                name = "verify",
+                type = "boolean",
+                description = "Optional 2-pass visual self-verification ('Draw -> Inspect -> Refine'): renders Pass 1 onto a temporary off-screen copy and asks Gemini Vision to critique alignment/overlaps/legibility and apply surgical patches. Omit for automatic triggering on complex/multi-shape drawings; pass true to force or false to skip.",
+                required = false
             ),
             ToolParam(
                 name = "title",
@@ -504,7 +516,7 @@ class DrawOnScreenTool(
             ToolParam(
                 name = "duration_sec",
                 type = "number",
-                description = "Auto-dismiss timer in seconds (default 30s; 0 stays until dismissed; range 0..180).",
+                description = "Auto-dismiss timer in seconds (default 60s; 0 stays until dismissed; range 0..180).",
                 required = false
             ),
             ToolParam(
@@ -564,13 +576,17 @@ class DrawOnScreenTool(
                 " (${grounded.groundedCount} vision target${if (grounded.groundedCount == 1) "" else "s"} grounded)"
             } else ""
             val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-            val msg = "Drew ${shown.shapes.size} ${defaultBrush.wireName} shape${if (shown.shapes.size == 1) "" else "s"} on screen$titleNote$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+            val shapeIds = shown.shapes.map { it.id }
+            val idsNote = DrawingStudioHelper.formatShapeIdsSummary(shapeIds)
+            val msg = "Drew ${shown.shapes.size} ${defaultBrush.wireName} shape${if (shown.shapes.size == 1) "" else "s"} on screen$titleNote$groundNote$ttlNote [overlay_id=${shown.id}].$idsNote$hostNote"
             val data = JSONObject()
                 .put("overlay_id", shown.id)
                 .put("kind", shown.kind.wireName)
                 .put("brush", defaultBrush.wireName)
                 .put("shape_count", shown.shapes.size)
+                .put("shape_ids", JSONArray(shapeIds))
                 .put("grounded_targets", grounded.groundedCount)
+                .put("verified", false)
                 .put("active_count", visualOverlayManager.activeOverlays.value.size)
                 .put("host_attached", hostAttached)
             return ToolExecutionOutput(true, msg, data)
@@ -592,15 +608,21 @@ class DrawOnScreenTool(
             )
         }
 
+        val verifyParam: Boolean? = if (args.has("verify") && !args.isNull("verify")) {
+            args.optBoolean("verify")
+        } else null
+
         val inspectScreen = args.optBoolean("inspect_screen", true)
-        var screenJpeg: ByteArray? = null
+        var rawScreenJpeg: ByteArray? = null
         if (inspectScreen) {
             val (jpeg, capMsg) = captureLiveScreen(prepareScreenForPilot, screenCaptureOverride)
             if (jpeg == null || jpeg.isEmpty()) {
                 return ToolExecutionOutput(false, capMsg)
             }
-            screenJpeg = jpeg
+            rawScreenJpeg = jpeg
         }
+        // Phase 1 Calibration-Grid Vision Grounding: overlay 10x10 0..1000 grid on temporary Vision copy ONLY
+        val visionJpeg: ByteArray? = rawScreenJpeg?.let { ImageCanvasEngine.overlayCalibrationGridJpeg(it) }
 
         val decision = ModelRouter.route(
             text = prompt,
@@ -610,19 +632,26 @@ class DrawOnScreenTool(
         )
 
         val artistSystem = """
-            You are J.A.R.V.I.S. Vision Screen Marker Artist.
-            Output ONLY a single-line minified compact JSON array of 1 to 24 drawing shape objects (NO indentation, NO newlines, NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            You are J.A.R.V.I.S. Vision Screen Marker Artist (v6.0 Drawing Studio).
+            Output ONLY a single-line minified compact JSON array of 1 to 48 drawing shape objects (NO indentation, NO newlines, NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            CALIBRATION GRID: When a translucent 10x10 0..1000 coordinate calibration grid (hairline lines and edge tick numbers 100..900 along top & left borders) is visible on the screenshot, read your exact x/y coordinates straight off those grid lines — NEVER draw the calibration grid or tick numbers yourself!
+            Include a short semantic "id" on every shape (e.g. "top_hat_brim", "arrow_1", "note_1") so follow-up modify_drawing edits can target individual shapes.
             Supported shape types:
-            - {"type":"freehand","points":[[x,y],...],"smooth":true,"closed":false,"brush":"marker|highlighter|pen|neon","color":"...","stroke_width":7,"delay_ms":0} (keep <= 14 points per smooth freehand curve)
-            - {"type":"arrow","x1":...,"y1":...,"x2":...,"y2":...,"curve":0.18,"label":"optional","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
-            - {"type":"line","x1":...,"y1":...,"x2":...,"y2":...,"dashed":false,"brush":"...","color":"...","stroke_width":6,"delay_ms":120}
-            - {"type":"rect","box_2d":[ymin,xmin,ymax,xmax],"corner_radius":12,"fill":false,"brush":"...","color":"...","delay_ms":120}
-            - {"type":"circle","x":cx,"y":cy,"rx":rx,"ry":ry,"fill":false,"brush":"...","color":"...","delay_ms":120}
-            - {"type":"text","text":"Short label","x":...,"y":...,"badge":true,"text_size_sp":15,"color":"...","delay_ms":240}
-            - {"type":"textbox","text":"Multi-line\nwrapped text","title":"optional header","x":...,"y":...,"width":380,"box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"...","delay_ms":240}
-            - {"type":"svg_path","svg_path":"M ... Q ... C ...","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
+            - {"type":"freehand","id":"...","points":[[x,y],...],"smooth":true,"closed":false,"fill":false,"brush":"marker|highlighter|pen|neon|pencil|airbrush|calligraphy","color":"...","stroke_width":7,"opacity":1,"delay_ms":0} (up to 32 points per smooth freehand curve)
+            - {"type":"arrow","id":"...","x1":...,"y1":...,"x2":...,"y2":...,"curve":0.18,"arrow_head":"single|double|hollow|dot","label":"optional","brush":"...","color":"...","stroke_width":6,"delay_ms":160}
+            - {"type":"line","id":"...","x1":...,"y1":...,"x2":...,"y2":...,"dashed":false,"brush":"...","color":"...","stroke_width":6,"delay_ms":120}
+            - {"type":"rect","id":"...","box_2d":[ymin,xmin,ymax,xmax],"corner_radius":12,"fill":false,"fill_gradient":["#start","#end"],"shadow":false,"rotation":0,"opacity":1,"brush":"...","color":"...","delay_ms":120}
+            - {"type":"circle","id":"...","x":cx,"y":cy,"rx":rx,"ry":ry,"fill":false,"fill_gradient":["#start","#end"],"shadow":false,"opacity":1,"brush":"...","color":"...","delay_ms":120}
+            - {"type":"polygon","id":"...","points":[[x,y],...],"fill":false,"color":"..."} OR {"type":"polygon","id":"...","cx":500,"cy":500,"radius":120,"sides":6,"rotation":0,"fill":true,"color":"..."}
+            - {"type":"star","id":"...","cx":500,"cy":500,"radius":100,"inner_radius":42,"sides":5,"fill":true,"color":"amber"}
+            - {"type":"callout","id":"...","text":"Speech or note text","x":...,"y":...,"width":340,"tx":targetX,"ty":targetY,"tail_style":"speech|thought","box_style":"glass|paper|sticky","color":"..."}
+            - {"type":"bracket","id":"...","from":[x1,y1],"to":[x2,y2],"style":"curly|square","side":"left|right|top|bottom","label":"optional","color":"..."}
+            - {"type":"badge_icon","id":"...","x":...,"y":...,"radius":34,"icon":"check|cross|warning|star|pin|1..9","color":"..."}
+            - {"type":"text","id":"...","text":"Short label","x":...,"y":...,"badge":true,"text_size_sp":15,"color":"...","delay_ms":240}
+            - {"type":"textbox","id":"...","text":"Multi-line\nwrapped text","title":"optional header","x":...,"y":...,"width":380,"box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"...","delay_ms":240}
+            - {"type":"svg_path","id":"...","svg_path":"M ... Q ... C ... S ... T ... Z","fill":false,"fill_gradient":["#start","#end"],"brush":"...","color":"...","stroke_width":6,"delay_ms":160}
             Colors: 'yellow', 'pink', 'cyan', 'blue', 'navy', 'black', 'emerald', 'amber', 'red', 'white', or '#RRGGBB'.
-            Brushes: 'marker' (bold felt-tip), 'highlighter' (wide translucent chisel-tip, stroke_width 24-30), 'pen' (fine precision ink), 'neon' (glowing Stark laser).
+            Brushes: 'marker' (bold felt-tip), 'highlighter' (wide translucent chisel-tip, stroke_width 24-30), 'pen' (fine precision ink), 'neon' (glowing Stark laser), 'pencil' (textured graphite sketch), 'airbrush' (soft feathered shading/glow), 'calligraphy' (angled chisel-nib).
             Worksheets & forms: when writing solved answers onto a white worksheet, quiz, or form, use {"type":"textbox","box_style":"paper"|"transparent","color":"navy"} (or "black" / "#1D4ED8") aligned directly over each blank line or answer field.
         """.trimIndent()
 
@@ -630,10 +659,10 @@ class DrawOnScreenTool(
             appendLine("Task: $prompt")
             appendLine("Preferred default brush: ${defaultBrush.wireName}")
             if (accentColor != "theme") appendLine("Preferred accent color: $accentColor")
-            if (screenJpeg != null) {
-                appendLine("Inspect the attached live smartphone screenshot carefully and align every stroke, arrow, circle, highlight, and written answer directly to the exact real objects, photos, blanks, text lines, or UI controls visible on screen.")
+            if (visionJpeg != null) {
+                appendLine("Inspect the attached live smartphone screenshot (with temporary 0..1000 calibration grid) carefully and read exact coordinates off the grid lines so every stroke, arrow, circle, highlight, callout, and written answer aligns precisely with the real objects, photos, blanks, text lines, or UI controls. Never draw the calibration grid itself.")
             }
-            appendLine("Use staggered 'delay_ms' values (e.g. 0, 140, 280, 420...) so strokes animate smoothly in logical order like a hand drawing with a marker. Output ONLY a single-line minified compact JSON array (1-24 shapes, <= 14 points per smooth freehand curve, no indentation, no newlines, no markdown fences).")
+            appendLine("Use semantic 'id' fields and staggered 'delay_ms' values (e.g. 0, 120, 240, 360...) so strokes animate smoothly in logical order. Output ONLY a single-line minified compact JSON array (1-48 shapes, <= 32 points per smooth freehand curve, no indentation, no newlines, no markdown fences).")
         }
 
         val artistThinking = when {
@@ -645,14 +674,14 @@ class DrawOnScreenTool(
 
         val rawResponse = try {
             if (visionGeneratorOverride != null) {
-                visionGeneratorOverride.invoke(decision, screenJpeg, artistPrompt, artistSystem)
+                visionGeneratorOverride.invoke(decision, visionJpeg, artistPrompt, artistSystem)
             } else {
                 val client = GeminiLlmClient(
                     apiKey = settings.geminiApiKey,
                     model = decision.model,
                     thinkingLevel = artistThinking
                 )
-                val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
+                val imgs = if (visionJpeg != null) listOf("Live smartphone screen with 0..1000 calibration grid" to visionJpeg) else emptyList()
                 client.deepThink(
                     task = artistPrompt,
                     imagesJpeg = imgs,
@@ -671,12 +700,94 @@ class DrawOnScreenTool(
             )
         }
 
-        val shapes = VisualOverlayParser.parseDrawShapes(rawResponse, defaultBrush = defaultBrush)
+        var shapes = VisualOverlayParser.parseDrawShapes(rawResponse, defaultBrush = defaultBrush)
         if (shapes.isEmpty()) {
             return ToolExecutionOutput(
                 false,
                 "Vision Screen Marker Artist (${decision.model}) did not return valid drawing shapes: ${rawResponse.take(160)}"
             )
+        }
+
+        // Phase 1 Pass-2 Visual Self-Verification ("Draw -> Inspect -> Refine")
+        var verified = false
+        var verificationRefined = false
+        var verificationSummary = ""
+        val shouldRunVerify = rawScreenJpeg != null && DrawingStudioHelper.shouldVerifyDrawing(
+            prompt = prompt,
+            complexity = complexity,
+            verifyParam = verifyParam,
+            routeTier = decision.tier,
+            shapeCount = shapes.size
+        )
+        if (shouldRunVerify && (verifyGeneratorOverride != null || (visionGeneratorOverride == null && settings.geminiApiKey.isNotBlank()))) {
+            val baseJpeg = rawScreenJpeg!!
+            val normalizedForPreview = shapes.map { DrawingStudioHelper.drawShapeToNormalizedCanvasShape(it) }
+            val renderedPreview = ImageCanvasEngine.renderShapesPreviewForVerification(baseJpeg, normalizedForPreview)
+            val previewBytes = renderedPreview ?: if (verifyGeneratorOverride != null) baseJpeg else null
+            if (previewBytes != null) {
+                val pass1Json = JSONArray().apply {
+                    shapes.forEach { put(DrawingStudioHelper.drawShapeToVectorJson(it)) }
+                }.toString()
+                val critiqueSystem = """
+                    You are J.A.R.V.I.S. Visual Drawing Verifier.
+                    Inspect the rendered preview showing Pass-1 shapes drawn on the base screenshot (with light 100..900 edge ticks for 0..1000 coordinate reference).
+                    Check: (1) alignment to the real objects/text/blanks, (2) unwanted overlaps or clipping off screen, (3) contrast & legibility, (4) completeness for the requested task.
+                    Return ONLY compact JSON (NO markdown fences):
+                    - If Pass 1 looks well-aligned and clean: {"ok":true}
+                    - If surgical fixes improve alignment/legibility: {"ok":false,"summary":"brief reason","patches":[{"action":"move","shape_id":"...","dx":0,"dy":-25},{"action":"restyle","shape_id":"...","color":"...","stroke_width":6},{"action":"delete","shape_id":"..."},{"action":"add","shape":{...}}]}
+                    - If the entire layout needs redoing: {"ok":false,"summary":"brief reason","replace_all":[...]}
+                """.trimIndent()
+                val critiquePrompt = "Original task: $prompt\nPass-1 shapes (0..1000 space): $pass1Json\nInspect the rendered preview image and return {\"ok\":true} or targeted patches."
+                try {
+                    val critiqueRaw = if (verifyGeneratorOverride != null) {
+                        verifyGeneratorOverride.invoke(previewBytes, critiquePrompt, critiqueSystem)
+                    } else {
+                        val verifierClient = GeminiLlmClient(
+                            apiKey = settings.geminiApiKey,
+                            model = GeminiModel.HYDROGEN.apiId,
+                            thinkingLevel = ThinkingLevel.LOW.apiValue
+                        )
+                        verifierClient.deepThink(
+                            task = critiquePrompt,
+                            imagesJpeg = listOf("Pass-1 rendered drawing preview" to previewBytes),
+                            systemInstruction = critiqueSystem,
+                            maxOutputTokens = 4096,
+                            temperature = 0.15,
+                            responseMimeType = "application/json"
+                        )
+                    }
+                    verified = true
+                    val critique = DrawingStudioHelper.parseVerificationCritique(critiqueRaw)
+                    verificationSummary = critique.notes
+                    if (!critique.ok) {
+                        val replaceArr = critique.replaceAllArray
+                        if (replaceArr != null && replaceArr.length() > 0) {
+                            val replaced = VisualOverlayParser.parseDrawShapes(
+                                replaceArr.toString(),
+                                defaultBrush = defaultBrush
+                            )
+                            if (replaced.isNotEmpty()) {
+                                shapes = replaced
+                                verificationRefined = true
+                            }
+                        } else if (critique.patches.isNotEmpty()) {
+                            val (patched, appliedCount) = DrawingStudioHelper.applyPatchesToDrawShapes(
+                                existing = shapes,
+                                patches = critique.patches,
+                                defaultBrush = defaultBrush
+                            )
+                            if (appliedCount > 0 && patched.isNotEmpty()) {
+                                shapes = patched
+                                verificationRefined = true
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Gracefully keep Pass 1 if verification fails
+                }
+            }
         }
 
         val item = VisualOverlayItem(
@@ -694,18 +805,29 @@ class DrawOnScreenTool(
             " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to draw over other apps.)"
         }
         val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-        val msg = "Drew ${shown.shapes.size} scene-aligned ${defaultBrush.wireName} stroke${if (shown.shapes.size == 1) "" else "s"} via ${decision.model} (${decision.tier.name.lowercase()})$ttlNote [overlay_id=${shown.id}].$hostNote"
+        val verifyNote = when {
+            verificationRefined -> " [verified & refined]"
+            verified -> " [verified]"
+            else -> ""
+        }
+        val shapeIds = shown.shapes.map { it.id }
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(shapeIds)
+        val msg = "Drew ${shown.shapes.size} scene-aligned ${defaultBrush.wireName} stroke${if (shown.shapes.size == 1) "" else "s"} via ${decision.model} (${decision.tier.name.lowercase()})$verifyNote$ttlNote [overlay_id=${shown.id}].$idsNote$hostNote"
 
         val data = JSONObject()
             .put("overlay_id", shown.id)
             .put("kind", shown.kind.wireName)
             .put("brush", defaultBrush.wireName)
             .put("shape_count", shown.shapes.size)
+            .put("shape_ids", JSONArray(shapeIds))
             .put("model_used", decision.model)
             .put("tier", decision.tier.name.lowercase())
             .put("thinking_level", artistThinking)
             .put("route_reason", decision.reason)
-            .put("inspected_screen", screenJpeg != null)
+            .put("inspected_screen", rawScreenJpeg != null)
+            .put("verified", verified)
+            .put("verification_refined", verificationRefined)
+            .put("verification_summary", verificationSummary)
             .put("active_count", visualOverlayManager.activeOverlays.value.size)
             .put("host_attached", hostAttached)
 
@@ -713,7 +835,7 @@ class DrawOnScreenTool(
     }
 
     companion object {
-        const val DEFAULT_DRAW_DURATION_SEC = 30f
+        const val DEFAULT_DRAW_DURATION_SEC = 60f
     }
 }
 
@@ -922,11 +1044,14 @@ class AddTextBoxTool(
                 " (${grounded.groundedCount} vision target${if (grounded.groundedCount == 1) "" else "s"} grounded)"
             } else ""
             val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-            val msg = "Placed ${shown.shapes.size} text box${if (shown.shapes.size == 1) "" else "es"} on screen$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+            val shapeIds = shown.shapes.map { it.id }
+            val idsNote = DrawingStudioHelper.formatShapeIdsSummary(shapeIds)
+            val msg = "Placed ${shown.shapes.size} text box${if (shown.shapes.size == 1) "" else "es"} on screen$groundNote$ttlNote [overlay_id=${shown.id}].$idsNote$hostNote"
             val data = JSONObject()
                 .put("overlay_id", shown.id)
                 .put("kind", shown.kind.wireName)
                 .put("box_count", shown.shapes.size)
+                .put("shape_ids", JSONArray(shapeIds))
                 .put("style", boxStyle.wireName)
                 .put("grounded_targets", grounded.groundedCount)
                 .put("active_count", visualOverlayManager.activeOverlays.value.size)
@@ -980,11 +1105,14 @@ class AddTextBoxTool(
             }
             val groundNote = if (grounded.groundedCount > 0) " (vision target grounded)" else ""
             val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-            val msg = "Placed ${boxStyle.wireName} text box on screen$groundNote$ttlNote [overlay_id=${shown.id}].$hostNote"
+            val shapeIds = shown.shapes.map { it.id }
+            val idsNote = DrawingStudioHelper.formatShapeIdsSummary(shapeIds)
+            val msg = "Placed ${boxStyle.wireName} text box on screen$groundNote$ttlNote [overlay_id=${shown.id}].$idsNote$hostNote"
             val data = JSONObject()
                 .put("overlay_id", shown.id)
                 .put("kind", shown.kind.wireName)
                 .put("box_count", shown.shapes.size)
+                .put("shape_ids", JSONArray(shapeIds))
                 .put("style", boxStyle.wireName)
                 .put("align", textAlign)
                 .put("grounded_targets", grounded.groundedCount)
@@ -1016,7 +1144,7 @@ class AddTextBoxTool(
             if (jpeg == null || jpeg.isEmpty()) {
                 return ToolExecutionOutput(false, capMsg)
             }
-            screenJpeg = jpeg
+            screenJpeg = ImageCanvasEngine.overlayCalibrationGridJpeg(jpeg)
         }
 
         val decision = ModelRouter.route(
@@ -1037,9 +1165,10 @@ class AddTextBoxTool(
 
         val textBoxSystem = """
             You are J.A.R.V.I.S. Vision On-Screen Text Box Architect.
-            Output ONLY a single-line minified compact JSON array of 1 to 24 "textbox" objects (NO indentation outside strings, NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized smartphone screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            Output ONLY a single-line minified compact JSON array of 1 to 48 "textbox" objects (NO indentation outside strings, NO prose, NO markdown fences) aligned precisely to the 0..1000 normalized smartphone screen space (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            CALIBRATION GRID: A translucent 10x10 0..1000 coordinate calibration grid (hairline lines & edge ticks at 100..900) is overlaid onto the attached screenshot ONLY to help you read exact x/y coordinates — read positions directly off the grid and NEVER draw or mention the grid itself!
             Schema for each text box:
-            {"type":"textbox","text":"Multi-line\nwrapped text","title":"optional short header","x":left,"y":top,"width":w,"box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|theme|amber|cyan|emerald|red|white|#RRGGBB","delay_ms":0}
+            {"type":"textbox","id":"semantic_id","text":"Multi-line\nwrapped text","title":"optional short header","x":left,"y":top,"width":w,"box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|theme|amber|cyan|emerald|red|white|#RRGGBB","delay_ms":0}
             (You may also use "box_2d":[ymin,xmin,ymax,xmax] instead of x/y/width. Omit "height" so vertical height auto-sizes cleanly to wrapped lines without clipping!)
             SMART SURFACE STYLE SELECTION:
             - On white/light worksheets, PDFs, quizzes, forms, or documents: ALWAYS choose "box_style":"paper" (clean white card over dense areas) or "box_style":"transparent" (crisp multi-line ink directly over blank lines/answer boxes) with dark ink "navy" (#1E3A8A), "black" (#0F172A), or "blue" (#2563EB).
@@ -1055,7 +1184,7 @@ class AddTextBoxTool(
             if (alignRaw.isNotBlank()) appendLine("Preferred text alignment: $textAlign")
             if (accentColor != "theme") appendLine("Preferred ink/accent color: $accentColor")
             if (screenJpeg != null) {
-                appendLine("Inspect the attached live smartphone screenshot carefully and align every text box directly over the exact blank lines, worksheet fields, margins, or UI regions visible on screen.")
+                appendLine("Inspect the attached live smartphone screenshot (with temporary 0..1000 calibration grid) carefully and read exact coordinates off the grid lines so every text box aligns directly over the exact blank lines, worksheet fields, margins, or UI regions. Never draw the calibration grid itself.")
             }
             appendLine("Output ONLY a single-line minified compact JSON array of 'textbox' objects (no prose, no markdown fences).")
         }
@@ -1069,7 +1198,7 @@ class AddTextBoxTool(
                     model = decision.model,
                     thinkingLevel = tbThinking
                 )
-                val imgs = if (screenJpeg != null) listOf("Live smartphone screen" to screenJpeg) else emptyList()
+                val imgs = if (screenJpeg != null) listOf("Live smartphone screen with 0..1000 calibration grid" to screenJpeg) else emptyList()
                 client.deepThink(
                     task = textBoxPrompt,
                     imagesJpeg = imgs,
@@ -1117,11 +1246,14 @@ class AddTextBoxTool(
             " (Note: enable J.A.R.V.I.S. Accessibility Service in Settings to display text boxes over other apps.)"
         }
         val ttlNote = if (shown.durationSec > 0f) " for ${shown.durationSec.toInt()}s" else " until dismissed"
-        val msg = "Placed ${shown.shapes.size} scene-aligned text box${if (shown.shapes.size == 1) "" else "es"} via ${decision.model} (${decision.tier.name.lowercase()})$ttlNote [overlay_id=${shown.id}].$hostNote"
+        val shapeIds = shown.shapes.map { it.id }
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(shapeIds)
+        val msg = "Placed ${shown.shapes.size} scene-aligned text box${if (shown.shapes.size == 1) "" else "es"} via ${decision.model} (${decision.tier.name.lowercase()})$ttlNote [overlay_id=${shown.id}].$idsNote$hostNote"
         val data = JSONObject()
             .put("overlay_id", shown.id)
             .put("kind", shown.kind.wireName)
             .put("box_count", shown.shapes.size)
+            .put("shape_ids", JSONArray(shapeIds))
             .put("style", shown.shapes.first().boxStyle.wireName)
             .put("model_used", decision.model)
             .put("tier", decision.tier.name.lowercase())

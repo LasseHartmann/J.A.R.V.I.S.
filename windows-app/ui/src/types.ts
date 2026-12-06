@@ -306,7 +306,46 @@ export type VisualOverlayKind = "draw" | "project";
 
 export type VisualProjectMode = "fullscreen" | "card";
 
-export type DrawBrush = "marker" | "highlighter" | "pen" | "neon";
+export type DrawBrush =
+  | "marker"
+  | "highlighter"
+  | "pen"
+  | "neon"
+  | "pencil"
+  | "airbrush"
+  | "calligraphy"
+  | "eraser";
+
+export type ArrowHeadStyle = "single" | "double" | "hollow" | "dot";
+
+export type CalloutBubbleStyle = "speech" | "thought";
+
+export type BracketStyle = "curly" | "square";
+
+export type BracketSide = "left" | "right" | "top" | "bottom";
+
+export type BadgeIconKind =
+  | "check"
+  | "cross"
+  | "warning"
+  | "star"
+  | "pin"
+  | "1"
+  | "2"
+  | "3"
+  | "4"
+  | "5"
+  | "6"
+  | "7"
+  | "8"
+  | "9";
+
+export interface FillGradientSpec {
+  from: string;
+  to: string;
+  type?: "linear" | "radial";
+  angle?: number;
+}
 
 export type VisualPosition =
   | "top_right"
@@ -338,18 +377,30 @@ export type DrawShapeType =
   | "line"
   | "arrow"
   | "rect"
+  | "rounded_rect"
   | "circle"
+  | "ellipse"
+  | "polygon"
+  | "star"
+  | "callout"
+  | "bracket"
+  | "badge_icon"
   | "text"
   | "textbox"
   | "svg_path";
 
 export interface DrawShape {
+  id?: string;
   type: DrawShapeType;
   brush?: DrawBrush;
   delay_ms?: number;
   color?: string;
   stroke_width?: number;
-  fill?: boolean;
+  opacity?: number;
+  rotation?: number;
+  fill?: boolean | string;
+  fill_gradient?: FillGradientSpec | [string, string];
+  shadow?: boolean;
   dashed?: boolean;
   label?: string;
   title?: string;
@@ -362,15 +413,24 @@ export interface DrawShape {
   from?: [number, number];
   to?: [number, number];
   curve?: number;
+  arrow_head?: ArrowHeadStyle;
   x?: number;
   y?: number;
   width?: number;
   height?: number;
   corner_radius?: number;
   radius?: number;
+  inner_radius?: number;
+  sides?: number;
   rx?: number;
   ry?: number;
+  tail?: [number, number];
+  bubble_style?: CalloutBubbleStyle;
+  style?: BracketStyle | TextBoxStyle;
+  side?: BracketSide;
+  icon?: BadgeIconKind | string;
   box_2d?: [number, number, number, number];
+  bbox?: [number, number, number, number];
   text?: string;
   size?: number;
   badge?: boolean;
@@ -395,6 +455,9 @@ export interface VisualOverlayEntry {
   monitor_index?: number;
   position?: VisualPosition;
   accent_color?: VisualAccentColor | string;
+  pinned?: boolean;
+  can_undo?: boolean;
+  can_redo?: boolean;
   created_at_ms?: number;
   expires_at_ms?: number | null;
   duration_sec?: number;
@@ -426,6 +489,8 @@ export interface ImageCanvasMeta {
   can_redo: boolean;
   undo_depth: number;
   redo_depth: number;
+  vector_layers?: DrawShape[];
+  vector_count?: number;
   bounds: ImageCanvasBounds;
   last_action?: string;
   last_saved_path?: string | null;

@@ -10,14 +10,24 @@ import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.agent.ThinkingLevel
 import com.jarvis.assistant.assist.DrawBrush
+import com.jarvis.assistant.assist.DrawingShapePatch
+import com.jarvis.assistant.assist.DrawingStudioHelper
+import com.jarvis.assistant.assist.ImageCanvasActionResult
 import com.jarvis.assistant.assist.ImageCanvasEngine
 import com.jarvis.assistant.assist.ImageCanvasManager
+import com.jarvis.assistant.assist.ImageEditOp
+import com.jarvis.assistant.assist.JarvisVisualOverlayManager
+import com.jarvis.assistant.assist.VisualOverlayHtmlBuilder
+import com.jarvis.assistant.assist.VisualOverlayItem
+import com.jarvis.assistant.assist.VisualOverlayKind
+import com.jarvis.assistant.assist.VisualOverlayParser
 import com.jarvis.assistant.device.CameraPeekHelper
 import com.jarvis.assistant.services.JarvisAccessibilityService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import kotlin.math.roundToInt
 
 internal fun parseRegionBoxArg(args: JSONObject, key: String = "region_box"): DoubleArray? {
@@ -248,43 +258,46 @@ class CaptureImageWindowTool(
 }
 
 /**
- * Tool 2 (v5.9.0): Edit & Draw on the Active Floating Image Canvas Window (`edit_image_window`).
+ * Tool 2 (v6.0.0): Edit & Draw on the Active Floating Image Canvas Window (`edit_image_window`).
  *
- * Supports BOTH:
- * - Instant deterministic `operations_json` (25+ geometry, color/tone, filter, privacy/focus region,
- *   caption banner, and vector drawing / StaticLayout textbox operations)
- * - Vision-guided `prompt` mode: sends the CURRENT canvas image to Gemini 4 Vision auto-routed via
- *   [ModelRouter] (`responseMimeType="application/json"`, `maxOutputTokens=8192`, `ThinkingLevel.LOW`
- *   unless explicit `frontier`) and applies the generated `0..1000` operations directly onto the canvas!
+ * Supports:
+ * - Instant deterministic `operations_json` (geometry, color/tone, filters, privacy/focus regions,
+ *   caption banners, non-destructive vector drawing with 8 studio brushes + Phase 3 primitives,
+ *   AND `{"op":"ai_paint","prompt":"..."}` Gemini native multimodal image editing!)
+ * - Vision-guided `prompt` mode with Calibration-Grid Vision Grounding (temporary 10x10 `0..1000`
+ *   grid overlaid on Vision copy ONLY), automatic 2-Pass Visual Self-Verification ("Draw -> Inspect -> Refine"),
+ *   and Hybrid AI Generative Paint mode (`mode="paint"` or `mode="auto"`).
  */
 class EditImageWindowTool(
     private val imageCanvasManager: ImageCanvasManager,
     private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
-    private val visionEditGeneratorOverride: (suspend (decision: ModelRouteDecision, jpeg: ByteArray, prompt: String, systemInstruction: String) -> String)? = null
+    private val visionEditGeneratorOverride: (suspend (decision: ModelRouteDecision, jpeg: ByteArray, prompt: String, systemInstruction: String) -> String)? = null,
+    private val verifyGeneratorOverride: (suspend (previewJpeg: ByteArray, critiquePrompt: String, systemInstruction: String) -> String)? = null,
+    private val aiPaintOverride: (suspend (imageBytes: ByteArray, prompt: String) -> Triple<ByteArray?, String, String>)? = null
 ) : JarvisTool {
 
     override val spec = ToolSpec(
         name = "edit_image_window",
-        description = "Edit or draw directly on the active floating Image Canvas window with 20-step Undo/Redo history. Pass 'operations_json' for direct operations (crop, rotate, flip, resize, border, brightness, contrast, saturation, warmth, sharpness, auto_enhance, grayscale, sepia, invert, blur, pixelate, posterize, vignette, sketch, edge_detect, blur_region, pixelate_region, redact_region, spotlight_region, caption, draw: freehand/line/arrow/rect/rounded_rect/circle/ellipse/text/textbox in 0..1000 coords) OR pass natural-language 'prompt' for Vision-guided smart editing/drawing where Gemini 4 Vision inspects the current canvas image and generates exact aligned operations.",
+        description = "Edit or draw directly on the active floating Image Canvas window with non-destructive editable vector layers and 20-step Undo/Redo history. Pass 'operations_json' for direct operations (crop, rotate, flip, resize, border, brightness, contrast, saturation, warmth, sharpness, auto_enhance, grayscale, sepia, invert, blur, pixelate, posterize, vignette, sketch, edge_detect, blur_region, pixelate_region, redact_region, spotlight_region, caption, ai_paint, or draw: freehand/line/arrow/rect/rounded_rect/circle/ellipse/text/textbox/callout/polygon/star/bracket/badge_icon/svg_path in 0..1000 coords) OR pass natural-language 'prompt' for Calibration-Grid Vision-guided editing/drawing (with optional 2-pass visual self-verification) or Hybrid AI Generative Paint ('mode=paint' / photorealistic pixel edits).",
         params = listOf(
             ToolParam(
                 name = "operations_json",
                 type = "string",
-                description = "JSON array of one or more editing/drawing operation objects (e.g. [{\"op\":\"auto_enhance\"},{\"op\":\"crop\",\"aspect\":\"1:1\"},{\"op\":\"blur_region\",\"box\":[200,150,500,320]},{\"op\":\"draw\",\"shape\":\"arrow\",\"x1\":150,\"y1\":200,\"x2\":480,\"y2\":460,\"color\":\"red\"}]).",
+                description = "JSON array of up to 96 editing/drawing operation objects (e.g. [{\"op\":\"auto_enhance\"},{\"op\":\"crop\",\"aspect\":\"1:1\"},{\"op\":\"ai_paint\",\"prompt\":\"add realistic vintage sunglasses\"},{\"op\":\"draw\",\"shape\":\"arrow\",\"id\":\"arrow_1\",\"x1\":150,\"y1\":200,\"x2\":480,\"y2\":460,\"color\":\"red\"}]).",
                 required = false
             ),
             ToolParam(
                 name = "prompt",
                 type = "string",
-                description = "Natural-language Vision-guided edit or drawing instruction applied directly onto the current floating canvas image (e.g. 'blur the license plate and circle the sign in red', 'add a top hat on the person', 'auto enhance and add a bottom caption').",
+                description = "Natural-language Vision-guided edit, vector drawing, or AI generative paint instruction applied directly onto the current floating canvas image.",
                 required = false
             ),
             ToolParam(
                 name = "brush",
                 type = "string",
-                description = "Default drawing brush when adding strokes: 'marker' (default), 'highlighter', 'pen', or 'neon'.",
+                description = "Default drawing brush when adding strokes: 'marker' (default), 'highlighter', 'pen', 'neon', 'pencil', 'airbrush', 'calligraphy', or 'eraser'.",
                 required = false,
-                enumValues = listOf("marker", "highlighter", "pen", "neon")
+                enumValues = listOf("marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser")
             ),
             ToolParam(
                 name = "complexity",
@@ -292,6 +305,19 @@ class EditImageWindowTool(
                 description = "Model tier hint for Vision-guided prompt mode: 'auto' (default), 'simple', 'complex', or 'frontier'.",
                 required = false,
                 enumValues = listOf("auto", "simple", "complex", "frontier")
+            ),
+            ToolParam(
+                name = "verify",
+                type = "boolean",
+                description = "Optional 2-pass visual self-verification ('Draw -> Inspect -> Refine'): inspects rendered Pass-1 vector shapes and applies surgical fixes before committing. Omit for automatic triggering on complex/multi-shape drawings; pass true to force or false to skip.",
+                required = false
+            ),
+            ToolParam(
+                name = "mode",
+                type = "string",
+                description = "Edit mode for prompt requests: 'auto' (default: chooses vector/filter editing or AI paint automatically), 'vector' (crisp non-destructive vector drawing & deterministic filters), or 'paint' (Gemini native multimodal photorealistic AI pixel editing).",
+                required = false,
+                enumValues = listOf("auto", "vector", "paint")
             ),
             ToolParam(
                 name = "window_id",
@@ -308,6 +334,10 @@ class EditImageWindowTool(
         val prompt = args.optString("prompt", "").trim()
         val brush = DrawBrush.fromWire(args.optString("brush", ""), DrawBrush.MARKER)
         val complexity = args.optString("complexity", "auto").trim().ifBlank { "auto" }
+        val mode = args.optString("mode", "auto").trim().lowercase().ifBlank { "auto" }
+        val verifyParam: Boolean? = if (args.has("verify") && !args.isNull("verify")) {
+            args.optBoolean("verify")
+        } else null
         val windowId = args.optString("window_id", "").trim().takeIf { it.isNotBlank() }
 
         val activeSnap = imageCanvasManager.currentSnapshot()
@@ -316,7 +346,9 @@ class EditImageWindowTool(
             return ToolExecutionOutput(false, "No active image canvas window matched '$windowId'.")
         }
 
-        // Mode A: Direct operations_json
+        val settings = settingsProvider()
+
+        // Mode A: Direct operations_json (including optional inline op="ai_paint")
         if (opsRaw.isNotBlank()) {
             val ops = ImageCanvasEngine.parseOperationsJson(opsRaw)
             if (ops.isEmpty()) {
@@ -325,24 +357,21 @@ class EditImageWindowTool(
                     "Could not parse any valid image operations from 'operations_json'."
                 )
             }
-            val res = imageCanvasManager.applyOperations(ops, defaultBrush = brush, windowId = windowId)
-            if (!res.ok || res.snapshot == null) {
-                return ToolExecutionOutput(false, res.message)
-            }
-            val snap = res.snapshot
-            val data = JSONObject()
-                .put("window_id", snap.windowId)
-                .put("revision", snap.revision)
-                .put("applied_count", res.appliedOps.size)
-                .put("applied_ops", JSONArray(res.appliedOps))
-                .put("image_width", snap.imageWidth)
-                .put("image_height", snap.imageHeight)
-                .put("undo_depth", snap.undoDepth)
-                .put("redo_depth", snap.redoDepth)
-            return ToolExecutionOutput(true, res.message, data)
+            return executeOperationPipeline(
+                ops = ops,
+                defaultBrush = brush,
+                windowId = windowId,
+                settings = settings,
+                modelUsed = "",
+                tierLabel = "",
+                thinkingLevel = "",
+                verified = false,
+                verificationRefined = false,
+                isVisionGuided = false
+            )
         }
 
-        // Mode B: Vision-guided prompt mode on the CURRENT canvas image
+        // Mode B: Prompt-driven editing (Hybrid AI Paint OR Calibration-Grid Vision Vector/Filter Edit)
         if (prompt.isBlank()) {
             return ToolExecutionOutput(
                 false,
@@ -350,7 +379,19 @@ class EditImageWindowTool(
             )
         }
 
-        val settings = settingsProvider()
+        val wantsDirectAiPaint = mode == "paint" || (
+            mode == "auto" &&
+                visionEditGeneratorOverride == null &&
+                DrawingStudioHelper.isGenerativePaintPrompt(prompt)
+            )
+        if (wantsDirectAiPaint) {
+            return runAiPaintOp(
+                aiPrompt = prompt,
+                windowId = windowId,
+                settings = settings
+            )
+        }
+
         if (visionEditGeneratorOverride == null && settings.geminiApiKey.isBlank()) {
             return ToolExecutionOutput(
                 false,
@@ -358,8 +399,10 @@ class EditImageWindowTool(
             )
         }
 
-        val currentJpeg = ImageCanvasEngine.encodeJpegForVision(activeSnap.currentBytes)
+        val rawCurrentJpeg = ImageCanvasEngine.encodeJpegForVision(activeSnap.currentBytes)
             ?: activeSnap.currentBytes
+        // Phase 1 Calibration-Grid Vision Grounding: overlay 10x10 0..1000 grid on temporary Vision copy ONLY
+        val griddedJpeg = ImageCanvasEngine.overlayCalibrationGridJpeg(rawCurrentJpeg)
 
         val decision = ModelRouter.route(
             text = prompt,
@@ -367,7 +410,6 @@ class EditImageWindowTool(
             taskKind = TaskKind.DRAW,
             requestedComplexity = complexity
         )
-        // Always use LOW thinking for structured JSON op generation unless user explicitly requested frontier
         val editThinking = if (complexity.equals("frontier", ignoreCase = true)) {
             ThinkingLevel.MEDIUM.apiValue
         } else {
@@ -375,34 +417,43 @@ class EditImageWindowTool(
         }
 
         val systemInstruction = """
-            You are J.A.R.V.I.S. Vision Image Canvas Editor.
-            Inspect the attached image carefully and output ONLY a single-line compact JSON array of 1 to 24 editing/drawing operation objects (NO prose, NO markdown fences, NO newlines).
+            You are J.A.R.V.I.S. Vision Image Canvas Editor (v6.0 Drawing Studio).
+            Inspect the attached image carefully and output ONLY a single-line compact JSON array of 1 to 48 editing/drawing operation objects (NO prose, NO markdown fences, NO newlines).
             All coordinates are normalized 0..1000 (x: 0 left -> 1000 right, y: 0 top -> 1000 bottom).
+            CALIBRATION GRID: A translucent 10x10 0..1000 coordinate calibration grid (hairline lines & edge tick numbers 100..900 along top & left borders) is overlaid onto the attached image copy ONLY to help you read exact coordinates — read x/y positions straight off the grid lines and NEVER draw the grid itself!
+            Include a short semantic "id" on every draw shape (e.g. "top_hat_brim", "arrow_1", "note_1") so follow-up modify_drawing edits can target individual shapes.
             Supported operations:
             - Geometry: {"op":"crop","box":[x1,y1,x2,y2]} or {"op":"crop","aspect":"1:1|16:9|4:3|9:16"}, {"op":"rotate","degrees":90}, {"op":"flip","direction":"horizontal|vertical"}, {"op":"resize","width":800,"height":600} or {"op":"resize","scale":0.5}, {"op":"border","width":16,"color":"#F0B44C"}
             - Color & Tone: {"op":"brightness","amount":-1..1}, {"op":"contrast","factor":0.2..2.5}, {"op":"saturation","factor":0..2.5}, {"op":"warmth","amount":-1..1}, {"op":"sharpness","amount":0..2}, {"op":"auto_enhance"}
             - Filters: {"op":"grayscale"}, {"op":"sepia"}, {"op":"invert"}, {"op":"blur","radius":10}, {"op":"pixelate","block_size":16}, {"op":"posterize","levels":5}, {"op":"vignette","strength":0.55}, {"op":"sketch"}, {"op":"edge_detect"}
             - Privacy & Focus Regions (box=[x1,y1,x2,y2] in 0..1000): {"op":"blur_region","box":[x1,y1,x2,y2],"radius":18}, {"op":"pixelate_region","box":[x1,y1,x2,y2],"block_size":14}, {"op":"redact_region","box":[x1,y1,x2,y2],"color":"#080B12","label":"optional"}, {"op":"spotlight_region","box":[x1,y1,x2,y2],"opacity":0.62,"color":"amber","shape":"rect|oval"}
             - Caption: {"op":"caption","text":"...","position":"bottom|top"}
-            - Drawing (op="draw", brush="marker|highlighter|pen|neon", color="amber|red|cyan|emerald|yellow|pink|blue|navy|white|black|#RRGGBB"):
-              * {"op":"draw","shape":"freehand","points":[[x,y],...],"smooth":true,"closed":false,"fill":false,"color":"...","stroke_width":7,"brush":"..."} (keep <= 14 points per smooth curve)
-              * {"op":"draw","shape":"line|arrow","x1":...,"y1":...,"x2":...,"y2":...,"curve":0.15,"label":"optional","color":"...","stroke_width":6}
-              * {"op":"draw","shape":"rect|rounded_rect","box":[x1,y1,x2,y2],"fill":false,"color":"...","stroke_width":6}
-              * {"op":"draw","shape":"circle|ellipse","x":cx,"y":cy,"rx":rx,"ry":ry,"fill":false,"color":"...","stroke_width":6}
-              * {"op":"draw","shape":"text","text":"...","x":...,"y":...,"badge":true,"font_size":24,"color":"..."}
-              * {"op":"draw","shape":"textbox","text":"Multi-line text","title":"optional","x":...,"y":...,"width":400,"box_style":"glass|paper|sticky|transparent|outline","color":"...","font_size":20}
+            - Hybrid AI Generative Paint (for photorealistic pixel edits / object removal / relighting / style transfer): {"op":"ai_paint","prompt":"detailed pixel edit prompt"}
+            - Non-Destructive Vector Drawing (op="draw", brush="marker|highlighter|pen|neon|pencil|airbrush|calligraphy|eraser", color="amber|red|cyan|emerald|yellow|pink|blue|navy|white|black|#RRGGBB"):
+              * {"op":"draw","shape":"freehand","id":"...","points":[[x,y],...],"smooth":true,"closed":false,"fill":false,"color":"...","stroke_width":7,"opacity":1,"brush":"..."} (up to 32 points per smooth curve)
+              * {"op":"draw","shape":"line|arrow","id":"...","x1":...,"y1":...,"x2":...,"y2":...,"curve":0.15,"arrow_head":"single|double|hollow|dot","label":"optional","color":"...","stroke_width":6}
+              * {"op":"draw","shape":"rect|rounded_rect","id":"...","box":[x1,y1,x2,y2],"fill":false,"fill_gradient":["#start","#end"],"shadow":false,"rotation":0,"opacity":1,"color":"...","stroke_width":6}
+              * {"op":"draw","shape":"circle|ellipse","id":"...","x":cx,"y":cy,"rx":rx,"ry":ry,"fill":false,"fill_gradient":["#start","#end"],"shadow":false,"opacity":1,"color":"...","stroke_width":6}
+              * {"op":"draw","shape":"polygon","id":"...","cx":500,"cy":500,"radius":120,"sides":6,"fill":true,"color":"..."} or {"op":"draw","shape":"star","id":"...","cx":500,"cy":500,"radius":100,"inner_radius":42,"sides":5,"fill":true,"color":"amber"}
+              * {"op":"draw","shape":"callout","id":"...","text":"...","x":...,"y":...,"width":360,"tx":...,"ty":...,"tail_style":"speech|thought","box_style":"glass|paper|sticky","color":"..."}
+              * {"op":"draw","shape":"bracket","id":"...","from":[x1,y1],"to":[x2,y2],"style":"curly|square","side":"left|right|top|bottom","label":"optional","color":"..."}
+              * {"op":"draw","shape":"badge_icon","id":"...","x":...,"y":...,"radius":36,"icon":"check|cross|warning|star|pin|1..9","color":"..."}
+              * {"op":"draw","shape":"text","id":"...","text":"...","x":...,"y":...,"badge":true,"font_size":24,"color":"..."}
+              * {"op":"draw","shape":"textbox","id":"...","text":"Multi-line text","title":"optional","x":...,"y":...,"width":400,"box_style":"glass|paper|sticky|transparent|outline","color":"...","font_size":20}
+              * {"op":"draw","shape":"svg_path","id":"...","svg_path":"M ... Q ... C ... S ... T ... Z","fill":false,"color":"...","stroke_width":6}
         """.trimIndent()
 
         val userTask = buildString {
             appendLine("Edit request: $prompt")
             appendLine("Preferred default brush: ${brush.wireName}")
+            if (mode == "vector") appendLine("Mode: vector (use deterministic filters/vector shapes, do not emit ai_paint).")
             appendLine("Current image resolution: ${activeSnap.imageWidth}x${activeSnap.imageHeight}.")
-            appendLine("Align all region boxes, circles, arrows, sketches, and text boxes accurately to the real objects/text in the attached image. Output ONLY a compact JSON array of operations.")
+            appendLine("Read exact 0..1000 coordinates directly off the translucent calibration grid on the attached image so every region box, arrow, sketch, callout, and text box aligns precisely with real objects/text. Never draw the calibration grid itself. Output ONLY a compact JSON array of operations.")
         }
 
         val rawResponse = try {
             if (visionEditGeneratorOverride != null) {
-                visionEditGeneratorOverride.invoke(decision, currentJpeg, userTask, systemInstruction)
+                visionEditGeneratorOverride.invoke(decision, griddedJpeg, userTask, systemInstruction)
             } else {
                 val client = GeminiLlmClient(
                     apiKey = settings.geminiApiKey,
@@ -411,7 +462,7 @@ class EditImageWindowTool(
                 )
                 client.deepThink(
                     task = userTask,
-                    imagesJpeg = listOf("Current floating image canvas" to currentJpeg),
+                    imagesJpeg = listOf("Current floating image canvas with 0..1000 calibration grid" to griddedJpeg),
                     systemInstruction = systemInstruction,
                     maxOutputTokens = 8192,
                     temperature = 0.25,
@@ -427,7 +478,7 @@ class EditImageWindowTool(
             )
         }
 
-        val ops = ImageCanvasEngine.parseOperationsJson(rawResponse)
+        var ops = ImageCanvasEngine.parseOperationsJson(rawResponse)
         if (ops.isEmpty()) {
             return ToolExecutionOutput(
                 false,
@@ -435,24 +486,844 @@ class EditImageWindowTool(
             )
         }
 
-        val res = imageCanvasManager.applyOperations(ops, defaultBrush = brush, windowId = windowId)
-        if (!res.ok || res.snapshot == null) {
-            return ToolExecutionOutput(false, res.message)
+        // Phase 1 Pass-2 Visual Self-Verification ("Draw -> Inspect -> Refine") for vector draw ops
+        var verified = false
+        var verificationRefined = false
+        val pass1DrawShapes = ops.flatMap { rawOp ->
+            (ImageCanvasEngine.parseSingleTypedOp(rawOp, brush) as? ImageEditOp.Draw)?.shapes.orEmpty()
         }
-        val snap = res.snapshot
-        val msg = "Applied ${res.appliedOps.size} Vision-guided edit${if (res.appliedOps.size == 1) "" else "s"} (${res.appliedOps.distinct().joinToString(", ")}) via ${decision.model} [rev=${snap.revision}, ${snap.imageWidth}x${snap.imageHeight}]."
+        val shouldVerify = pass1DrawShapes.isNotEmpty() && DrawingStudioHelper.shouldVerifyDrawing(
+            prompt = prompt,
+            complexity = complexity,
+            verifyParam = verifyParam,
+            routeTier = decision.tier,
+            shapeCount = pass1DrawShapes.size
+        )
+        if (shouldVerify && (verifyGeneratorOverride != null || (visionEditGeneratorOverride == null && settings.geminiApiKey.isNotBlank()))) {
+            val renderedPreview = ImageCanvasEngine.renderShapesPreviewForVerification(rawCurrentJpeg, pass1DrawShapes)
+            val previewBytes = renderedPreview ?: if (verifyGeneratorOverride != null) rawCurrentJpeg else null
+            if (previewBytes != null) {
+                val pass1Vectors = pass1DrawShapes.map { DrawingStudioHelper.normalizedShapeToVectorJson(it) }
+                val pass1Json = JSONArray().apply { pass1Vectors.forEach { put(it) } }.toString()
+                val critiqueSystem = """
+                    You are J.A.R.V.I.S. Visual Drawing Verifier.
+                    Inspect the rendered preview showing Pass-1 vector shapes drawn on the canvas image (with light 100..900 edge ticks for 0..1000 coordinate reference).
+                    Check alignment, overlaps, clipping, contrast, and completeness.
+                    Return ONLY compact JSON (NO markdown fences):
+                    - If Pass 1 looks clean and accurately aligned: {"ok":true}
+                    - If surgical fixes improve it: {"ok":false,"summary":"brief reason","patches":[{"action":"move","shape_id":"...","dx":0,"dy":-20},{"action":"restyle","shape_id":"...","color":"...","stroke_width":6},{"action":"delete","shape_id":"..."},{"action":"add","shape":{...}}]}
+                    - If the shapes need full replacement: {"ok":false,"summary":"brief reason","replace_all":[...]}
+                """.trimIndent()
+                val critiquePrompt = "Edit request: $prompt\nPass-1 vector shapes (0..1000 space): $pass1Json\nInspect the rendered preview image and return {\"ok\":true} or targeted patches."
+                try {
+                    val critiqueRaw = if (verifyGeneratorOverride != null) {
+                        verifyGeneratorOverride.invoke(previewBytes, critiquePrompt, critiqueSystem)
+                    } else {
+                        val verifierClient = GeminiLlmClient(
+                            apiKey = settings.geminiApiKey,
+                            model = GeminiModel.HYDROGEN.apiId,
+                            thinkingLevel = ThinkingLevel.LOW.apiValue
+                        )
+                        verifierClient.deepThink(
+                            task = critiquePrompt,
+                            imagesJpeg = listOf("Pass-1 rendered image canvas preview" to previewBytes),
+                            systemInstruction = critiqueSystem,
+                            maxOutputTokens = 4096,
+                            temperature = 0.15,
+                            responseMimeType = "application/json"
+                        )
+                    }
+                    verified = true
+                    val critique = DrawingStudioHelper.parseVerificationCritique(critiqueRaw)
+                    if (!critique.ok) {
+                        val nonDrawOps = ops.filter { ImageCanvasEngine.parseSingleTypedOp(it, brush) !is ImageEditOp.Draw }
+                        val replaceArr = critique.replaceAllArray
+                        if (replaceArr != null && replaceArr.length() > 0) {
+                            val replacedOps = buildList {
+                                for (i in 0 until replaceArr.length()) {
+                                    val o = replaceArr.optJSONObject(i) ?: continue
+                                    val copy = runCatching { JSONObject(o.toString()) }.getOrNull() ?: continue
+                                    if (!copy.has("op")) copy.put("op", "draw")
+                                    add(copy)
+                                }
+                            }
+                            if (replacedOps.isNotEmpty()) {
+                                ops = nonDrawOps + replacedOps
+                                verificationRefined = true
+                            }
+                        } else if (critique.patches.isNotEmpty()) {
+                            val (patchedVectors, appliedCount) = DrawingStudioHelper.applyPatchesToVectorLayerJson(
+                                existingLayers = pass1Vectors,
+                                patches = critique.patches,
+                                defaultBrush = brush
+                            )
+                            if (appliedCount > 0 && patchedVectors.isNotEmpty()) {
+                                ops = nonDrawOps + patchedVectors
+                                verificationRefined = true
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Gracefully keep Pass 1 if verification fails
+                }
+            }
+        }
+
+        return executeOperationPipeline(
+            ops = ops,
+            defaultBrush = brush,
+            windowId = windowId,
+            settings = settings,
+            modelUsed = decision.model,
+            tierLabel = decision.tier.name.lowercase(),
+            thinkingLevel = editThinking,
+            verified = verified,
+            verificationRefined = verificationRefined,
+            isVisionGuided = true
+        )
+    }
+
+    private suspend fun executeOperationPipeline(
+        ops: List<JSONObject>,
+        defaultBrush: DrawBrush,
+        windowId: String?,
+        settings: JarvisSettings,
+        modelUsed: String,
+        tierLabel: String,
+        thinkingLevel: String,
+        verified: Boolean,
+        verificationRefined: Boolean,
+        isVisionGuided: Boolean
+    ): ToolExecutionOutput {
+        val appliedAll = mutableListOf<String>()
+        val drawnIdsAll = mutableListOf<String>()
+        val pendingBatch = mutableListOf<JSONObject>()
+        var lastResult: ImageCanvasActionResult? = null
+        var aiPaintModelUsed = ""
+        var aiPaintNote = ""
+
+        suspend fun flushBatch(): ToolExecutionOutput? {
+            if (pendingBatch.isEmpty()) return null
+            val batch = pendingBatch.toList()
+            pendingBatch.clear()
+            val res = imageCanvasManager.applyOperations(batch, defaultBrush = defaultBrush, windowId = windowId)
+            if (!res.ok || res.snapshot == null) {
+                return ToolExecutionOutput(false, res.message)
+            }
+            lastResult = res
+            appliedAll.addAll(res.appliedOps)
+            drawnIdsAll.addAll(res.drawnShapeIds)
+            return null
+        }
+
+        for (rawOp in ops) {
+            val typed = ImageCanvasEngine.parseSingleTypedOp(rawOp, defaultBrush)
+            if (typed is ImageEditOp.AiPaint) {
+                flushBatch()?.let { return it }
+                val paintRes = performAiPaintStep(typed.prompt, windowId, settings)
+                if (!paintRes.ok || paintRes.actionResult?.snapshot == null) {
+                    return ToolExecutionOutput(false, paintRes.errorMessage)
+                }
+                lastResult = paintRes.actionResult
+                appliedAll.add("ai_paint")
+                aiPaintModelUsed = paintRes.modelUsed
+                if (paintRes.note.isNotBlank()) aiPaintNote = paintRes.note
+            } else {
+                pendingBatch.add(rawOp)
+            }
+        }
+        flushBatch()?.let { return it }
+
+        val snap = lastResult?.snapshot
+            ?: return ToolExecutionOutput(false, "No valid editing operations could be applied.")
+
+        val verifyTag = when {
+            verificationRefined -> " [verified & refined]"
+            verified -> " [verified]"
+            else -> ""
+        }
+        val effectiveModel = aiPaintModelUsed.ifBlank { modelUsed }
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(drawnIdsAll.ifEmpty { snap.vectorShapeIds })
+        val msg = buildString {
+            if (isVisionGuided) {
+                append("Applied ${appliedAll.size} Vision-guided edit${if (appliedAll.size == 1) "" else "s"} (${appliedAll.distinct().joinToString(", ")}) via $effectiveModel$verifyTag [rev=${snap.revision}, ${snap.imageWidth}x${snap.imageHeight}].$idsNote")
+            } else {
+                append("Applied ${appliedAll.size} edit${if (appliedAll.size == 1) "" else "s"} (${appliedAll.distinct().joinToString(", ")}) [rev=${snap.revision}, ${snap.imageWidth}x${snap.imageHeight}].$idsNote")
+            }
+            if (aiPaintNote.isNotBlank()) {
+                append(" ($aiPaintNote)")
+            }
+        }
         val data = JSONObject()
             .put("window_id", snap.windowId)
             .put("revision", snap.revision)
-            .put("applied_count", res.appliedOps.size)
-            .put("applied_ops", JSONArray(res.appliedOps))
-            .put("model_used", decision.model)
-            .put("tier", decision.tier.name.lowercase())
-            .put("thinking_level", editThinking)
+            .put("applied_count", appliedAll.size)
+            .put("applied_ops", JSONArray(appliedAll))
+            .put("shape_ids", JSONArray(drawnIdsAll.ifEmpty { snap.vectorShapeIds }))
+            .put("verified", verified)
+            .put("verification_refined", verificationRefined)
             .put("image_width", snap.imageWidth)
             .put("image_height", snap.imageHeight)
             .put("undo_depth", snap.undoDepth)
             .put("redo_depth", snap.redoDepth)
+        if (effectiveModel.isNotBlank()) data.put("model_used", effectiveModel)
+        if (tierLabel.isNotBlank()) data.put("tier", tierLabel)
+        if (thinkingLevel.isNotBlank()) data.put("thinking_level", thinkingLevel)
+        if (aiPaintNote.isNotBlank()) data.put("ai_paint_note", aiPaintNote)
+        return ToolExecutionOutput(true, msg, data)
+    }
+
+    private data class AiPaintStepOutcome(
+        val ok: Boolean,
+        val actionResult: ImageCanvasActionResult? = null,
+        val modelUsed: String = "",
+        val note: String = "",
+        val errorMessage: String = ""
+    )
+
+    private suspend fun performAiPaintStep(
+        aiPrompt: String,
+        windowId: String?,
+        settings: JarvisSettings
+    ): AiPaintStepOutcome {
+        val snap = imageCanvasManager.currentSnapshot()
+            ?: return AiPaintStepOutcome(false, errorMessage = "No active floating image canvas window.")
+        if (aiPaintOverride == null && settings.geminiApiKey.isBlank()) {
+            return AiPaintStepOutcome(false, errorMessage = "Gemini API key is required for AI generative paint mode.")
+        }
+        // currentBytes already includes composed live vector layers (flattened cleanly before AI paint!)
+        val flatJpeg = ImageCanvasEngine.encodeJpegForVision(snap.currentBytes) ?: snap.currentBytes
+        val (editedBytes, noteOrErr, usedModel) = try {
+            if (aiPaintOverride != null) {
+                aiPaintOverride.invoke(flatJpeg, aiPrompt)
+            } else {
+                GeminiLlmClient(
+                    apiKey = settings.geminiApiKey,
+                    model = GeminiLlmClient.DEFAULT_IMAGE_EDIT_MODELS.first()
+                ).editImageWithAi(flatJpeg, aiPrompt, mimeType = "image/jpeg")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            return AiPaintStepOutcome(false, errorMessage = "AI generative paint failed: ${err.message ?: "unknown error"}")
+        }
+        if (editedBytes == null || editedBytes.isEmpty()) {
+            return AiPaintStepOutcome(
+                ok = false,
+                modelUsed = usedModel,
+                errorMessage = noteOrErr.ifBlank { "AI generative paint did not return an edited image." }
+            )
+        }
+        val replaceRes = imageCanvasManager.replaceRasterImage(
+            newBytes = editedBytes,
+            appliedLabel = "ai_paint",
+            windowId = windowId
+        )
+        if (!replaceRes.ok || replaceRes.snapshot == null) {
+            return AiPaintStepOutcome(false, modelUsed = usedModel, errorMessage = replaceRes.message)
+        }
+        return AiPaintStepOutcome(
+            ok = true,
+            actionResult = replaceRes,
+            modelUsed = usedModel.ifBlank { GeminiLlmClient.DEFAULT_IMAGE_EDIT_MODELS.first() },
+            note = noteOrErr
+        )
+    }
+
+    private suspend fun runAiPaintOp(
+        aiPrompt: String,
+        windowId: String?,
+        settings: JarvisSettings
+    ): ToolExecutionOutput {
+        val outcome = performAiPaintStep(aiPrompt, windowId, settings)
+        val snap = outcome.actionResult?.snapshot
+        if (!outcome.ok || snap == null) {
+            return ToolExecutionOutput(false, outcome.errorMessage)
+        }
+        val noteSuffix = if (outcome.note.isNotBlank()) " — ${outcome.note}" else ""
+        val msg = "Applied AI generative paint via ${outcome.modelUsed} [rev=${snap.revision}, ${snap.imageWidth}x${snap.imageHeight}].$noteSuffix"
+        val data = JSONObject()
+            .put("window_id", snap.windowId)
+            .put("revision", snap.revision)
+            .put("applied_count", 1)
+            .put("applied_ops", JSONArray().put("ai_paint"))
+            .put("mode", "paint")
+            .put("model_used", outcome.modelUsed)
+            .put("image_width", snap.imageWidth)
+            .put("image_height", snap.imageHeight)
+            .put("undo_depth", snap.undoDepth)
+            .put("redo_depth", snap.redoDepth)
+        if (outcome.note.isNotBlank()) data.put("ai_paint_note", outcome.note)
+        return ToolExecutionOutput(true, msg, data)
+    }
+}
+
+/**
+ * Tool 2b (v6.0.0): Unified Surgical Conversational Drawing Editor (`modify_drawing`).
+ *
+ * Operates seamlessly across BOTH active live screen drawings (`JarvisVisualOverlayManager`)
+ * and floating Image Canvas non-destructive vector layers (`ImageCanvasManager`):
+ * `move`, `restyle`, `delete`, `add`, `undo`, `redo`, `pin`, `unpin`, `promote_to_window`, `list_shapes`.
+ */
+class ModifyDrawingTool(
+    private val visualOverlayManager: JarvisVisualOverlayManager,
+    private val imageCanvasManager: ImageCanvasManager,
+    private val prepareScreenForPilot: suspend () -> Unit = {},
+    private val screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)? = null
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "modify_drawing",
+        description = "Surgically modify active drawings on screen OR inside the floating Image Canvas window without redrawing everything from scratch: move or restyle a specific shape by semantic 'shape_id', delete a shape, add new shapes, undo/redo drawing steps, pin/unpin screen drawings (preventing auto-dismiss), list active shape IDs, or promote a live screen drawing into the movable/resizable floating Image Canvas window ('promote_to_window').",
+        params = listOf(
+            ToolParam(
+                name = "action",
+                type = "string",
+                description = "Surgical drawing action to execute.",
+                required = true,
+                enumValues = listOf("move", "restyle", "delete", "add", "undo", "redo", "pin", "unpin", "promote_to_window", "list_shapes")
+            ),
+            ToolParam(
+                name = "target",
+                type = "string",
+                description = "Target drawing surface: 'auto' (default, resolves by shape_id or active surface), 'screen' (live screen overlay), or 'image_window' (floating Image Canvas vector layer).",
+                required = false,
+                enumValues = listOf("auto", "screen", "image_window")
+            ),
+            ToolParam(
+                name = "shape_id",
+                type = "string",
+                description = "Semantic shape ID to move, restyle, or delete (e.g. 'top_hat_brim', 'arrow_1', 'note_1'). Omit to target the most recently drawn shape.",
+                required = false
+            ),
+            ToolParam(
+                name = "dx",
+                type = "number",
+                description = "Horizontal offset for action='move' in 0..1000 (or 0..1) units (positive=right, negative=left).",
+                required = false
+            ),
+            ToolParam(
+                name = "dy",
+                type = "number",
+                description = "Vertical offset for action='move' in 0..1000 (or 0..1) units (positive=down, negative=up).",
+                required = false
+            ),
+            ToolParam(
+                name = "x",
+                type = "number",
+                description = "Optional absolute target center X in 0..1000 (or 0..1) for action='move'.",
+                required = false
+            ),
+            ToolParam(
+                name = "y",
+                type = "number",
+                description = "Optional absolute target center Y in 0..1000 (or 0..1) for action='move'.",
+                required = false
+            ),
+            ToolParam(
+                name = "color",
+                type = "string",
+                description = "New color for action='restyle' (e.g. 'cyan', 'amber', 'red', 'emerald', '#RRGGBB').",
+                required = false
+            ),
+            ToolParam(
+                name = "brush",
+                type = "string",
+                description = "New brush for action='restyle' (or default brush for action='add').",
+                required = false,
+                enumValues = listOf("marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser")
+            ),
+            ToolParam(
+                name = "stroke_width",
+                type = "number",
+                description = "New stroke thickness in dp for action='restyle' (1..44).",
+                required = false
+            ),
+            ToolParam(
+                name = "opacity",
+                type = "number",
+                description = "New shape opacity for action='restyle' (0.05..1.0).",
+                required = false
+            ),
+            ToolParam(
+                name = "rotation",
+                type = "number",
+                description = "New rotation angle in degrees for action='restyle'.",
+                required = false
+            ),
+            ToolParam(
+                name = "fill",
+                type = "boolean",
+                description = "Toggle filled vs outline mode for action='restyle'.",
+                required = false
+            ),
+            ToolParam(
+                name = "text",
+                type = "string",
+                description = "Updated text content for text/textbox/callout shapes when action='restyle'.",
+                required = false
+            ),
+            ToolParam(
+                name = "shapes_json",
+                type = "string",
+                description = "JSON shape object or JSON array of shape objects to append when action='add'.",
+                required = false
+            ),
+            ToolParam(
+                name = "window_id",
+                type = "string",
+                description = "Optional target floating image window_id.",
+                required = false
+            ),
+            ToolParam(
+                name = "overlay_id",
+                type = "string",
+                description = "Optional target screen drawing overlay_id.",
+                required = false
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val action = args.optString("action", "").trim().lowercase().replace('-', '_')
+        val targetArg = args.optString("target", "auto").trim().lowercase().replace('-', '_')
+        val shapeId = args.optString("shape_id", "").trim()
+        val windowId = args.optString("window_id", "").trim().takeIf { it.isNotBlank() }
+        val overlayId = args.optString("overlay_id", "").trim().takeIf { it.isNotBlank() }
+        val defaultBrush = DrawBrush.fromWire(args.optString("brush", ""), DrawBrush.MARKER)
+
+        if (action.isBlank()) {
+            return ToolExecutionOutput(false, "Missing required 'action' parameter for modify_drawing.")
+        }
+
+        val resolvedTarget = resolveTarget(
+            targetArg = targetArg,
+            action = action,
+            shapeId = shapeId,
+            windowId = windowId,
+            overlayId = overlayId
+        )
+
+        return when (action) {
+            "pin", "unpin" -> {
+                val wantPinned = action == "pin"
+                val (ok, msg) = visualOverlayManager.setPinned(overlayId = overlayId, pinned = wantPinned)
+                val data = JSONObject()
+                    .put("action", action)
+                    .put("target", "screen")
+                    .put("pinned", wantPinned)
+                ToolExecutionOutput(ok, msg, data)
+            }
+
+            "promote_to_window" -> promoteScreenDrawingToWindow(overlayId)
+
+            "list_shapes" -> listShapes(targetArg, resolvedTarget, windowId, overlayId)
+
+            "undo" -> if (resolvedTarget == "image_window") {
+                val res = imageCanvasManager.undo(windowId)
+                ToolExecutionOutput(
+                    res.ok,
+                    res.message,
+                    JSONObject()
+                        .put("action", "undo")
+                        .put("target", "image_window")
+                        .put("undo_depth", res.snapshot?.undoDepth ?: 0)
+                        .put("redo_depth", res.snapshot?.redoDepth ?: 0)
+                )
+            } else {
+                val (ok, msg) = visualOverlayManager.undo()
+                ToolExecutionOutput(
+                    ok,
+                    msg,
+                    JSONObject()
+                        .put("action", "undo")
+                        .put("target", "screen")
+                        .put("undo_depth", visualOverlayManager.undoDepth)
+                        .put("redo_depth", visualOverlayManager.redoDepth)
+                )
+            }
+
+            "redo" -> if (resolvedTarget == "image_window") {
+                val res = imageCanvasManager.redo(windowId)
+                ToolExecutionOutput(
+                    res.ok,
+                    res.message,
+                    JSONObject()
+                        .put("action", "redo")
+                        .put("target", "image_window")
+                        .put("undo_depth", res.snapshot?.undoDepth ?: 0)
+                        .put("redo_depth", res.snapshot?.redoDepth ?: 0)
+                )
+            } else {
+                val (ok, msg) = visualOverlayManager.redo()
+                ToolExecutionOutput(
+                    ok,
+                    msg,
+                    JSONObject()
+                        .put("action", "redo")
+                        .put("target", "screen")
+                        .put("undo_depth", visualOverlayManager.undoDepth)
+                        .put("redo_depth", visualOverlayManager.redoDepth)
+                )
+            }
+
+            "move", "restyle", "delete" -> {
+                val patch = buildPatchFromArgs(action, shapeId, args)
+                    ?: return ToolExecutionOutput(false, "Provide valid parameters for modify_drawing action='$action'.")
+                applyPatchesToTarget(
+                    target = resolvedTarget,
+                    action = action,
+                    patches = listOf(patch),
+                    defaultBrush = defaultBrush,
+                    windowId = windowId,
+                    overlayId = overlayId
+                )
+            }
+
+            "add" -> {
+                val shapesRaw = extractVisualArgString(args, "shapes_json", "shapes", "shape")
+                val shapeObjs = parseShapeObjectsForAdd(shapesRaw)
+                if (shapeObjs.isEmpty()) {
+                    return ToolExecutionOutput(false, "Provide valid 'shapes_json' (JSON shape object or array) for modify_drawing action='add'.")
+                }
+                val patches = shapeObjs.map { DrawingShapePatch(action = "add", shapeJson = it) }
+                if (resolvedTarget == "screen" && visualOverlayManager.activeDrawShapes(overlayId).isEmpty()) {
+                    val parsed = VisualOverlayParser.parseDrawShapes(JSONArray(shapeObjs).toString(), defaultBrush)
+                    if (parsed.isEmpty()) {
+                        return ToolExecutionOutput(false, "Could not parse valid shapes to add on screen.")
+                    }
+                    val item = VisualOverlayItem(
+                        id = overlayId ?: "draw_${UUID.randomUUID().toString().take(8)}",
+                        kind = VisualOverlayKind.DRAW,
+                        title = "Drawing",
+                        shapes = parsed,
+                        durationSec = DrawOnScreenTool.DEFAULT_DRAW_DURATION_SEC
+                    )
+                    val shown = visualOverlayManager.show(item, replace = false)
+                    val ids = shown.shapes.map { it.id }
+                    val idsNote = DrawingStudioHelper.formatShapeIdsSummary(ids)
+                    return ToolExecutionOutput(
+                        true,
+                        "Added ${shown.shapes.size} shape${if (shown.shapes.size == 1) "" else "s"} on screen [overlay_id=${shown.id}].$idsNote",
+                        JSONObject()
+                            .put("action", "add")
+                            .put("target", "screen")
+                            .put("overlay_id", shown.id)
+                            .put("modified_count", shown.shapes.size)
+                            .put("shape_ids", JSONArray(ids))
+                    )
+                }
+                applyPatchesToTarget(
+                    target = resolvedTarget,
+                    action = "add",
+                    patches = patches,
+                    defaultBrush = defaultBrush,
+                    windowId = windowId,
+                    overlayId = overlayId
+                )
+            }
+
+            else -> ToolExecutionOutput(
+                false,
+                "Unknown modify_drawing action '$action'. Supported: move, restyle, delete, add, undo, redo, pin, unpin, promote_to_window, list_shapes."
+            )
+        }
+    }
+
+    private fun resolveTarget(
+        targetArg: String,
+        action: String,
+        shapeId: String,
+        windowId: String?,
+        overlayId: String?
+    ): String {
+        if (targetArg == "screen") return "screen"
+        if (targetArg == "image_window" || targetArg == "window" || targetArg == "canvas") return "image_window"
+        if (windowId != null) return "image_window"
+        if (overlayId != null) return "screen"
+        if (action in setOf("pin", "unpin", "promote_to_window")) return "screen"
+
+        val windowSnap = imageCanvasManager.currentSnapshot()
+        val windowShapes = if (windowSnap != null) imageCanvasManager.listVectorShapes() else emptyList()
+        val screenShapes = visualOverlayManager.activeDrawShapes()
+
+        if (shapeId.isNotBlank()) {
+            val inWindow = windowShapes.any {
+                it.id.equals(shapeId, ignoreCase = true) ||
+                    it.id.contains(shapeId, ignoreCase = true) ||
+                    it.label.contains(shapeId, ignoreCase = true)
+            }
+            val inScreen = screenShapes.any {
+                it.id.equals(shapeId, ignoreCase = true) ||
+                    it.id.contains(shapeId, ignoreCase = true) ||
+                    it.label.contains(shapeId, ignoreCase = true)
+            }
+            if (inWindow && !inScreen) return "image_window"
+            if (inScreen && !inWindow) return "screen"
+        }
+
+        return when {
+            action in setOf("undo", "redo") -> {
+                if (windowSnap != null && (windowSnap.canUndo || windowSnap.canRedo) && !visualOverlayManager.canUndo && !visualOverlayManager.canRedo) {
+                    "image_window"
+                } else if (screenShapes.isNotEmpty() || visualOverlayManager.canUndo || visualOverlayManager.canRedo) {
+                    "screen"
+                } else if (windowSnap != null) {
+                    "image_window"
+                } else {
+                    "screen"
+                }
+            }
+            screenShapes.isNotEmpty() && windowShapes.isEmpty() -> "screen"
+            windowShapes.isNotEmpty() && screenShapes.isEmpty() -> "image_window"
+            windowSnap != null && screenShapes.isEmpty() -> "image_window"
+            else -> "screen"
+        }
+    }
+
+    private fun buildPatchFromArgs(action: String, shapeId: String, args: JSONObject): DrawingShapePatch? {
+        return when (action) {
+            "delete" -> DrawingShapePatch(action = "delete", shapeId = shapeId)
+            "move" -> {
+                val dx = DrawingStudioHelper.normalizeDeltaOrCoord(optVisualDouble(args, "dx"))
+                val dy = DrawingStudioHelper.normalizeDeltaOrCoord(optVisualDouble(args, "dy"))
+                val x = DrawingStudioHelper.normalizeDeltaOrCoord(optVisualDouble(args, "x"))
+                val y = DrawingStudioHelper.normalizeDeltaOrCoord(optVisualDouble(args, "y"))
+                if (dx == null && dy == null && x == null && y == null) return null
+                DrawingShapePatch(
+                    action = "move",
+                    shapeId = shapeId,
+                    dx = dx,
+                    dy = dy,
+                    x = x,
+                    y = y
+                )
+            }
+            "restyle" -> {
+                val color = args.optString("color", "").trim().takeIf { it.isNotBlank() }
+                val brush = args.optString("brush", "").trim().takeIf { it.isNotBlank() }
+                val strokeW = optVisualDouble(args, "stroke_width")?.toFloat()?.coerceIn(1f, 44f)
+                val opacity = optVisualDouble(args, "opacity")?.toFloat()?.coerceIn(0.05f, 1f)
+                val rotation = optVisualDouble(args, "rotation")?.toFloat()
+                val fill = if (args.has("fill") && !args.isNull("fill")) args.optBoolean("fill") else null
+                val text = if (args.has("text") && !args.isNull("text")) args.optString("text", "") else null
+                if (color == null && brush == null && strokeW == null && opacity == null && rotation == null && fill == null && text == null) {
+                    return null
+                }
+                DrawingShapePatch(
+                    action = "restyle",
+                    shapeId = shapeId,
+                    color = color,
+                    brush = brush,
+                    strokeWidth = strokeW,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fill = fill,
+                    text = text
+                )
+            }
+            else -> null
+        }
+    }
+
+    private fun parseShapeObjectsForAdd(raw: String): List<JSONObject> {
+        val trimmed = VisualOverlayHtmlBuilder.stripMarkdownFences(raw).trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return when {
+            trimmed.startsWith("[") -> {
+                val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(it) }
+                    }
+                }
+            }
+            trimmed.startsWith("{") -> {
+                val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyList()
+                val nested = obj.optJSONArray("shapes") ?: obj.optJSONArray("items")
+                if (nested != null) {
+                    buildList {
+                        for (i in 0 until nested.length()) {
+                            nested.optJSONObject(i)?.let { add(it) }
+                        }
+                    }
+                } else {
+                    listOf(obj)
+                }
+            }
+            else -> emptyList()
+        }
+    }
+
+    private suspend fun applyPatchesToTarget(
+        target: String,
+        action: String,
+        patches: List<DrawingShapePatch>,
+        defaultBrush: DrawBrush,
+        windowId: String?,
+        overlayId: String?
+    ): ToolExecutionOutput {
+        return if (target == "image_window") {
+            val res = imageCanvasManager.modifyVectorLayer(
+                patches = patches,
+                defaultBrush = defaultBrush,
+                windowId = windowId
+            )
+            val data = JSONObject()
+                .put("action", action)
+                .put("target", "image_window")
+                .put("shape_ids", JSONArray(res.drawnShapeIds))
+            res.snapshot?.let { s ->
+                data.put("window_id", s.windowId)
+                    .put("revision", s.revision)
+                    .put("undo_depth", s.undoDepth)
+                    .put("redo_depth", s.redoDepth)
+            }
+            ToolExecutionOutput(res.ok, res.message, data)
+        } else {
+            val (modified, remainingIds) = visualOverlayManager.modifyShapes(
+                overlayId = overlayId,
+                patches = patches,
+                defaultBrush = defaultBrush
+            )
+            if (modified <= 0) {
+                return ToolExecutionOutput(
+                    false,
+                    "No matching active screen shape found to $action. Call modify_drawing with action='list_shapes' to inspect active shape IDs."
+                )
+            }
+            val idsNote = DrawingStudioHelper.formatShapeIdsSummary(remainingIds)
+            val data = JSONObject()
+                .put("action", action)
+                .put("target", "screen")
+                .put("modified_count", modified)
+                .put("shape_ids", JSONArray(remainingIds))
+                .put("undo_depth", visualOverlayManager.undoDepth)
+                .put("redo_depth", visualOverlayManager.redoDepth)
+            ToolExecutionOutput(
+                true,
+                "Applied '$action' to $modified screen shape${if (modified == 1) "" else "s"}.$idsNote",
+                data
+            )
+        }
+    }
+
+    private fun listShapes(
+        targetArg: String,
+        resolvedTarget: String,
+        windowId: String?,
+        overlayId: String?
+    ): ToolExecutionOutput {
+        val screenList = if (targetArg == "auto" || resolvedTarget == "screen") {
+            visualOverlayManager.listDrawShapes(overlayId)
+        } else emptyList()
+        val windowSnap = if (targetArg == "auto" || resolvedTarget == "image_window") {
+            imageCanvasManager.currentSnapshot()
+        } else null
+        val windowList = if (windowSnap != null) imageCanvasManager.listVectorShapes(windowId) else emptyList()
+
+        val shapesJson = JSONArray()
+        val lines = mutableListOf<String>()
+        for ((ovId, s) in screenList) {
+            shapesJson.put(
+                JSONObject()
+                    .put("surface", "screen")
+                    .put("overlay_id", ovId)
+                    .put("id", s.id)
+                    .put("type", s.type)
+                    .put("brush", s.brush.wireName)
+                    .put("color", s.color)
+                    .put("label", s.label.ifBlank { s.text.take(40) })
+            )
+            lines.add("screen:${s.id} (${s.type}, ${s.brush.wireName}, ${s.color})")
+        }
+        for (s in windowList) {
+            shapesJson.put(
+                JSONObject()
+                    .put("surface", "image_window")
+                    .put("window_id", windowSnap?.windowId.orEmpty())
+                    .put("id", s.id)
+                    .put("type", s.type)
+                    .put("brush", s.brush.wireName)
+                    .put("color", s.color)
+                    .put("label", s.label.ifBlank { s.text.take(40) })
+            )
+            lines.add("window:${s.id} (${s.type}, ${s.brush.wireName}, ${s.color})")
+        }
+
+        val msg = if (lines.isEmpty()) {
+            "No editable vector shapes are currently active."
+        } else {
+            "Active shapes (${lines.size}): ${lines.joinToString("; ")}"
+        }
+        val data = JSONObject()
+            .put("action", "list_shapes")
+            .put("count", lines.size)
+            .put("shapes", shapesJson)
+            .put("shape_ids", JSONArray(screenList.map { it.second.id } + windowList.map { it.id }))
+        return ToolExecutionOutput(true, msg, data)
+    }
+
+    private suspend fun promoteScreenDrawingToWindow(overlayId: String?): ToolExecutionOutput {
+        val drawShapes = visualOverlayManager.activeDrawShapes(overlayId)
+        if (drawShapes.isEmpty()) {
+            return ToolExecutionOutput(false, "No active screen drawing to promote into a floating image window.")
+        }
+        val activeTitle = visualOverlayManager.activeOverlays.value
+            .lastOrNull { it.kind == VisualOverlayKind.DRAW && (overlayId == null || it.id == overlayId) }
+            ?.title.orEmpty()
+
+        val (capturedBytes, capMsg) = visualOverlayManager.withOverlaysTemporarilyHidden {
+            imageCanvasManager.withTemporarilyHidden {
+                if (screenCaptureOverride != null) {
+                    screenCaptureOverride.invoke()
+                } else {
+                    val a11y = JarvisAccessibilityService.instance
+                    if (a11y == null) {
+                        null to "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it to promote screen drawings into a floating image window."
+                    } else {
+                        prepareScreenForPilot()
+                        delay(120L)
+                        a11y.captureScreenJpeg(maxDimension = 1280, quality = 86)
+                    }
+                }
+            }
+        }
+        if (capturedBytes == null || capturedBytes.isEmpty()) {
+            return ToolExecutionOutput(false, capMsg)
+        }
+
+        val vectorLayers = drawShapes.map { DrawingStudioHelper.drawShapeToVectorJson(it) }
+        val openRes = imageCanvasManager.openImage(
+            imageBytes = capturedBytes,
+            source = "screen",
+            title = activeTitle.ifBlank { "Drawing Studio" },
+            position = "center",
+            widthDp = 340,
+            initialVectorLayers = vectorLayers
+        )
+        if (!openRes.ok || openRes.snapshot == null) {
+            return ToolExecutionOutput(false, openRes.message)
+        }
+
+        // Dismiss the static screen draw overlay now that its shapes live in the movable floating canvas
+        if (overlayId != null) {
+            visualOverlayManager.dismiss(overlayId)
+        } else {
+            visualOverlayManager.clearDrawOverlays()
+        }
+
+        val snap = openRes.snapshot
+        val idsNote = DrawingStudioHelper.formatShapeIdsSummary(snap.vectorShapeIds)
+        val msg = "Promoted ${vectorLayers.size} screen drawing shape${if (vectorLayers.size == 1) "" else "s"} into movable floating Image Canvas '${snap.title}' [window_id=${snap.windowId}].$idsNote"
+        val data = JSONObject()
+            .put("action", "promote_to_window")
+            .put("window_id", snap.windowId)
+            .put("promoted_shapes", vectorLayers.size)
+            .put("shape_ids", JSONArray(snap.vectorShapeIds))
         return ToolExecutionOutput(true, msg, data)
     }
 }

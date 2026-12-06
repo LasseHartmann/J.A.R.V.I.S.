@@ -83,6 +83,7 @@ object AmbientPillStateResolver {
             lower.contains("project_on_screen") -> "Projecting HUD"
             lower.contains("draw_on_screen") -> "Drawing HUD"
             lower.contains("add_text_box") -> "Adding text box"
+            lower.contains("modify_drawing") -> "Refining drawing"
             lower.contains("dismiss_visual_overlay") -> "Clearing HUD"
             lower.contains("capture_image_window") -> "Capturing image"
             lower.contains("edit_image_window") -> "Editing image"

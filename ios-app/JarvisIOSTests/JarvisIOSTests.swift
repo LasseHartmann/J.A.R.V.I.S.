@@ -2250,7 +2250,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 2. DrawBrush, delayMs, named colors yellow/pink, parseDrawShapes (all 7 primitives) & multi-target Vision grounding
         let brushWireValues: [String] = DrawBrush.allCases.map { (b: DrawBrush) -> String in b.rawValue }
-        XCTAssertEqual(brushWireValues, ["marker", "highlighter", "pen", "neon"])
+        XCTAssertEqual(brushWireValues, ["marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser"])
         XCTAssertEqual(DrawBrush.fromWire("marker"), .marker)
         XCTAssertEqual(DrawBrush.fromWire("sharpie"), .marker)
         XCTAssertEqual(DrawBrush.fromWire("highlighter"), .highlighter)
@@ -2446,7 +2446,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(overlays.count, 2, "draw_on_screen layers by default (replace=false)")
         XCTAssertEqual(overlays[0].kind, .draw)
         XCTAssertEqual(overlays[0].accentColor, "yellow")
-        XCTAssertEqual(overlays[0].durationSec, 30.0, accuracy: 0.001)
+        XCTAssertEqual(overlays[0].durationSec, 60.0, accuracy: 0.001)
         XCTAssertTrue(overlays[0].attachToSharedImage)
         XCTAssertEqual(overlays[0].shapes.first?.brush, .highlighter)
         XCTAssertEqual(overlays[0].shapes.first?.delayMs, 100)
@@ -3910,5 +3910,447 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("edit_image_window"))
         XCTAssertTrue(personaPrompt.contains("control_image_window"))
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v5.9.0", currentVersion: "5.8.0"))
+    }
+
+    // MARK: - v6.0.0 (Build 39) 5-Phase Drawing Studio Upgrade Tests
+
+    func testV600Phase1CalibrationGridVerificationAndUnifiedSvgPath() throws {
+        // 1. Calibration grid overlays 10x10 0..1000 lines & edge ticks on a temporary copy without mutating source
+        let base = makeSyntheticCanvasTestImage(width: 400, height: 300)
+        let origPxAtGrid = samplePixelRGBA(base, x: 40, y: 30)
+        let gridded = ImageCanvasEngine.overlayCalibrationGrid(on: base)
+        let griddedSize = ImageCanvasEngine.pixelSize(of: gridded)
+        XCTAssertEqual(griddedSize.width, 400)
+        XCTAssertEqual(griddedSize.height, 300)
+
+        // Original image stays untouched while gridded copy has cyan/dark grid lines at x=40 (100/1000)
+        let afterBasePx = samplePixelRGBA(base, x: 40, y: 30)
+        XCTAssertEqual(afterBasePx.r, origPxAtGrid.r)
+        XCTAssertEqual(afterBasePx.g, origPxAtGrid.g)
+        XCTAssertEqual(afterBasePx.b, origPxAtGrid.b)
+
+        let griddedLinePx = samplePixelRGBA(gridded, x: 40, y: 150)
+        let baseLinePx = samplePixelRGBA(base, x: 40, y: 150)
+        XCTAssertNotEqual(griddedLinePx.b, baseLinePx.b, "Calibration grid should visibly tint the 100/1000 grid line")
+
+        let baseJpeg = try XCTUnwrap(base.jpegData(compressionQuality: 0.90))
+        let griddedJpeg = ImageCanvasEngine.overlayCalibrationGridJpeg(baseJpeg)
+        XCTAssertFalse(griddedJpeg.isEmpty)
+        let decodedGridded = try XCTUnwrap(UIImage(data: griddedJpeg))
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: decodedGridded).width, 400)
+
+        let lightTicks = ImageCanvasEngine.overlayCalibrationGrid(on: base, lightEdgeTicksOnly: true)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: lightTicks).width, 400)
+
+        // 2. Raised shape caps
+        XCTAssertEqual(ImageCanvasEngine.maxShapes, 96)
+        XCTAssertEqual(ImageCanvasEngine.maxOperationsPerCall, 96)
+        XCTAssertEqual(VisualOverlayParser.maxDrawShapes, 96)
+
+        // 3. shouldVerifyDrawing auto-enable and explicit override logic
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "circle button", complexity: "simple", verifyParam: true, routeTier: .fast, shapeCount: 1))
+        XCTAssertFalse(ImageCanvasEngine.shouldVerifyDrawing(prompt: "sketch a detailed portrait", complexity: "frontier", verifyParam: false, routeTier: .frontier, shapeCount: 12))
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "circle button", complexity: "complex", verifyParam: nil, routeTier: .fast, shapeCount: 1))
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "circle button", complexity: "frontier", verifyParam: nil, routeTier: .fast, shapeCount: 1))
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "circle button", complexity: "auto", verifyParam: nil, routeTier: .deep, shapeCount: 2))
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "circle button", complexity: "auto", verifyParam: nil, routeTier: .fast, shapeCount: 5))
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "draw a top hat", complexity: "auto", verifyParam: nil, routeTier: .fast, shapeCount: 2))
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "fill this worksheet", complexity: "auto", verifyParam: nil, routeTier: .fast, shapeCount: 2))
+        XCTAssertTrue(ImageCanvasEngine.shouldVerifyDrawing(prompt: "precise diagram", complexity: "auto", verifyParam: nil, routeTier: .fast, shapeCount: 2))
+        XCTAssertFalse(ImageCanvasEngine.shouldVerifyDrawing(prompt: "circle that button", complexity: "auto", verifyParam: nil, routeTier: .fast, shapeCount: 1))
+
+        // 4. Verification response parser (ok, targeted patches, replace_all)
+        let okVerdict = ImageCanvasEngine.parseVerificationResponse("{\"ok\":true}")
+        XCTAssertTrue(okVerdict.approved)
+        XCTAssertTrue(okVerdict.patches.isEmpty)
+
+        let patchRaw = "{\"ok\":false,\"issues\":\"Hat sits slightly low\",\"patches\":[{\"action\":\"move\",\"shape_id\":\"hat_brim\",\"dy\":-35},{\"action\":\"restyle\",\"shape_id\":\"hat_brim\",\"color\":\"cyan\"}]}"
+        let patchVerdict = ImageCanvasEngine.parseVerificationResponse(patchRaw)
+        XCTAssertFalse(patchVerdict.approved)
+        XCTAssertEqual(patchVerdict.patches.count, 2)
+        XCTAssertEqual(patchVerdict.patches[0]["action"] as? String, "move")
+
+        let replaceRaw = "{\"ok\":false,\"replace_all\":[{\"op\":\"draw\",\"shape\":\"circle\",\"cx\":500,\"cy\":500,\"r\":100}]}"
+        let replaceVerdict = ImageCanvasEngine.parseVerificationResponse(replaceRaw)
+        XCTAssertFalse(replaceVerdict.approved)
+        XCTAssertEqual(replaceVerdict.patches.first?["action"] as? String, "replace_all")
+
+        // 5. Unified SVG path commands (M/m, L/l, H/h, V/v, Q/q, C/c, S/s, T/t, Z/z) in parser & ImageCanvasEngine
+        let fullSvg = "M 100 500 C 180 200 320 200 400 500 S 620 800 700 500 Q 780 320 840 500 T 920 500 H 940 V 540 L 100 540 Z"
+        let cmds = VisualOverlayParser.parseSvgPathCommands(fullSvg)
+        XCTAssertGreaterThanOrEqual(cmds.count, 8)
+        let hasSmoothCubic = cmds.contains { cmd in
+            if case .smoothCubicCurveTo = cmd { return true }
+            return false
+        }
+        let hasSmoothQuad = cmds.contains { cmd in
+            if case .smoothQuadCurveTo = cmd { return true }
+            return false
+        }
+        XCTAssertTrue(hasSmoothCubic, "SVG parser must parse S/s smooth cubic commands")
+        XCTAssertTrue(hasSmoothQuad, "SVG parser must parse T/t smooth quadratic commands")
+
+        let bezier = try XCTUnwrap(ImageCanvasEngine.buildSvgBezierPath(from: fullSvg, imageSize: CGSize(width: 400.0, height: 300.0)))
+        XCTAssertFalse(bezier.bounds.isEmpty)
+
+        let svgOp: [String: Any] = [
+            "op": "draw",
+            "id": "wave_curve",
+            "shape": "svg_path",
+            "svg_path": fullSvg,
+            "color": "cyan",
+            "brush": "neon",
+            "stroke_width": 4.0
+        ]
+        let svgRes = ImageCanvasEngine.applyOperations([svgOp], to: base)
+        XCTAssertEqual(svgRes.applied, ["draw"])
+        XCTAssertTrue(svgRes.skipped.isEmpty)
+    }
+
+    func testV600Phase3StudioBrushesRichPrimitivesAndStyling() throws {
+        // 1. All 8 Studio brushes & aliases
+        XCTAssertEqual(DrawBrush.allCases.count, 8)
+        XCTAssertEqual(DrawBrush.drawingBrushes.count, 7)
+        XCTAssertEqual(DrawBrush.fromWire("pencil"), .pencil)
+        XCTAssertEqual(DrawBrush.fromWire("graphite"), .pencil)
+        XCTAssertEqual(DrawBrush.fromWire("airbrush"), .airbrush)
+        XCTAssertEqual(DrawBrush.fromWire("spray"), .airbrush)
+        XCTAssertEqual(DrawBrush.fromWire("calligraphy"), .calligraphy)
+        XCTAssertEqual(DrawBrush.fromWire("nib"), .calligraphy)
+        XCTAssertEqual(DrawBrush.fromWire("eraser"), .eraser)
+        XCTAssertEqual(DrawBrush.fromWire("rubber"), .eraser)
+
+        // 2. Parse all new Phase 3 primitives & styling fields via VisualOverlayParser
+        let richJson = """
+        [
+            {"id":"hat_callout","type":"callout","box":[120,100,480,240],"tail":[420,380],"callout_style":"speech","title":"Tip","text":"Check seam","color":"cyan","opacity":0.9,"rotation":4,"shadow":true},
+            {"type":"thought_bubble","box":[520,100,880,220],"tail":[640,340],"text":"Idea!","color":"amber"},
+            {"id":"hex_badge","type":"polygon","cx":250,"cy":550,"radius":90,"sides":6,"fill_gradient":["#F0B44C","#52D6FC"],"gradient_type":"linear","brush":"pencil"},
+            {"id":"gold_star","type":"star","cx":520,"cy":550,"radius":95,"inner_radius":42,"sides":5,"fill_gradient":["#FDE047","#F97316"],"gradient_type":"radial","rotation":15},
+            {"id":"grp_brace","type":"bracket","x1":720,"y1":320,"x2":720,"y2":680,"brace_style":"curly","side":"right","label":"Section A","brush":"calligraphy"},
+            {"id":"sq_bracket","type":"square_bracket","x1":120,"y1":740,"x2":460,"y2":740,"side":"bottom","label":"Span"},
+            {"id":"step_1","type":"badge_icon","x":820,"y":200,"radius":26,"icon":"1","color":"emerald"},
+            {"type":"badge_icon","x":820,"y":320,"icon":"warning","color":"amber"},
+            {"id":"dbl_arrow","type":"arrow","x1":160,"y1":420,"x2":440,"y2":420,"arrow_head":"double","brush":"airbrush","opacity":0.85},
+            {"id":"dot_arrow","type":"arrow","x1":160,"y1":470,"x2":440,"y2":470,"arrow_head":"dot","brush":"pen"}
+        ]
+        """
+        let parsed = VisualOverlayParser.parseDrawShapes(raw: richJson, defaultBrush: .marker)
+        XCTAssertEqual(parsed.count, 10)
+        XCTAssertEqual(parsed[0].id, "hat_callout")
+        XCTAssertEqual(parsed[0].type, "callout")
+        XCTAssertEqual(parsed[0].calloutStyle, "speech")
+        XCTAssertEqual(parsed[0].opacity, 0.9, accuracy: 0.001)
+        XCTAssertEqual(parsed[0].rotation, 4.0, accuracy: 0.001)
+        XCTAssertTrue(parsed[0].shadow)
+        XCTAssertEqual(parsed[1].calloutStyle, "thought")
+        XCTAssertEqual(parsed[2].type, "polygon")
+        XCTAssertEqual(parsed[2].points.count, 6)
+        XCTAssertEqual(parsed[2].fillGradient.count, 2)
+        XCTAssertEqual(parsed[2].brush, .pencil)
+        XCTAssertEqual(parsed[3].type, "star")
+        XCTAssertEqual(parsed[3].points.count, 10)
+        XCTAssertEqual(parsed[3].gradientType, "radial")
+        XCTAssertEqual(parsed[4].type, "bracket")
+        XCTAssertEqual(parsed[4].braceStyle, "curly")
+        XCTAssertEqual(parsed[4].brush, .calligraphy)
+        XCTAssertEqual(parsed[5].braceStyle, "square")
+        XCTAssertEqual(parsed[6].type, "badge_icon")
+        XCTAssertEqual(parsed[6].iconName, "1")
+        XCTAssertEqual(parsed[7].iconName, "warning")
+        XCTAssertEqual(parsed[8].arrowHead, "double")
+        XCTAssertEqual(parsed[8].brush, .airbrush)
+        XCTAssertEqual(parsed[9].arrowHead, "dot")
+
+        // 3. Render ALL 8 brushes (including tapered freehand) + ALL Phase 3 primitives on a synthetic UIImage
+        let base = makeSyntheticCanvasTestImage(width: 320, height: 240)
+        let phase3Ops: [[String: Any]] = [
+            ["op": "draw", "shape": "freehand", "points": [[80, 120], [160, 90], [260, 140], [340, 110]], "brush": "pencil", "color": "white", "opacity": 0.9],
+            ["op": "draw", "shape": "freehand", "points": [[80, 220], [200, 200], [340, 250]], "brush": "airbrush", "color": "cyan", "stroke_width": 16.0],
+            ["op": "draw", "shape": "freehand", "points": [[80, 320], [180, 290], [290, 350], [380, 310]], "brush": "calligraphy", "color": "amber", "stroke_width": 8.0],
+            ["op": "draw", "shape": "freehand", "points": [[80, 420], [220, 460], [360, 420]], "brush": "marker", "color": "pink", "shadow": true],
+            ["op": "draw", "shape": "callout", "box": [420, 80, 920, 260], "tail": [520, 360], "callout_style": "speech", "title": "Note", "text": "Precision callout", "color": "cyan"],
+            ["op": "draw", "shape": "callout", "box": [420, 380, 920, 520], "tail": [600, 620], "callout_style": "thought", "text": "Thought bubble", "color": "yellow"],
+            ["op": "draw", "shape": "polygon", "cx": 220, "cy": 680, "radius": 90, "sides": 6, "fill_gradient": ["#F0B44C", "#52D6FC"], "gradient_type": "linear", "rotation": 12],
+            ["op": "draw", "shape": "star", "cx": 460, "cy": 680, "radius": 95, "inner_radius": 44, "sides": 5, "fill_gradient": ["#FDE047", "#F85757"], "gradient_type": "radial"],
+            ["op": "draw", "shape": "bracket", "x1": 650, "y1": 560, "x2": 650, "y2": 880, "brace_style": "curly", "side": "right", "label": "Group", "color": "emerald"],
+            ["op": "draw", "shape": "bracket", "x1": 100, "y1": 880, "x2": 420, "y2": 880, "brace_style": "square", "side": "bottom", "color": "white"],
+            ["op": "draw", "shape": "badge_icon", "x": 820, "y": 600, "radius": 28, "icon": "check", "color": "emerald"],
+            ["op": "draw", "shape": "badge_icon", "x": 820, "y": 720, "radius": 28, "icon": "warning", "color": "amber"],
+            ["op": "draw", "shape": "badge_icon", "x": 820, "y": 840, "radius": 28, "icon": "pin", "color": "red"],
+            ["op": "draw", "shape": "badge_icon", "x": 720, "y": 840, "radius": 26, "icon": "3", "color": "cyan"],
+            ["op": "draw", "shape": "arrow", "x1": 120, "y1": 540, "x2": 360, "y2": 540, "arrow_head": "hollow", "color": "amber"],
+            ["op": "draw", "shape": "arrow", "x1": 120, "y1": 580, "x2": 360, "y2": 580, "arrow_head": "double", "color": "cyan"],
+            ["op": "draw", "shape": "arrow", "x1": 120, "y1": 620, "x2": 360, "y2": 620, "arrow_head": "dot", "color": "emerald"]
+        ]
+        let renderRes = ImageCanvasEngine.applyOperations(phase3Ops, to: base)
+        XCTAssertEqual(renderRes.applied.count, phase3Ops.count)
+        XCTAssertTrue(renderRes.skipped.isEmpty)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: renderRes.image).width, 320)
+        XCTAssertEqual(ImageCanvasEngine.pixelSize(of: renderRes.image).height, 240)
+    }
+
+    func testV600Phase2NonDestructiveVectorLayersAndModifyDrawingTool() async throws {
+        let suite = "com.jarvis.tests.v600p2.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v600_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v600svc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let sampleImg = makeSyntheticCanvasTestImage(width: 240, height: 180)
+        let sharedJpeg = try XCTUnwrap(sampleImg.jpegData(compressionQuality: 0.90))
+        let ctx = ToolRuntimeContext(
+            keychain: keychain,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { sharedJpeg },
+            onReminderChanged: {}
+        )
+
+        let overlayStore = await VisualOverlayStore()
+        let canvasStore = await ImageCanvasStore()
+        let drawTool = DrawOnScreenTool(store: overlayStore)
+        let editTool = EditImageWindowTool(store: canvasStore)
+        let modifyTool = ModifyDrawingTool(overlayStore: overlayStore, canvasStore: canvasStore)
+
+        XCTAssertEqual(modifyTool.spec.name, "modify_drawing")
+        XCTAssertEqual(modifyTool.spec.riskLevel, .safe)
+
+        // 1. Semantic shape IDs + 60s default duration + shape_ids returned in draw_on_screen output
+        let drawArgs: [String: Any] = [
+            "title": "Top Hat",
+            "shapes_json": """
+            [
+                {"type":"rect","x1":300,"y1":200,"x2":700,"y2":260,"label":"Top Hat Brim","color":"amber"},
+                {"type":"arrow","x1":150,"y1":500,"x2":350,"y2":240,"color":"cyan"}
+            ]
+            """
+        ]
+        let drawOut = await drawTool.execute(args: drawArgs, ctx: ctx)
+        XCTAssertTrue(drawOut.success)
+        XCTAssertTrue(drawOut.message.contains("top_hat_brim"), "Semantic ID should be generated from label")
+        XCTAssertTrue(drawOut.message.contains("arrow_2") || drawOut.message.contains("shape_ids=["))
+
+        let overlays1 = await overlayStore.activeOverlays
+        XCTAssertEqual(overlays1.count, 1)
+        XCTAssertEqual(overlays1[0].durationSec, 60.0, accuracy: 0.001)
+        XCTAssertFalse(overlays1[0].pinned)
+
+        // 2. Pin / Unpin + Move / Restyle / Add / Delete / Undo / Redo on live screen overlay via modify_drawing
+        let pinOut = await modifyTool.execute(args: ["action": "pin"], ctx: ctx)
+        XCTAssertTrue(pinOut.success)
+        let pinnedOverlay = await overlayStore.latestDrawOverlay()
+        XCTAssertEqual(pinnedOverlay?.pinned, true)
+        XCTAssertNil(pinnedOverlay?.expiresAt)
+
+        let unpinOut = await modifyTool.execute(args: ["action": "unpin"], ctx: ctx)
+        XCTAssertTrue(unpinOut.success)
+        let unpinnedOverlay = await overlayStore.latestDrawOverlay()
+        XCTAssertEqual(unpinnedOverlay?.pinned, false)
+
+        let origBrimX1 = unpinnedOverlay?.shapes.first?.x1 ?? 0.0
+        let moveScreenArgs: [String: Any] = ["action": "move", "target": "screen", "shape_id": "top_hat_brim", "dx": 50, "dy": -20]
+        let moveScreenOut = await modifyTool.execute(args: moveScreenArgs, ctx: ctx)
+        XCTAssertTrue(moveScreenOut.success)
+        let movedOverlay = await overlayStore.latestDrawOverlay()
+        let movedBrimX1 = movedOverlay?.shapes.first?.x1 ?? 0.0
+        XCTAssertEqual(movedBrimX1, origBrimX1 + 0.05, accuracy: 0.002)
+
+        let restyleArgs: [String: Any] = ["action": "restyle", "target": "screen", "shape_id": "top_hat_brim", "color": "emerald", "brush": "calligraphy", "opacity": 0.75, "rotation": 10]
+        let restyleOut = await modifyTool.execute(args: restyleArgs, ctx: ctx)
+        XCTAssertTrue(restyleOut.success)
+        let restyledOverlay = await overlayStore.latestDrawOverlay()
+        XCTAssertEqual(restyledOverlay?.shapes.first?.color, "emerald")
+        XCTAssertEqual(restyledOverlay?.shapes.first?.brush, .calligraphy)
+        XCTAssertEqual(restyledOverlay?.shapes.first?.opacity ?? 0.0, 0.75, accuracy: 0.001)
+        XCTAssertEqual(restyledOverlay?.shapes.first?.rotation ?? 0.0, 10.0, accuracy: 0.001)
+
+        // Interactive user whiteboard stroke + undo/redo
+        let addedStroke = await overlayStore.addUserStroke(
+            pointsNormalized01: [CGPoint(x: 0.1, y: 0.1), CGPoint(x: 0.2, y: 0.2)],
+            colorName: "yellow",
+            brush: .pencil,
+            strokeWidth: 3.0
+        )
+        XCTAssertNotNil(addedStroke)
+        let countWithUser = await overlayStore.allActiveDrawShapes().count
+        XCTAssertEqual(countWithUser, 3)
+
+        let undoScreenOut = await modifyTool.execute(args: ["action": "undo", "target": "screen"], ctx: ctx)
+        XCTAssertTrue(undoScreenOut.success)
+        let countAfterUndo = await overlayStore.allActiveDrawShapes().count
+        XCTAssertEqual(countAfterUndo, 2)
+
+        let redoScreenOut = await modifyTool.execute(args: ["action": "redo", "target": "screen"], ctx: ctx)
+        XCTAssertTrue(redoScreenOut.success)
+        let countAfterRedo = await overlayStore.allActiveDrawShapes().count
+        XCTAssertEqual(countAfterRedo, 3)
+
+        // List shapes on screen
+        let listScreenOut = await modifyTool.execute(args: ["action": "list_shapes", "target": "screen"], ctx: ctx)
+        XCTAssertTrue(listScreenOut.success)
+        XCTAssertTrue(listScreenOut.message.contains("top_hat_brim"))
+
+        // 3. Promote active screen drawing into ImageCanvasStore as editable vectorLayers!
+        let promoteOut = await modifyTool.execute(args: ["action": "promote_to_window"], ctx: ctx)
+        XCTAssertTrue(promoteOut.success)
+        XCTAssertTrue(promoteOut.message.contains("Promoted 3"))
+        let remainingScreenOverlays = await overlayStore.activeOverlays
+        XCTAssertTrue(remainingScreenOverlays.isEmpty, "Promoting should dismiss static screen overlay")
+
+        let promotedSession = await canvasStore.session
+        let unwrappedSession = try XCTUnwrap(promotedSession)
+        XCTAssertEqual(unwrappedSession.vectorLayerCount, 3)
+        XCTAssertTrue(unwrappedSession.vectorLayerIds.contains("top_hat_brim"))
+        XCTAssertTrue(unwrappedSession.hasOriginalComparison)
+
+        // 4. Hit-test, move, restyle, delete, and raster-flatten + undo-restore on ImageCanvasStore vectorLayers
+        let hitId = await canvasStore.hitTestVectorLayer(atNormalized01: CGPoint(x: 0.55, y: 0.21))
+        XCTAssertEqual(hitId, "top_hat_brim")
+
+        let moveWinArgs: [String: Any] = ["action": "move", "target": "image_window", "shape_id": "top_hat_brim", "dx": -40, "dy": 30]
+        let moveWinOut = await modifyTool.execute(args: moveWinArgs, ctx: ctx)
+        XCTAssertTrue(moveWinOut.success)
+
+        let addWinOut = await editTool.execute(
+            args: [
+                "operations_json": "[{\"op\":\"draw\",\"id\":\"star_accent\",\"shape\":\"star\",\"cx\":750,\"cy\":750,\"radius\":80,\"sides\":5,\"color\":\"yellow\"}]"
+            ],
+            ctx: ctx
+        )
+        XCTAssertTrue(addWinOut.success)
+        XCTAssertTrue(addWinOut.message.contains("star_accent"))
+        let layerCountAfterAdd = await canvasStore.session?.vectorLayerCount
+        XCTAssertEqual(layerCountAfterAdd, 4)
+
+        let delWinOut = await modifyTool.execute(
+            args: ["action": "delete", "target": "image_window", "shape_id": "star_accent"],
+            ctx: ctx
+        )
+        XCTAssertTrue(delWinOut.success)
+        let layerCountAfterDel = await canvasStore.session?.vectorLayerCount
+        XCTAssertEqual(layerCountAfterDel, 3)
+
+        // Raster op (rotate 90) cleanly flattens vectorLayers; undo restores BOTH raster & vectorLayers!
+        let rotOut = await editTool.execute(args: ["operations_json": "[{\"op\":\"rotate\",\"degrees\":90}]"], ctx: ctx)
+        XCTAssertTrue(rotOut.success)
+        let layersAfterFlatten = await canvasStore.session?.vectorLayerCount
+        XCTAssertEqual(layersAfterFlatten, 0)
+
+        let didUndoFlatten = await canvasStore.undo()
+        XCTAssertTrue(didUndoFlatten)
+        let layersAfterUndoFlatten = await canvasStore.session?.vectorLayerCount
+        XCTAssertEqual(layersAfterUndoFlatten, 3, "Undo after raster flatten must restore editable vectorLayers")
+
+        let origPeek = await canvasStore.originalComparisonImage()
+        XCTAssertNotNil(origPeek)
+    }
+
+    func testV600Phase4AiPaintPayloadPricingLiveCapAndVersionParity() async throws {
+        // 1. Gemini image-edit model cascade & request payload builder
+        XCTAssertEqual(
+            GeminiClient.imageEditModels,
+            [
+                "gemini-3.1-flash-image-preview",
+                "gemini-2.5-flash-image",
+                "gemini-2.0-flash-preview-image-generation"
+            ]
+        )
+        let sampleImg = makeSyntheticCanvasTestImage(width: 64, height: 48)
+        let sampleJpeg = try XCTUnwrap(sampleImg.jpegData(compressionQuality: 0.85))
+        let reqPayload = GeminiClient.buildImageEditRequestPayload(
+            imageData: sampleJpeg,
+            prompt: "Turn background into a sunlit studio"
+        )
+        let genCfg = try XCTUnwrap(reqPayload["generationConfig"] as? [String: Any])
+        XCTAssertEqual(genCfg["responseModalities"] as? [String], ["TEXT", "IMAGE"])
+        let contents = try XCTUnwrap(reqPayload["contents"] as? [[String: Any]])
+        XCTAssertEqual(contents.count, 1)
+
+        // 2. Response parser extracts base64 inlineData image, text note & usageMetadata
+        let fakeOutB64 = sampleJpeg.base64EncodedString()
+        let inlineObj: [String: Any] = ["mimeType": "image/jpeg", "data": fakeOutB64]
+        let textPart: [String: Any] = ["text": "Updated studio lighting."]
+        let imagePart: [String: Any] = ["inlineData": inlineObj]
+        let partsArr: [[String: Any]] = [textPart, imagePart]
+        let contentObj: [String: Any] = ["parts": partsArr]
+        let candObj: [String: Any] = ["content": contentObj]
+        let usageObj: [String: Any] = [
+            "promptTokenCount": 320,
+            "candidatesTokenCount": 1290,
+            "cachedContentTokenCount": 100,
+            "totalTokenCount": 1610
+        ]
+        let respObj: [String: Any] = [
+            "candidates": [candObj],
+            "usageMetadata": usageObj
+        ]
+        let respData = try JSONSerialization.data(withJSONObject: respObj)
+        let parsed = GeminiClient.parseImageEditResponse(from: respData)
+        XCTAssertEqual(parsed.imageData, sampleJpeg)
+        XCTAssertEqual(parsed.text, "Updated studio lighting.")
+        let usage = try XCTUnwrap(parsed.usage)
+        XCTAssertEqual(usage.promptTokens, 320)
+        XCTAssertEqual(usage.outputTokens, 1290)
+        XCTAssertEqual(usage.cachedTokens, 100)
+
+        // 3. TokenUsageTracker pricing tier for image generation / editing models (0.50 / 30.00 / 0.05)
+        for imgModel in GeminiClient.imageEditModels {
+            let p = TokenUsageTracker.pricingFor(model: imgModel)
+            XCTAssertEqual(p.inputPerMillionUsd, 0.50, accuracy: 0.0001, "Input rate for \(imgModel)")
+            XCTAssertEqual(p.outputPerMillionUsd, 30.00, accuracy: 0.0001, "Output rate for \(imgModel)")
+            XCTAssertEqual(p.cachedInputPerMillionUsd, 0.05, accuracy: 0.0001, "Cached rate for \(imgModel)")
+        }
+
+        // 4. shouldUseAiPaintMode heuristics
+        XCTAssertTrue(ImageCanvasEngine.shouldUseAiPaintMode(prompt: "draw an arrow", mode: "paint"))
+        XCTAssertFalse(ImageCanvasEngine.shouldUseAiPaintMode(prompt: "make it oil painting", mode: "vector"))
+        XCTAssertTrue(ImageCanvasEngine.shouldUseAiPaintMode(prompt: "Replace background with a snowy mountain", mode: "auto"))
+        XCTAssertTrue(ImageCanvasEngine.shouldUseAiPaintMode(prompt: "Turn into watercolor style", mode: "auto"))
+        XCTAssertFalse(ImageCanvasEngine.shouldUseAiPaintMode(prompt: "Draw a red circle around the mug", mode: "auto"))
+
+        // 5. Default tools, Live tool cap <= 32, Persona doctrine & v6.0.0 version parity
+        let overlayStore = await VisualOverlayStore()
+        let canvasStore = await ImageCanvasStore()
+        let defaultTools = await JarvisOrchestrator.makeDefaultTools(
+            overlayStore: overlayStore,
+            imageCanvasStore: canvasStore
+        )
+        let suite = "com.jarvis.tests.v600reg.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v600regsvc.\(UUID().uuidString)")
+        let registry = ToolRegistry(list: defaultTools, keychain: keychain) { JarvisSettings() }
+        XCTAssertNotNil(registry.tool(named: "modify_drawing"))
+
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertTrue(curatedNames.contains("modify_drawing"))
+        XCTAssertTrue(curatedNames.contains("draw_on_screen"))
+        XCTAssertTrue(curatedNames.contains("edit_image_window"))
+
+        let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
+        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
+        XCTAssertTrue(curatedSpecNames.contains("modify_drawing"))
+
+        let personaPrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet (iPadOS 18.0)",
+            memories: [],
+            protocols: [],
+            pcLinked: false
+        )
+        XCTAssertTrue(personaPrompt.contains("modify_drawing"))
+        XCTAssertTrue(personaPrompt.contains("ai_paint"))
+        XCTAssertTrue(personaPrompt.contains("2-pass"))
+
+        let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.0.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 }

@@ -383,7 +383,7 @@ class ImageCanvasTest {
         assertEquals("edit_image_window", editTool.spec.name)
         assertEquals(RiskLevel.SAFE, editTool.spec.defaultRisk)
         assertEquals(
-            setOf("operations_json", "prompt", "brush", "complexity", "window_id"),
+            setOf("operations_json", "prompt", "brush", "complexity", "verify", "mode", "window_id"),
             editTool.spec.params.map { it.name }.toSet()
         )
 
@@ -482,8 +482,8 @@ class ImageCanvasTest {
         assertTrue(regSrc.contains("CaptureImageWindowTool("))
         assertTrue(regSrc.contains("EditImageWindowTool("))
         assertTrue(regSrc.contains("ControlImageWindowTool("))
-        assertTrue(gradleSrc.contains("\"5.9.0\""))
-        assertTrue(gradleSrc.contains("?: 38"))
+        assertTrue(gradleSrc.contains("\"6.0.0\""))
+        assertTrue(gradleSrc.contains("?: 39"))
 
         // 3. Persona doctrine includes all 3 image canvas tools
         val prompt = JarvisPersona.buildSystemPrompt(

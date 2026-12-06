@@ -235,8 +235,8 @@ class VisualOverlayTest {
 
     @Test
     fun drawBrushWireParsingColorsAndStaggeredParseDrawShapesVerified() {
-        // 1. DrawBrush wire parsing & defaults
-        assertEquals(4, DrawBrush.entries.size)
+        // 1. DrawBrush wire parsing & defaults (v6.0.0: 8 studio brushes)
+        assertEquals(8, DrawBrush.entries.size)
         assertEquals(DrawBrush.MARKER, DrawBrush.fromWire("marker"))
         assertEquals(DrawBrush.MARKER, DrawBrush.fromWire("felt_tip"))
         assertEquals(DrawBrush.HIGHLIGHTER, DrawBrush.fromWire("highlighter"))
@@ -326,13 +326,13 @@ class VisualOverlayTest {
         assertEquals("Save button", shapes[7].toTarget)
         assertEquals("Search bar", shapes[8].target)
 
-        // Capping: > 48 shapes capped at 48, > 256 points capped at 256
+        // Capping: > 96 shapes capped at 96, > 256 points capped at 256
         val manyShapes = JSONArray()
         val hugePts = JSONArray()
         for (p in 0 until 400) hugePts.put(JSONArray().put(p * 3).put(p * 2))
         manyShapes.put(JSONObject().put("type", "freehand").put("points", hugePts))
-        for (i in 1..60) {
-            manyShapes.put(JSONObject().put("type", "line").put("x1", 0).put("y1", i * 10).put("x2", 1200).put("y2", i * 10))
+        for (i in 1..110) {
+            manyShapes.put(JSONObject().put("type", "line").put("x1", 0).put("y1", i * 8).put("x2", 1200).put("y2", i * 8))
         }
         val capped = VisualOverlayParser.parseDrawShapes(manyShapes.toString())
         assertEquals(VisualOverlayParser.MAX_DRAW_SHAPES, capped.size)
@@ -469,7 +469,7 @@ class VisualOverlayTest {
         assertEquals("dismiss_visual_overlay", dismissTool.spec.name)
         assertEquals(RiskLevel.SAFE, dismissTool.spec.defaultRisk)
 
-        // 1. DrawOnScreenTool direct shapes_json mode (0ms, replace=false default, duration=30s default)
+        // 1. DrawOnScreenTool direct shapes_json mode (0ms, replace=false default, duration=60s default in v6.0.0)
         val directDraw = drawTool.execute(
             JSONObject()
                 .put("brush", "highlighter")
@@ -480,7 +480,7 @@ class VisualOverlayTest {
         assertEquals("draw", directDraw.data!!.getString("kind"))
         assertEquals("highlighter", directDraw.data!!.getString("brush"))
         assertEquals(1, manager.activeOverlays.value.size)
-        assertEquals(30f, manager.activeOverlays.value.first().durationSec, 0.001f)
+        assertEquals(60f, manager.activeOverlays.value.first().durationSec, 0.001f)
         assertEquals(DrawBrush.HIGHLIGHTER, manager.activeOverlays.value.first().shapes.first().brush)
 
         // 2. DrawOnScreenTool Vision Scene Marker Artist mode: simple mark -> FAST (gemini-4-hydrogen LOW)

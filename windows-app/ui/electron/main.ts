@@ -704,11 +704,13 @@ ipcMain.handle(
       if (!visualOverlayWindow.isVisible() || monitorChanged) {
         positionVisualOverlayWindow(visualOverlayWindow, monitorIndex);
       }
+      visualOverlayWindow.setFocusable(interactive);
       visualOverlayWindow.setIgnoreMouseEvents(!interactive, { forward: true });
       if (!visualOverlayWindow.isVisible()) {
         visualOverlayWindow.showInactive();
       }
     } else {
+      visualOverlayWindow.setFocusable(false);
       visualOverlayWindow.setIgnoreMouseEvents(true, { forward: true });
       if (visualOverlayWindow.isVisible()) {
         visualOverlayWindow.hide();

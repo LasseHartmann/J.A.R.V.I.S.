@@ -1,27 +1,28 @@
 """
-J.A.R.V.I.S. v5.7.0 — Preset-Free Screen Marker, First-Class On-Screen Text Boxes & Holographic Projection Backend.
+J.A.R.V.I.S. v6.0.0 — Drawing Studio Screen Marker, First-Class On-Screen Text Boxes,
+Holographic Projection & Unified `modify_drawing` Backend.
 
 Provides:
   - VisualOverlayManager: thread-safe / async-safe overlay state for ONLY two clean kinds
-    ("draw" and "project"), stacking (max 8), monotonic TTL auto-dismiss timers (up to 300s), and /ws/ui broadcast.
-  - Upgraded parse_draw_shapes(): normalizes up to 48 vector primitives (freehand, line, arrow, rect,
-    circle, text, textbox, svg_path) in 0..1000 screen coords with brush styles (marker, highlighter, pen, neon),
-    brush-aware default stroke widths, dark & bright named colors (including black, navy, blue, yellow, pink),
-    multi-line wrapped text boxes with 5 visual styles (glass, paper, sticky, transparent, outline), and staggered delay_ms.
-  - DrawOnScreenTool (draw_on_screen): real screen marker / highlighter / pen / neon canvas supporting
-    both Vision-guided scene sketching via `prompt` + `inspect_screen=true` (auto-routed across
-    gemini-4-hydrogen / gemini-4-neon / gemini-4-carbon with Privacy Shield) AND direct `shapes_json`.
-  - AddTextBoxTool (add_text_box): dedicated first-class on-screen text box placement supporting direct single
-    `text`, multi-box `boxes_json`, Vision `target` grounding, and Vision Auto-Placement `prompt` mode.
-  - ProjectOnScreenTool (project_on_screen): preset-free animated holographic projection supporting
-    100% transparent click-through full-screen scene projections (`mode="fullscreen"`) aligned over
-    live photos/apps AND floating translucent Stark glass interactive cards (`mode="card"`).
-  - DismissVisualOverlayTool (dismiss_visual_overlay): clears one or all active overlays cleanly.
+    ("draw" and "project"), stacking (max 8), 20-step undo/redo history, pin/unpin support,
+    surgical `modify_shapes()`, live user whiteboard `add_user_stroke()`, monotonic TTL
+    auto-dismiss timers (up to 300s), and /ws/ui broadcast.
+  - Upgraded parse_draw_shapes(): normalizes up to 96 vector primitives (freehand, line, arrow,
+    rect, circle, text, textbox, svg_path, callout, polygon, star, bracket/brace, badge_icon)
+    in 0..1000 screen coords with 8 studio brushes (marker, highlighter, pen, neon, pencil,
+    airbrush, calligraphy, eraser), semantic shape IDs, opacity, rotation, fill_gradient,
+    shadow, arrow_head, and staggered delay_ms.
+  - Calibration-Grid Vision Grounding + 2-Pass Visual Self-Verification ("Draw -> Inspect -> Refine").
+  - DrawOnScreenTool (draw_on_screen), AddTextBoxTool (add_text_box),
+    ProjectOnScreenTool (project_on_screen), DismissVisualOverlayTool (dismiss_visual_overlay),
+    and ModifyDrawingTool (modify_drawing — unified screen + floating Image Canvas editor + promote_to_window).
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
+import io
 import json
 import logging
 import math
@@ -31,8 +32,33 @@ import time
 import uuid
 from typing import Any, Awaitable, Callable
 
+from PIL import Image
+
 from ..agent.model_router import route_model_for_task
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
+from .drawing_primitives import (
+    BRUSH_DEFAULT_STROKE_WIDTHS,
+    MAX_DRAW_POINTS,
+    MAX_DRAW_SHAPES,
+    VALID_ARROW_HEADS,
+    VALID_BADGE_ICONS,
+    VALID_BRACKET_SIDES,
+    VALID_BRACKET_STYLES,
+    VALID_BRUSHES,
+    VALID_CALLOUT_STYLES,
+    apply_shape_patches,
+    build_verification_prompt,
+    coerce_optional_bool,
+    ensure_semantic_shape_ids,
+    normalize_fill_gradient,
+    overlay_calibration_grid_jpeg,
+    parse_verification_response,
+    point_near_shape_norm,
+    regular_polygon_points,
+    should_verify_drawing,
+    star_polygon_points,
+    summarize_shapes_brief,
+)
 from .telemetry import get_foreground_window_title
 from .windows_vision import (
     _describe_monitors,
@@ -44,9 +70,21 @@ from .windows_vision import (
 log = logging.getLogger("jarvis.visual")
 
 VALID_OVERLAY_KINDS: tuple[str, ...] = ("draw", "project")
-VALID_BRUSHES: tuple[str, ...] = ("marker", "highlighter", "pen", "neon")
 VALID_PROJECT_MODES: tuple[str, ...] = ("fullscreen", "card")
 VALID_COMPLEXITY_CHOICES: tuple[str, ...] = ("auto", "simple", "complex", "frontier")
+VALID_MODIFY_ACTIONS: tuple[str, ...] = (
+    "move",
+    "restyle",
+    "delete",
+    "add",
+    "undo",
+    "redo",
+    "pin",
+    "unpin",
+    "promote_to_window",
+    "list_shapes",
+)
+VALID_MODIFY_TARGETS: tuple[str, ...] = ("auto", "screen", "image_window")
 
 VALID_VISUAL_POSITIONS: tuple[str, ...] = (
     "top_right",
@@ -85,22 +123,15 @@ VALID_TEXT_ALIGNS: tuple[str, ...] = (
     "right",
 )
 
-BRUSH_DEFAULT_STROKE_WIDTHS: dict[str, float] = {
-    "highlighter": 26.0,
-    "marker": 7.0,
-    "neon": 5.0,
-    "pen": 3.0,
-}
-
 MAX_STACKED_OVERLAYS = 8
+MAX_OVERLAY_HISTORY = 20
 MAX_CUSTOM_HTML_BYTES = 98_304  # 96 KB
-MAX_DRAW_SHAPES = 48
-MAX_DRAW_POINTS = 256
 MAX_DRAW_TARGETS = 6
 MAX_TEXT_BOX_CHARS = 1200
 DEFAULT_CARD_WIDTH = 480
 DEFAULT_CARD_HEIGHT = 400
 DEFAULT_DURATION_SEC = 30.0
+DEFAULT_DRAW_DURATION_SEC = 60.0
 DEFAULT_TEXT_BOX_DURATION_SEC = 60.0
 MAX_OVERLAY_DURATION_SEC = 300.0
 DEFAULT_STAGGER_MS = 110
@@ -157,6 +188,13 @@ def _coerce_float(val: Any) -> float | None:
         return None
 
 
+def _coerce_int(val: Any, default: int | None = None) -> int | None:
+    f = _coerce_float(val)
+    if f is None:
+        return default
+    return int(round(f))
+
+
 def _normalize_brush(raw: Any, fallback: str = "marker") -> str:
     clean = str(raw or "").strip().lower()
     if clean in VALID_BRUSHES:
@@ -177,6 +215,24 @@ def _normalize_shape_color(raw: Any, fallback: str = "theme") -> str:
     if _HEX_COLOR_RE.match(val):
         return val
     return fallback
+
+
+def _normalize_fill_value(raw: Any) -> bool | str:
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    s = str(raw).strip()
+    low = s.lower()
+    if not low or low in ("false", "0", "no", "off", "none", "transparent"):
+        return False
+    if low in ("true", "1", "yes", "on"):
+        return True
+    if low in VALID_ACCENT_COLORS or _HEX_COLOR_RE.match(s):
+        return s
+    return False
 
 
 def _normalize_text_box_style(raw: Any, fallback: str = "glass") -> str:
@@ -294,18 +350,21 @@ def _normalize_single_shape(
 
     inferred_brush: str | None = None
     inferred_box_style: str | None = None
+    inferred_bubble_style: str | None = None
+    inferred_bracket_style: str | None = None
+
     if raw_type == "path":
         raw_type = "svg_path" if raw.get("d") and not raw.get("points") else "freehand"
     elif raw_type in ("polyline", "stroke", "scribble", "marker"):
         if raw_type == "marker":
             inferred_brush = "marker"
         raw_type = "freehand"
-    elif raw_type in ("pen", "highlighter"):
+    elif raw_type in ("pen", "highlighter", "pencil", "airbrush", "calligraphy", "eraser"):
         inferred_brush = raw_type
         raw_type = "freehand"
-    elif raw_type in ("box", "rectangle"):
+    elif raw_type in ("box", "rectangle", "rounded_rect"):
         raw_type = "rect"
-    elif raw_type == "ellipse":
+    elif raw_type in ("ellipse", "oval"):
         raw_type = "circle"
     elif raw_type == "label":
         raw_type = "text"
@@ -313,6 +372,14 @@ def _normalize_single_shape(
         if raw_type in ("sticky", "sticky_note"):
             inferred_box_style = "sticky"
         raw_type = "textbox"
+    elif raw_type in ("speech_bubble", "thought_bubble"):
+        inferred_bubble_style = "thought" if raw_type == "thought_bubble" else "speech"
+        raw_type = "callout"
+    elif raw_type == "brace":
+        inferred_bracket_style = "curly"
+        raw_type = "bracket"
+    elif raw_type in ("badge", "stamp"):
+        raw_type = "badge_icon"
 
     brush = _normalize_brush(raw.get("brush") or inferred_brush, fallback=default_brush)
     color = _normalize_shape_color(
@@ -327,17 +394,35 @@ def _normalize_single_shape(
     delay_in = _coerce_float(raw.get("delay_ms"))
     delay_ms = int(round(_clamp(delay_in if delay_in is not None else (stagger_index * DEFAULT_STAGGER_MS), 0.0, 10_000.0)))
 
-    fill = _coerce_bool(raw.get("fill"), False)
+    fill = _normalize_fill_value(raw.get("fill"))
     dashed = _coerce_bool(raw.get("dashed"), False)
     label = str(raw.get("label") or "").strip()[:120]
+    explicit_id = str(raw.get("id") or "").strip()[:64]
+
+    opacity_in = _coerce_float(raw.get("opacity"))
+    opacity_val = round(_clamp(opacity_in, 0.05, 1.0), 3) if opacity_in is not None else None
+    rotation_in = _coerce_float(raw.get("rotation"))
+    rotation_val = round(rotation_in % 360.0, 2) if rotation_in is not None else None
+    fill_gradient = normalize_fill_gradient(raw.get("fill_gradient"))
+    shadow_val = _coerce_bool(raw.get("shadow"), False) if raw.get("shadow") is not None else None
 
     target = str(raw.get("target") or "").strip()[:160]
     from_target = str(raw.get("from_target") or "").strip()[:160]
     to_target = str(raw.get("to_target") or "").strip()[:160]
 
     def _finalize(shape: dict[str, Any]) -> dict[str, Any]:
+        if explicit_id:
+            shape["id"] = explicit_id
         shape["brush"] = brush
         shape["delay_ms"] = delay_ms
+        if opacity_val is not None:
+            shape["opacity"] = opacity_val
+        if rotation_val is not None:
+            shape["rotation"] = rotation_val
+        if fill_gradient is not None:
+            shape["fill_gradient"] = fill_gradient
+        if shadow_val is not None:
+            shape["shadow"] = shadow_val
         if target:
             shape["target"] = target
         if from_target:
@@ -404,6 +489,8 @@ def _normalize_single_shape(
         if raw_type == "arrow":
             curve_in = _coerce_float(raw.get("curve"))
             out["curve"] = round(_clamp(curve_in if curve_in is not None else 0.0, -1.0, 1.0), 3)
+            ah = str(raw.get("arrow_head") or "single").strip().lower()
+            out["arrow_head"] = ah if ah in VALID_ARROW_HEADS else "single"
         return _finalize(out)
 
     if raw_type == "rect":
@@ -543,6 +630,170 @@ def _normalize_single_shape(
                     "label": label,
                 }
             )
+        return None
+
+    if raw_type in ("polygon", "star"):
+        raw_pts = raw.get("points")
+        pts: list[list[float]] = []
+        if isinstance(raw_pts, list):
+            for p in raw_pts[:MAX_DRAW_POINTS]:
+                parsed = _parse_point(p)
+                if parsed is not None:
+                    pts.append(parsed)
+        x_in = _coerce_float(raw.get("x") if raw.get("x") is not None else raw.get("cx"))
+        y_in = _coerce_float(raw.get("y") if raw.get("y") is not None else raw.get("cy"))
+        rad_in = _coerce_float(raw.get("radius") if raw.get("radius") is not None else raw.get("r"))
+        inner_in = _coerce_float(raw.get("inner_radius"))
+        sides = _coerce_int(raw.get("sides"), 5 if raw_type == "star" else 6) or (5 if raw_type == "star" else 6)
+        sides = max(3, min(32, sides))
+
+        if len(pts) < 3 and x_in is not None and y_in is not None:
+            cx = round(_clamp(x_in, 0.0, 1000.0), 2)
+            cy = round(_clamp(y_in, 0.0, 1000.0), 2)
+            rad = round(_clamp(rad_in if rad_in is not None else 65.0, 6.0, 480.0), 2)
+            if raw_type == "star":
+                pts = star_polygon_points(cx, cy, rad, inner_in, sides=sides)
+            else:
+                pts = regular_polygon_points(cx, cy, rad, sides=sides)
+            out_poly: dict[str, Any] = {
+                "type": raw_type,
+                "x": cx,
+                "y": cy,
+                "radius": rad,
+                "sides": sides,
+                "points": pts,
+                "color": color,
+                "stroke_width": stroke_width,
+                "fill": fill,
+                "dashed": dashed,
+                "label": label,
+            }
+            if raw_type == "star" and inner_in is not None:
+                out_poly["inner_radius"] = round(_clamp(inner_in, 3.0, rad * 0.95), 2)
+            return _finalize(out_poly)
+
+        if len(pts) >= 3:
+            cx = round(sum(p[0] for p in pts) / len(pts), 2)
+            cy = round(sum(p[1] for p in pts) / len(pts), 2)
+            return _finalize(
+                {
+                    "type": raw_type,
+                    "x": cx,
+                    "y": cy,
+                    "sides": len(pts) // 2 if raw_type == "star" else len(pts),
+                    "points": pts,
+                    "color": color,
+                    "stroke_width": stroke_width,
+                    "fill": fill,
+                    "dashed": dashed,
+                    "label": label,
+                }
+            )
+        if target:
+            return _finalize(
+                {
+                    "type": raw_type,
+                    "sides": sides,
+                    "color": color,
+                    "stroke_width": stroke_width,
+                    "fill": fill,
+                    "dashed": dashed,
+                    "label": label,
+                }
+            )
+        return None
+
+    if raw_type == "callout":
+        text_val = _clean_multiline_text(
+            raw.get("text") if raw.get("text") not in (None, "") else raw.get("label"),
+            600,
+        )
+        if not text_val and not target:
+            return None
+        bstyle = str(raw.get("bubble_style") or inferred_bubble_style or "speech").strip().lower()
+        if bstyle not in VALID_CALLOUT_STYLES:
+            bstyle = "speech"
+        size_in = _coerce_float(raw.get("size") if raw.get("size") is not None else raw.get("font_size"))
+        size_val = round(_clamp(size_in if size_in is not None else 15.0, 10.0, 48.0), 1)
+        tail_pt = _parse_point(raw.get("tail"))
+        x_in = _coerce_float(raw.get("x"))
+        y_in = _coerce_float(raw.get("y"))
+        w_in = _coerce_float(raw.get("width") if raw.get("width") is not None else raw.get("w"))
+        h_in = _coerce_float(raw.get("height") if raw.get("height") is not None else raw.get("h"))
+
+        out_co: dict[str, Any] = {
+            "type": "callout",
+            "text": text_val or target[:120],
+            "bubble_style": bstyle,
+            "size": size_val,
+            "color": color,
+            "stroke_width": stroke_width,
+            "fill": fill,
+            "label": label,
+        }
+        if tail_pt is not None:
+            out_co["tail"] = tail_pt
+        if x_in is not None and y_in is not None:
+            out_co["x"] = round(_clamp(x_in, 0.0, 960.0), 2)
+            out_co["y"] = round(_clamp(y_in, 0.0, 960.0), 2)
+            out_co["width"] = round(_clamp(w_in if w_in is not None else 240.0, 70.0, 920.0), 2)
+            out_co["height"] = round(_clamp(h_in if h_in is not None else 96.0, 44.0, 820.0), 2)
+            return _finalize(out_co)
+        if target:
+            out_co["width"] = round(_clamp(w_in if w_in is not None else 240.0, 70.0, 920.0), 2)
+            out_co["height"] = round(_clamp(h_in if h_in is not None else 96.0, 44.0, 820.0), 2)
+            return _finalize(out_co)
+        return None
+
+    if raw_type == "bracket":
+        pt_from = _parse_point(raw.get("from") if raw.get("from") is not None else raw.get("start"))
+        pt_to = _parse_point(raw.get("to") if raw.get("to") is not None else raw.get("end"))
+        if pt_from is None and not (from_target or target):
+            return None
+        if pt_to is None and not (to_target or target):
+            return None
+        bstyle = str(raw.get("style") or inferred_bracket_style or "curly").strip().lower()
+        if bstyle not in VALID_BRACKET_STYLES:
+            bstyle = "curly"
+        bside = str(raw.get("side") or "left").strip().lower()
+        if bside not in VALID_BRACKET_SIDES:
+            bside = "left"
+        out_br: dict[str, Any] = {
+            "type": "bracket",
+            "style": bstyle,
+            "side": bside,
+            "color": color,
+            "stroke_width": stroke_width,
+            "dashed": dashed,
+            "label": label,
+        }
+        if pt_from is not None:
+            out_br["from"] = pt_from
+        if pt_to is not None:
+            out_br["to"] = pt_to
+        return _finalize(out_br)
+
+    if raw_type == "badge_icon":
+        icon_val = str(raw.get("icon") or "check").strip().lower()
+        if icon_val not in VALID_BADGE_ICONS:
+            icon_val = "check"
+        size_in = _coerce_float(raw.get("size"))
+        size_val = round(_clamp(size_in if size_in is not None else 28.0, 12.0, 96.0), 1)
+        x_in = _coerce_float(raw.get("x") if raw.get("x") is not None else raw.get("cx"))
+        y_in = _coerce_float(raw.get("y") if raw.get("y") is not None else raw.get("cy"))
+        out_bi: dict[str, Any] = {
+            "type": "badge_icon",
+            "icon": icon_val,
+            "size": size_val,
+            "color": color,
+            "label": label,
+        }
+        if x_in is not None and y_in is not None:
+            out_bi["x"] = round(_clamp(x_in, 0.0, 1000.0), 2)
+            out_bi["y"] = round(_clamp(y_in, 0.0, 1000.0), 2)
+            return _finalize(out_bi)
+        if target:
+            return _finalize(out_bi)
         return None
 
     if raw_type == "text":
@@ -740,9 +991,9 @@ def _extract_partial_shapes_from_truncated_json(raw: str) -> list[dict[str, Any]
 
 def parse_draw_shapes(shapes_json: Any, default_brush: str = "marker") -> list[dict[str, Any]]:
     """
-    Tolerantly parses `shapes_json` into up to 48 normalized 0..1000 screen drawing primitives.
+    Tolerantly parses `shapes_json` into up to 96 normalized 0..1000 screen drawing primitives.
     Accepts JSON arrays, `{"shapes": [...]}` wrappers, single shape dicts, Python lists, or markdown-fenced JSON.
-    Attaches `brush`, brush-aware default `stroke_width`, and staggered `delay_ms` to every shape.
+    Attaches deterministic semantic `id`, `brush`, brush-aware default `stroke_width`, and staggered `delay_ms`.
     """
     if shapes_json is None:
         return []
@@ -797,7 +1048,7 @@ def parse_draw_shapes(shapes_json: Any, default_brush: str = "marker") -> list[d
         )
         if norm is not None:
             normalized.append(norm)
-    return normalized
+    return ensure_semantic_shape_ids(normalized)
 
 
 def parse_text_boxes(
@@ -811,8 +1062,8 @@ def parse_text_boxes(
 ) -> list[dict[str, Any]]:
     """
     Tolerantly parses `boxes_json` (JSON array, `{"boxes":[...]}`, `{"shapes":[...]}`, single dict,
-    markdown-fenced JSON, or truncated JSON array) into up to 48 normalized `"textbox"` shapes.
-    Preserves internal `\\n` newlines up to 1200 chars and applies default style/align/font_size/color/editable.
+    markdown-fenced JSON, or truncated JSON array) into up to 96 normalized `"textbox"` shapes.
+    Preserves internal `\\n` newlines up to 1200 chars and attaches semantic IDs.
     """
     if boxes_json is None:
         return []
@@ -893,7 +1144,7 @@ def parse_text_boxes(
         )
         if norm is not None:
             normalized.append(norm)
-    return normalized
+    return ensure_semantic_shape_ids(normalized)
 
 
 def _parse_json_object(raw_resp: Any) -> dict[str, Any] | None:
@@ -1007,6 +1258,24 @@ class VisualOverlayManager:
         self._overlays: list[dict[str, Any]] = []
         self._expires_mono: dict[str, float] = {}
         self._timers: dict[str, asyncio.Task[None]] = {}
+        self._undo_stack: list[list[dict[str, Any]]] = []
+        self._redo_stack: list[list[dict[str, Any]]] = []
+
+    @property
+    def can_undo(self) -> bool:
+        with self._lock:
+            return len(self._undo_stack) > 0
+
+    @property
+    def can_redo(self) -> bool:
+        with self._lock:
+            return len(self._redo_stack) > 0
+
+    def _push_history_locked(self) -> None:
+        self._undo_stack.append(copy.deepcopy(self._overlays))
+        if len(self._undo_stack) > MAX_OVERLAY_HISTORY:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
 
     def _cancel_timer_locked(self, overlay_id: str) -> None:
         task = self._timers.pop(overlay_id, None)
@@ -1015,6 +1284,18 @@ class VisualOverlayManager:
                 task.cancel()
             except Exception:
                 pass
+
+    def _arm_timer_locked(self, overlay_id: str, dur_sec: float) -> None:
+        self._cancel_timer_locked(overlay_id)
+        if dur_sec > 0.0:
+            self._expires_mono[overlay_id] = time.monotonic() + dur_sec
+            try:
+                loop = asyncio.get_running_loop()
+                self._timers[overlay_id] = loop.create_task(self._expiry_worker(overlay_id, dur_sec))
+            except RuntimeError:
+                pass
+        else:
+            self._expires_mono.pop(overlay_id, None)
 
     def _prune_expired_locked(self) -> bool:
         now_mono = time.monotonic()
@@ -1035,18 +1316,50 @@ class VisualOverlayManager:
 
     def _snapshot_locked(self) -> list[dict[str, Any]]:
         self._prune_expired_locked()
-        return [dict(ov) for ov in self._overlays]
+        can_u = len(self._undo_stack) > 0
+        can_r = len(self._redo_stack) > 0
+        out: list[dict[str, Any]] = []
+        for ov in self._overlays:
+            c = copy.deepcopy(ov)
+            c["can_undo"] = can_u
+            c["can_redo"] = can_r
+            out.append(c)
+        return out
 
     def active_items(self) -> list[dict[str, Any]]:
         """Prunes expired items and returns a copy of all currently active overlays."""
         with self._lock:
             return self._snapshot_locked()
 
+    def get_latest_draw_overlay(self, overlay_id: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            self._prune_expired_locked()
+            oid = str(overlay_id or "").strip()
+            if oid:
+                for ov in self._overlays:
+                    if ov["id"] == oid and ov.get("kind") == "draw":
+                        return copy.deepcopy(ov)
+                return None
+            for ov in reversed(self._overlays):
+                if ov.get("kind") == "draw":
+                    return copy.deepcopy(ov)
+            return None
+
     async def _broadcast(self, items: list[dict[str, Any]]) -> None:
         if self._emit_ui is None:
             return
+        with self._lock:
+            can_u = len(self._undo_stack) > 0
+            can_r = len(self._redo_stack) > 0
         try:
-            await self._emit_ui({"type": "visual_overlay", "items": items})
+            await self._emit_ui(
+                {
+                    "type": "visual_overlay",
+                    "items": items,
+                    "can_undo": can_u,
+                    "can_redo": can_r,
+                }
+            )
         except Exception as exc:
             log.warning("Visual overlay UI broadcast failed: %s", exc)
 
@@ -1065,7 +1378,7 @@ class VisualOverlayManager:
             self._expires_mono.pop(overlay_id, None)
             pruned_others = self._prune_expired_locked()
             removed = (len(self._overlays) != before) or pruned_others
-            snapshot = [dict(ov) for ov in self._overlays]
+            snapshot = self._snapshot_locked()
 
         if removed:
             await self._broadcast(snapshot)
@@ -1081,8 +1394,15 @@ class VisualOverlayManager:
         oid = str(spec.get("id") or f"vis_{uuid.uuid4().hex[:8]}").strip()
         now_ms = int(time.time() * 1000)
 
+        pinned_flag = _coerce_bool(spec.get("pinned"), False)
         raw_dur = spec.get("duration_sec")
-        dur_sec = _clamp(float(raw_dur), 0.0, MAX_OVERLAY_DURATION_SEC) if raw_dur is not None else DEFAULT_DURATION_SEC
+        if pinned_flag:
+            dur_sec = 0.0
+        elif raw_dur is not None:
+            dur_sec = _clamp(float(raw_dur), 0.0, MAX_OVERLAY_DURATION_SEC)
+        else:
+            dur_sec = DEFAULT_DRAW_DURATION_SEC if raw_kind == "draw" else DEFAULT_DURATION_SEC
+
         expires_at_ms = int(now_ms + round(dur_sec * 1000)) if dur_sec > 0.0 else None
         expires_mono = (time.monotonic() + dur_sec) if dur_sec > 0.0 else None
 
@@ -1141,6 +1461,7 @@ class VisualOverlayManager:
             "monitor_index": mon_idx,
             "position": pos,
             "accent_color": accent,
+            "pinned": dur_sec == 0.0,
             "created_at_ms": now_ms,
             "expires_at_ms": expires_at_ms,
             "duration_sec": round(dur_sec, 3),
@@ -1148,19 +1469,20 @@ class VisualOverlayManager:
         return entry, expires_mono
 
     async def show(self, spec: dict[str, Any], replace: bool = True) -> dict[str, Any]:
-        """Stores/updates an overlay, arms its async TTL timer, and broadcasts to /ws/ui."""
+        """Stores/updates an overlay, pushes undo snapshot, arms its async TTL timer, and broadcasts."""
         entry, expires_mono = self._normalize_spec(spec)
         oid = entry["id"]
         dur_sec = float(entry["duration_sec"])
 
         with self._lock:
+            self._prune_expired_locked()
+            self._push_history_locked()
             if replace:
                 for old_id in list(self._timers.keys()):
                     self._cancel_timer_locked(old_id)
                 self._overlays.clear()
                 self._expires_mono.clear()
             else:
-                self._prune_expired_locked()
                 self._overlays = [ov for ov in self._overlays if ov["id"] != oid]
                 self._cancel_timer_locked(oid)
                 self._expires_mono.pop(oid, None)
@@ -1175,35 +1497,247 @@ class VisualOverlayManager:
                 self._cancel_timer_locked(dropped["id"])
 
             if dur_sec > 0.0:
-                try:
-                    loop = asyncio.get_running_loop()
-                    self._timers[oid] = loop.create_task(self._expiry_worker(oid, dur_sec))
-                except RuntimeError:
-                    pass
+                self._arm_timer_locked(oid, dur_sec)
 
-            snapshot = [dict(ov) for ov in self._overlays]
+            snapshot = self._snapshot_locked()
+            ret = next((s for s in snapshot if s["id"] == oid), dict(entry))
 
         await self._broadcast(snapshot)
-        return dict(entry)
+        return ret
+
+    async def set_pinned(
+        self,
+        overlay_id: str | None = None,
+        pinned: bool | None = None,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str | None]:
+        """Pins (duration_sec=0) or unpins (duration_sec=60s) an active overlay (toggles if pinned is None)."""
+        with self._lock:
+            self._prune_expired_locked()
+            target: dict[str, Any] | None = None
+            oid = str(overlay_id or "").strip()
+            if oid:
+                target = next((ov for ov in self._overlays if ov["id"] == oid), None)
+            elif self._overlays:
+                target = next((ov for ov in reversed(self._overlays) if ov.get("kind") == "draw"), self._overlays[-1])
+            if target is None:
+                return None, self._snapshot_locked(), "No active overlay found to pin/unpin."
+
+            self._push_history_locked()
+            next_pin = (not bool(target.get("pinned", target.get("duration_sec") == 0.0))) if pinned is None else bool(pinned)
+            now_ms = int(time.time() * 1000)
+            target["pinned"] = next_pin
+            if next_pin:
+                target["duration_sec"] = 0.0
+                target["expires_at_ms"] = None
+                self._arm_timer_locked(target["id"], 0.0)
+            else:
+                dur = DEFAULT_DRAW_DURATION_SEC if target.get("kind") == "draw" else DEFAULT_DURATION_SEC
+                target["duration_sec"] = round(dur, 3)
+                target["expires_at_ms"] = int(now_ms + round(dur * 1000))
+                self._arm_timer_locked(target["id"], dur)
+
+            tid = target["id"]
+            snapshot = self._snapshot_locked()
+            updated_entry = next((s for s in snapshot if s["id"] == tid), copy.deepcopy(target))
+
+        await self._broadcast(snapshot)
+        return updated_entry, snapshot, None
+
+    async def modify_shapes(
+        self,
+        overlay_id: str | None,
+        patches: list[dict[str, Any]],
+        *,
+        default_brush: str = "marker",
+    ) -> tuple[dict[str, Any] | None, list[str], str | None]:
+        """Applies surgical patches (`move`, `restyle`, `delete`, `add`, `replace_all`) to an active draw overlay."""
+        with self._lock:
+            self._prune_expired_locked()
+            target: dict[str, Any] | None = None
+            oid = str(overlay_id or "").strip()
+            if oid:
+                target = next((ov for ov in self._overlays if ov["id"] == oid and ov.get("kind") == "draw"), None)
+            else:
+                target = next((ov for ov in reversed(self._overlays) if ov.get("kind") == "draw"), None)
+            if target is None:
+                return None, [], "No active screen drawing overlay found."
+
+            cur_shapes = copy.deepcopy(target.get("shapes") or [])
+            updated_shapes, applied = apply_shape_patches(
+                cur_shapes,
+                patches,
+                normalize_fn=lambda item, idx: _normalize_single_shape(
+                    item,
+                    default_brush=default_brush,
+                    stagger_index=idx,
+                ),
+                default_brush=default_brush,
+            )
+            if not applied:
+                return None, [], "No matching shapes were modified on the screen overlay."
+
+            self._push_history_locked()
+            target["shapes"] = updated_shapes
+            tid = target["id"]
+            snapshot = self._snapshot_locked()
+            updated_entry = next((s for s in snapshot if s["id"] == tid), copy.deepcopy(target))
+
+        await self._broadcast(snapshot)
+        return updated_entry, applied, None
+
+    async def add_user_stroke(
+        self,
+        points: list[Any],
+        *,
+        color: str = "amber",
+        stroke_width: float = 7.0,
+        brush: str = "marker",
+        opacity: float = 1.0,
+        monitor_index: int = 0,
+        overlay_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Commits an interactive user whiteboard stroke onto the live screen drawing overlay."""
+        if not isinstance(points, list) or len(points) < 2:
+            return None, "Screen stroke requires at least 2 points."
+        norm_brush = _normalize_brush(brush, fallback="marker")
+
+        with self._lock:
+            self._prune_expired_locked()
+            if norm_brush == "eraser":
+                probe_pts = [p for p in (_parse_point(pt) for pt in points) if p is not None]
+                erase_r = max(18.0, float(stroke_width) * 1.4)
+                changed = False
+                self._push_history_locked()
+                for ov in self._overlays:
+                    if ov.get("kind") != "draw":
+                        continue
+                    before = ov.get("shapes") or []
+                    kept = [
+                        sh
+                        for sh in before
+                        if not any(point_near_shape_norm(sh, px, py, radius=erase_r) for px, py in probe_pts)
+                    ]
+                    if len(kept) != len(before):
+                        ov["shapes"] = kept
+                        changed = True
+                if not changed:
+                    self._undo_stack.pop()
+                    return None, "Eraser did not touch any active screen shapes."
+                snapshot = self._snapshot_locked()
+                ret_entry = next((s for s in reversed(snapshot) if s.get("kind") == "draw"), None)
+            else:
+                norm_shape = _normalize_single_shape(
+                    {
+                        "type": "freehand",
+                        "points": points[:MAX_DRAW_POINTS],
+                        "color": color,
+                        "stroke_width": stroke_width,
+                        "brush": norm_brush,
+                        "opacity": opacity,
+                        "smooth": True,
+                        "delay_ms": 0,
+                    },
+                    default_brush=norm_brush,
+                    stagger_index=0,
+                )
+                if norm_shape is None:
+                    return None, "Invalid stroke points."
+
+                self._push_history_locked()
+                oid = str(overlay_id or "").strip()
+                target = (
+                    next((ov for ov in self._overlays if ov["id"] == oid and ov.get("kind") == "draw"), None)
+                    if oid
+                    else next((ov for ov in reversed(self._overlays) if ov.get("kind") == "draw"), None)
+                )
+                if target is None:
+                    entry, _ = self._normalize_spec(
+                        {
+                            "kind": "draw",
+                            "brush": norm_brush,
+                            "title": "Screen Whiteboard",
+                            "shapes": [norm_shape],
+                            "monitor_index": monitor_index,
+                            "accent_color": color,
+                            "pinned": True,
+                        }
+                    )
+                    self._overlays.append(entry)
+                    tid = entry["id"]
+                else:
+                    existing_shapes = list(target.get("shapes") or [])
+                    existing_ids = {str(s.get("id") or "") for s in existing_shapes}
+                    assigned = ensure_semantic_shape_ids([norm_shape], existing_ids=existing_ids)[0]
+                    existing_shapes.append(assigned)
+                    target["shapes"] = existing_shapes[:MAX_DRAW_SHAPES]
+                    tid = target["id"]
+                snapshot = self._snapshot_locked()
+                ret_entry = next((s for s in snapshot if s["id"] == tid), None)
+
+        await self._broadcast(snapshot)
+        return ret_entry, None
+
+    async def undo(self) -> tuple[bool, list[dict[str, Any]], str]:
+        with self._lock:
+            if not self._undo_stack:
+                return False, self._snapshot_locked(), "Nothing to undo on screen overlays."
+            self._redo_stack.append(copy.deepcopy(self._overlays))
+            if len(self._redo_stack) > MAX_OVERLAY_HISTORY:
+                self._redo_stack.pop(0)
+            for oid in list(self._timers.keys()):
+                self._cancel_timer_locked(oid)
+            self._expires_mono.clear()
+            self._overlays = self._undo_stack.pop()
+            for ov in self._overlays:
+                dur = float(ov.get("duration_sec") or 0.0)
+                if dur > 0.0 and not ov.get("pinned"):
+                    self._arm_timer_locked(ov["id"], dur)
+            snapshot = self._snapshot_locked()
+        await self._broadcast(snapshot)
+        return True, snapshot, f"Undid last screen drawing step ({len(snapshot)} active overlay(s))."
+
+    async def redo(self) -> tuple[bool, list[dict[str, Any]], str]:
+        with self._lock:
+            if not self._redo_stack:
+                return False, self._snapshot_locked(), "Nothing to redo on screen overlays."
+            self._undo_stack.append(copy.deepcopy(self._overlays))
+            if len(self._undo_stack) > MAX_OVERLAY_HISTORY:
+                self._undo_stack.pop(0)
+            for oid in list(self._timers.keys()):
+                self._cancel_timer_locked(oid)
+            self._expires_mono.clear()
+            self._overlays = self._redo_stack.pop()
+            for ov in self._overlays:
+                dur = float(ov.get("duration_sec") or 0.0)
+                if dur > 0.0 and not ov.get("pinned"):
+                    self._arm_timer_locked(ov["id"], dur)
+            snapshot = self._snapshot_locked()
+        await self._broadcast(snapshot)
+        return True, snapshot, f"Redid screen drawing step ({len(snapshot)} active overlay(s))."
 
     async def dismiss(self, overlay_id: str | None = None) -> tuple[int, list[dict[str, Any]]]:
         """Removes one overlay by ID or clears all active overlays, cancels timers, and broadcasts."""
         target_id = (overlay_id or "").strip() or None
         with self._lock:
             self._prune_expired_locked()
+            had_items = bool(self._overlays)
             if target_id:
                 before = len(self._overlays)
+                if any(ov["id"] == target_id for ov in self._overlays):
+                    self._push_history_locked()
                 self._overlays = [ov for ov in self._overlays if ov["id"] != target_id]
                 self._expires_mono.pop(target_id, None)
                 self._cancel_timer_locked(target_id)
                 removed = before - len(self._overlays)
             else:
                 removed = len(self._overlays)
+                if had_items:
+                    self._push_history_locked()
                 for oid in list(self._timers.keys()):
                     self._cancel_timer_locked(oid)
                 self._overlays.clear()
                 self._expires_mono.clear()
-            snapshot = [dict(ov) for ov in self._overlays]
+            snapshot = self._snapshot_locked()
 
         await self._broadcast(snapshot)
         return removed, snapshot
@@ -1215,6 +1749,8 @@ class VisualOverlayManager:
                 self._cancel_timer_locked(oid)
             self._overlays.clear()
             self._expires_mono.clear()
+            self._undo_stack.clear()
+            self._redo_stack.clear()
 
 
 def _build_routed_gemini_client(ctx: ToolContext, model: str, thinking_level: str) -> Any:
@@ -1268,7 +1804,7 @@ def _shape_has_renderable_coords(shape: dict[str, Any]) -> bool:
     if st == "freehand":
         pts = shape.get("points")
         return isinstance(pts, list) and len(pts) >= 2
-    if st in ("line", "arrow"):
+    if st in ("line", "arrow", "bracket"):
         return isinstance(shape.get("from"), list) and isinstance(shape.get("to"), list)
     if st == "rect":
         return (
@@ -1278,6 +1814,13 @@ def _shape_has_renderable_coords(shape: dict[str, Any]) -> bool:
             and shape.get("height") is not None
         )
     if st == "circle":
+        return shape.get("x") is not None and shape.get("y") is not None
+    if st in ("polygon", "star"):
+        pts = shape.get("points")
+        return isinstance(pts, list) and len(pts) >= 3
+    if st == "callout":
+        return shape.get("x") is not None and shape.get("y") is not None and bool(shape.get("text"))
+    if st == "badge_icon":
         return shape.get("x") is not None and shape.get("y") is not None
     if st == "text":
         return shape.get("x") is not None and shape.get("y") is not None and bool(shape.get("text"))
@@ -1303,6 +1846,10 @@ def _freehand_loop_for_box(box: list[float]) -> list[list[float]]:
         py = _clamp(cy + ry * math.sin(ang), 0.0, 1000.0)
         pts.append([round(px, 2), round(py, 2)])
     return pts
+
+
+def _apply_grid_to_captures_sync(captures: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+    return [(lbl, overlay_calibration_grid_jpeg(jpg)) for lbl, jpg in captures]
 
 
 async def _capture_protected_screens(raw_monitor: str, purpose: str) -> tuple[list[tuple[str, bytes]], str | None]:
@@ -1335,8 +1882,7 @@ async def _ground_draw_shapes_with_vision(
 ) -> tuple[list[dict[str, Any]], int, bool, str, str | None]:
     """
     Grounds any `target`, `from_target`, or `to_target` visual anchors across `shapes`
-    in ONE single multi-target Gemini Vision call with Privacy Shield protection.
-    Returns (grounded_shapes, monitor_index, grounded_via_vision, model_used, error_message_or_none).
+    in ONE single multi-target Calibration-Grid Gemini Vision call with Privacy Shield protection.
     """
     unique_targets: list[str] = []
     seen_lower: set[str] = set()
@@ -1373,6 +1919,8 @@ async def _ground_draw_shapes_with_vision(
     if cap_err:
         return [], 0, False, "", cap_err
 
+    gridded_captures = await asyncio.to_thread(_apply_grid_to_captures_sync, captures)
+
     route = route_model_for_task(
         prompt_hint or f"mark {', '.join(unique_targets)}",
         ctx.settings_store.current,
@@ -1382,7 +1930,8 @@ async def _ground_draw_shapes_with_vision(
     targets_json_str = json.dumps(unique_targets, ensure_ascii=False)
     vision_prompt = (
         f"Locate ALL of the following UI elements or visual targets on the provided monitor screenshot(s): {targets_json_str}.\n"
-        "Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly requested.\n"
+        "A translucent 10x10 0..1000 coordinate calibration grid (ticks 100..900 on top & left borders) is overlaid on the image "
+        "for exact measurement ONLY — read exact coordinates off the grid and ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly requested.\n"
         "Return ONLY a single compact JSON object with NO markdown fences matching this exact schema:\n"
         '{"monitor_number": 1, "targets": {"<exact target string>": {"found": true, "box_2d": [ymin, xmin, ymax, xmax]}}}\n'
         "Rules:\n"
@@ -1394,7 +1943,7 @@ async def _ground_draw_shapes_with_vision(
     vision_client = _build_routed_gemini_client(ctx, route.model, route.thinking_level)
     raw_resp = await _invoke_vision_artist(
         vision_client,
-        captures,
+        gridded_captures,
         vision_prompt,
         "You are a pixel-accurate multi-target desktop UI locator. Return strictly valid JSON only.",
         max_output_tokens=2048,
@@ -1500,6 +2049,31 @@ async def _ground_draw_shapes_with_vision(
                 sh["ry"] = ry_v
                 sh["radius"] = round(max(rx_v, ry_v), 2)
                 sh["box_2d"] = t_box
+            elif st in ("polygon", "star"):
+                rad = round(max(22.0, max(bw, bh) * 0.55), 2)
+                sides = int(sh.get("sides") or (5 if st == "star" else 6))
+                sh["x"] = cx
+                sh["y"] = cy
+                sh["radius"] = rad
+                sh["points"] = (
+                    star_polygon_points(cx, cy, rad, sides=sides)
+                    if st == "star"
+                    else regular_polygon_points(cx, cy, rad, sides=sides)
+                )
+            elif st == "callout":
+                w_co = float(sh.get("width") or 240.0)
+                h_co = float(sh.get("height") or 96.0)
+                sh["x"] = round(_clamp(cx - w_co / 2.0, 16.0, 984.0 - w_co), 2)
+                sh["y"] = round(_clamp(ymin - h_co - 28.0 if ymin > h_co + 40.0 else ymax + 28.0, 16.0, 984.0 - h_co), 2)
+                sh.setdefault("tail", [cx, cy])
+            elif st == "bracket":
+                if "from" not in sh:
+                    sh["from"] = [xmin, ymin]
+                if "to" not in sh:
+                    sh["to"] = [xmin, ymax]
+            elif st == "badge_icon":
+                sh["x"] = cx
+                sh["y"] = cy
             elif st == "text":
                 sh["x"] = cx
                 sh["y"] = round(_clamp(ymin - 18.0 if ymin > 50.0 else ymax + 22.0, 12.0, 988.0), 2)
@@ -1537,13 +2111,15 @@ async def _ground_draw_shapes_with_vision(
             route.model,
             f"Could not visually locate requested drawing target(s): {', '.join(unique_targets)}.",
         )
-    return grounded_shapes, monitor_index, any_grounded, route.model, None
+    return ensure_semantic_shape_ids(grounded_shapes), monitor_index, any_grounded, route.model, None
 
 
 def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screenshots: bool) -> str:
     scene_guidance = (
         "Inspect the provided live monitor screenshot(s) carefully and align EVERY stroke pixel-accurately "
         "onto the real objects, regions, photo features, or UI elements visible on screen!\n"
+        "- A translucent 10x10 0..1000 calibration grid (ticks 100..900 on top & left borders) is temporarily "
+        "overlaid on the screenshot for exact coordinate measurement ONLY — read coordinates directly off the grid and NEVER redraw the grid itself!\n"
         "- Identify which 1-based [Monitor N ...] holds the target scene and set monitor_number accordingly.\n"
         "- Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly asked.\n"
         if has_screenshots
@@ -1554,25 +2130,31 @@ def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screen
         f"{scene_guidance}"
         f"Preferred default brush: '{default_brush}'.\n"
         "Return a SINGLE-LINE COMPACT MINIFIED JSON object (no indentation, no newlines, no markdown fences), "
-        "1 to 24 shapes, at most 14 points per smooth freehand curve, matching this schema:\n"
+        "1 to 48 shapes, up to 32 points per smooth freehand curve, matching this schema:\n"
         '{"monitor_number":1,"title":"Short label","shapes":['
-        '{"type":"freehand","brush":"marker","points":[[x,y],...],"color":"cyan","stroke_width":7,"smooth":true,"delay_ms":0},'
-        '{"type":"arrow","brush":"marker","from":[x1,y1],"to":[x2,y2],"curve":0.25,"color":"amber","label":"Step","delay_ms":140},'
-        '{"type":"line","brush":"highlighter","from":[x1,y1],"to":[x2,y2],"color":"yellow","stroke_width":26,"delay_ms":260},'
-        '{"type":"circle","brush":"marker","x":500,"y":400,"rx":90,"ry":60,"color":"red","delay_ms":380},'
-        '{"type":"rect","brush":"pen","x":120,"y":200,"width":240,"height":90,"color":"emerald","delay_ms":500},'
-        '{"type":"text","x":500,"y":120,"text":"Concise Label","size":18,"badge":true,"color":"white","delay_ms":620},'
-        '{"type":"textbox","x":560,"y":180,"width":280,"title":"Summary","text":"Line 1\\nLine 2","box_style":"paper","align":"left","size":16,"color":"navy","delay_ms":680},'
-        '{"type":"svg_path","brush":"neon","d":"M 200 700 Q 350 500 500 650","color":"cyan","delay_ms":740}'
+        '{"id":"hat_brim","type":"freehand","brush":"marker","points":[[x,y],...],"color":"cyan","stroke_width":7,"smooth":true,"delay_ms":0},'
+        '{"id":"step_arrow","type":"arrow","brush":"marker","from":[x1,y1],"to":[x2,y2],"curve":0.25,"arrow_head":"single","color":"amber","label":"Step","delay_ms":110},'
+        '{"type":"line","brush":"highlighter","from":[x1,y1],"to":[x2,y2],"color":"yellow","stroke_width":26,"delay_ms":220},'
+        '{"type":"circle","brush":"marker","x":500,"y":400,"rx":90,"ry":60,"color":"red","delay_ms":330},'
+        '{"type":"rect","brush":"pen","x":120,"y":200,"width":240,"height":90,"color":"emerald","delay_ms":440},'
+        '{"type":"polygon","x":300,"y":300,"radius":55,"sides":6,"color":"cyan","fill":true,"delay_ms":500},'
+        '{"type":"star","x":700,"y":250,"radius":48,"inner_radius":20,"sides":5,"color":"amber","fill":true,"delay_ms":550},'
+        '{"type":"callout","x":560,"y":120,"width":240,"height":92,"tail":[480,260],"text":"Key detail!","bubble_style":"speech","color":"cyan","delay_ms":600},'
+        '{"type":"bracket","from":[140,220],"to":[140,480],"style":"curly","side":"left","color":"amber","label":"Section","delay_ms":650},'
+        '{"type":"badge_icon","icon":"check","x":420,"y":300,"size":28,"color":"emerald","delay_ms":700},'
+        '{"type":"text","x":500,"y":120,"text":"Concise Label","size":18,"badge":true,"color":"white","delay_ms":740},'
+        '{"type":"textbox","x":560,"y":180,"width":280,"title":"Summary","text":"Line 1\\nLine 2","box_style":"paper","align":"left","size":16,"color":"navy","delay_ms":790},'
+        '{"type":"svg_path","brush":"calligraphy","d":"M 200 700 Q 350 500 500 650","color":"cyan","delay_ms":840}'
         "]}\n"
         "Rules:\n"
         "- Return ONE SINGLE-LINE minified JSON object ONLY (zero pretty-printing, zero extra prose, zero markdown fences).\n"
-        "- Use 1 to 24 shapes total and at most 14 points per smooth freehand curve.\n"
+        "- Use 1 to 48 shapes total and up to 32 points per smooth freehand curve; give shapes descriptive semantic `id`s.\n"
         "- All coordinates MUST be normalized 0..1000 (x: left->right, y: top->bottom).\n"
-        "- Choose natural brushes: 'marker' (bold hand-drawn strokes/arrows), 'highlighter' (wide translucent wash over text/lines, great with 'yellow'/'pink'/'cyan'), 'pen' (crisp fine ink), 'neon' (Stark laser glow).\n"
+        "- Available brushes: 'marker' (bold smooth marker), 'highlighter' (wide translucent wash), 'pen' (crisp fine ink), 'neon' (Stark laser glow), 'pencil' (graphite texture), 'airbrush' (soft feathered spray/shading), 'calligraphy' (angled chisel nib).\n"
+        "- Optional styling fields on any shape: opacity (0.05..1), rotation (degrees), fill_gradient ([c1,c2] or {\"from\":c1,\"to\":c2,\"type\":\"linear|radial\",\"angle\":45}), shadow (true), arrow_head ('single'|'double'|'hollow'|'dot').\n"
         "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white, black, navy, blue (or #RRGGBB hex).\n"
         "- Use ascending delay_ms (e.g. +110ms per stroke) so strokes draw sequentially like a real hand.\n"
-        "- For multi-line answers, notes, captions, or wrapped explanations use \"type\":\"textbox\" (box_style: 'paper' or 'transparent' with 'navy'/'black' ink on white worksheets/PDFs, 'glass' on dark screens, 'sticky' for sticky notes, 'outline' for crisp frames); for short single-line labels use \"type\":\"text\" (badge:false with dark/navy ink on white worksheets, badge:true over busy/dark photos)."
+        "- For multi-line answers, notes, captions, or wrapped explanations use \"type\":\"textbox\" (box_style: 'paper' or 'transparent' with 'navy'/'black' ink on white worksheets/PDFs, 'glass' on dark screens, 'sticky' for sticky notes, 'outline' for crisp frames); for short single-line labels use \"type\":\"text\"."
     )
 
 
@@ -1588,6 +2170,8 @@ def _build_textbox_artist_prompt(
     scene_guidance = (
         "Inspect the provided live monitor screenshot(s) carefully and align EVERY text box pixel-accurately "
         "onto the exact answer blanks, worksheet regions, margins, diagram sections, or paragraphs visible on screen!\n"
+        "- A translucent 10x10 0..1000 calibration grid (ticks 100..900 on top & left borders) is temporarily overlaid "
+        "for exact coordinate measurement ONLY — read exact x/y/width coordinates off the grid!\n"
         "- Identify which 1-based [Monitor N ...] holds the target content and set monitor_number accordingly.\n"
         "- Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly requested.\n"
         if has_screenshots
@@ -1598,9 +2182,9 @@ def _build_textbox_artist_prompt(
         f"{scene_guidance}"
         f"Defaults — style: '{default_style}', align: '{default_align}', font_size: {default_font_size}, color: '{default_color}'.\n"
         "Return a SINGLE-LINE COMPACT MINIFIED JSON object (no indentation, no outer newlines, no markdown fences), "
-        "1 to 24 text boxes, matching this exact schema:\n"
+        "1 to 48 text boxes, matching this exact schema:\n"
         '{"monitor_number":1,"title":"Short label","boxes":['
-        '{"title":"Optional Header","text":"Line 1\\nLine 2","x":120,"y":200,"width":280,"box_style":"paper","align":"left","size":16,"color":"navy"}'
+        '{"id":"q1_answer","title":"Optional Header","text":"Line 1\\nLine 2","x":120,"y":200,"width":280,"box_style":"paper","align":"left","size":16,"color":"navy"}'
         "]}\n"
         "Rules:\n"
         "- Return ONE SINGLE-LINE minified JSON object ONLY (zero pretty-printing, zero extra prose, zero markdown fences).\n"
@@ -1674,38 +2258,176 @@ def _extract_projection_payload(raw_resp: str, *, fullscreen: bool) -> tuple[str
     return "", "", None
 
 
+async def _verify_and_refine_screen_shapes(
+    captures: list[tuple[str, bytes]],
+    monitor_index: int,
+    shapes: list[dict[str, Any]],
+    user_prompt: str,
+    default_brush: str,
+    ctx: ToolContext,
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Phase 1 Pass-2 Visual Self-Verification for `draw_on_screen`:
+    Composites Pass-1 shapes onto an off-screen copy of the captured monitor screenshot
+    (with light edge ticks), calls Gemini Vision (`gemini-4-hydrogen`, `LOW`, JSON) to critique
+    alignment/overlaps/clipping/legibility, and applies targeted patches before displaying.
+    """
+    if not captures or not shapes:
+        return shapes, False
+
+    base_jpg = captures[0][1]
+    if monitor_index >= 1:
+        for lbl, jpg in captures:
+            if _extract_monitor_index_from_label(lbl) == monitor_index:
+                base_jpg = jpg
+                break
+
+    def _compose_preview() -> bytes | None:
+        try:
+            base_img = Image.open(io.BytesIO(base_jpg)).convert("RGB")
+        except Exception:
+            return None
+        from .image_canvas import render_vector_layers_onto_image
+
+        comp, _ = render_vector_layers_onto_image(base_img, shapes, default_brush=default_brush)
+        if comp.width > 1280:
+            ratio = 1280.0 / float(comp.width)
+            comp = comp.resize((1280, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        comp.save(buf, format="JPEG", quality=86, optimize=True)
+        return overlay_calibration_grid_jpeg(buf.getvalue(), light_ticks_only=True)
+
+    preview_jpg = await asyncio.to_thread(_compose_preview)
+    if not preview_jpg:
+        return shapes, False
+
+    verify_prompt = build_verification_prompt(user_prompt, shapes, surface_label="screen overlay")
+    critic_client = _build_routed_gemini_client(ctx, "gemini-4-hydrogen", "LOW")
+    try:
+        raw_critique = await _invoke_vision_artist(
+            critic_client,
+            [("Pass-1 Rendered Screen Preview", preview_jpg)],
+            verify_prompt,
+            "You are J.A.R.V.I.S. Visual Verification Critic. Return strictly valid single-line JSON only.",
+            max_output_tokens=4096,
+            response_mime_type="application/json",
+        )
+    except Exception as exc:
+        log.debug("Screen Pass-2 verification skipped due to error: %s", exc)
+        return shapes, False
+
+    critique = parse_verification_response(raw_critique)
+    if not isinstance(critique, dict):
+        return shapes, False
+    if critique.get("ok") is True:
+        return shapes, True
+
+    patches = critique.get("patches")
+    if not isinstance(patches, list) or not patches:
+        return shapes, True
+
+    refined, _applied = apply_shape_patches(
+        shapes,
+        patches,
+        normalize_fn=lambda item, idx: _normalize_single_shape(
+            item,
+            default_brush=default_brush,
+            stagger_index=idx,
+        ),
+        default_brush=default_brush,
+    )
+    valid_refined = [sh for sh in refined if _shape_has_renderable_coords(sh)]
+    return (valid_refined if valid_refined else shapes), True
+
+
+async def promote_screen_drawing_to_window(
+    visual_manager: VisualOverlayManager,
+    canvas_manager: Any,
+    *,
+    overlay_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """
+    Phase 2/5 `promote_to_window`: captures the active monitor screenshot, loads active
+    screen `draw` overlay shapes as live editable `vector_layers` inside `ImageCanvasManager`,
+    opens the movable/resizable floating Image Canvas window, and dismisses the static screen overlay(s).
+    """
+    active = visual_manager.active_items()
+    oid = str(overlay_id or "").strip()
+    if oid:
+        targets = [ov for ov in active if ov["id"] == oid and ov.get("kind") == "draw"]
+    else:
+        targets = [ov for ov in active if ov.get("kind") == "draw"]
+
+    if not targets:
+        return None, "No active screen drawing overlay found to promote to a floating window."
+
+    all_shapes: list[dict[str, Any]] = []
+    mon_idx = 0
+    title = ""
+    for ov in targets:
+        all_shapes.extend(copy.deepcopy(ov.get("shapes") or []))
+        if not mon_idx and int(ov.get("monitor_index") or 0) >= 1:
+            mon_idx = int(ov["monitor_index"])
+        if not title and ov.get("title"):
+            title = str(ov["title"]).strip()
+
+    mon_sel = str(mon_idx) if mon_idx >= 1 else "primary"
+    captures, cap_err = await _capture_protected_screens(mon_sel, "Promote screen drawing to floating canvas")
+    if cap_err or not captures:
+        return None, cap_err or "Could not capture screen to promote drawing."
+
+    source_detail, raw_jpeg = captures[0]
+    try:
+        img = await asyncio.to_thread(lambda: Image.open(io.BytesIO(raw_jpeg)).convert("RGB"))
+    except Exception as exc:
+        return None, f"Could not decode captured screen image: {exc}"
+
+    meta = await canvas_manager.create_from_image(
+        img,
+        vector_layers=all_shapes,
+        source="screen",
+        source_detail=source_detail,
+        title=title or "Screen Drawing",
+    )
+    for ov in targets:
+        await visual_manager.dismiss(ov["id"])
+    return meta, None
+
+
 class DrawOnScreenTool(JarvisTool):
     spec = ToolSpec(
         name="draw_on_screen",
         description=(
-            "Real click-through screen marker, highlighter, pen, and neon drawing canvas over the Windows desktop and apps. "
+            "Real click-through Drawing Studio canvas over the Windows desktop and apps (up to 96 shapes, 8 studio brushes, "
+            "Calibration-Grid Vision grounding, and optional 2-pass visual self-verification). "
             "Pass `prompt` (with `inspect_screen=true`, the default) to let J.A.R.V.I.S. inspect the live screen/photo and draw "
-            "pixel-aligned strokes directly onto real objects or UI — automatically switching between Gemini 4 Hydrogen (quick marks), "
-            "Gemini 4 Neon (complex sketches/diagrams), and Gemini 4 Carbon (frontier visual math/reasoning). "
-            "Or pass `shapes_json` directly for instant vector strokes (freehand, arrow, line, rect, circle, text, svg_path) "
-            "with brush styles ('marker', 'highlighter', 'pen', 'neon') and optional Vision-grounded target/from_target/to_target. "
-            "Defaults to replace=false so consecutive marker strokes layer naturally."
+            "pixel-aligned strokes directly onto real objects or UI — auto-routing between Gemini 4 Hydrogen, Neon, and Carbon. "
+            "Or pass `shapes_json` directly for instant vector shapes (freehand, arrow, line, rect, circle, polygon, star, callout, "
+            "bracket/brace, badge_icon, text, textbox, svg_path) with brushes ('marker', 'highlighter', 'pen', 'neon', 'pencil', "
+            "'airbrush', 'calligraphy', 'eraser'), semantic IDs, opacity, rotation, fill_gradient, shadow, and arrow_head. "
+            "Defaults to duration_sec=60 and replace=false so consecutive strokes layer naturally."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
                 "prompt",
                 "string",
-                "Natural-language description of what to draw, mark, highlight, or sketch on screen (runs Vision Scene Marker Artist when shapes_json is omitted).",
+                "Natural-language description of what to draw, mark, highlight, or sketch on screen (runs Calibration-Grid Vision Marker Artist when shapes_json is omitted).",
             ),
             ToolParam(
                 "shapes_json",
                 "string",
                 (
-                    "Optional direct JSON array of vector marker strokes (up to 48) in 0..1000 coordinates: "
-                    'freehand, arrow, line, rect, circle, text, textbox, svg_path — each supporting brush, color, stroke_width, delay_ms, '
+                    "Optional direct JSON array of vector marker strokes (up to 96) in 0..1000 coordinates: "
+                    "freehand, arrow, line, rect, circle, polygon, star, callout, bracket, badge_icon, text, textbox, svg_path — "
+                    "each supporting semantic id, brush, color, stroke_width, opacity, rotation, fill, fill_gradient, shadow, arrow_head, delay_ms, "
                     "and optional target/from_target/to_target."
                 ),
             ),
             ToolParam(
                 "brush",
                 "string",
-                "Default brush style: 'marker' (bold smooth marker), 'highlighter' (wide translucent wash), 'pen' (fine crisp ink), or 'neon' (Stark laser glow).",
+                "Default brush style: 'marker', 'highlighter', 'pen', 'neon', 'pencil', 'airbrush', 'calligraphy', or 'eraser'.",
                 enum=list(VALID_BRUSHES),
             ),
             ToolParam(
@@ -1714,12 +2436,17 @@ class DrawOnScreenTool(JarvisTool):
                 "Defaults to true when `prompt` is used without `shapes_json` (or when shapes include Vision targets). Captures live monitor(s) with Privacy Shield.",
             ),
             ToolParam(
+                "verify",
+                "boolean",
+                "Optional 2-pass visual self-verification toggle ('Draw -> Inspect -> Refine'; auto-enabled on complex sketches/portraits/diagrams or >=5 shapes; set false to skip).",
+            ),
+            ToolParam(
                 "complexity",
                 "string",
                 "Model tier hint: 'auto' (default — Hydrogen for quick marks, Neon for complex sketches, Carbon for frontier), 'simple', 'complex', or 'frontier'.",
                 enum=list(VALID_COMPLEXITY_CHOICES),
             ),
-            ToolParam("title", "string", "Optional short label shown on the compact corner 'Clear ×' pill."),
+            ToolParam("title", "string", "Optional short label shown on the compact corner marker bar."),
             ToolParam("monitor", "string", "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'."),
             ToolParam(
                 "accent_color",
@@ -1729,7 +2456,12 @@ class DrawOnScreenTool(JarvisTool):
             ToolParam(
                 "duration_sec",
                 "number",
-                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 300).",
+                "Auto-dismiss timeout in seconds (default 60; 0 stays pinned until dismissed; max 300).",
+            ),
+            ToolParam(
+                "pinned",
+                "boolean",
+                "If true, pins the drawing indefinitely (duration_sec=0) until dismissed.",
             ),
             ToolParam(
                 "replace",
@@ -1771,12 +2503,20 @@ class DrawOnScreenTool(JarvisTool):
         raw_monitor = str(args.get("monitor") or "").strip()
         accent_color = _normalize_shape_color(args.get("accent_color"), "theme")
         replace = _coerce_bool(args.get("replace"), default=False)
+        pinned = _coerce_bool(args.get("pinned"), default=False)
+        verify_param = coerce_optional_bool(args.get("verify"))
         dur_in = _coerce_float(args.get("duration_sec"))
-        duration_sec = _clamp(dur_in, 0.0, MAX_OVERLAY_DURATION_SEC) if dur_in is not None else DEFAULT_DURATION_SEC
+        if pinned:
+            duration_sec = 0.0
+        elif dur_in is not None:
+            duration_sec = _clamp(dur_in, 0.0, MAX_OVERLAY_DURATION_SEC)
+        else:
+            duration_sec = DEFAULT_DRAW_DURATION_SEC
 
         grounded_via_vision = False
         model_used = ""
         monitor_index = 0
+        verified = False
         final_shapes: list[dict[str, Any]] = []
 
         if direct_shapes:
@@ -1806,7 +2546,6 @@ class DrawOnScreenTool(JarvisTool):
                         "Provided shapes had no renderable coordinates (enable inspect_screen=true for target grounding)."
                     )
         else:
-            # Vision / Creative Scene Marker Artist path driven by `prompt`
             if not ctx.settings_store.current.gemini_api_key.strip():
                 return ToolResult.fail(
                     "Gemini API key is required for prompt-driven draw_on_screen (or pass explicit shapes_json)."
@@ -1814,11 +2553,13 @@ class DrawOnScreenTool(JarvisTool):
 
             inspect_screen = _coerce_bool(args.get("inspect_screen"), default=True)
             captures: list[tuple[str, bytes]] = []
+            gridded_captures: list[tuple[str, bytes]] = []
             if inspect_screen:
                 captures, cap_err = await _capture_protected_screens(raw_monitor, "Screen marker inspection")
                 if cap_err:
                     return ToolResult.fail(cap_err)
                 grounded_via_vision = True
+                gridded_captures = await asyncio.to_thread(_apply_grid_to_captures_sync, captures)
 
             route = route_model_for_task(
                 prompt,
@@ -1839,11 +2580,11 @@ class DrawOnScreenTool(JarvisTool):
                 route.reason,
             )
 
-            artist_prompt = _build_marker_artist_prompt(prompt, brush, has_screenshots=bool(captures))
+            artist_prompt = _build_marker_artist_prompt(prompt, brush, has_screenshots=bool(gridded_captures))
             client = _build_routed_gemini_client(ctx, route.model, artist_thinking)
             raw_resp = await _invoke_vision_artist(
                 client,
-                captures,
+                gridded_captures,
                 artist_prompt,
                 "You are J.A.R.V.I.S. Spatial Screen Marker Artist. Return strictly valid single-line minified JSON only.",
                 max_output_tokens=8192,
@@ -1880,6 +2621,24 @@ class DrawOnScreenTool(JarvisTool):
             else:
                 monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
 
+            # Phase 1 Pass-2 Visual Self-Verification ("Draw -> Inspect -> Refine")
+            if captures and should_verify_drawing(
+                prompt=prompt,
+                complexity=complexity,
+                verify_param=verify_param,
+                route_tier=route.tier,
+                shape_count=len(final_shapes),
+            ):
+                final_shapes, verified = await _verify_and_refine_screen_shapes(
+                    captures=captures,
+                    monitor_index=monitor_index,
+                    shapes=final_shapes,
+                    user_prompt=prompt,
+                    default_brush=brush,
+                    ctx=ctx,
+                )
+
+        final_shapes = ensure_semantic_shape_ids(final_shapes)
         entry = await manager.show(
             {
                 "kind": "draw",
@@ -1890,6 +2649,7 @@ class DrawOnScreenTool(JarvisTool):
                 "monitor_index": monitor_index,
                 "accent_color": accent_color,
                 "duration_sec": duration_sec,
+                "pinned": pinned or (duration_sec == 0.0),
             },
             replace=replace,
         )
@@ -1899,15 +2659,20 @@ class DrawOnScreenTool(JarvisTool):
         meta_parts = [f"id={entry['id']}"]
         if model_used:
             meta_parts.append(f"model={model_used}")
+        if verified:
+            meta_parts.append("verified=true")
         meta_str = ", ".join(meta_parts)
+        shape_list = summarize_shapes_brief(entry["shapes"])
+        shapes_note = f" Shapes: {shape_list}." if shape_list else ""
         return ToolResult.ok(
-            f"Drew {n_shapes} {brush} stroke{'s' if n_shapes != 1 else ''} on screen{mon_tag} ({meta_str}).",
+            f"Drew {n_shapes} {brush} stroke{'s' if n_shapes != 1 else ''} on screen{mon_tag} ({meta_str}).{shapes_note}",
             data={
                 "overlay": entry,
                 "shape_count": n_shapes,
                 "brush": brush,
                 "model_used": model_used,
                 "grounded_via_vision": grounded_via_vision,
+                "verified": verified,
                 "active_count": len(manager.active_items()),
             },
         )
@@ -1923,90 +2688,34 @@ class AddTextBoxTool(JarvisTool):
             "1) Single text box: pass `text` (supports `\\n` newlines, up to 1200 chars) + optional `title`, `x`/`y`/`width`/`height` (0..1000) OR Vision `target`.\n"
             "2) Multi-box batch: pass `boxes_json` to place multiple text boxes in ONE call.\n"
             "3) Vision Auto-Placement: pass `prompt` (with `inspect_screen=true`, the default) so J.A.R.V.I.S. inspects the live screen "
-            "(Privacy Shielded) and places 1+ pixel-aligned text boxes automatically (ideal for filling out worksheets/PDFs, sticky notes next to paragraphs, or diagram explanations).\n"
-            "Styles: 'glass' (dark Stark HUD, default), 'paper' (crisp white paper + dark ink for white worksheets/PDFs), "
-            "'sticky' (warm yellow note), 'transparent' (pure wrapped ink on screen), 'outline' (crisp colored frame). "
-            "Defaults to replace=false so text boxes layer cleanly alongside drawings and projections."
+            "(Calibration-Grid Vision + Privacy Shield) and places 1+ pixel-aligned text boxes automatically.\n"
+            "Styles: 'glass', 'paper', 'sticky', 'transparent', 'outline'. Defaults to replace=false."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam(
-                "text",
-                "string",
-                "Text content for a single text box (supports \\n multi-line paragraphs/bullets, up to 1200 chars).",
-            ),
+            ToolParam("text", "string", "Text content for a single text box (supports \\n multi-line paragraphs/bullets, up to 1200 chars)."),
             ToolParam(
                 "boxes_json",
                 "string",
-                (
-                    "Optional JSON array of multiple text boxes in ONE call: "
-                    '[{"text":"...","title":"...","x":...,"y":...,"width":...,"height":...,"target":"...","style":"paper|glass|sticky|transparent|outline","align":"left|center|right","font_size":16,"color":"..."}].'
-                ),
+                'Optional JSON array of multiple text boxes in ONE call: [{"text":"...","title":"...","x":...,"y":...,"width":...,"height":...,"target":"...","style":"paper|glass|sticky|transparent|outline","align":"left|center|right","font_size":16,"color":"..."}].',
             ),
-            ToolParam(
-                "prompt",
-                "string",
-                "Vision Auto-Placement mode: inspects the live screen (Privacy Shielded) and places 1+ crisp wrapped text boxes at exact normalized coordinates.",
-            ),
-            ToolParam("title", "string", "Optional short header inside a single text box (or Clear pill label)."),
-            ToolParam(
-                "target",
-                "string",
-                "Visual target description on screen (e.g. 'answer blank for question 1', 'top right margin') grounded automatically via Gemini Vision.",
-            ),
+            ToolParam("prompt", "string", "Vision Auto-Placement mode: inspects the live screen (Privacy Shielded + Calibration Grid) and places 1+ crisp wrapped text boxes."),
+            ToolParam("title", "string", "Optional short header inside a single text box (or marker bar label)."),
+            ToolParam("target", "string", "Visual target description on screen grounded automatically via Gemini Vision."),
             ToolParam("x", "number", "Left position in normalized 0..1000 screen coordinates."),
             ToolParam("y", "number", "Top position in normalized 0..1000 screen coordinates."),
             ToolParam("width", "number", "Box width in normalized 0..1000 screen coordinates (default 240, clamped 60..940)."),
-            ToolParam(
-                "height",
-                "number",
-                "Optional minimum height in normalized 0..1000 screen coordinates (omit to auto-size vertically; clamped 24..880).",
-            ),
-            ToolParam(
-                "style",
-                "string",
-                "Visual box style: 'glass' (default), 'paper' (white worksheets/PDFs), 'sticky' (warm note), 'transparent' (pure ink), or 'outline'.",
-                enum=list(VALID_TEXT_BOX_STYLES),
-            ),
-            ToolParam(
-                "align",
-                "string",
-                "Text alignment inside the box: 'left' (default), 'center', or 'right'.",
-                enum=list(VALID_TEXT_ALIGNS),
-            ),
+            ToolParam("height", "number", "Optional minimum height in normalized 0..1000 screen coordinates (omit to auto-size vertically; clamped 24..880)."),
+            ToolParam("style", "string", "Visual box style: 'glass', 'paper', 'sticky', 'transparent', or 'outline'.", enum=list(VALID_TEXT_BOX_STYLES)),
+            ToolParam("align", "string", "Text alignment inside the box: 'left', 'center', or 'right'.", enum=list(VALID_TEXT_ALIGNS)),
             ToolParam("font_size", "number", "Font size in px (10..48, default 16)."),
-            ToolParam(
-                "accent_color",
-                "string",
-                "Accent or ink color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', 'black', 'navy', 'blue', or #RRGGBB hex).",
-            ),
-            ToolParam(
-                "editable",
-                "boolean",
-                "If true (default), hovering reveals Copy & dismiss buttons and clicking edits text in place while keeping the rest of the screen click-through.",
-            ),
-            ToolParam(
-                "inspect_screen",
-                "boolean",
-                "Defaults to true when `prompt` or `target` is used. Captures live monitor(s) with Privacy Shield.",
-            ),
-            ToolParam(
-                "complexity",
-                "string",
-                "Model tier hint for Vision Auto-Placement: 'auto' (default — Gemini 4 Neon LOW), 'simple', 'complex', or 'frontier' (Gemini 4 Carbon MEDIUM).",
-                enum=list(VALID_COMPLEXITY_CHOICES),
-            ),
+            ToolParam("accent_color", "string", "Accent or ink color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', 'black', 'navy', 'blue', or #RRGGBB hex)."),
+            ToolParam("editable", "boolean", "If true (default), hovering reveals Copy & dismiss buttons and clicking edits text in place."),
+            ToolParam("inspect_screen", "boolean", "Defaults to true when `prompt` or `target` is used. Captures live monitor(s) with Privacy Shield."),
+            ToolParam("complexity", "string", "Model tier hint for Vision Auto-Placement: 'auto', 'simple', 'complex', or 'frontier'.", enum=list(VALID_COMPLEXITY_CHOICES)),
             ToolParam("monitor", "string", "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'."),
-            ToolParam(
-                "duration_sec",
-                "number",
-                "Auto-dismiss timeout in seconds (default 60; 0 stays until dismissed; max 300).",
-            ),
-            ToolParam(
-                "replace",
-                "boolean",
-                "If false (default), layers text boxes alongside existing overlays; set true to replace all existing overlays.",
-            ),
+            ToolParam("duration_sec", "number", "Auto-dismiss timeout in seconds (default 60; 0 stays until dismissed; max 300)."),
+            ToolParam("replace", "boolean", "If false (default), layers text boxes alongside existing overlays; set true to replace all existing overlays."),
         ],
     )
 
@@ -2083,7 +2792,6 @@ class AddTextBoxTool(JarvisTool):
         monitor_index = 0
         final_shapes: list[dict[str, Any]] = []
 
-        # Mode 1: Multi-box batch via `boxes_json`
         if direct_boxes:
             has_targets = any(bool(sh.get("target")) for sh in direct_boxes)
             inspect_flag = _coerce_bool(args.get("inspect_screen"), default=has_targets)
@@ -2108,7 +2816,6 @@ class AddTextBoxTool(JarvisTool):
                         "Provided boxes_json items had no renderable coordinates (provide x/y, box_2d, or target with inspect_screen=true)."
                     )
 
-        # Mode 2: Single direct text box via `text` (unless user passed `prompt` without coords/target)
         elif single_text and not (prompt and x_in is None and y_in is None and not target):
             raw_single: dict[str, Any] = {
                 "type": "textbox",
@@ -2158,9 +2865,8 @@ class AddTextBoxTool(JarvisTool):
                     return ToolResult.fail(
                         "Single text box requires x/y coordinates or target with inspect_screen=true."
                     )
-                final_shapes = [norm_single]
+                final_shapes = ensure_semantic_shape_ids([norm_single])
 
-        # Mode 3: Vision Auto-Placement via `prompt`
         else:
             if not ctx.settings_store.current.gemini_api_key.strip():
                 return ToolResult.fail(
@@ -2169,11 +2875,13 @@ class AddTextBoxTool(JarvisTool):
 
             inspect_screen = _coerce_bool(args.get("inspect_screen"), default=True)
             captures: list[tuple[str, bytes]] = []
+            gridded_captures: list[tuple[str, bytes]] = []
             if inspect_screen:
                 captures, cap_err = await _capture_protected_screens(raw_monitor, "On-screen text box placement")
                 if cap_err:
                     return ToolResult.fail(cap_err)
                 grounded_via_vision = True
+                gridded_captures = await asyncio.to_thread(_apply_grid_to_captures_sync, captures)
 
             effective_prompt = prompt
             if single_text:
@@ -2204,12 +2912,12 @@ class AddTextBoxTool(JarvisTool):
                 default_align=default_align,
                 default_font_size=default_font_size,
                 default_color=default_color,
-                has_screenshots=bool(captures),
+                has_screenshots=bool(gridded_captures),
             )
             client = _build_routed_gemini_client(ctx, route.model, artist_thinking)
             raw_resp = await _invoke_vision_artist(
                 client,
-                captures,
+                gridded_captures,
                 artist_prompt,
                 "You are J.A.R.V.I.S. Spatial On-Screen Text Box Designer. Return strictly valid single-line minified JSON only.",
                 max_output_tokens=8192,
@@ -2271,7 +2979,7 @@ class AddTextBoxTool(JarvisTool):
                 "kind": "draw",
                 "brush": "pen",
                 "title": overlay_title,
-                "shapes": final_shapes,
+                "shapes": ensure_semantic_shape_ids(final_shapes),
                 "model_used": model_used,
                 "monitor_index": monitor_index,
                 "accent_color": default_color,
@@ -2286,8 +2994,10 @@ class AddTextBoxTool(JarvisTool):
         if model_used:
             meta_parts.append(f"model={model_used}")
         meta_str = ", ".join(meta_parts)
+        shape_list = summarize_shapes_brief(entry["shapes"])
+        shapes_note = f" Shapes: {shape_list}." if shape_list else ""
         return ToolResult.ok(
-            f"Placed {n_boxes} text box{'es' if n_boxes != 1 else ''} on screen{mon_tag} ({meta_str}).",
+            f"Placed {n_boxes} text box{'es' if n_boxes != 1 else ''} on screen{mon_tag} ({meta_str}).{shapes_note}",
             data={
                 "overlay": entry,
                 "box_count": n_boxes,
@@ -2314,72 +3024,21 @@ class ProjectOnScreenTool(JarvisTool):
         ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam(
-                "prompt",
-                "string",
-                "Natural-language visual or scene projection goal (runs auto-routed Gemini Vision/Code Artist when html/svg are omitted).",
-            ),
-            ToolParam(
-                "html",
-                "string",
-                "Direct self-made HTML/CSS/SVG/Canvas/JS markup (<= 96 KB, skips extra LLM generation call).",
-            ),
-            ToolParam(
-                "svg",
-                "string",
-                "Shorthand standalone <svg>...</svg> markup (auto-wrapped cleanly when html is empty).",
-            ),
-            ToolParam(
-                "mode",
-                "string",
-                "Projection surface: 'fullscreen' (100% transparent click-through overlay aligned to live screen) or 'card' (floating Stark glass frame).",
-                enum=list(VALID_PROJECT_MODES),
-            ),
-            ToolParam(
-                "inspect_screen",
-                "boolean",
-                "Defaults to true when mode='fullscreen' (or auto-detected scene projection) and `prompt` is provided. Captures live monitor(s) with Privacy Shield.",
-            ),
-            ToolParam(
-                "complexity",
-                "string",
-                "Model tier hint: 'auto' (default — Gemini 4 Neon MEDIUM, upgrading to Gemini 4 Carbon MEDIUM for frontier), 'simple', 'complex', or 'frontier'.",
-                enum=list(VALID_COMPLEXITY_CHOICES),
-            ),
-            ToolParam("title", "string", "Optional short title for the projection card or corner clear pill."),
+            ToolParam("prompt", "string", "Natural-language visual or scene projection goal (runs auto-routed Gemini Vision/Code Artist when html/svg are omitted)."),
+            ToolParam("html", "string", "Direct self-made HTML/CSS/SVG/Canvas/JS markup (<= 96 KB, skips extra LLM generation call)."),
+            ToolParam("svg", "string", "Shorthand standalone <svg>...</svg> markup (auto-wrapped cleanly when html is empty)."),
+            ToolParam("mode", "string", "Projection surface: 'fullscreen' or 'card'.", enum=list(VALID_PROJECT_MODES)),
+            ToolParam("inspect_screen", "boolean", "Defaults to true when mode='fullscreen' (or auto-detected scene projection) and `prompt` is provided."),
+            ToolParam("complexity", "string", "Model tier hint: 'auto', 'simple', 'complex', or 'frontier'.", enum=list(VALID_COMPLEXITY_CHOICES)),
+            ToolParam("title", "string", "Optional short title for the projection card or corner bar."),
             ToolParam("subtitle", "string", "Optional secondary caption for card mode."),
             ToolParam("monitor", "string", "Optional monitor selector: 'primary', 'left', 'right', '1', '2', or 'all'."),
-            ToolParam(
-                "position",
-                "string",
-                "Anchor position for mode='card' (default 'top_right').",
-                enum=list(VALID_VISUAL_POSITIONS),
-            ),
-            ToolParam(
-                "card_width",
-                "integer",
-                "Preferred width in CSS px for mode='card' (default 480, clamped 260..960).",
-            ),
-            ToolParam(
-                "card_height",
-                "integer",
-                "Preferred content height in CSS px for mode='card' (default 400, clamped 140..760).",
-            ),
-            ToolParam(
-                "accent_color",
-                "string",
-                "Accent color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', 'black', 'navy', 'blue', or #RRGGBB).",
-            ),
-            ToolParam(
-                "duration_sec",
-                "number",
-                "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 300).",
-            ),
-            ToolParam(
-                "replace",
-                "boolean",
-                "If true (default), replaces existing overlays; set false to layer multiple projections/drawings.",
-            ),
+            ToolParam("position", "string", "Anchor position for mode='card' (default 'top_right').", enum=list(VALID_VISUAL_POSITIONS)),
+            ToolParam("card_width", "integer", "Preferred width in CSS px for mode='card' (default 480, clamped 260..960)."),
+            ToolParam("card_height", "integer", "Preferred content height in CSS px for mode='card' (default 400, clamped 140..760)."),
+            ToolParam("accent_color", "string", "Accent color ('theme', 'amber', 'cyan', 'emerald', 'red', 'yellow', 'pink', 'white', 'black', 'navy', 'blue', or #RRGGBB)."),
+            ToolParam("duration_sec", "number", "Auto-dismiss timeout in seconds (default 30; 0 stays until dismissed; max 300)."),
+            ToolParam("replace", "boolean", "If true (default), replaces existing overlays; set false to layer multiple projections/drawings."),
         ],
     )
 
@@ -2610,6 +3269,274 @@ class DismissVisualOverlayTool(JarvisTool):
             "No active visual overlays to dismiss.",
             data={"removed": 0, "remaining": 0},
         )
+
+
+class ModifyDrawingTool(JarvisTool):
+    """Phase 2 Unified Surgical Vector Editor for BOTH live screen drawings and floating Image Canvas windows."""
+
+    spec = ToolSpec(
+        name="modify_drawing",
+        description=(
+            "Surgically modifies existing vector drawings on EITHER the live screen overlay OR an open floating Image Canvas window "
+            "without redrawing from scratch: move/nudge a shape by `shape_id`, restyle its color/brush/stroke_width/opacity/rotation/fill/text, "
+            "delete or add shapes, undo/redo, pin/unpin screen drawings, list_shapes with semantic IDs, or promote_to_window "
+            "(captures the live screen + promotes active screen drawings into a movable/resizable floating Image Canvas studio window)."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "action",
+                "string",
+                "Surgical drawing action to execute.",
+                required=True,
+                enum=list(VALID_MODIFY_ACTIONS),
+            ),
+            ToolParam(
+                "target",
+                "string",
+                "Target surface: 'auto' (default — picks active image canvas if open/recent or active screen drawing), 'screen', or 'image_window'.",
+                enum=list(VALID_MODIFY_TARGETS),
+            ),
+            ToolParam("shape_id", "string", "Semantic shape ID (e.g. 'top_hat_brim', 'arrow_1') for move/restyle/delete."),
+            ToolParam("dx", "number", "Relative horizontal delta in 0..1000 coordinates for action='move'."),
+            ToolParam("dy", "number", "Relative vertical delta in 0..1000 coordinates for action='move'."),
+            ToolParam("x", "number", "Absolute target X coordinate (0..1000) for action='move'."),
+            ToolParam("y", "number", "Absolute target Y coordinate (0..1000) for action='move'."),
+            ToolParam("color", "string", "New color name or #RRGGBB hex for action='restyle'."),
+            ToolParam("brush", "string", "New brush style for action='restyle'.", enum=list(VALID_BRUSHES)),
+            ToolParam("stroke_width", "number", "New stroke width (1..64) for action='restyle'."),
+            ToolParam("opacity", "number", "New opacity (0.05..1.0) for action='restyle'."),
+            ToolParam("rotation", "number", "New rotation in degrees for action='restyle'."),
+            ToolParam("fill", "string", "Fill toggle ('true'/'false') or fill color for action='restyle'."),
+            ToolParam("text", "string", "Updated text/label content for action='restyle'."),
+            ToolParam("shapes_json", "string", "JSON array/object of new shape(s) to add when action='add'."),
+            ToolParam("window_id", "string", "Optional floating Image Canvas window_id."),
+            ToolParam("overlay_id", "string", "Optional live screen visual overlay_id."),
+        ],
+    )
+
+    def __init__(
+        self,
+        visual_manager: VisualOverlayManager | None = None,
+        canvas_manager: Any | None = None,
+    ) -> None:
+        self._visual_manager = visual_manager
+        self._canvas_manager = canvas_manager
+
+    def _resolve_managers(self, ctx: ToolContext) -> tuple[VisualOverlayManager | None, Any | None]:
+        vm = self._visual_manager or getattr(ctx.orchestrator, "visual_manager", None)
+        cm = self._canvas_manager or ctx.image_canvas_manager or getattr(ctx.orchestrator, "image_canvas_manager", None)
+        return vm, cm
+
+    def _choose_target(
+        self,
+        raw_target: str,
+        action: str,
+        shape_id: str,
+        window_id: str | None,
+        overlay_id: str | None,
+        vm: VisualOverlayManager | None,
+        cm: Any | None,
+    ) -> str:
+        t = str(raw_target or "auto").strip().lower()
+        if t in ("screen", "image_window"):
+            return t
+        if action == "promote_to_window":
+            return "screen"
+        if window_id:
+            return "image_window"
+        if overlay_id:
+            return "screen"
+
+        sess = cm.get_session(None) if cm is not None else None
+        ov = vm.get_latest_draw_overlay(None) if vm is not None else None
+        if sess is not None and ov is None:
+            return "image_window"
+        if ov is not None and sess is None:
+            return "screen"
+        if sess is not None and ov is not None:
+            if shape_id:
+                sid_l = shape_id.lower()
+                in_canvas = any(str(s.get("id") or "").lower() == sid_l for s in sess.vector_layers)
+                in_screen = any(str(s.get("id") or "").lower() == sid_l for s in (ov.get("shapes") or []))
+                if in_canvas and not in_screen:
+                    return "image_window"
+                if in_screen and not in_canvas:
+                    return "screen"
+            if int(sess.updated_at_ms or 0) >= int(ov.get("created_at_ms") or 0):
+                return "image_window"
+            return "screen"
+        return "screen"
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        action = str(args.get("action") or "").strip().lower()
+        if action not in VALID_MODIFY_ACTIONS:
+            return ToolResult.fail(
+                f"Unknown modify_drawing action '{action}'. Expected one of: {', '.join(VALID_MODIFY_ACTIONS)}."
+            )
+
+        vm, cm = self._resolve_managers(ctx)
+        window_id = str(args.get("window_id") or "").strip() or None
+        overlay_id = str(args.get("overlay_id") or "").strip() or None
+        shape_id = str(args.get("shape_id") or "").strip()
+
+        target = self._choose_target(
+            str(args.get("target") or "auto"),
+            action,
+            shape_id,
+            window_id,
+            overlay_id,
+            vm,
+            cm,
+        )
+
+        # --- Promote Screen Drawing -> Floating Image Canvas Window ---
+        if action == "promote_to_window":
+            if vm is None or cm is None:
+                return ToolResult.fail("Both visual overlay and image canvas managers are required to promote a drawing.")
+            meta, err = await promote_screen_drawing_to_window(vm, cm, overlay_id=overlay_id)
+            if err or meta is None:
+                return ToolResult.fail(err or "Could not promote screen drawing to floating window.")
+            shapes_note = summarize_shapes_brief(meta.get("vector_layers") or [])
+            return ToolResult.ok(
+                f"Promoted screen drawing into floating Image Canvas '{meta['title']}' "
+                f"(window_id={meta['window_id']}, {meta.get('vector_count', 0)} live vector shape(s): {shapes_note}).",
+                data={"canvas": meta, "target": "image_window", "promoted": True},
+            )
+
+        # --- Image Canvas Target ---
+        if target == "image_window":
+            if cm is None:
+                return ToolResult.fail("Image Canvas manager is not initialized.")
+            sess = cm.get_session(window_id)
+            if sess is None:
+                return ToolResult.fail("No open floating Image Canvas window found.")
+            wid = sess.window_id
+
+            if action == "list_shapes":
+                layers = sess.vector_layers
+                if not layers:
+                    return ToolResult.ok(
+                        f"Image Canvas '{sess.title}' ({wid}) currently has 0 editable vector layers.",
+                        data={"target": "image_window", "window_id": wid, "shapes": []},
+                    )
+                brief = summarize_shapes_brief(layers, limit=48)
+                return ToolResult.ok(
+                    f"Image Canvas '{sess.title}' ({wid}) has {len(layers)} editable vector shape(s): {brief}.",
+                    data={"target": "image_window", "window_id": wid, "shapes": copy.deepcopy(layers)},
+                )
+
+            if action == "undo":
+                ok, meta, msg = await cm.undo(wid)
+                return ToolResult.ok(msg, data={"target": "image_window", "canvas": meta, "undid": ok}) if meta else ToolResult.fail(msg)
+
+            if action == "redo":
+                ok, meta, msg = await cm.redo(wid)
+                return ToolResult.ok(msg, data={"target": "image_window", "canvas": meta, "redid": ok}) if meta else ToolResult.fail(msg)
+
+            if action in ("pin", "unpin"):
+                meta, err = await cm.update_bounds(wid, pinned=(action == "pin"), broadcast=True)
+                if err or meta is None:
+                    return ToolResult.fail(err or "Could not update canvas pin state.")
+                return ToolResult.ok(
+                    f"{'Pinned' if action == 'pin' else 'Unpinned'} floating Image Canvas '{meta['title']}' ({wid}).",
+                    data={"target": "image_window", "canvas": meta},
+                )
+
+            patch = self._build_patch_from_args(action, args)
+            if patch is None:
+                return ToolResult.fail(f"Action '{action}' requires valid parameters (e.g. shape_id or shapes_json).")
+            meta, applied, err = await cm.modify_shapes(wid, [patch])
+            if err or meta is None:
+                return ToolResult.fail(err or "Could not modify canvas drawing.")
+            brief = summarize_shapes_brief(meta.get("vector_layers") or [])
+            return ToolResult.ok(
+                f"Modified canvas '{meta['title']}' ({wid}): {', '.join(applied)}. Shapes: {brief}.",
+                data={"target": "image_window", "canvas": meta, "applied": applied},
+            )
+
+        # --- Screen Overlay Target ---
+        if vm is None:
+            return ToolResult.fail("Visual overlay manager is not initialized.")
+
+        if action == "list_shapes":
+            ov = vm.get_latest_draw_overlay(overlay_id)
+            if ov is None:
+                return ToolResult.ok(
+                    "No active screen drawing overlay found.",
+                    data={"target": "screen", "shapes": []},
+                )
+            shapes = ov.get("shapes") or []
+            brief = summarize_shapes_brief(shapes, limit=48)
+            return ToolResult.ok(
+                f"Screen overlay '{ov['id']}' has {len(shapes)} shape(s): {brief}.",
+                data={"target": "screen", "overlay_id": ov["id"], "shapes": copy.deepcopy(shapes)},
+            )
+
+        if action == "undo":
+            ok, items, msg = await vm.undo()
+            return ToolResult.ok(msg, data={"target": "screen", "undid": ok, "active_count": len(items)})
+
+        if action == "redo":
+            ok, items, msg = await vm.redo()
+            return ToolResult.ok(msg, data={"target": "screen", "redid": ok, "active_count": len(items)})
+
+        if action in ("pin", "unpin"):
+            entry, items, err = await vm.set_pinned(overlay_id, pinned=(action == "pin"))
+            if err or entry is None:
+                return ToolResult.fail(err or "Could not update screen overlay pin state.")
+            return ToolResult.ok(
+                f"{'Pinned' if action == 'pin' else 'Unpinned'} screen overlay '{entry['id']}' (duration_sec={entry['duration_sec']}).",
+                data={"target": "screen", "overlay": entry, "active_count": len(items)},
+            )
+
+        patch = self._build_patch_from_args(action, args)
+        if patch is None:
+            return ToolResult.fail(f"Action '{action}' requires valid parameters (e.g. shape_id or shapes_json).")
+        entry, applied, err = await vm.modify_shapes(overlay_id, [patch])
+        if err or entry is None:
+            return ToolResult.fail(err or "Could not modify screen drawing.")
+        brief = summarize_shapes_brief(entry.get("shapes") or [])
+        return ToolResult.ok(
+            f"Modified screen overlay '{entry['id']}': {', '.join(applied)}. Shapes: {brief}.",
+            data={"target": "screen", "overlay": entry, "applied": applied},
+        )
+
+    @staticmethod
+    def _build_patch_from_args(action: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        shape_id = str(args.get("shape_id") or "").strip()
+        if action == "delete":
+            if not shape_id:
+                return None
+            return {"action": "delete", "shape_id": shape_id}
+        if action == "move":
+            if not shape_id:
+                return None
+            return {
+                "action": "move",
+                "shape_id": shape_id,
+                "dx": _coerce_float(args.get("dx")),
+                "dy": _coerce_float(args.get("dy")),
+                "x": _coerce_float(args.get("x")),
+                "y": _coerce_float(args.get("y")),
+            }
+        if action == "restyle":
+            if not shape_id:
+                return None
+            patch: dict[str, Any] = {"action": "restyle", "shape_id": shape_id}
+            for k in ("color", "brush", "stroke_width", "opacity", "rotation", "text", "label", "title", "arrow_head"):
+                if args.get(k) is not None:
+                    patch[k] = args[k]
+            if args.get("fill") is not None:
+                patch["fill"] = _normalize_fill_value(args["fill"])
+            return patch
+        if action == "add":
+            raw_shapes = args.get("shapes_json") if args.get("shapes_json") is not None else args.get("shapes")
+            parsed = parse_draw_shapes(raw_shapes, default_brush=str(args.get("brush") or "marker"))
+            if not parsed:
+                return None
+            return {"action": "add", "shapes": parsed}
+        return None
 
 
 def visual_overlay_tools(manager: VisualOverlayManager) -> list[JarvisTool]:

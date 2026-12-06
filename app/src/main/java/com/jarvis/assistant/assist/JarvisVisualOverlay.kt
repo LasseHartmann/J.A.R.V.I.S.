@@ -6,11 +6,14 @@ import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -23,6 +26,7 @@ import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -49,6 +53,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -58,6 +63,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 enum class VisualOverlayKind(val wireName: String) {
@@ -93,7 +99,11 @@ enum class DrawBrush(val wireName: String, val defaultStrokeDp: Float) {
     MARKER("marker", 6.5f),
     HIGHLIGHTER("highlighter", 26f),
     PEN("pen", 2.8f),
-    NEON("neon", 4.5f);
+    NEON("neon", 4.5f),
+    PENCIL("pencil", 3.4f),
+    AIRBRUSH("airbrush", 18f),
+    CALLIGRAPHY("calligraphy", 8.0f),
+    ERASER("eraser", 18f);
 
     companion object {
         fun fromWire(raw: String?, fallback: DrawBrush = MARKER): DrawBrush {
@@ -102,9 +112,13 @@ enum class DrawBrush(val wireName: String, val defaultStrokeDp: Float) {
             return entries.firstOrNull { it.wireName == clean || it.name.equals(clean, ignoreCase = true) }
                 ?: when (clean) {
                     "felt", "felt_tip", "sharpie", "broad", "bold" -> MARKER
-                    "highlight", "chisel", "chisel_tip", "translucent", "textmarker" -> HIGHLIGHTER
-                    "ink", "fine", "fineliner", "stylus", "pencil", "thin" -> PEN
+                    "highlight", "chisel", "chisel_tip", "translucent", "textmarker", "hi_lite", "hilite" -> HIGHLIGHTER
+                    "ink", "fine", "fineliner", "stylus", "thin" -> PEN
                     "laser", "glow", "holo", "hologram", "stark" -> NEON
+                    "graphite", "charcoal", "sketch_pencil", "lead" -> PENCIL
+                    "spray", "spraypaint", "soft", "soft_brush", "shade", "shading" -> AIRBRUSH
+                    "fountain", "nib", "chisel_nib", "brush_pen", "italic" -> CALLIGRAPHY
+                    "erase", "rubber", "clear_stroke" -> ERASER
                     else -> fallback
                 }
         }
@@ -165,7 +179,23 @@ data class DrawShape(
     val title: String = "",
     val boxStyle: TextBoxStyle = TextBoxStyle.GLASS,
     val textAlign: String = "left",
-    val editable: Boolean = true
+    val editable: Boolean = true,
+    val id: String = "",
+    val opacity: Float = 1f,
+    val rotation: Float = 0f,
+    val fillGradientStart: String = "",
+    val fillGradientEnd: String = "",
+    val gradientType: String = "linear",
+    val shadow: Boolean = false,
+    val arrowHead: String = "single",
+    val tailX: Float = Float.NaN,
+    val tailY: Float = Float.NaN,
+    val tailStyle: String = "speech",
+    val sides: Int = 5,
+    val innerRadiusRatio: Float = 0.45f,
+    val bracketStyle: String = "curly",
+    val bracketSide: String = "auto",
+    val icon: String = ""
 )
 
 data class SvgPathCommand(
@@ -175,12 +205,12 @@ data class SvgPathCommand(
 
 /**
  * Lightweight pure-Kotlin SVG path tokenizer & Android Path builder supporting
- * M/m, L/l, H/h, V/v, Q/q, C/c, Z/z commands scaled from 0..1000 (or 0..1) to screen (w, h).
+ * M/m, L/l, H/h, V/v, Q/q, C/c, S/s, T/t, Z/z commands scaled from 0..1000 (or 0..1) to screen (w, h).
  */
 object SvgPathHelper {
 
-    private const val MAX_COMMANDS = 512
-    private val TOKEN_REGEX = Regex("[MmLlHhVvQqCcZz]|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?")
+    private const val MAX_COMMANDS = 768
+    private val TOKEN_REGEX = Regex("[MmLlHhVvQqCcSsTtZz]|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?")
 
     fun tokenizeSvgPath(d: String): List<SvgPathCommand> {
         val raw = d.trim()
@@ -194,8 +224,8 @@ object SvgPathHelper {
         fun argCountFor(c: Char): Int = when (c) {
             'Z', 'z' -> 0
             'H', 'h', 'V', 'v' -> 1
-            'M', 'm', 'L', 'l' -> 2
-            'Q', 'q' -> 4
+            'M', 'm', 'L', 'l', 'T', 't' -> 2
+            'Q', 'q', 'S', 's' -> 4
             'C', 'c' -> 6
             else -> -1
         }
@@ -268,6 +298,11 @@ object SvgPathHelper {
         var curY = 0f
         var startX = 0f
         var startY = 0f
+        var lastCubicCtrlX = 0f
+        var lastCubicCtrlY = 0f
+        var lastQuadCtrlX = 0f
+        var lastQuadCtrlY = 0f
+        var prevCmd = ' '
 
         for (c in commands) {
             val a = c.args
@@ -310,12 +345,30 @@ object SvgPathHelper {
                     val x1 = sx(a[0]); val y1 = sy(a[1])
                     val x = sx(a[2]); val y = sy(a[3])
                     outPath.quadTo(x1, y1, x, y)
+                    lastQuadCtrlX = x1; lastQuadCtrlY = y1
                     curX = x; curY = y
                 }
                 'q' -> {
                     val x1 = curX + sx(a[0]); val y1 = curY + sy(a[1])
                     val x = curX + sx(a[2]); val y = curY + sy(a[3])
                     outPath.quadTo(x1, y1, x, y)
+                    lastQuadCtrlX = x1; lastQuadCtrlY = y1
+                    curX = x; curY = y
+                }
+                'T' -> {
+                    val x1 = if (prevCmd in charArrayOf('Q', 'q', 'T', 't')) 2f * curX - lastQuadCtrlX else curX
+                    val y1 = if (prevCmd in charArrayOf('Q', 'q', 'T', 't')) 2f * curY - lastQuadCtrlY else curY
+                    val x = sx(a[0]); val y = sy(a[1])
+                    outPath.quadTo(x1, y1, x, y)
+                    lastQuadCtrlX = x1; lastQuadCtrlY = y1
+                    curX = x; curY = y
+                }
+                't' -> {
+                    val x1 = if (prevCmd in charArrayOf('Q', 'q', 'T', 't')) 2f * curX - lastQuadCtrlX else curX
+                    val y1 = if (prevCmd in charArrayOf('Q', 'q', 'T', 't')) 2f * curY - lastQuadCtrlY else curY
+                    val x = curX + sx(a[0]); val y = curY + sy(a[1])
+                    outPath.quadTo(x1, y1, x, y)
+                    lastQuadCtrlX = x1; lastQuadCtrlY = y1
                     curX = x; curY = y
                 }
                 'C' -> {
@@ -323,6 +376,7 @@ object SvgPathHelper {
                     val x2 = sx(a[2]); val y2 = sy(a[3])
                     val x = sx(a[4]); val y = sy(a[5])
                     outPath.cubicTo(x1, y1, x2, y2, x, y)
+                    lastCubicCtrlX = x2; lastCubicCtrlY = y2
                     curX = x; curY = y
                 }
                 'c' -> {
@@ -330,6 +384,25 @@ object SvgPathHelper {
                     val x2 = curX + sx(a[2]); val y2 = curY + sy(a[3])
                     val x = curX + sx(a[4]); val y = curY + sy(a[5])
                     outPath.cubicTo(x1, y1, x2, y2, x, y)
+                    lastCubicCtrlX = x2; lastCubicCtrlY = y2
+                    curX = x; curY = y
+                }
+                'S' -> {
+                    val x1 = if (prevCmd in charArrayOf('C', 'c', 'S', 's')) 2f * curX - lastCubicCtrlX else curX
+                    val y1 = if (prevCmd in charArrayOf('C', 'c', 'S', 's')) 2f * curY - lastCubicCtrlY else curY
+                    val x2 = sx(a[0]); val y2 = sy(a[1])
+                    val x = sx(a[2]); val y = sy(a[3])
+                    outPath.cubicTo(x1, y1, x2, y2, x, y)
+                    lastCubicCtrlX = x2; lastCubicCtrlY = y2
+                    curX = x; curY = y
+                }
+                's' -> {
+                    val x1 = if (prevCmd in charArrayOf('C', 'c', 'S', 's')) 2f * curX - lastCubicCtrlX else curX
+                    val y1 = if (prevCmd in charArrayOf('C', 'c', 'S', 's')) 2f * curY - lastCubicCtrlY else curY
+                    val x2 = curX + sx(a[0]); val y2 = curY + sy(a[1])
+                    val x = curX + sx(a[2]); val y = curY + sy(a[3])
+                    outPath.cubicTo(x1, y1, x2, y2, x, y)
+                    lastCubicCtrlX = x2; lastCubicCtrlY = y2
                     curX = x; curY = y
                 }
                 'Z', 'z' -> {
@@ -338,6 +411,7 @@ object SvgPathHelper {
                     curY = startY
                 }
             }
+            prevCmd = c.cmd
         }
         return outPath
     }
@@ -553,9 +627,10 @@ data class VisualOverlayItem(
     val accentColor: String = "theme",
     val cardWidthDp: Int = 340,
     val cardHeightDp: Int = 360,
-    val durationSec: Float = 30f,
+    val durationSec: Float = 60f,
     val createdAtMs: Long = 0L,
-    val expiresAtMs: Long = 0L
+    val expiresAtMs: Long = 0L,
+    val pinned: Boolean = false
 )
 
 data class VisualAccentPalette(
@@ -678,7 +753,7 @@ object VisualOverlayColors {
  */
 object VisualOverlayParser {
 
-    const val MAX_DRAW_SHAPES = 48
+    const val MAX_DRAW_SHAPES = 96
     const val MAX_DRAW_POINTS = 256
     const val DEFAULT_STAGGER_DELAY_MS = 120L
     const val MAX_AUTO_STAGGER_MS = 2_400L
@@ -787,10 +862,11 @@ object VisualOverlayParser {
         if (shapeObjects.isEmpty()) return emptyList()
 
         val out = mutableListOf<DrawShape>()
+        val usedIds = mutableSetOf<String>()
         for (obj in shapeObjects) {
             if (out.size >= MAX_DRAW_SHAPES) break
             val autoDelay = (out.size * DEFAULT_STAGGER_DELAY_MS).coerceAtMost(MAX_AUTO_STAGGER_MS)
-            parseSingleDrawShape(obj, defaultBrush, autoDelay)?.let { out.add(it) }
+            parseSingleDrawShape(obj, defaultBrush, autoDelay, usedIds)?.let { out.add(it) }
         }
         return out
     }
@@ -856,7 +932,8 @@ object VisualOverlayParser {
     private fun parseSingleDrawShape(
         obj: JSONObject,
         defaultBrush: DrawBrush,
-        defaultDelayMs: Long
+        defaultDelayMs: Long,
+        existingIds: MutableSet<String> = mutableSetOf()
     ): DrawShape? {
         fun firstStr(vararg keys: String): String {
             for (k in keys) {
@@ -982,18 +1059,25 @@ object VisualOverlayParser {
         }
         val pts = parsePointsList()
         val canonicalType = when (rawType) {
-            "freehand", "polyline", "stroke", "pen", "scribble", "curve", "polygon", "marker" -> "freehand"
+            "freehand", "polyline", "stroke", "pen", "scribble", "curve", "marker" -> "freehand"
+            "polygon", "poly", "triangle", "hexagon", "pentagon", "diamond" -> "polygon"
+            "star", "sparkle" -> "star"
             "path" -> if (pts.isNotEmpty() || explicitSvgPath.isBlank()) "freehand" else "svg_path"
             "line", "segment", "underline", "strike", "strikethrough", "highlighter" -> "line"
             "arrow", "pointer", "vector" -> "arrow"
-            "rect", "box", "rectangle", "frame", "highlight", "square" -> "rect"
+            "rect", "box", "rectangle", "frame", "highlight", "square", "rounded_rect", "round_rect" -> "rect"
             "circle", "ellipse", "oval", "ring", "dot" -> "circle"
+            "callout", "speech_bubble", "thought_bubble", "bubble" -> "callout"
+            "bracket", "brace", "curly_brace", "square_bracket" -> "bracket"
+            "badge_icon", "stamp", "icon_badge", "icon" -> "badge_icon"
             "textbox", "text_box", "note", "callout_box", "sticky", "sticky_note" -> "textbox"
-            "text", "label", "caption", "badge", "callout" -> "text"
+            "text", "label", "caption", "badge" -> "text"
             "svg_path", "svgpath", "svg", "d" -> "svg_path"
             "" -> when {
                 explicitSvgPath.isNotBlank() -> "svg_path"
+                firstStr("icon", "stamp").isNotBlank() -> "badge_icon"
                 pts.size >= 2 -> "freehand"
+                obj.has("tx") || obj.has("tail_x") || obj.has("tail") -> "callout"
                 firstMultilineStr("text", "content").isNotBlank() && (
                     firstStr("box_style", "boxStyle").isNotBlank() ||
                         obj.has("title") ||
@@ -1008,7 +1092,7 @@ object VisualOverlayParser {
             else -> return null
         }
 
-        val brushStr = if (canonicalType == "textbox") {
+        val brushStr = if (canonicalType in setOf("textbox", "callout", "bracket")) {
             firstStr("brush", "tool")
         } else {
             firstStr("brush", "style", "tool")
@@ -1029,19 +1113,36 @@ object VisualOverlayParser {
         val strokeWidth = (optNum("stroke_width", "strokeWidth", "width_dp", "thickness")
             ?: inferredBrush.defaultStrokeDp.toDouble())
             .toFloat().coerceIn(1f, 44f)
-        val smooth = obj.optBoolean("smooth", true)
-        val closed = obj.optBoolean("closed", rawType == "polygon")
-        val fill = obj.optBoolean("fill", false)
+        val smooth = obj.optBoolean("smooth", canonicalType == "freehand")
+        val closed = obj.optBoolean("closed", canonicalType in setOf("polygon", "star"))
+        val fill = obj.optBoolean("fill", canonicalType == "badge_icon")
         val dashed = obj.optBoolean("dashed", false)
         val badge = obj.optBoolean("badge", true)
-        val defaultTextSizeSp = if (canonicalType == "textbox") 15.0 else 16.0
+        val defaultTextSizeSp = if (canonicalType in setOf("textbox", "callout")) 15.0 else 16.0
         val textSizeSp = (optNum("text_size_sp", "textSizeSp", "text_size", "font_size", "size") ?: defaultTextSizeSp)
             .toFloat().coerceIn(10f, 44f)
-        val defaultCornerRadius = if (canonicalType == "textbox") 10.0 else 12.0
+        val defaultCornerRadius = if (canonicalType in setOf("textbox", "callout")) 10.0 else 12.0
         val cornerRadius = (optNum("corner_radius", "cornerRadius", "radius_dp") ?: defaultCornerRadius)
             .toFloat().coerceIn(0f, 64f)
         val rawCurve = optNum("curve", "bend") ?: 0.0
         val curve = (if (abs(rawCurve) > 1.5) rawCurve / 1000.0 else rawCurve).toFloat().coerceIn(-0.8f, 0.8f)
+
+        // Phase 3 shared styling & semantic ID
+        val rawOpacity = optNum("opacity", "alpha") ?: 1.0
+        val opacity = (if (rawOpacity > 1.0) rawOpacity / 100.0 else rawOpacity).toFloat().coerceIn(0.05f, 1f)
+        val rotation = (optNum("rotation", "angle", "rotate") ?: 0.0).toFloat()
+        val (gradStart, gradEnd, gradType) = DrawingStudioHelper.parseFillGradient(obj)
+        val shadow = obj.optBoolean("shadow", false)
+        val arrowHead = DrawingStudioHelper.normalizeArrowHead(firstStr("arrow_head", "arrowHead", "head_style"))
+        val rawId = firstStr("id", "shape_id", "shapeId", "name")
+        fun resolveId(txt: String = "", ttl: String = ""): String = ShapeIdGenerator.ensureSemanticId(
+            rawId = rawId,
+            type = canonicalType,
+            label = label,
+            text = txt,
+            title = ttl,
+            existingIds = existingIds
+        )
 
         val box = parseBox2d()
 
@@ -1056,12 +1157,16 @@ object VisualOverlayParser {
         val rRaw = optNum("r", "radius")
         val rxRaw = optNum("rx")
         val ryRaw = optNum("ry")
+        val innerRRaw = optNum("inner_radius", "innerRadius")
         val fromPair = optPointPair("from") ?: optPointPair("start")
         val toPair = optPointPair("to") ?: optPointPair("end")
+        val tailPair = optPointPair("tail") ?: optPointPair("pointer")
+        val txRaw = optNum("tx", "tail_x", "tailX") ?: tailPair?.first
+        val tyRaw = optNum("ty", "tail_y", "tailY") ?: tailPair?.second
 
         val geomCandidates = listOfNotNull(
-            x1Raw, y1Raw, x2Raw, y2Raw, xRaw, yRaw, wRaw, hRaw, rRaw, rxRaw, ryRaw,
-            fromPair?.first, fromPair?.second, toPair?.first, toPair?.second
+            x1Raw, y1Raw, x2Raw, y2Raw, xRaw, yRaw, wRaw, hRaw, rRaw, rxRaw, ryRaw, innerRRaw,
+            fromPair?.first, fromPair?.second, toPair?.first, toPair?.second, txRaw, tyRaw
         )
         val geomScale = if (geomCandidates.any { abs(it) > 1.0 }) 1000.0 else 1.0
         fun norm(v: Double): Float = (v / geomScale).toFloat().coerceIn(0f, 1f)
@@ -1072,6 +1177,7 @@ object VisualOverlayParser {
                 if (pts.size < 2 && target.isBlank() && fromTarget.isBlank() && toTarget.isBlank()) return null
                 DrawShape(
                     type = "freehand",
+                    id = resolveId(),
                     points = pts,
                     label = label,
                     color = color,
@@ -1084,7 +1190,86 @@ object VisualOverlayParser {
                     dashed = dashed,
                     target = target,
                     fromTarget = fromTarget,
-                    toTarget = toTarget
+                    toTarget = toTarget,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
+                )
+            }
+
+            "polygon", "star" -> {
+                val defaultSides = when (rawType) {
+                    "triangle" -> 3
+                    "diamond" -> 4
+                    "pentagon" -> 5
+                    "hexagon" -> 6
+                    else -> if (canonicalType == "star") 5 else 6
+                }
+                val sides = (optNum("sides", "vertices", "points_count", "n") ?: defaultSides.toDouble())
+                    .roundToInt().coerceIn(3, 24)
+                val cx = when {
+                    box != null -> (box[0] + box[2]) * 0.5f
+                    xRaw != null -> norm(xRaw)
+                    x1Raw != null -> norm(x1Raw)
+                    else -> 0.5f
+                }
+                val cy = when {
+                    box != null -> (box[1] + box[3]) * 0.5f
+                    yRaw != null -> norm(yRaw)
+                    y1Raw != null -> norm(y1Raw)
+                    else -> 0.5f
+                }
+                val rx = when {
+                    box != null -> ((box[2] - box[0]) * 0.5f).coerceIn(0.01f, 0.5f)
+                    rxRaw != null -> normSize(rxRaw).coerceIn(0.01f, 0.5f)
+                    rRaw != null -> normSize(rRaw).coerceIn(0.01f, 0.5f)
+                    else -> 0.10f
+                }
+                val ry = when {
+                    box != null -> ((box[3] - box[1]) * 0.5f).coerceIn(0.01f, 0.5f)
+                    ryRaw != null -> normSize(ryRaw).coerceIn(0.01f, 0.5f)
+                    rRaw != null -> normSize(rRaw).coerceIn(0.01f, 0.5f)
+                    else -> rx
+                }
+                val innerRatio = if (canonicalType == "star") {
+                    val explicitRatio = optNum("inner_radius_ratio", "innerRadiusRatio")?.toFloat()
+                    when {
+                        explicitRatio != null -> explicitRatio.coerceIn(0.15f, 0.90f)
+                        innerRRaw != null -> (normSize(innerRRaw) / rx.coerceAtLeast(0.01f)).coerceIn(0.15f, 0.90f)
+                        else -> 0.45f
+                    }
+                } else 1f
+                val vertices = if (pts.size >= 3) pts else DrawingStudioHelper.computeRegularPolygonPoints(
+                    cx = cx, cy = cy, rx = rx, ry = ry, sides = sides, rotationDeg = 0f,
+                    innerRadiusRatio = if (canonicalType == "star") innerRatio else null
+                )
+                if (vertices.size < 3) return null
+                DrawShape(
+                    type = canonicalType,
+                    id = resolveId(),
+                    points = vertices,
+                    x1 = cx, y1 = cy, rx = rx, ry = ry,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
+                    smooth = false,
+                    closed = true,
+                    fill = fill,
+                    dashed = dashed,
+                    target = target,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow,
+                    sides = sides,
+                    innerRadiusRatio = innerRatio
                 )
             }
 
@@ -1116,6 +1301,7 @@ object VisualOverlayParser {
                 }
                 DrawShape(
                     type = canonicalType,
+                    id = resolveId(),
                     x1 = sx,
                     y1 = sy,
                     x2 = ex,
@@ -1129,7 +1315,95 @@ object VisualOverlayParser {
                     dashed = dashed,
                     target = target,
                     fromTarget = fromTarget,
-                    toTarget = toTarget
+                    toTarget = toTarget,
+                    opacity = opacity,
+                    rotation = rotation,
+                    shadow = shadow,
+                    arrowHead = if (canonicalType == "arrow") arrowHead else "single"
+                )
+            }
+
+            "bracket" -> {
+                val sx: Float; val sy: Float; val ex: Float; val ey: Float
+                when {
+                    fromPair != null && toPair != null -> {
+                        sx = norm(fromPair.first); sy = norm(fromPair.second)
+                        ex = norm(toPair.first); ey = norm(toPair.second)
+                    }
+                    x1Raw != null && y1Raw != null && x2Raw != null && y2Raw != null -> {
+                        sx = norm(x1Raw); sy = norm(y1Raw)
+                        ex = norm(x2Raw); ey = norm(y2Raw)
+                    }
+                    box != null -> {
+                        sx = box[0]; sy = box[1]; ex = box[2]; ey = box[3]
+                    }
+                    else -> return null
+                }
+                val defaultStyle = if (rawType in setOf("brace", "curly_brace")) "curly" else "square"
+                val rawStyle = firstStr("style", "bracket_style", "bracketStyle").lowercase()
+                val bStyle = when (rawStyle) {
+                    "curly", "brace", "curly_brace" -> "curly"
+                    "square", "bracket", "square_bracket" -> "square"
+                    else -> defaultStyle
+                }
+                val bSide = firstStr("side", "direction", "facing").lowercase().ifBlank { "auto" }
+                DrawShape(
+                    type = "bracket",
+                    id = resolveId(),
+                    x1 = sx, y1 = sy, x2 = ex, y2 = ey,
+                    label = label.ifBlank { firstStr("text") },
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
+                    dashed = dashed,
+                    target = target,
+                    opacity = opacity,
+                    rotation = rotation,
+                    shadow = shadow,
+                    bracketStyle = bStyle,
+                    bracketSide = bSide
+                )
+            }
+
+            "badge_icon" -> {
+                val cx = when {
+                    box != null -> (box[0] + box[2]) * 0.5f
+                    xRaw != null -> norm(xRaw)
+                    x1Raw != null -> norm(x1Raw)
+                    else -> 0.5f
+                }
+                val cy = when {
+                    box != null -> (box[1] + box[3]) * 0.5f
+                    yRaw != null -> norm(yRaw)
+                    y1Raw != null -> norm(y1Raw)
+                    else -> 0.5f
+                }
+                val rad = when {
+                    rxRaw != null -> normSize(rxRaw).coerceIn(0.018f, 0.25f)
+                    rRaw != null -> normSize(rRaw).coerceIn(0.018f, 0.25f)
+                    box != null -> ((box[2] - box[0]) * 0.5f).coerceIn(0.018f, 0.25f)
+                    else -> 0.036f
+                }
+                val icon = DrawingStudioHelper.normalizeBadgeIcon(firstStr("icon", "stamp", "symbol", "number", "text"))
+                DrawShape(
+                    type = "badge_icon",
+                    id = resolveId(txt = icon),
+                    x1 = cx, y1 = cy, rx = rad, ry = rad,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    brush = inferredBrush,
+                    delayMs = delayMs,
+                    fill = true,
+                    target = target,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow,
+                    icon = icon
                 )
             }
 
@@ -1171,6 +1445,7 @@ object VisualOverlayParser {
                 }
                 DrawShape(
                     type = "rect",
+                    id = resolveId(),
                     x1 = l,
                     y1 = t,
                     x2 = r,
@@ -1183,7 +1458,13 @@ object VisualOverlayParser {
                     delayMs = delayMs,
                     fill = fill,
                     dashed = dashed,
-                    target = target
+                    target = target,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
                 )
             }
 
@@ -1230,6 +1511,7 @@ object VisualOverlayParser {
                 }
                 DrawShape(
                     type = "circle",
+                    id = resolveId(),
                     x1 = cx,
                     y1 = cy,
                     rx = rx,
@@ -1241,11 +1523,17 @@ object VisualOverlayParser {
                     delayMs = delayMs,
                     fill = fill,
                     dashed = dashed,
-                    target = target
+                    target = target,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
                 )
             }
 
-            "textbox" -> {
+            "textbox", "callout" -> {
                 val txt = firstMultilineStr("text", "content", "label", "target").take(1200)
                 val tbTitle = firstStr("title", "header", "heading").replace('\n', ' ').trim().take(90)
                 if (txt.isBlank() && tbTitle.isBlank()) return null
@@ -1323,8 +1611,14 @@ object VisualOverlayParser {
                         }
                     }
                 }
+                val tailStyle = if (rawType == "thought_bubble" || firstStr("tail_style", "bubble_style").lowercase() == "thought") {
+                    "thought"
+                } else "speech"
+                val normTx = txRaw?.let(::norm) ?: if (canonicalType == "callout") ((l + r) * 0.5f) else Float.NaN
+                val normTy = tyRaw?.let(::norm) ?: if (canonicalType == "callout") ((if (b > t) b else t + 0.14f) + 0.08f).coerceAtMost(0.98f) else Float.NaN
                 DrawShape(
-                    type = "textbox",
+                    type = canonicalType,
+                    id = resolveId(txt = txt, ttl = tbTitle),
                     x1 = l,
                     y1 = t,
                     x2 = r,
@@ -1340,7 +1634,16 @@ object VisualOverlayParser {
                     title = tbTitle,
                     boxStyle = boxStyle,
                     textAlign = textAlign,
-                    editable = editable
+                    editable = editable,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow,
+                    tailX = normTx,
+                    tailY = normTy,
+                    tailStyle = tailStyle
                 )
             }
 
@@ -1364,6 +1667,7 @@ object VisualOverlayParser {
                 }
                 DrawShape(
                     type = "text",
+                    id = resolveId(txt = txt),
                     x1 = tx,
                     y1 = ty,
                     text = txt,
@@ -1373,7 +1677,10 @@ object VisualOverlayParser {
                     delayMs = delayMs,
                     badge = badge,
                     textSizeSp = textSizeSp,
-                    target = target
+                    target = target,
+                    opacity = opacity,
+                    rotation = rotation,
+                    shadow = shadow
                 )
             }
 
@@ -1381,6 +1688,7 @@ object VisualOverlayParser {
                 if (explicitSvgPath.isBlank()) return null
                 DrawShape(
                     type = "svg_path",
+                    id = resolveId(),
                     svgPath = explicitSvgPath,
                     label = label,
                     color = color,
@@ -1389,7 +1697,13 @@ object VisualOverlayParser {
                     delayMs = delayMs,
                     fill = fill,
                     dashed = dashed,
-                    target = target
+                    target = target,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
                 )
             }
 
@@ -1421,7 +1735,35 @@ class JarvisVisualOverlayManager(
     private val _activeOverlays = MutableStateFlow<List<VisualOverlayItem>>(emptyList())
     val activeOverlays: StateFlow<List<VisualOverlayItem>> = _activeOverlays.asStateFlow()
 
+    private val _whiteboardMode = MutableStateFlow(false)
+    val whiteboardMode: StateFlow<Boolean> = _whiteboardMode.asStateFlow()
+
+    private val undoStack = ArrayDeque<List<VisualOverlayItem>>()
+    private val redoStack = ArrayDeque<List<VisualOverlayItem>>()
     private val expiryJobs = mutableMapOf<String, Job>()
+
+    private val whiteboardPalette = listOf("amber", "red", "cyan", "emerald", "yellow", "pink", "white", "black")
+    @Volatile
+    private var whiteboardColorIndex: Int = 0
+
+    var onPromoteToWindowRequested: (suspend () -> Pair<Boolean, String>)? = null
+
+    val canUndo: Boolean get() = synchronized(lock) { undoStack.isNotEmpty() }
+    val canRedo: Boolean get() = synchronized(lock) { redoStack.isNotEmpty() }
+    val undoDepth: Int get() = synchronized(lock) { undoStack.size }
+    val redoDepth: Int get() = synchronized(lock) { redoStack.size }
+
+    fun currentWhiteboardColor(): String = whiteboardPalette[whiteboardColorIndex % whiteboardPalette.size]
+
+    fun cycleWhiteboardColor(): String {
+        whiteboardColorIndex = (whiteboardColorIndex + 1) % whiteboardPalette.size
+        val next = currentWhiteboardColor()
+        uiScope?.launch {
+            annotationView?.setWhiteboardInkColor(VisualOverlayColors.resolvePalette(next, HudColorTheme.JARVIS_AMBER).primaryArgb)
+            drawClearChipView?.updateWhiteboardColorDot(VisualOverlayColors.resolvePalette(next, HudColorTheme.JARVIS_AMBER).primaryArgb)
+        }
+        return next
+    }
 
     @Volatile
     private var hostContext: Context? = null
@@ -1430,6 +1772,7 @@ class JarvisVisualOverlayManager(
 
     private var annotationView: JarvisAnnotationCanvasView? = null
     private var annotationAttached = false
+    private var annotationTouchable = false
 
     private var fullscreenProjectionView: JarvisFullscreenProjectionView? = null
     private var fullscreenProjectionAttached = false
@@ -1444,11 +1787,49 @@ class JarvisVisualOverlayManager(
 
     fun isHostAttached(): Boolean = hostContext != null
 
+    fun setWhiteboardMode(enabled: Boolean) {
+        _whiteboardMode.value = enabled
+    }
+
+    fun toggleWhiteboardMode(): Boolean {
+        val next = !_whiteboardMode.value
+        _whiteboardMode.value = next
+        return next
+    }
+
+    private fun pushUndoSnapshotLocked(snapshot: List<VisualOverlayItem>) {
+        while (undoStack.size >= MAX_HISTORY_DEPTH) {
+            undoStack.removeFirst()
+        }
+        undoStack.addLast(snapshot)
+    }
+
+    private fun pushRedoSnapshotLocked(snapshot: List<VisualOverlayItem>) {
+        while (redoStack.size >= MAX_HISTORY_DEPTH) {
+            redoStack.removeFirst()
+        }
+        redoStack.addLast(snapshot)
+    }
+
+    private fun rescheduleExpiryJobsLocked(items: List<VisualOverlayItem>, nowMs: Long) {
+        expiryJobs.values.forEach { it.cancel() }
+        expiryJobs.clear()
+        for (item in items) {
+            if (!item.pinned && item.durationSec > 0f && item.expiresAtMs > 0L) {
+                val waitMs = (item.expiresAtMs - nowMs).coerceAtLeast(1L)
+                expiryJobs[item.id] = timerScope.launch {
+                    delay(waitMs)
+                    dismiss(item.id)
+                }
+            }
+        }
+    }
+
     fun show(item: VisualOverlayItem, replace: Boolean = true): VisualOverlayItem {
         val nowMs = clock()
         val clampedDuration = item.durationSec.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
         val created = if (item.createdAtMs > 0L) item.createdAtMs else nowMs
-        val expires = if (clampedDuration > 0f) {
+        val expires = if (!item.pinned && clampedDuration > 0f) {
             created + (clampedDuration * 1000f).toLong().coerceAtLeast(1L)
         } else {
             0L
@@ -1468,6 +1849,10 @@ class JarvisVisualOverlayManager(
         )
 
         synchronized(lock) {
+            if (normalized.kind == VisualOverlayKind.DRAW) {
+                pushUndoSnapshotLocked(_activeOverlays.value)
+                redoStack.clear()
+            }
             val baseList = if (replace) {
                 expiryJobs.values.forEach { it.cancel() }
                 expiryJobs.clear()
@@ -1475,7 +1860,7 @@ class JarvisVisualOverlayManager(
             } else {
                 val kept = mutableListOf<VisualOverlayItem>()
                 for (existing in _activeOverlays.value) {
-                    val expired = existing.expiresAtMs in 1..nowMs
+                    val expired = !existing.pinned && existing.expiresAtMs in 1..nowMs
                     if (expired || existing.id == normalized.id) {
                         expiryJobs.remove(existing.id)?.cancel()
                     } else {
@@ -1493,7 +1878,7 @@ class JarvisVisualOverlayManager(
 
             _activeOverlays.value = baseList.toList()
 
-            if (clampedDuration > 0f) {
+            if (!normalized.pinned && clampedDuration > 0f) {
                 val waitMs = (expires - nowMs).coerceAtLeast(1L)
                 expiryJobs[normalized.id] = timerScope.launch {
                     delay(waitMs)
@@ -1503,6 +1888,256 @@ class JarvisVisualOverlayManager(
         }
 
         return normalized
+    }
+
+    fun setPinned(overlayId: String? = null, pinned: Boolean): Pair<Boolean, String> {
+        val nowMs = clock()
+        val cleanId = overlayId?.trim().orEmpty()
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val targets = before.filter { item ->
+                if (cleanId.isNotEmpty()) item.id == cleanId
+                else item.kind == VisualOverlayKind.DRAW
+            }
+            if (targets.isEmpty()) {
+                return false to "No active screen drawing overlay found to ${if (pinned) "pin" else "unpin"}."
+            }
+            pushUndoSnapshotLocked(before)
+            redoStack.clear()
+            val targetIds = targets.map { it.id }.toSet()
+            val updated = before.map { item ->
+                if (item.id in targetIds) {
+                    val dur = if (item.durationSec > 0f) item.durationSec else DEFAULT_DRAW_DURATION_SEC
+                    val nextExpires = if (pinned) 0L else nowMs + (dur * 1000f).toLong().coerceAtLeast(1L)
+                    item.copy(pinned = pinned, expiresAtMs = nextExpires)
+                } else item
+            }
+            _activeOverlays.value = updated
+            rescheduleExpiryJobsLocked(updated, nowMs)
+            return true to if (pinned) {
+                "Pinned ${targets.size} screen drawing layer${if (targets.size == 1) "" else "s"} (auto-dismiss disabled)."
+            } else {
+                "Unpinned ${targets.size} screen drawing layer${if (targets.size == 1) "" else "s"} (auto-dismiss restored)."
+            }
+        }
+    }
+
+    fun undo(): Pair<Boolean, String> {
+        val nowMs = clock()
+        synchronized(lock) {
+            if (undoStack.isEmpty()) {
+                return false to "Nothing to undo on active screen drawings."
+            }
+            val prev = undoStack.removeLast()
+            pushRedoSnapshotLocked(_activeOverlays.value)
+            _activeOverlays.value = prev
+            rescheduleExpiryJobsLocked(prev, nowMs)
+            return true to "Undid screen drawing change (undo=${undoStack.size}, redo=${redoStack.size})."
+        }
+    }
+
+    fun redo(): Pair<Boolean, String> {
+        val nowMs = clock()
+        synchronized(lock) {
+            if (redoStack.isEmpty()) {
+                return false to "Nothing to redo on active screen drawings."
+            }
+            val next = redoStack.removeLast()
+            pushUndoSnapshotLocked(_activeOverlays.value)
+            _activeOverlays.value = next
+            rescheduleExpiryJobsLocked(next, nowMs)
+            return true to "Redid screen drawing change (undo=${undoStack.size}, redo=${redoStack.size})."
+        }
+    }
+
+    /**
+     * Adds a user-drawn stroke from interactive whiteboard mode (or erases intersecting vector shapes
+     * when `brush == DrawBrush.ERASER`), recording an Undo snapshot automatically.
+     */
+    fun addUserStroke(
+        points: List<Pair<Float, Float>>,
+        color: String = currentWhiteboardColor(),
+        brush: DrawBrush = DrawBrush.MARKER,
+        strokeWidth: Float = brush.defaultStrokeDp
+    ): DrawShape? {
+        if (points.isEmpty()) return null
+        val normPts = if (points.size == 1) {
+            val p = points[0]
+            listOf(p, (p.first + 0.004f).coerceAtMost(1f) to (p.second + 0.004f).coerceAtMost(1f))
+        } else {
+            points.take(VisualOverlayParser.MAX_DRAW_POINTS)
+        }
+        val nowMs = clock()
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            if (brush == DrawBrush.ERASER) {
+                var removedAny = false
+                val updated = before.mapNotNull { item ->
+                    if (item.kind != VisualOverlayKind.DRAW) return@mapNotNull item
+                    val remaining = item.shapes.filterNot { s ->
+                        DrawingStudioHelper.eraserStrokeHitsDrawShape(normPts, s)
+                    }
+                    if (remaining.size != item.shapes.size) removedAny = true
+                    if (remaining.isEmpty()) null else item.copy(shapes = remaining)
+                }
+                if (removedAny) {
+                    pushUndoSnapshotLocked(before)
+                    redoStack.clear()
+                    _activeOverlays.value = updated
+                    rescheduleExpiryJobsLocked(updated, nowMs)
+                }
+                return null
+            }
+
+            pushUndoSnapshotLocked(before)
+            redoStack.clear()
+
+            val existingIds = before.filter { it.kind == VisualOverlayKind.DRAW }
+                .flatMap { it.shapes }
+                .mapNotNull { it.id.takeIf(String::isNotBlank) }
+                .toMutableSet()
+            val strokeId = ShapeIdGenerator.ensureSemanticId(
+                rawId = "",
+                type = "user_stroke",
+                existingIds = existingIds
+            )
+            val newShape = DrawShape(
+                type = "freehand",
+                id = strokeId,
+                points = normPts,
+                color = VisualOverlayParser.normalizeAccentColor(color),
+                strokeWidth = strokeWidth.coerceIn(1f, 44f),
+                brush = brush,
+                delayMs = 0L,
+                smooth = true
+            )
+
+            val lastDrawIdx = before.indexOfLast { it.kind == VisualOverlayKind.DRAW }
+            val updated = if (lastDrawIdx >= 0) {
+                val target = before[lastDrawIdx]
+                val nextShapes = (target.shapes + newShape).takeLast(VisualOverlayParser.MAX_DRAW_SHAPES)
+                val nextItem = target.copy(
+                    shapes = nextShapes,
+                    expiresAtMs = if (target.pinned || target.durationSec <= 0f) 0L
+                    else nowMs + (target.durationSec * 1000f).toLong().coerceAtLeast(1L)
+                )
+                before.toMutableList().apply { this[lastDrawIdx] = nextItem }.toList()
+            } else {
+                val created = VisualOverlayItem(
+                    id = "draw_${UUID.randomUUID().toString().take(8)}",
+                    kind = VisualOverlayKind.DRAW,
+                    title = "Whiteboard",
+                    shapes = listOf(newShape),
+                    accentColor = VisualOverlayParser.normalizeAccentColor(color),
+                    durationSec = DEFAULT_DRAW_DURATION_SEC,
+                    createdAtMs = nowMs,
+                    expiresAtMs = nowMs + (DEFAULT_DRAW_DURATION_SEC * 1000f).toLong()
+                )
+                before + created
+            }
+            _activeOverlays.value = updated
+            rescheduleExpiryJobsLocked(updated, nowMs)
+            return newShape
+        }
+    }
+
+    /**
+     * Surgically modifies active screen drawing shapes (`move`, `restyle`, `delete`, `add`)
+     * while recording a 20-step Undo snapshot.
+     */
+    fun modifyShapes(
+        overlayId: String? = null,
+        patches: List<DrawingShapePatch>,
+        defaultBrush: DrawBrush = DrawBrush.MARKER
+    ): Pair<Int, List<String>> {
+        if (patches.isEmpty()) return 0 to emptyList()
+        val nowMs = clock()
+        val cleanId = overlayId?.trim().orEmpty()
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val drawIndices = before.indices.filter { idx ->
+                val it = before[idx]
+                it.kind == VisualOverlayKind.DRAW && (cleanId.isEmpty() || it.id == cleanId)
+            }
+            if (drawIndices.isEmpty()) return 0 to emptyList()
+
+            val mutable = before.toMutableList()
+            var totalApplied = 0
+            for (patch in patches) {
+                val targetIdx = when {
+                    cleanId.isNotEmpty() -> drawIndices.first()
+                    patch.action == "add" -> drawIndices.last()
+                    patch.shapeId.isNotBlank() -> drawIndices.lastOrNull { idx ->
+                        mutable[idx].shapes.any { s ->
+                            s.id.equals(patch.shapeId, ignoreCase = true) ||
+                                s.id.contains(patch.shapeId, ignoreCase = true) ||
+                                s.label.contains(patch.shapeId, ignoreCase = true)
+                        }
+                    } ?: drawIndices.last()
+                    else -> drawIndices.last()
+                }
+                val item = mutable[targetIdx]
+                val (nextShapes, count) = DrawingStudioHelper.applyPatchesToDrawShapes(
+                    existing = item.shapes,
+                    patches = listOf(patch),
+                    defaultBrush = defaultBrush
+                )
+                if (count > 0) {
+                    totalApplied += count
+                    val nextExpires = if (item.pinned || item.durationSec <= 0f) 0L
+                    else nowMs + (item.durationSec * 1000f).toLong().coerceAtLeast(1L)
+                    mutable[targetIdx] = item.copy(shapes = nextShapes, expiresAtMs = nextExpires)
+                }
+            }
+            if (totalApplied == 0) return 0 to emptyList()
+
+            pushUndoSnapshotLocked(before)
+            redoStack.clear()
+            val cleaned = mutable.filterNot { it.kind == VisualOverlayKind.DRAW && it.shapes.isEmpty() }
+            _activeOverlays.value = cleaned
+            rescheduleExpiryJobsLocked(cleaned, nowMs)
+            val remainingIds = cleaned.filter { it.kind == VisualOverlayKind.DRAW }
+                .flatMap { it.shapes }
+                .mapNotNull { it.id.takeIf(String::isNotBlank) }
+            return totalApplied to remainingIds
+        }
+    }
+
+    fun listDrawShapes(overlayId: String? = null): List<Pair<String, DrawShape>> {
+        val cleanId = overlayId?.trim().orEmpty()
+        return _activeOverlays.value
+            .filter { it.kind == VisualOverlayKind.DRAW && (cleanId.isEmpty() || it.id == cleanId) }
+            .flatMap { item -> item.shapes.map { shape -> item.id to shape } }
+    }
+
+    fun activeDrawShapes(overlayId: String? = null): List<DrawShape> =
+        listDrawShapes(overlayId).map { it.second }
+
+    suspend fun <T> withOverlaysTemporarilyHidden(block: suspend () -> T): T {
+        val hadAny = annotationAttached || fullscreenProjectionAttached || customCardAttached || drawClearChipAttached
+        if (!hadAny) return block()
+        val mainDisp = uiDispatcher ?: Dispatchers.Main.immediate
+        runCatching {
+            withContext(mainDisp) {
+                annotationView?.visibility = View.INVISIBLE
+                fullscreenProjectionView?.visibility = View.INVISIBLE
+                customCardView?.visibility = View.INVISIBLE
+                drawClearChipView?.visibility = View.INVISIBLE
+            }
+        }
+        delay(140L)
+        return try {
+            block()
+        } finally {
+            runCatching {
+                withContext(mainDisp) {
+                    if (annotationAttached) annotationView?.visibility = View.VISIBLE
+                    if (fullscreenProjectionAttached) fullscreenProjectionView?.visibility = View.VISIBLE
+                    if (customCardAttached) customCardView?.visibility = View.VISIBLE
+                    if (drawClearChipAttached) drawClearChipView?.visibility = View.VISIBLE
+                }
+            }
+        }
     }
 
     fun dismiss(overlayId: String? = null): Int {
@@ -1516,7 +2151,14 @@ class JarvisVisualOverlayManager(
             val after = before.filterNot { it.id == cleanId }
             val removed = before.size - after.size
             if (removed > 0) {
+                if (before.any { it.id == cleanId && it.kind == VisualOverlayKind.DRAW }) {
+                    pushUndoSnapshotLocked(before)
+                    redoStack.clear()
+                }
                 _activeOverlays.value = after
+                if (after.none { it.kind == VisualOverlayKind.DRAW }) {
+                    _whiteboardMode.value = false
+                }
             }
             return removed
         }
@@ -1524,10 +2166,16 @@ class JarvisVisualOverlayManager(
 
     fun clearAll(): Int {
         synchronized(lock) {
-            val count = _activeOverlays.value.size
+            val before = _activeOverlays.value
+            val count = before.size
             expiryJobs.values.forEach { it.cancel() }
             expiryJobs.clear()
+            _whiteboardMode.value = false
             if (count > 0) {
+                if (before.any { it.kind == VisualOverlayKind.DRAW }) {
+                    pushUndoSnapshotLocked(before)
+                    redoStack.clear()
+                }
                 _activeOverlays.value = emptyList()
             }
             return count
@@ -1543,7 +2191,10 @@ class JarvisVisualOverlayManager(
                 isDraw
             }
             val removed = before.size - after.size
+            _whiteboardMode.value = false
             if (removed > 0) {
+                pushUndoSnapshotLocked(before)
+                redoStack.clear()
                 _activeOverlays.value = after
             }
             return removed
@@ -1571,7 +2222,7 @@ class JarvisVisualOverlayManager(
         synchronized(lock) {
             val before = _activeOverlays.value
             val after = before.filter { item ->
-                val expired = item.expiresAtMs in 1..nowMs
+                val expired = !item.pinned && item.expiresAtMs in 1..nowMs
                 if (expired) expiryJobs.remove(item.id)?.cancel()
                 !expired
             }
@@ -1615,20 +2266,22 @@ class JarvisVisualOverlayManager(
         val themeFlow = settingsStore?.settings
         renderJob = scope.launch {
             if (themeFlow != null) {
-                combine(activeOverlays, themeFlow) { items, settings ->
-                    items to settings.hudColorTheme
-                }.collectLatest { (items, theme) ->
-                    renderWindows(items, theme)
+                combine(activeOverlays, whiteboardMode, themeFlow) { items, wb, settings ->
+                    Triple(items, wb, settings.hudColorTheme)
+                }.collectLatest { (items, wb, theme) ->
+                    renderWindows(items, wb, theme)
                 }
             } else {
-                activeOverlays.collectLatest { items ->
-                    renderWindows(items, HudColorTheme.JARVIS_AMBER)
+                combine(activeOverlays, whiteboardMode) { items, wb ->
+                    items to wb
+                }.collectLatest { (items, wb) ->
+                    renderWindows(items, wb, HudColorTheme.JARVIS_AMBER)
                 }
             }
         }
     }
 
-    private fun renderWindows(items: List<VisualOverlayItem>, theme: HudColorTheme) {
+    private fun renderWindows(items: List<VisualOverlayItem>, isWhiteboard: Boolean, theme: HudColorTheme) {
         val ctx = hostContext ?: return
         val wm = windowManager ?: return
 
@@ -1659,14 +2312,25 @@ class JarvisVisualOverlayManager(
             detachFullscreenProjectionWindow()
         }
 
-        // 2. Full-screen 100% click-through marker/highlighter/pen/neon canvas (layers cleanly over projections)
-        if (drawItems.isNotEmpty()) {
-            val view = ensureAnnotationAttached(ctx, wm)
+        // 2. Full-screen marker/highlighter/pen/neon/studio canvas (click-through OR interactive touch whiteboard!)
+        if (drawItems.isNotEmpty() || isWhiteboard) {
+            val view = ensureAnnotationAttached(ctx, wm, touchable = isWhiteboard)
             if (view != null) {
+                if (annotationAttached && annotationTouchable != isWhiteboard) {
+                    annotationTouchable = isWhiteboard
+                    runCatching {
+                        wm.updateViewLayout(
+                            view,
+                            buildFullscreenOverlayLayoutParams("JarvisVisualMarkerLayer", touchable = isWhiteboard)
+                        )
+                    }
+                }
+                val wbInk = VisualOverlayColors.resolvePalette(currentWhiteboardColor(), theme).primaryArgb
+                view.setWhiteboardMode(isWhiteboard, wbInk)
                 val totalShapes = drawItems.sumOf { it.shapes.size }
                 Log.i(
                     TAG,
-                    "Showing JarvisAnnotationCanvasView layers=${drawItems.size} totalShapes=$totalShapes latestId=${drawItems.last().id}"
+                    "Showing JarvisAnnotationCanvasView layers=${drawItems.size} totalShapes=$totalShapes whiteboard=$isWhiteboard"
                 )
                 view.updateAnnotations(drawItems, theme)
             }
@@ -1699,8 +2363,8 @@ class JarvisVisualOverlayManager(
             detachCustomCardWindow()
         }
 
-        // 4. Compact floating 1-tap "Clear ×" pill whenever any DRAW or FULLSCREEN projection is active
-        if (drawItems.isNotEmpty() || topFullscreen != null) {
+        // 4. Upgraded compact Stark Marker Control Pill (Pin, Undo, Draw whiteboard, Window promote, Clear ×)
+        if (drawItems.isNotEmpty() || topFullscreen != null || isWhiteboard) {
             val chipPos = if (topCard != null && topCard.position == "top_right") "top_left" else "top_right"
             val chip = ensureDrawClearChipAttached(ctx, wm, chipPos)
             if (chip != null) {
@@ -1714,17 +2378,24 @@ class JarvisVisualOverlayManager(
                 val allTextBoxes = drawItems.isNotEmpty() &&
                     drawItems.all { item -> item.shapes.all { it.type == "textbox" } }
                 val modePrefix = when {
-                    topFullscreen != null && drawItems.isNotEmpty() -> "Projection"
+                    isWhiteboard -> "Whiteboard"
                     topFullscreen != null -> "Projection"
                     allTextBoxes -> "Text Box"
                     else -> "Marker"
                 }
                 val modelTag = VisualOverlayParser.shortModelBadge(latestPassThrough?.modelUsed.orEmpty())
+                val anyPinned = drawItems.any { it.pinned }
+                val wbInk = VisualOverlayColors.resolvePalette(currentWhiteboardColor(), theme).primaryArgb
                 chip.updateStyle(
                     accentColor = latestPassThrough?.accentColor ?: "theme",
                     theme = theme,
                     modeLabel = modePrefix,
-                    modelTag = modelTag
+                    modelTag = modelTag,
+                    pinned = anyPinned,
+                    canUndo = canUndo,
+                    whiteboardActive = isWhiteboard,
+                    showDrawControls = drawItems.isNotEmpty() || isWhiteboard,
+                    whiteboardInkArgb = wbInk
                 )
             }
         } else {
@@ -1732,15 +2403,24 @@ class JarvisVisualOverlayManager(
         }
     }
 
-    private fun ensureAnnotationAttached(ctx: Context, wm: WindowManager): JarvisAnnotationCanvasView? {
+    private fun ensureAnnotationAttached(
+        ctx: Context,
+        wm: WindowManager,
+        touchable: Boolean = false
+    ): JarvisAnnotationCanvasView? {
         val existing = annotationView
         if (existing != null && annotationAttached) return existing
-        val view = existing ?: JarvisAnnotationCanvasView(ctx).also { annotationView = it }
-        val params = buildFullscreenPassthroughLayoutParams("JarvisVisualMarkerLayer")
+        val view = existing ?: JarvisAnnotationCanvasView(ctx).apply {
+            onUserStrokeCompleted = { normPts ->
+                addUserStroke(normPts, color = currentWhiteboardColor(), brush = DrawBrush.MARKER)
+            }
+        }.also { annotationView = it }
+        val params = buildFullscreenOverlayLayoutParams("JarvisVisualMarkerLayer", touchable = touchable)
         return runCatching {
             wm.addView(view, params)
             annotationAttached = true
-            Log.i(TAG, "Attached JarvisAnnotationCanvasView window")
+            annotationTouchable = touchable
+            Log.i(TAG, "Attached JarvisAnnotationCanvasView window (touchable=$touchable)")
             view
         }.onFailure { err ->
             Log.w(TAG, "Unable to attach marker canvas overlay window: ${err.message}")
@@ -1753,6 +2433,7 @@ class JarvisVisualOverlayManager(
         if (annotationAttached) {
             runCatching { windowManager?.removeViewImmediate(view) }
             annotationAttached = false
+            annotationTouchable = false
         }
     }
 
@@ -1824,7 +2505,19 @@ class JarvisVisualOverlayManager(
         if (existing != null && drawClearChipAttached) return existing
         val view = existing ?: JarvisDrawClearChipView(
             context = ctx,
-            onClearRequested = { clearAll() }
+            onClearRequested = { clearAll() },
+            onPinToggled = {
+                val anyPinned = _activeOverlays.value.any { it.kind == VisualOverlayKind.DRAW && it.pinned }
+                setPinned(overlayId = null, pinned = !anyPinned)
+            },
+            onUndoRequested = { undo() },
+            onWhiteboardToggled = { toggleWhiteboardMode() },
+            onColorCycleRequested = { cycleWhiteboardColor() },
+            onPromoteToWindowRequested = {
+                timerScope.launch {
+                    runCatching { onPromoteToWindowRequested?.invoke() }
+                }
+            }
         ).also { drawClearChipView = it }
         val params = buildCardLayoutParams(ctx, wm, position, "JarvisDrawClearChip")
         return runCatching {
@@ -1864,14 +2557,21 @@ class JarvisVisualOverlayManager(
     }
 
     private fun buildFullscreenPassthroughLayoutParams(windowTitle: String): WindowManager.LayoutParams =
-        WindowManager.LayoutParams(
+        buildFullscreenOverlayLayoutParams(windowTitle, touchable = false)
+
+    private fun buildFullscreenOverlayLayoutParams(
+        windowTitle: String,
+        touchable: Boolean
+    ): WindowManager.LayoutParams {
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        val flags = if (touchable) baseFlags else (baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -1881,6 +2581,7 @@ class JarvisVisualOverlayManager(
             }
             title = windowTitle
         }
+    }
 
     private fun buildCardLayoutParams(
         ctx: Context,
@@ -1958,6 +2659,8 @@ class JarvisVisualOverlayManager(
     companion object {
         private const val TAG = "JarvisVisualOverlay"
         const val MAX_ACTIVE_OVERLAYS = 8
+        const val MAX_HISTORY_DEPTH = 20
+        const val DEFAULT_DRAW_DURATION_SEC = 60f
         const val MIN_DURATION_SEC = 0f
         const val MAX_DURATION_SEC = 180f
     }
@@ -2046,8 +2749,77 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
     private var cachedBlurRadius: Float = -1f
     private var cachedBlurFilter: BlurMaskFilter? = null
 
+    // Interactive whiteboard touch co-drawing state (v6.0.0 Phase 5)
+    private var whiteboardEnabled: Boolean = false
+    private var whiteboardInkArgb: Int = 0xFFF0B44C.toInt()
+    private val liveStrokePoints = mutableListOf<Pair<Float, Float>>()
+    private val liveStrokePath = Path()
+    private val liveStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 6.5f * density
+        color = 0xFFF0B44C.toInt()
+    }
+    var onUserStrokeCompleted: ((List<Pair<Float, Float>>) -> Unit)? = null
+
     init {
         setWillNotDraw(false)
+    }
+
+    fun setWhiteboardMode(enabled: Boolean, inkArgb: Int) {
+        whiteboardEnabled = enabled
+        whiteboardInkArgb = inkArgb
+        liveStrokePaint.color = inkArgb
+        if (!enabled && liveStrokePoints.isNotEmpty()) {
+            liveStrokePoints.clear()
+        }
+        invalidate()
+    }
+
+    fun setWhiteboardInkColor(inkArgb: Int) {
+        whiteboardInkArgb = inkArgb
+        liveStrokePaint.color = inkArgb
+        invalidate()
+    }
+
+    @Suppress("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!whiteboardEnabled || width <= 0 || height <= 0) return false
+        val nx = (event.x / width.toFloat()).coerceIn(0f, 1f)
+        val ny = (event.y / height.toFloat()).coerceIn(0f, 1f)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                liveStrokePoints.clear()
+                liveStrokePoints.add(nx to ny)
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val last = liveStrokePoints.lastOrNull()
+                if (last == null || abs(last.first - nx) > 0.004f || abs(last.second - ny) > 0.004f) {
+                    if (liveStrokePoints.size < VisualOverlayParser.MAX_DRAW_POINTS) {
+                        liveStrokePoints.add(nx to ny)
+                    }
+                }
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                liveStrokePoints.add(nx to ny)
+                val committed = liveStrokePoints.toList()
+                liveStrokePoints.clear()
+                invalidate()
+                onUserStrokeCompleted?.invoke(committed)
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                liveStrokePoints.clear()
+                invalidate()
+                return true
+            }
+        }
+        return true
     }
 
     fun updateAnnotations(items: List<VisualOverlayItem>, newTheme: HudColorTheme) {
@@ -2111,7 +2883,8 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
-        if (w <= 0f || h <= 0f || annotations.isEmpty()) return
+        if (w <= 0f || h <= 0f) return
+        if (annotations.isEmpty() && liveStrokePoints.isEmpty()) return
 
         val nowUptime = SystemClock.uptimeMillis()
         val animateReveal = isSystemAnimationEnabled()
@@ -2124,6 +2897,16 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             if (drawVectorShapes(canvas, w, h, item, palette, drawElapsedMs, animateReveal)) {
                 needsNextFrame = true
             }
+        }
+        // Live finger whiteboard stroke preview
+        if (whiteboardEnabled && liveStrokePoints.size >= 2) {
+            liveStrokePath.reset()
+            liveStrokePath.moveTo(liveStrokePoints[0].first * w, liveStrokePoints[0].second * h)
+            for (i in 1 until liveStrokePoints.size) {
+                liveStrokePath.lineTo(liveStrokePoints[i].first * w, liveStrokePoints[i].second * h)
+            }
+            liveStrokePaint.color = whiteboardInkArgb
+            canvas.drawPath(liveStrokePath, liveStrokePaint)
         }
         if (needsNextFrame && (animator?.isRunning != true || nowUptime - lastAnimatorTickUptimeMs > 40L)) {
             postInvalidateOnAnimation()
@@ -2171,19 +2954,33 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 shape.strokeWidth.coerceIn(1f, 36f)
             }
             val strokePx = effectiveStrokeDp * density
+            val shapeOpacity = shape.opacity.coerceIn(0.05f, 1f)
+            val effFadeT = fadeT * shapeOpacity
             val dashEffect = if (shape.dashed) {
                 DashPathEffect(floatArrayOf(strokePx * 3.0f, strokePx * 2.2f), 0f)
             } else {
                 null
             }
 
+            val b01 = DrawingStudioHelper.computeDrawShapeBounds01(shape)
+            val pivotX = ((b01[0] + b01[2]) * 0.5f) * w
+            val pivotY = ((b01[1] + b01[3]) * 0.5f) * h
+            val rotated = abs(shape.rotation) > 0.01f
+            if (rotated) {
+                canvas.save()
+                canvas.rotate(shape.rotation, pivotX, pivotY)
+            }
+
             when (shape.type) {
-                "freehand" -> {
+                "freehand", "polygon", "star" -> {
                     val pts = shape.points
-                    if (pts.size < 2) continue
+                    if (pts.size < 2) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
                     drawShapePath.reset()
                     drawShapePath.moveTo(pts[0].first * w, pts[0].second * h)
-                    if (shape.smooth && pts.size >= 3) {
+                    if (shape.smooth && shape.type == "freehand" && pts.size >= 3) {
                         for (i in 1 until pts.size - 1) {
                             val cx = pts[i].first * w
                             val cy = pts[i].second * h
@@ -2197,18 +2994,26 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                             drawShapePath.lineTo(pts[i].first * w, pts[i].second * h)
                         }
                     }
-                    if (shape.closed) drawShapePath.close()
+                    val isClosed = shape.closed || shape.type == "polygon" || shape.type == "star"
+                    if (isClosed) drawShapePath.close()
 
-                    if (shape.fill) {
-                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 54 else 38
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
+                    drawShapePath.computeBounds(drawBoundsRect, true)
+                    if (shape.fill || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        configureOverlayFillPaint(shape, drawBoundsRect, shapePalette, revealT * shapeOpacity, if (shape.brush == DrawBrush.HIGHLIGHTER) 54 else 58)
                         canvas.drawPath(drawShapePath, fillPaint)
+                        fillPaint.shader = null
                     }
-                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    val useTaper = shape.type == "freehand" && !isClosed && pts.size >= 3 &&
+                        shape.brush in setOf(DrawBrush.MARKER, DrawBrush.PEN, DrawBrush.PENCIL, DrawBrush.CALLIGRAPHY) &&
+                        dashEffect == null && revealT >= 0.99f
+                    if (useTaper) {
+                        strokeTaperedOverlayPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, shapeOpacity, pulse, shape.shadow)
+                    } else {
+                        strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect, shapeOpacity, shape.shadow)
+                    }
 
                     if (shape.label.isNotBlank()) {
-                        drawShapePath.computeBounds(drawBoundsRect, true)
-                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, effFadeT)
                     }
                 }
 
@@ -2220,13 +3025,13 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     drawShapePath.reset()
                     drawShapePath.moveTo(sx, sy)
                     drawShapePath.lineTo(ex, ey)
-                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect, shapeOpacity, shape.shadow)
 
                     if (shape.label.isNotBlank()) {
                         val mx = (sx + ex) * 0.5f
                         val my = (sy + ey) * 0.5f
                         drawBoundsRect.set(mx - 4f, my - 4f, mx + 4f, my + 4f)
-                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, effFadeT)
                     }
                 }
 
@@ -2250,7 +3055,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     } else {
                         drawShapePath.lineTo(ex, ey)
                     }
-                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect, shapeOpacity, shape.shadow)
 
                     if (revealT > 0.14f) {
                         pathMeasure.setPath(drawShapePath, false)
@@ -2260,19 +3065,12 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                             val tipY = tipPos[1]
                             val angle = atan2(tipTan[1].toDouble(), tipTan[0].toDouble())
                             val headLen = max(13f * density, strokePx * 2.8f).coerceAtMost(38f * density)
-                            val headSpread = 0.48
-                            val ax1 = tipX - headLen * cos(angle - headSpread).toFloat()
-                            val ay1 = tipY - headLen * sin(angle - headSpread).toFloat()
-                            val ax2 = tipX - headLen * cos(angle + headSpread).toFloat()
-                            val ay2 = tipY - headLen * sin(angle + headSpread).toFloat()
-
-                            arrowHeadPath.reset()
-                            arrowHeadPath.moveTo(tipX, tipY)
-                            arrowHeadPath.lineTo(ax1, ay1)
-                            arrowHeadPath.lineTo(ax2, ay2)
-                            arrowHeadPath.close()
-
-                            drawArrowheadForBrush(canvas, arrowHeadPath, shape.brush, strokePx, shapePalette, fadeT, pulse)
+                            drawStyledArrowhead(canvas, tipX, tipY, angle, headLen, shape.arrowHead, shape.brush, strokePx, shapePalette, effFadeT, pulse)
+                        }
+                        if (shape.arrowHead == "double" && len > 2f && pathMeasure.getPosTan(0f, tipPos, tipTan)) {
+                            val startAngle = atan2(-tipTan[1].toDouble(), -tipTan[0].toDouble())
+                            val headLen = max(13f * density, strokePx * 2.8f).coerceAtMost(38f * density)
+                            drawStyledArrowhead(canvas, sx, sy, startAngle, headLen, "single", shape.brush, strokePx, shapePalette, effFadeT, pulse)
                         }
                     }
 
@@ -2280,8 +3078,23 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                         val lx = if (abs(shape.curve) > 0.001f) (mx + ctrlX) * 0.5f else mx
                         val ly = if (abs(shape.curve) > 0.001f) (my + ctrlY) * 0.5f else my
                         drawBoundsRect.set(lx - 4f, ly - 4f, lx + 4f, ly + 4f)
-                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, effFadeT)
                     }
+                }
+
+                "bracket", "brace" -> {
+                    val sx = shape.x1 * w; val sy = shape.y1 * h
+                    val ex = shape.x2 * w; val ey = shape.y2 * h
+                    val bPath = ImageCanvasEngine.buildBracketPath(sx, sy, ex, ey, shape.bracketStyle, shape.bracketSide, density)
+                    strokeBrushPath(canvas, bPath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect, shapeOpacity, shape.shadow)
+                    if (shape.label.isNotBlank()) {
+                        bPath.computeBounds(drawBoundsRect, true)
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, effFadeT)
+                    }
+                }
+
+                "badge_icon" -> {
+                    drawOverlayBadgeIcon(canvas, w, h, shape, shapePalette, effFadeT)
                 }
 
                 "rect" -> {
@@ -2289,23 +3102,26 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                     val right = max(shape.x1, shape.x2) * w
                     val top = min(shape.y1, shape.y2) * h
                     val bottom = max(shape.y1, shape.y2) * h
-                    if (right - left < 2f || bottom - top < 2f) continue
+                    if (right - left < 2f || bottom - top < 2f) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
                     boxRect.set(left, top, right, bottom)
                     val cr = min(shape.cornerRadius * density, min(boxRect.width(), boxRect.height()) * 0.45f)
 
                     drawShapePath.reset()
                     drawShapePath.addRoundRect(boxRect, cr, cr, Path.Direction.CW)
-                    if (shape.fill || shape.brush == DrawBrush.HIGHLIGHTER) {
-                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 88 else 38
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
+                    if (shape.fill || shape.brush == DrawBrush.HIGHLIGHTER || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        configureOverlayFillPaint(shape, boxRect, shapePalette, revealT * shapeOpacity, if (shape.brush == DrawBrush.HIGHLIGHTER) 88 else 48)
                         canvas.drawRoundRect(boxRect, cr, cr, fillPaint)
+                        fillPaint.shader = null
                     }
                     if (shape.brush != DrawBrush.HIGHLIGHTER || !shape.fill) {
-                        strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
+                        strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect, shapeOpacity, shape.shadow)
                     }
 
                     if (shape.label.isNotBlank()) {
-                        drawFloatingLabelChip(canvas, w, h, boxRect, shape.label, shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, boxRect, shape.label, shapePalette, effFadeT)
                     }
                 }
 
@@ -2318,50 +3134,332 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
 
                     drawShapePath.reset()
                     drawShapePath.addOval(ovalRect, Path.Direction.CW)
-                    if (shape.fill) {
-                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 62 else 34
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
+                    if (shape.fill || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        configureOverlayFillPaint(shape, ovalRect, shapePalette, revealT * shapeOpacity, if (shape.brush == DrawBrush.HIGHLIGHTER) 62 else 44)
                         canvas.drawOval(ovalRect, fillPaint)
+                        fillPaint.shader = null
                     }
-                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect, shapeOpacity, shape.shadow)
 
                     if (shape.label.isNotBlank()) {
-                        drawFloatingLabelChip(canvas, w, h, ovalRect, shape.label, shapePalette, fadeT)
+                        drawFloatingLabelChip(canvas, w, h, ovalRect, shape.label, shapePalette, effFadeT)
                     }
                 }
 
                 "svg_path" -> {
-                    if (shape.svgPath.isBlank()) continue
+                    if (shape.svgPath.isBlank()) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
                     drawShapePath.reset()
                     SvgPathHelper.buildAndroidPath(shape.svgPath, w, h, drawShapePath)
-                    if (shape.fill) {
-                        val fillAlpha = if (shape.brush == DrawBrush.HIGHLIGHTER) 62 else 38
-                        fillPaint.color = withAlpha(shapePalette.primaryArgb, (fillAlpha * revealT).toInt())
+                    drawShapePath.computeBounds(drawBoundsRect, true)
+                    if (shape.fill || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        configureOverlayFillPaint(shape, drawBoundsRect, shapePalette, revealT * shapeOpacity, if (shape.brush == DrawBrush.HIGHLIGHTER) 62 else 48)
                         canvas.drawPath(drawShapePath, fillPaint)
+                        fillPaint.shader = null
                     }
-                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect)
+                    strokeBrushPath(canvas, drawShapePath, shape.brush, strokePx, shapePalette, revealT, pulse, dashEffect, shapeOpacity, shape.shadow)
 
-                    if (shape.label.isNotBlank()) {
-                        drawShapePath.computeBounds(drawBoundsRect, true)
-                        if (!drawBoundsRect.isEmpty) {
-                            drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, fadeT)
-                        }
+                    if (shape.label.isNotBlank() && !drawBoundsRect.isEmpty) {
+                        drawFloatingLabelChip(canvas, w, h, drawBoundsRect, shape.label, shapePalette, effFadeT)
                     }
                 }
 
                 "text" -> {
                     val txt = shape.text.ifBlank { shape.label }.trim()
-                    if (txt.isEmpty()) continue
-                    drawVectorTextBadge(canvas, w, h, shape, txt, shapePalette, fadeT)
+                    if (txt.isEmpty()) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
+                    drawVectorTextBadge(canvas, w, h, shape, txt, shapePalette, effFadeT)
                 }
 
                 "textbox" -> {
-                    if (shape.text.isBlank() && shape.title.isBlank()) continue
-                    drawTextBox(canvas, w, h, shape, shapePalette, fadeT)
+                    if (shape.text.isBlank() && shape.title.isBlank()) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
+                    drawTextBox(canvas, w, h, shape, shapePalette, effFadeT)
                 }
+
+                "callout" -> {
+                    if (shape.text.isBlank() && shape.title.isBlank()) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
+                    drawOverlayCallout(canvas, w, h, shape, shapePalette, effFadeT)
+                }
+            }
+            if (rotated) {
+                canvas.restore()
             }
         }
         return stillRevealing
+    }
+
+    private fun configureOverlayFillPaint(
+        shape: DrawShape,
+        bounds: RectF,
+        palette: VisualAccentPalette,
+        alphaScale: Float,
+        defaultAlpha: Int
+    ) {
+        val a = alphaScale.coerceIn(0f, 1f)
+        if (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank()) {
+            val sArgb = withAlpha(ImageCanvasEngine.parseColorArgb(shape.fillGradientStart, palette.primaryArgb), (215 * a).toInt())
+            val eArgb = withAlpha(ImageCanvasEngine.parseColorArgb(shape.fillGradientEnd, palette.secondaryArgb), (215 * a).toInt())
+            fillPaint.shader = if (shape.gradientType == "radial") {
+                val r = max(bounds.width(), bounds.height()).coerceAtLeast(16f) * 0.65f
+                RadialGradient(bounds.centerX(), bounds.centerY(), r, sArgb, eArgb, Shader.TileMode.CLAMP)
+            } else {
+                LinearGradient(bounds.left, bounds.top, bounds.right, bounds.bottom, sArgb, eArgb, Shader.TileMode.CLAMP)
+            }
+        } else {
+            fillPaint.shader = null
+            fillPaint.color = withAlpha(palette.primaryArgb, (defaultAlpha * a).toInt())
+        }
+    }
+
+    private fun strokeTaperedOverlayPath(
+        canvas: Canvas,
+        sourcePath: Path,
+        brush: DrawBrush,
+        strokePx: Float,
+        palette: VisualAccentPalette,
+        opacity: Float,
+        pulse: Float,
+        dropShadow: Boolean
+    ) {
+        pathMeasure.setPath(sourcePath, false)
+        val totalLen = pathMeasure.length
+        if (totalLen < strokePx * 2.5f) {
+            strokeBrushPath(canvas, sourcePath, brush, strokePx, palette, 1f, pulse, null, opacity, dropShadow)
+            return
+        }
+        val taperLen = totalLen * 0.12f
+        partialShapePath.reset()
+        pathMeasure.getSegment(taperLen, totalLen - taperLen, partialShapePath, true)
+        strokeBrushPath(canvas, partialShapePath, brush, strokePx, palette, 1f, pulse, null, opacity, dropShadow)
+
+        val steps = 4
+        val seg = Path()
+        for (i in 0 until steps) {
+            val f0 = i.toFloat() / steps
+            val f1 = (i + 1).toFloat() / steps
+            val widthFactor = 0.35f + 0.65f * ((f0 + f1) * 0.5f)
+            seg.reset()
+            pathMeasure.getSegment(taperLen * f0, taperLen * f1, seg, true)
+            strokeBrushPath(canvas, seg, brush, (strokePx * widthFactor).coerceAtLeast(1.4f), palette, 1f, pulse, null, opacity, false)
+
+            seg.reset()
+            pathMeasure.getSegment(totalLen - taperLen * f1, totalLen - taperLen * f0, seg, true)
+            strokeBrushPath(canvas, seg, brush, (strokePx * widthFactor).coerceAtLeast(1.4f), palette, 1f, pulse, null, opacity, false)
+        }
+    }
+
+    private fun drawStyledArrowhead(
+        canvas: Canvas,
+        tipX: Float,
+        tipY: Float,
+        angle: Double,
+        headLen: Float,
+        headStyle: String,
+        brush: DrawBrush,
+        strokePx: Float,
+        palette: VisualAccentPalette,
+        fadeT: Float,
+        pulse: Float
+    ) {
+        when (headStyle) {
+            "dot" -> {
+                fillPaint.shader = null
+                fillPaint.color = withAlpha(palette.primaryArgb, (242 * fadeT).toInt())
+                canvas.drawCircle(tipX, tipY, max(strokePx * 1.15f, headLen * 0.34f), fillPaint)
+            }
+            "hollow" -> {
+                val spread = 0.48
+                arrowHeadPath.reset()
+                arrowHeadPath.moveTo(tipX, tipY)
+                arrowHeadPath.lineTo(tipX - headLen * cos(angle - spread).toFloat(), tipY - headLen * sin(angle - spread).toFloat())
+                arrowHeadPath.lineTo(tipX - headLen * cos(angle + spread).toFloat(), tipY - headLen * sin(angle + spread).toFloat())
+                arrowHeadPath.close()
+                fillPaint.shader = null
+                fillPaint.color = Color.argb((175 * fadeT).toInt(), 8, 12, 20)
+                canvas.drawPath(arrowHeadPath, fillPaint)
+                strokePaint.strokeWidth = max(2f, strokePx * 0.72f)
+                strokePaint.color = withAlpha(palette.primaryArgb, (242 * fadeT).toInt())
+                canvas.drawPath(arrowHeadPath, strokePaint)
+            }
+            else -> {
+                val headSpread = 0.48
+                val ax1 = tipX - headLen * cos(angle - headSpread).toFloat()
+                val ay1 = tipY - headLen * sin(angle - headSpread).toFloat()
+                val ax2 = tipX - headLen * cos(angle + headSpread).toFloat()
+                val ay2 = tipY - headLen * sin(angle + headSpread).toFloat()
+                arrowHeadPath.reset()
+                arrowHeadPath.moveTo(tipX, tipY)
+                arrowHeadPath.lineTo(ax1, ay1)
+                arrowHeadPath.lineTo(ax2, ay2)
+                arrowHeadPath.close()
+                drawArrowheadForBrush(canvas, arrowHeadPath, brush, strokePx, palette, fadeT, pulse)
+            }
+        }
+    }
+
+    private fun drawOverlayBadgeIcon(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        shape: DrawShape,
+        palette: VisualAccentPalette,
+        alphaT: Float
+    ) {
+        val a = alphaT.coerceIn(0f, 1f)
+        if (a <= 0.01f) return
+        val cx = shape.x1 * screenW
+        val cy = shape.y1 * screenH
+        val rad = (shape.rx * min(screenW, screenH)).coerceIn(14f * density, 56f * density)
+        ovalRect.set(cx - rad, cy - rad, cx + rad, cy + rad)
+
+        if (shape.shadow) {
+            fillPaint.shader = null
+            fillPaint.color = Color.argb((84 * a).toInt(), 0, 0, 0)
+            canvas.drawCircle(cx, cy + 2.5f * density, rad * 1.05f, fillPaint)
+        }
+        configureOverlayFillPaint(shape, ovalRect, palette, a, 232)
+        strokePaint.strokeWidth = max(1.8f * density, rad * 0.12f)
+        strokePaint.color = withAlpha(palette.highlightArgb, (232 * a).toInt())
+
+        val fgColor = if (isDarkColor(palette.primaryArgb)) 0xFFF8FAFC.toInt() else 0xFF0F172A.toInt()
+        val symPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = max(2.2f * density, rad * 0.22f)
+            color = withAlpha(fgColor, (248 * a).toInt())
+        }
+
+        when (shape.icon) {
+            "warning" -> {
+                drawShapePath.reset()
+                drawShapePath.moveTo(cx, cy - rad)
+                drawShapePath.lineTo(cx + rad * 0.96f, cy + rad * 0.82f)
+                drawShapePath.lineTo(cx - rad * 0.96f, cy + rad * 0.82f)
+                drawShapePath.close()
+                canvas.drawPath(drawShapePath, fillPaint)
+                fillPaint.shader = null
+                canvas.drawPath(drawShapePath, strokePaint)
+                canvas.drawLine(cx, cy - rad * 0.34f, cx, cy + rad * 0.22f, symPaint)
+                fillPaint.color = symPaint.color
+                canvas.drawCircle(cx, cy + rad * 0.50f, rad * 0.13f, fillPaint)
+            }
+            "pin" -> {
+                drawShapePath.reset()
+                drawShapePath.addCircle(cx, cy - rad * 0.22f, rad * 0.72f, Path.Direction.CW)
+                drawShapePath.moveTo(cx - rad * 0.52f, cy + rad * 0.18f)
+                drawShapePath.lineTo(cx, cy + rad * 1.10f)
+                drawShapePath.lineTo(cx + rad * 0.52f, cy + rad * 0.18f)
+                drawShapePath.close()
+                canvas.drawPath(drawShapePath, fillPaint)
+                fillPaint.shader = null
+                canvas.drawPath(drawShapePath, strokePaint)
+                fillPaint.color = symPaint.color
+                canvas.drawCircle(cx, cy - rad * 0.22f, rad * 0.26f, fillPaint)
+            }
+            else -> {
+                canvas.drawCircle(cx, cy, rad, fillPaint)
+                fillPaint.shader = null
+                canvas.drawCircle(cx, cy, rad, strokePaint)
+                when (shape.icon) {
+                    "check" -> {
+                        drawShapePath.reset()
+                        drawShapePath.moveTo(cx - rad * 0.44f, cy + rad * 0.02f)
+                        drawShapePath.lineTo(cx - rad * 0.12f, cy + rad * 0.36f)
+                        drawShapePath.lineTo(cx + rad * 0.48f, cy - rad * 0.34f)
+                        canvas.drawPath(drawShapePath, symPaint)
+                    }
+                    "cross" -> {
+                        val d = rad * 0.38f
+                        canvas.drawLine(cx - d, cy - d, cx + d, cy + d, symPaint)
+                        canvas.drawLine(cx + d, cy - d, cx - d, cy + d, symPaint)
+                    }
+                    "star" -> {
+                        val sp = DrawingStudioHelper.computeRegularPolygonPoints(0.5f, 0.5f, 0.5f, 0.5f, 5, 0f, 0.44f)
+                        drawShapePath.reset()
+                        sp.forEachIndexed { i, (px, py) ->
+                            val sx = cx + (px - 0.5f) * rad * 1.32f
+                            val sy = cy + (py - 0.5f) * rad * 1.32f
+                            if (i == 0) drawShapePath.moveTo(sx, sy) else drawShapePath.lineTo(sx, sy)
+                        }
+                        drawShapePath.close()
+                        fillPaint.color = symPaint.color
+                        canvas.drawPath(drawShapePath, fillPaint)
+                    }
+                    else -> {
+                        drawTextPaint.textSize = rad * 1.15f
+                        drawTextPaint.color = symPaint.color
+                        val txt = shape.icon.uppercase().take(2)
+                        val tw = drawTextPaint.measureText(txt)
+                        val fm = drawTextPaint.fontMetrics
+                        canvas.drawText(txt, cx - tw * 0.5f, cy - (fm.descent + fm.ascent) * 0.5f, drawTextPaint)
+                    }
+                }
+            }
+        }
+        if (shape.label.isNotBlank()) {
+            drawFloatingLabelChip(canvas, screenW, screenH, ovalRect, shape.label, palette, a)
+        }
+    }
+
+    private fun drawOverlayCallout(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        shape: DrawShape,
+        palette: VisualAccentPalette,
+        alphaT: Float
+    ) {
+        val a = alphaT.coerceIn(0f, 1f)
+        if (a <= 0.01f) return
+        // Draw speech tail or thought dots pointing to (tailX, tailY) behind the rounded text box
+        if (!shape.tailX.isNaN() && !shape.tailY.isNaN()) {
+            val widthFrac = if (shape.x2 > shape.x1) (shape.x2 - shape.x1) else 0.38f
+            val boxW = (widthFrac * screenW).coerceIn(110f * density, (screenW - 20f * density).coerceAtLeast(110f * density))
+            val estH = if (shape.y2 > shape.y1) (shape.y2 - shape.y1) * screenH else 72f * density
+            val left = (shape.x1 * screenW).coerceIn(10f * density, (screenW - boxW - 10f * density).coerceAtLeast(10f * density))
+            val top = (shape.y1 * screenH).coerceIn(32f * density, (screenH - estH - 24f * density).coerceAtLeast(32f * density))
+            val rect = RectF(left, top, left + boxW, top + estH)
+            val tx = shape.tailX * screenW
+            val ty = shape.tailY * screenH
+            val bgArgb = when (shape.boxStyle) {
+                TextBoxStyle.PAPER -> Color.argb((0xF2 * a).toInt(), 255, 255, 255)
+                TextBoxStyle.STICKY -> Color.argb((0xF0 * a).toInt(), 0xFE, 0xF3, 0xC7)
+                else -> Color.argb((0xE4 * a).toInt(), 0x08, 0x0C, 0x14)
+            }
+            textBoxBgPaint.color = bgArgb
+            textBoxBorderPaint.strokeWidth = 1.4f * density
+            textBoxBorderPaint.color = withAlpha(palette.primaryArgb, (220 * a).toInt())
+
+            val edgeX = tx.coerceIn(rect.left + 16f * density, (rect.right - 16f * density).coerceAtLeast(rect.left + 16f * density))
+            val edgeY = if (ty >= rect.centerY()) rect.bottom else rect.top
+            if (shape.tailStyle == "thought") {
+                val d1x = edgeX + (tx - edgeX) * 0.36f; val d1y = edgeY + (ty - edgeY) * 0.36f
+                val d2x = edgeX + (tx - edgeX) * 0.74f; val d2y = edgeY + (ty - edgeY) * 0.74f
+                canvas.drawCircle(d1x, d1y, 6f * density, textBoxBgPaint); canvas.drawCircle(d1x, d1y, 6f * density, textBoxBorderPaint)
+                canvas.drawCircle(d2x, d2y, 3.8f * density, textBoxBgPaint); canvas.drawCircle(d2x, d2y, 3.8f * density, textBoxBorderPaint)
+            } else {
+                val bh = 9f * density
+                drawShapePath.reset()
+                drawShapePath.moveTo(edgeX - bh, edgeY)
+                drawShapePath.lineTo(tx, ty)
+                drawShapePath.lineTo(edgeX + bh, edgeY)
+                drawShapePath.close()
+                canvas.drawPath(drawShapePath, textBoxBgPaint)
+                canvas.drawPath(drawShapePath, textBoxBorderPaint)
+            }
+        }
+        drawTextBox(canvas, screenW, screenH, shape, palette, a)
     }
 
     private fun strokeBrushPath(
@@ -2372,8 +3470,11 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         palette: VisualAccentPalette,
         revealT: Float,
         pulse: Float,
-        dashEffect: DashPathEffect?
+        dashEffect: DashPathEffect?,
+        opacity: Float = 1f,
+        dropShadow: Boolean = false
     ) {
+        val op = opacity.coerceIn(0.05f, 1f)
         val targetPath = if (revealT >= 0.999f) {
             sourcePath
         } else {
@@ -2389,14 +3490,26 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             partialShapePath
         }
 
+        if (dropShadow && brush != DrawBrush.ERASER) {
+            shadowStrokePaint.strokeCap = Paint.Cap.ROUND
+            shadowStrokePaint.strokeJoin = Paint.Join.ROUND
+            shadowStrokePaint.pathEffect = dashEffect
+            shadowStrokePaint.strokeWidth = strokePx * 1.28f
+            shadowStrokePaint.color = Color.argb((84 * op).toInt(), 0, 0, 0)
+            canvas.save()
+            canvas.translate(1.5f * density, 3f * density)
+            canvas.drawPath(targetPath, shadowStrokePaint)
+            canvas.restore()
+            shadowStrokePaint.pathEffect = null
+        }
+
         when (brush) {
             DrawBrush.MARKER -> {
-                // Felt-tip vibrant bold marker: soft drop shadow + solid rich ink (228) + inner highlight ridge
                 shadowStrokePaint.strokeCap = Paint.Cap.ROUND
                 shadowStrokePaint.strokeJoin = Paint.Join.ROUND
                 shadowStrokePaint.pathEffect = dashEffect
                 shadowStrokePaint.strokeWidth = strokePx * 1.24f
-                shadowStrokePaint.color = Color.argb(66, 4, 6, 10)
+                shadowStrokePaint.color = Color.argb((66 * op).toInt(), 4, 6, 10)
                 canvas.save()
                 canvas.translate(0f, 1.5f * density)
                 canvas.drawPath(targetPath, shadowStrokePaint)
@@ -2406,12 +3519,12 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 strokePaint.strokeJoin = Paint.Join.ROUND
                 strokePaint.pathEffect = dashEffect
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(palette.primaryArgb, 228)
+                strokePaint.color = withAlpha(palette.primaryArgb, (228 * op).toInt())
                 canvas.drawPath(targetPath, strokePaint)
 
                 if (strokePx >= 3.2f * density) {
                     strokePaint.strokeWidth = strokePx * 0.34f
-                    strokePaint.color = withAlpha(palette.highlightArgb, 96)
+                    strokePaint.color = withAlpha(palette.highlightArgb, (96 * op).toInt())
                     canvas.drawPath(targetPath, strokePaint)
                 }
                 shadowStrokePaint.pathEffect = null
@@ -2419,17 +3532,15 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             }
 
             DrawBrush.HIGHLIGHTER -> {
-                // Wide semi-transparent chisel-tip neon highlighter: alpha 96 keeps underlying text 100% crisp
                 strokePaint.strokeCap = Paint.Cap.SQUARE
                 strokePaint.strokeJoin = Paint.Join.MITER
                 strokePaint.pathEffect = dashEffect
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(palette.primaryArgb, 96)
+                strokePaint.color = withAlpha(palette.primaryArgb, (96 * op).toInt())
                 canvas.drawPath(targetPath, strokePaint)
 
-                // Soft bright center tint for luminous highlighter ink sheen without obscuring text
                 strokePaint.strokeWidth = strokePx * 0.55f
-                strokePaint.color = withAlpha(palette.highlightArgb, 38)
+                strokePaint.color = withAlpha(palette.highlightArgb, (38 * op).toInt())
                 canvas.drawPath(targetPath, strokePaint)
 
                 strokePaint.strokeCap = Paint.Cap.ROUND
@@ -2438,19 +3549,18 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             }
 
             DrawBrush.PEN -> {
-                // Crisp precision ink: hairline dark contrast outline + sharp opaque ink (246)
                 shadowStrokePaint.strokeCap = Paint.Cap.ROUND
                 shadowStrokePaint.strokeJoin = Paint.Join.ROUND
                 shadowStrokePaint.pathEffect = dashEffect
                 shadowStrokePaint.strokeWidth = strokePx + 2.0f * density
-                shadowStrokePaint.color = Color.argb(122, 6, 8, 12)
+                shadowStrokePaint.color = Color.argb((122 * op).toInt(), 6, 8, 12)
                 canvas.drawPath(targetPath, shadowStrokePaint)
 
                 strokePaint.strokeCap = Paint.Cap.ROUND
                 strokePaint.strokeJoin = Paint.Join.ROUND
                 strokePaint.pathEffect = dashEffect
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(palette.primaryArgb, 246)
+                strokePaint.color = withAlpha(palette.primaryArgb, (246 * op).toInt())
                 canvas.drawPath(targetPath, strokePaint)
 
                 shadowStrokePaint.pathEffect = null
@@ -2458,7 +3568,6 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
             }
 
             DrawBrush.NEON -> {
-                // Luminous Stark holographic laser: blurred outer halo + mid glow + primary + hot core
                 val blurR = (strokePx * 0.9f).coerceIn(2f * density, 18f * density)
                 if (cachedBlurFilter == null || abs(cachedBlurRadius - blurR) > 0.5f) {
                     cachedBlurRadius = blurR
@@ -2469,29 +3578,105 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 glowPaint.pathEffect = dashEffect
                 glowPaint.maskFilter = cachedBlurFilter
                 glowPaint.strokeWidth = strokePx * 2.8f
-                glowPaint.color = withAlpha(palette.primaryArgb, ((66 + 26 * pulse) * revealT.coerceAtLeast(0.35f)).toInt())
+                glowPaint.color = withAlpha(palette.primaryArgb, ((66 + 26 * pulse) * revealT.coerceAtLeast(0.35f) * op).toInt())
                 canvas.drawPath(targetPath, glowPaint)
 
                 glowPaint.maskFilter = null
                 glowPaint.strokeWidth = strokePx * 1.75f
-                glowPaint.color = withAlpha(palette.primaryArgb, ((102 + 24 * pulse) * revealT.coerceAtLeast(0.35f)).toInt())
+                glowPaint.color = withAlpha(palette.primaryArgb, ((102 + 24 * pulse) * revealT.coerceAtLeast(0.35f) * op).toInt())
                 canvas.drawPath(targetPath, glowPaint)
 
                 strokePaint.strokeCap = Paint.Cap.ROUND
                 strokePaint.strokeJoin = Paint.Join.ROUND
                 strokePaint.pathEffect = dashEffect
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(palette.primaryArgb, 246)
+                strokePaint.color = withAlpha(palette.primaryArgb, (246 * op).toInt())
                 canvas.drawPath(targetPath, strokePaint)
 
                 if (strokePx >= 2.0f * density) {
                     strokePaint.strokeWidth = strokePx * 0.42f
-                    strokePaint.color = withAlpha(palette.highlightArgb, 215)
+                    strokePaint.color = withAlpha(palette.highlightArgb, (215 * op).toInt())
                     canvas.drawPath(targetPath, strokePaint)
                 }
 
                 glowPaint.pathEffect = null
                 strokePaint.pathEffect = null
+            }
+
+            DrawBrush.PENCIL -> {
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                strokePaint.strokeJoin = Paint.Join.ROUND
+                strokePaint.pathEffect = dashEffect
+                strokePaint.strokeWidth = strokePx * 0.95f
+                strokePaint.color = withAlpha(palette.primaryArgb, (176 * op).toInt())
+                canvas.drawPath(targetPath, strokePaint)
+
+                shadowStrokePaint.strokeCap = Paint.Cap.ROUND
+                shadowStrokePaint.pathEffect = dashEffect ?: DashPathEffect(floatArrayOf(max(2f, strokePx * 1.1f), max(1.2f, strokePx * 0.6f)), 0f)
+                shadowStrokePaint.strokeWidth = strokePx * 0.78f
+                shadowStrokePaint.color = withAlpha(palette.secondaryArgb, (148 * op).toInt())
+                canvas.save()
+                canvas.translate(0.7f * density, 0.5f * density)
+                canvas.drawPath(targetPath, shadowStrokePaint)
+                canvas.restore()
+
+                shadowStrokePaint.pathEffect = null
+                strokePaint.pathEffect = null
+            }
+
+            DrawBrush.AIRBRUSH -> {
+                val blurR = (strokePx * 0.9f).coerceIn(4f * density, 28f * density)
+                val airBlur = BlurMaskFilter(blurR, BlurMaskFilter.Blur.NORMAL)
+                glowPaint.strokeCap = Paint.Cap.ROUND
+                glowPaint.strokeJoin = Paint.Join.ROUND
+                glowPaint.pathEffect = dashEffect
+                glowPaint.maskFilter = airBlur
+                glowPaint.strokeWidth = strokePx * 1.45f
+                glowPaint.color = withAlpha(palette.primaryArgb, (88 * op).toInt())
+                canvas.drawPath(targetPath, glowPaint)
+
+                glowPaint.strokeWidth = strokePx * 0.76f
+                glowPaint.color = withAlpha(palette.primaryArgb, (142 * op).toInt())
+                canvas.drawPath(targetPath, glowPaint)
+                glowPaint.maskFilter = null
+                glowPaint.pathEffect = null
+            }
+
+            DrawBrush.CALLIGRAPHY -> {
+                val pm = PathMeasure(targetPath, false)
+                val nibHalf = strokePx * 0.58f
+                val nibDx = nibHalf * 0.7071f
+                val nibDy = -nibHalf * 0.7071f
+                strokePaint.strokeCap = Paint.Cap.BUTT
+                strokePaint.pathEffect = null
+                strokePaint.strokeWidth = max(2.0f * density, strokePx * 0.26f)
+                strokePaint.color = withAlpha(palette.primaryArgb, (238 * op).toInt())
+                val pArr = FloatArray(2)
+                var drew = false
+                while (true) {
+                    val len = pm.length
+                    if (len > 0f) {
+                        drew = true
+                        val step = max(1.5f * density, strokePx * 0.18f)
+                        var d = 0f
+                        while (d <= len) {
+                            if (pm.getPosTan(d, pArr, null)) {
+                                canvas.drawLine(pArr[0] - nibDx, pArr[1] - nibDy, pArr[0] + nibDx, pArr[1] + nibDy, strokePaint)
+                            }
+                            d += step
+                        }
+                    }
+                    if (!pm.nextContour()) break
+                }
+                if (!drew) {
+                    strokePaint.strokeWidth = strokePx
+                    canvas.drawPath(targetPath, strokePaint)
+                }
+                strokePaint.strokeCap = Paint.Cap.ROUND
+            }
+
+            DrawBrush.ERASER -> {
+                // Eraser shapes act as vector removals; no visible ink drawn on screen overlay
             }
         }
     }
@@ -2505,6 +3690,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         fadeT: Float,
         pulse: Float
     ) {
+        fillPaint.shader = null
         when (brush) {
             DrawBrush.HIGHLIGHTER -> {
                 fillPaint.color = withAlpha(palette.primaryArgb, (116 * fadeT).toInt())
@@ -2517,7 +3703,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 fillPaint.color = withAlpha(palette.primaryArgb, (246 * fadeT).toInt())
                 canvas.drawPath(headPath, fillPaint)
             }
-            DrawBrush.MARKER -> {
+            DrawBrush.MARKER, DrawBrush.PENCIL, DrawBrush.AIRBRUSH, DrawBrush.CALLIGRAPHY -> {
                 fillPaint.color = Color.argb((68 * fadeT).toInt(), 4, 6, 10)
                 canvas.save()
                 canvas.translate(0f, 1.5f * density)
@@ -2539,6 +3725,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
                 fillPaint.color = withAlpha(palette.highlightArgb, (195 * fadeT).toInt())
                 canvas.drawPath(headPath, fillPaint)
             }
+            DrawBrush.ERASER -> Unit
         }
     }
 
@@ -3429,18 +4616,33 @@ class JarvisCustomWebCardView(
 }
 
 /**
- * Compact floating 1-tap "Marker · Clear ×" / "Projection · Clear ×" pill shown whenever
- * any click-through DRAW or FULLSCREEN projection overlay is active, with optional model badge.
+ * Upgraded Stark Live Screen Marker Control Pill (v6.0.0 Phase 5):
+ * Compact floating glass pill with Pin 📌, Undo ↩, Draw ✏️ (interactive screen whiteboard + ink cycle),
+ * Window 🖼 (promote live screen + drawing into editable Image Canvas window), and Clear ×.
  */
 class JarvisDrawClearChipView(
     context: Context,
-    private val onClearRequested: () -> Unit
+    private val onClearRequested: () -> Unit,
+    private val onPinToggled: () -> Unit = {},
+    private val onUndoRequested: () -> Unit = {},
+    private val onWhiteboardToggled: () -> Unit = {},
+    private val onColorCycleRequested: () -> Unit = {},
+    private val onPromoteToWindowRequested: () -> Unit = {}
 ) : FrameLayout(context) {
 
     private val density = resources.displayMetrics.density
     private val pillBg: GradientDrawable
     private val dotView: View
     private val labelView: TextView
+    private val pinBtn: TextView
+    private val pinBg: GradientDrawable
+    private val undoBtn: TextView
+    private val drawBtn: TextView
+    private val drawBg: GradientDrawable
+    private val inkDotBtn: View
+    private val inkDotBg: GradientDrawable
+    private val windowBtn: TextView
+    private val clearBtn: TextView
 
     init {
         val pad = (4f * density).toInt()
@@ -3449,7 +4651,7 @@ class JarvisDrawClearChipView(
         pillBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = 18f * density
-            setColor(0xDB080A0E.toInt())
+            setColor(0xE2080A0E.toInt())
             setStroke((1.2f * density).toInt().coerceAtLeast(1), 0xB8F0B44C.toInt())
         }
 
@@ -3457,20 +4659,19 @@ class JarvisDrawClearChipView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = pillBg
-            elevation = 6f * density
+            elevation = 8f * density
             setPadding(
-                (11f * density).toInt(),
-                (6f * density).toInt(),
-                (12f * density).toInt(),
-                (6f * density).toInt()
+                (9f * density).toInt(),
+                (4.5f * density).toInt(),
+                (7f * density).toInt(),
+                (4.5f * density).toInt()
             )
-            setOnClickListener { onClearRequested() }
         }
 
         dotView = View(context).apply {
             val sz = (6.5f * density).toInt()
             layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
-                marginEnd = (7f * density).toInt()
+                marginEnd = (6f * density).toInt()
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -3479,15 +4680,59 @@ class JarvisDrawClearChipView(
         }
 
         labelView = TextView(context).apply {
-            text = "Marker · Clear ×"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            text = "Marker"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.rgb(245, 247, 250))
-            contentDescription = "Clear active screen overlay"
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (6f * density).toInt()
+            }
+        }
+
+        pinBg = createActionBtnBg(active = false)
+        pinBtn = createActionBtn("📌", "Pin drawing", pinBg) { onPinToggled() }
+
+        undoBtn = createActionBtn("↩", "Undo last drawing", createActionBtnBg(false)) { onUndoRequested() }
+
+        drawBg = createActionBtnBg(active = false)
+        drawBtn = createActionBtn("✏️", "Toggle interactive whiteboard drawing", drawBg) { onWhiteboardToggled() }
+
+        inkDotBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0xFFF0B44C.toInt())
+            setStroke((1.3f * density).toInt().coerceAtLeast(1), 0xFFFFFFFF.toInt())
+        }
+        inkDotBtn = View(context).apply {
+            val sz = (18f * density).toInt()
+            contentDescription = "Cycle whiteboard ink color"
+            background = inkDotBg
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                marginStart = (2f * density).toInt()
+                marginEnd = (4f * density).toInt()
+            }
+            visibility = View.GONE
+            setOnClickListener { onColorCycleRequested() }
+        }
+
+        windowBtn = createActionBtn("🖼", "Promote drawing to floating Image Canvas window", createActionBtnBg(false)) {
+            onPromoteToWindowRequested()
+        }
+
+        clearBtn = createActionBtn("×", "Clear all screen overlays", createActionBtnBg(false)) {
+            onClearRequested()
+        }.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(0xFFFCA5A5.toInt())
         }
 
         row.addView(dotView)
         row.addView(labelView)
+        row.addView(pinBtn)
+        row.addView(undoBtn)
+        row.addView(drawBtn)
+        row.addView(inkDotBtn)
+        row.addView(windowBtn)
+        row.addView(clearBtn)
         addView(
             row,
             LayoutParams(
@@ -3497,17 +4742,50 @@ class JarvisDrawClearChipView(
         )
     }
 
+    private fun createActionBtnBg(active: Boolean): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = 11f * density
+        setColor(if (active) 0xCCF0B44C.toInt() else 0x24FFFFFF)
+    }
+
+    private fun createActionBtn(label: String, desc: String, bg: GradientDrawable, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = label
+            contentDescription = desc
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.rgb(245, 247, 250))
+            background = bg
+            minWidth = (24f * density).toInt()
+            minHeight = (24f * density).toInt()
+            setPadding((5f * density).toInt(), (2f * density).toInt(), (5f * density).toInt(), (2f * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (3.5f * density).toInt()
+            }
+            setOnClickListener { onClick() }
+        }
+
+    fun updateWhiteboardColorDot(inkArgb: Int) {
+        inkDotBg.setColor(inkArgb)
+    }
+
     fun updateStyle(
         accentColor: String,
         theme: HudColorTheme,
         modeLabel: String = "Marker",
-        modelTag: String = ""
+        modelTag: String = "",
+        pinned: Boolean = false,
+        canUndo: Boolean = false,
+        whiteboardActive: Boolean = false,
+        showDrawControls: Boolean = true,
+        whiteboardInkArgb: Int = theme.primaryArgb
     ) {
         val palette = VisualOverlayColors.resolvePalette(accentColor, theme)
         pillBg.setStroke(
             (1.2f * density).toInt().coerceAtLeast(1),
             Color.argb(
-                190,
+                if (whiteboardActive) 240 else 190,
                 Color.red(palette.primaryArgb),
                 Color.green(palette.primaryArgb),
                 Color.blue(palette.primaryArgb)
@@ -3515,10 +4793,19 @@ class JarvisDrawClearChipView(
         )
         (dotView.background as? GradientDrawable)?.setColor(palette.highlightArgb)
         val cleanModel = modelTag.trim()
-        labelView.text = if (cleanModel.isNotEmpty()) {
-            "$modeLabel · $cleanModel · Clear ×"
-        } else {
-            "$modeLabel · Clear ×"
-        }
+        labelView.text = if (cleanModel.isNotEmpty()) "$modeLabel · $cleanModel" else modeLabel
+
+        val drawVis = if (showDrawControls) View.VISIBLE else View.GONE
+        pinBtn.visibility = drawVis
+        undoBtn.visibility = drawVis
+        drawBtn.visibility = drawVis
+        windowBtn.visibility = drawVis
+        inkDotBtn.visibility = if (showDrawControls && whiteboardActive) View.VISIBLE else View.GONE
+        inkDotBg.setColor(whiteboardInkArgb)
+
+        pinBg.setColor(if (pinned) ImageCanvasEngine.withAlpha(palette.primaryArgb, 185) else 0x24FFFFFF)
+        undoBtn.alpha = if (canUndo) 1f else 0.36f
+        undoBtn.isEnabled = canUndo
+        drawBg.setColor(if (whiteboardActive) ImageCanvasEngine.withAlpha(palette.primaryArgb, 210) else 0x24FFFFFF)
     }
 }

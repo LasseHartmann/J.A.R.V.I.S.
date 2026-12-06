@@ -1,27 +1,27 @@
 """
-J.A.R.V.I.S. v5.9.0 — Floating Movable & Resizable Image Canvas Window Backend.
+J.A.R.V.I.S. v6.0.0 — Floating Movable & Resizable Image Canvas Studio Backend.
 
 Provides:
   - ImageCanvasSession & ImageCanvasManager: thread-safe / async-safe multi-window image
-    editing studio (up to 4 concurrent floating windows, 20-step undo/redo stacks, original
-    PIL image preservation, monotonic revision counter, bounds tracking, and /ws/ui broadcast).
-  - apply_image_operations(): pure Pillow + NumPy editing engine supporting 25+ operations:
-      * Drawing (`draw`): freehand, line, arrow, rect, rounded_rect, circle, ellipse, text,
-        textbox (glass/paper/sticky/transparent/outline), brushes (marker/highlighter/pen/neon)
-      * Caption bars (`caption`: top/bottom wrapped bars)
-      * Geometry: crop (0..1000 box or aspect ratio), rotate, flip, resize, border
-      * Color & Tone: brightness, contrast, saturation, warmth, sharpness, auto_enhance
-      * Filters: grayscale, sepia, invert, blur, pixelate, posterize, vignette, sketch, edge_detect
-      * Privacy & Focus Regions (0..1000 box): blur_region, pixelate_region, redact_region, spotlight_region
-  - 3 AI Tools:
-      * capture_image_window (PC camera or desktop monitor/region with Privacy Shield & auto-hide)
-      * edit_image_window (direct operations_json OR Vision-guided Gemini 4 JSON prompt mode)
-      * control_image_window (move, resize, undo, redo, reset, save, inspect, close, close_all)
+    editing studio (up to 4 concurrent floating windows, 20-step undo/redo stacks preserving
+    `(raster_base, vector_layers)` snapshots, original PIL image preservation, non-destructive
+    semantic vector layers, monotonic revision counter, bounds tracking, and /ws/ui broadcast).
+  - 2x Anti-Aliased Vector Supersampling renderer (`render_vector_layers_onto_image`):
+      * 8 Studio Brushes: marker, highlighter, pen, neon, pencil (graphite grain),
+        airbrush (soft feathered spray), calligraphy (angled chisel nib), eraser
+      * Rich Primitives: freehand (12% tapered ribbons), line, arrow (single/double/hollow/dot),
+        rect, rounded_rect, circle, ellipse, text, textbox (5 styles), svg_path (full Bézier),
+        callout (speech/thought bubble), polygon, star, bracket/brace (curly/square), badge_icon
+      * Styling: opacity, rotation, linear/radial fill_gradient, drop shadow, dashed
+  - Calibration-Grid Vision Grounding + 2-Pass Visual Self-Verification ("Draw -> Inspect -> Refine")
+  - Hybrid AI Generative Paint Mode (`op: "ai_paint"` / `mode: "paint"` or auto-detected)
+  - 3 AI Tools: capture_image_window, edit_image_window, control_image_window
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime
 import io
 import json
@@ -40,6 +40,33 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from ..agent.model_router import route_model_for_task
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
+from .drawing_primitives import (
+    BRUSH_DEFAULT_STROKE_WIDTHS,
+    MAX_DRAW_POINTS,
+    MAX_DRAW_SHAPES,
+    VALID_ARROW_HEADS,
+    VALID_BADGE_ICONS,
+    VALID_BRACKET_SIDES,
+    VALID_BRACKET_STYLES,
+    VALID_BRUSHES,
+    VALID_CALLOUT_STYLES,
+    apply_shape_patches,
+    build_bracket_polyline,
+    build_tapered_ribbon_polygon,
+    build_verification_prompt,
+    coerce_optional_bool,
+    compute_shape_bbox_norm,
+    ensure_semantic_shape_ids,
+    normalize_fill_gradient,
+    overlay_calibration_grid_jpeg,
+    parse_svg_path_to_subpaths,
+    parse_verification_response,
+    point_near_shape_norm,
+    regular_polygon_points,
+    should_verify_drawing,
+    star_polygon_points,
+    summarize_shapes_brief,
+)
 from .telemetry import get_foreground_window_title
 from .windows_camera import capture_camera_jpegs_sync
 from .windows_vision import (
@@ -52,9 +79,8 @@ log = logging.getLogger("jarvis.image_canvas")
 
 MAX_CANVAS_WINDOWS = 4
 MAX_HISTORY_STEPS = 20
-MAX_OPERATIONS_PER_CALL = 48
-MAX_DRAW_SHAPES = 48
-MAX_DRAW_POINTS = 512
+MAX_OPERATIONS_PER_CALL = 96
+MAX_SUPERSAMPLE_EDGE_PX = 3200
 
 DEFAULT_WINDOW_WIDTH = 460
 DEFAULT_WINDOW_HEIGHT = 360
@@ -76,9 +102,9 @@ VALID_SIZE_PRESETS: dict[str, tuple[int, int]] = {
     "medium": (480, 380),
     "large": (680, 520),
 }
-VALID_BRUSHES: tuple[str, ...] = ("marker", "highlighter", "pen", "neon")
 VALID_TEXTBOX_STYLES: tuple[str, ...] = ("glass", "paper", "sticky", "transparent", "outline")
 VALID_COMPLEXITY_CHOICES: tuple[str, ...] = ("auto", "simple", "complex", "frontier")
+VALID_EDIT_MODES: tuple[str, ...] = ("auto", "vector", "paint")
 VALID_CONTROL_ACTIONS: tuple[str, ...] = (
     "move",
     "resize",
@@ -115,17 +141,21 @@ NAMED_COLORS_RGB: dict[str, tuple[int, int, int]] = {
     "slate": (51, 65, 85),
 }
 
-BRUSH_DEFAULT_WIDTHS: dict[str, float] = {
-    "highlighter": 24.0,
-    "marker": 7.0,
-    "neon": 5.0,
-    "pen": 3.0,
-}
+BRUSH_DEFAULT_WIDTHS: dict[str, float] = dict(BRUSH_DEFAULT_STROKE_WIDTHS)
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _ASPECT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[:/xX]\s*(\d+(?:\.\d+)?)\s*$")
+_AI_PAINT_PROMPT_HINT_RE = re.compile(
+    r"\b(?:"
+    r"photorealistic|photo[\s-]realistic|watercolor|watercolour|oil\s+painting|acrylic\s+painting|"
+    r"inpaint|repaint|re-paint|outpaint|turn\s+this\s+sketch\s+into|transform\s+into\s+a?\s*(?:photo|painting|watercolor|oil|anime|3d|cinematic)|"
+    r"render\s+(?:this\s+)?as\s+a?\s*(?:photo|painting|3d)|generative\s+paint|ai\s+paint|"
+    r"fotorealistisch|aquarell|[oö]lgem[aä]lde|gem[aä]lde|übermale|uebermale"
+    r")\b",
+    re.IGNORECASE,
+)
 
 _DRAW_SHAPE_OPS: frozenset[str] = frozenset(
     {
@@ -148,6 +178,18 @@ _DRAW_SHAPE_OPS: frozenset[str] = frozenset(
         "text_box",
         "sticky",
         "sticky_note",
+        "svg_path",
+        "path",
+        "callout",
+        "speech_bubble",
+        "thought_bubble",
+        "polygon",
+        "star",
+        "bracket",
+        "brace",
+        "badge_icon",
+        "badge",
+        "stamp",
     }
 )
 
@@ -242,7 +284,7 @@ def _normalize_textbox_style(raw: Any, fallback: str = "glass") -> str:
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    px = max(10, min(140, int(size)))
+    px = max(10, min(220, int(size)))
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     candidates: list[str] = []
     if bold:
@@ -414,6 +456,102 @@ def _draw_thick_polyline(
             dist += dash_len + gap_len
 
 
+def _draw_airbrush_polyline(
+    layer: Image.Image,
+    pts: list[tuple[float, float]],
+    color: tuple[int, int, int, int],
+    width: int,
+) -> None:
+    """Soft feathered airbrush dabbing along a polyline for shading, clouds, and soft glows."""
+    if not pts:
+        return
+    w_img, h_img = layer.size
+    spray = Image.new("RGBA", (w_img, h_img), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(spray)
+    rad = max(4.0, width * 0.65)
+    dab_alpha = max(18, min(95, int(color[3] * 0.34)))
+    dab_col = (color[0], color[1], color[2], dab_alpha)
+    step = max(2.5, rad * 0.42)
+
+    if len(pts) == 1:
+        px, py = pts[0]
+        sdraw.ellipse((px - rad, py - rad, px + rad, py + rad), fill=dab_col)
+    else:
+        for i in range(len(pts) - 1):
+            x1, y1 = pts[i]
+            x2, y2 = pts[i + 1]
+            seg = math.hypot(x2 - x1, y2 - y1)
+            n_dabs = max(1, int(math.ceil(seg / step)))
+            for k in range(n_dabs + 1):
+                t = k / float(n_dabs)
+                px = x1 + (x2 - x1) * t
+                py = y1 + (y2 - y1) * t
+                sdraw.ellipse((px - rad, py - rad, px + rad, py + rad), fill=dab_col)
+
+    feathered = spray.filter(ImageFilter.GaussianBlur(radius=max(3.0, rad * 0.58)))
+    layer.alpha_composite(feathered)
+
+
+def _apply_pencil_grain(layer: Image.Image) -> Image.Image:
+    """Applies deterministic graphite grain modulation to a stroke layer's alpha channel."""
+    arr = np.asarray(layer, dtype=np.uint8).copy()
+    alpha = arr[:, :, 3]
+    if not np.any(alpha):
+        return layer
+    h, w = alpha.shape
+    # Fast deterministic pseudo-random tooth pattern matching paper grain
+    yy, xx = np.ogrid[:h, :w]
+    grain = ((xx * 37 + yy * 17) ^ (xx * 13 - yy * 29)) & 255
+    mask = 0.56 + 0.44 * (grain.astype(np.float32) / 255.0)
+    arr[:, :, 3] = np.clip(alpha.astype(np.float32) * mask, 0, 255).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def _build_gradient_fill_layer(
+    size: tuple[int, int],
+    mask_l: Image.Image,
+    grad: dict[str, Any],
+    fallback_alpha: int = 160,
+) -> Image.Image:
+    """Generates a linear or radial RGBA gradient clipped to `mask_l` (L-mode silhouette)."""
+    w, h = size
+    c1 = _parse_color_rgba(grad.get("from"), default=(240, 180, 76, fallback_alpha))
+    c2 = _parse_color_rgba(grad.get("to"), default=(56, 189, 248, fallback_alpha))
+    gtype = str(grad.get("type") or "linear").lower()
+    angle_deg = float(grad.get("angle") or 45.0)
+
+    bbox = mask_l.getbbox()
+    if bbox is None:
+        return Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    x1, y1, x2, y2 = bbox
+    bw = max(1, x2 - x1)
+    bh = max(1, y2 - y1)
+
+    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+    nx = (xx / max(1.0, bw - 1.0)) * 2.0 - 1.0
+    ny = (yy / max(1.0, bh - 1.0)) * 2.0 - 1.0
+
+    if gtype == "radial":
+        t = np.clip(np.sqrt(nx * nx + ny * ny) / 1.15, 0.0, 1.0)
+    else:
+        rad = math.radians(angle_deg)
+        proj = nx * math.cos(rad) + ny * math.sin(rad)
+        t = np.clip((proj + 1.0) * 0.5, 0.0, 1.0)
+
+    rgba_sub = np.zeros((bh, bw, 4), dtype=np.uint8)
+    for ch in range(4):
+        v1 = float(c1[ch])
+        v2 = float(c2[ch])
+        rgba_sub[:, :, ch] = np.clip(v1 * (1.0 - t) + v2 * t, 0, 255).astype(np.uint8)
+
+    mask_sub = np.asarray(mask_l.crop(bbox), dtype=np.float32) / 255.0
+    rgba_sub[:, :, 3] = np.clip(rgba_sub[:, :, 3].astype(np.float32) * mask_sub, 0, 255).astype(np.uint8)
+
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    out.paste(Image.fromarray(rgba_sub, mode="RGBA"), (x1, y1))
+    return out
+
+
 def _wrap_text_lines(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -445,29 +583,136 @@ def _wrap_text_lines(
     return lines or [""]
 
 
+def normalize_canvas_shape(
+    raw: Any,
+    *,
+    default_brush: str = "marker",
+    stagger_index: int = 0,
+) -> dict[str, Any] | None:
+    """Normalizes a vector shape dict for Image Canvas non-destructive storage and rendering."""
+    if not isinstance(raw, dict):
+        return None
+    sh = copy.deepcopy(raw)
+    raw_type = str(sh.get("type") or sh.get("shape") or sh.get("kind") or sh.get("op") or "").strip().lower()
+    if raw_type == "path":
+        raw_type = "svg_path" if sh.get("d") and not sh.get("points") else "freehand"
+    elif raw_type in ("stroke", "polyline", "scribble"):
+        raw_type = "freehand"
+    elif raw_type in ("rectangle", "box"):
+        raw_type = "rect"
+    elif raw_type == "oval":
+        raw_type = "ellipse"
+    elif raw_type == "label":
+        raw_type = "text"
+    elif raw_type in ("text_box", "sticky", "sticky_note"):
+        if raw_type in ("sticky", "sticky_note") and "box_style" not in sh and "style" not in sh:
+            sh["box_style"] = "sticky"
+        raw_type = "textbox"
+    elif raw_type in ("speech_bubble", "thought_bubble"):
+        sh.setdefault("bubble_style", "thought" if raw_type == "thought_bubble" else "speech")
+        raw_type = "callout"
+    elif raw_type == "brace":
+        raw_type = "bracket"
+        sh.setdefault("style", "curly")
+    elif raw_type in ("badge", "stamp"):
+        raw_type = "badge_icon"
+
+    if not raw_type or raw_type == "draw":
+        return None
+
+    sh["type"] = raw_type
+    sh.pop("op", None)
+    brush = _normalize_brush(sh.get("brush"), fallback=default_brush)
+    sh["brush"] = brush
+
+    if sh.get("opacity") is not None:
+        op_v = _coerce_float(sh.get("opacity"), 1.0)
+        sh["opacity"] = round(_clamp(op_v if op_v is not None else 1.0, 0.05, 1.0), 3)
+    if sh.get("rotation") is not None:
+        rot_v = _coerce_float(sh.get("rotation"), 0.0)
+        sh["rotation"] = round((rot_v if rot_v is not None else 0.0) % 360.0, 2)
+    if sh.get("fill_gradient") is not None:
+        grad = normalize_fill_gradient(sh.get("fill_gradient"))
+        if grad is not None:
+            sh["fill_gradient"] = grad
+        else:
+            sh.pop("fill_gradient", None)
+    if sh.get("shadow") is not None:
+        sh["shadow"] = _coerce_bool(sh.get("shadow"), False)
+    if raw_type == "arrow":
+        ah = str(sh.get("arrow_head") or "single").strip().lower()
+        sh["arrow_head"] = ah if ah in VALID_ARROW_HEADS else "single"
+    if raw_type == "callout":
+        bs = str(sh.get("bubble_style") or "speech").strip().lower()
+        sh["bubble_style"] = bs if bs in VALID_CALLOUT_STYLES else "speech"
+    if raw_type == "bracket":
+        bst = str(sh.get("style") or "curly").strip().lower()
+        sh["style"] = bst if bst in VALID_BRACKET_STYLES else "curly"
+        bsd = str(sh.get("side") or "left").strip().lower()
+        sh["side"] = bsd if bsd in VALID_BRACKET_SIDES else "left"
+    if raw_type == "badge_icon":
+        ic = str(sh.get("icon") or "check").strip().lower()
+        sh["icon"] = ic if ic in VALID_BADGE_ICONS else "check"
+
+    # Auto-generate polygon/star points when defined via center/radius/sides
+    if raw_type in ("polygon", "star") and not (isinstance(sh.get("points"), list) and len(sh["points"]) >= 3):
+        cx = _coerce_float(sh.get("x") if sh.get("x") is not None else sh.get("cx"), 500.0) or 500.0
+        cy = _coerce_float(sh.get("y") if sh.get("y") is not None else sh.get("cy"), 500.0) or 500.0
+        rad = _clamp(_coerce_float(sh.get("radius") if sh.get("radius") is not None else sh.get("r"), 75.0) or 75.0, 6.0, 480.0)
+        sides = _coerce_int(sh.get("sides"), 5 if raw_type == "star" else 6) or (5 if raw_type == "star" else 6)
+        if raw_type == "star":
+            inner_r = _coerce_float(sh.get("inner_radius"))
+            sh["points"] = star_polygon_points(cx, cy, rad, inner_r, sides=sides)
+        else:
+            sh["points"] = regular_polygon_points(cx, cy, rad, sides=sides)
+        sh["x"] = round(_clamp(cx, 0.0, 1000.0), 2)
+        sh["y"] = round(_clamp(cy, 0.0, 1000.0), 2)
+        sh["radius"] = round(rad, 2)
+        sh["sides"] = sides
+
+    return sh
+
+
 def _render_shape_onto_rgba(
     canvas: Image.Image,
     shape: dict[str, Any],
     default_brush: str = "marker",
+    *,
+    render_scale: float = 1.0,
 ) -> bool:
-    """Renders a single normalized 0..1000 vector shape onto an RGBA canvas in-place."""
+    """Renders a single normalized 0..1000 vector shape onto an RGBA canvas (may be 2x supersampled)."""
     raw_type = str(shape.get("type") or shape.get("shape") or shape.get("kind") or shape.get("op") or "").strip().lower()
-    if raw_type in ("stroke", "polyline", "scribble"):
+    if raw_type == "path":
+        raw_type = "svg_path" if shape.get("d") and not shape.get("points") else "freehand"
+    elif raw_type in ("stroke", "polyline", "scribble"):
         raw_type = "freehand"
     elif raw_type in ("rectangle", "box"):
         raw_type = "rect"
-    elif raw_type in ("oval",):
+    elif raw_type == "oval":
         raw_type = "ellipse"
-    elif raw_type in ("label",):
+    elif raw_type == "label":
         raw_type = "text"
     elif raw_type in ("text_box", "sticky", "sticky_note"):
         if raw_type in ("sticky", "sticky_note") and "box_style" not in shape and "style" not in shape:
             shape = dict(shape, box_style="sticky")
         raw_type = "textbox"
+    elif raw_type in ("speech_bubble", "thought_bubble"):
+        shape = dict(shape, bubble_style="thought" if raw_type == "thought_bubble" else "speech")
+        raw_type = "callout"
+    elif raw_type == "brace":
+        shape = dict(shape, style=shape.get("style") or "curly")
+        raw_type = "bracket"
+    elif raw_type in ("badge", "stamp"):
+        raw_type = "badge_icon"
 
     w, h = canvas.size
-    scale = max(0.55, min(w, h) / 600.0)
+    eff_w = w / max(1.0, render_scale)
+    eff_h = h / max(1.0, render_scale)
+    scale = max(0.55, min(eff_w, eff_h) / 600.0) * max(1.0, render_scale)
     brush = _normalize_brush(shape.get("brush"), fallback=default_brush)
+    if brush == "eraser":
+        return False
+
     base_rgba = _parse_color_rgba(
         shape.get("color") or shape.get("stroke") or shape.get("text_color") or shape.get("accent_color"),
         default=(240, 180, 76, 255),
@@ -476,31 +721,47 @@ def _render_shape_onto_rgba(
     sw_norm = _clamp(sw_raw if sw_raw is not None else BRUSH_DEFAULT_WIDTHS.get(brush, 7.0), 1.0, 64.0)
     stroke_px = max(1, int(round(sw_norm * scale)))
     dashed = _coerce_bool(shape.get("dashed"), False)
+    opacity_val = _clamp(_coerce_float(shape.get("opacity"), 1.0) or 1.0, 0.05, 1.0)
+    rotation_deg = _coerce_float(shape.get("rotation"), 0.0) or 0.0
+    use_shadow = _coerce_bool(shape.get("shadow"), False)
+    fill_gradient = normalize_fill_gradient(shape.get("fill_gradient"))
+
     fill_raw = shape.get("fill")
-    has_fill = False
-    fill_rgba: tuple[int, int, int, int] = (base_rgba[0], base_rgba[1], base_rgba[2], 95)
+    has_fill = fill_gradient is not None
+    fill_rgba: tuple[int, int, int, int] = (base_rgba[0], base_rgba[1], base_rgba[2], 105)
     if isinstance(fill_raw, bool):
-        has_fill = fill_raw
+        has_fill = has_fill or fill_raw
     elif isinstance(fill_raw, str) and fill_raw.strip():
         low_f = fill_raw.strip().lower()
         if low_f in ("true", "1", "yes"):
             has_fill = True
         elif low_f not in ("false", "0", "no", "none", "transparent"):
             has_fill = True
-            parsed_f = _parse_color_rgba(fill_raw, default=(base_rgba[0], base_rgba[1], base_rgba[2], 140))
-            fill_rgba = parsed_f
+            fill_rgba = _parse_color_rgba(fill_raw, default=(base_rgba[0], base_rgba[1], base_rgba[2], 150))
 
-    # Brush alpha & glow preparation
     if brush == "highlighter":
         stroke_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], min(base_rgba[3], 108))
     elif brush == "marker":
         stroke_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], min(base_rgba[3], 242))
+    elif brush == "pencil":
+        stroke_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], min(base_rgba[3], 228))
+    elif brush == "airbrush":
+        stroke_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], min(base_rgba[3], 210))
     else:
         stroke_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], 255)
 
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     drew = False
+
+    def _fill_silhouette_with_gradient(mask_draw_fn: Callable[[ImageDraw.ImageDraw], None], fallback_a: int = 165) -> None:
+        if fill_gradient is None:
+            return
+        mask_img = Image.new("L", (w, h), 0)
+        md = ImageDraw.Draw(mask_img)
+        mask_draw_fn(md)
+        grad_layer = _build_gradient_fill_layer((w, h), mask_img, fill_gradient, fallback_alpha=fallback_a)
+        layer.alpha_composite(grad_layer)
 
     def _draw_label_pill(cx: float, cy: float, label_text: str) -> None:
         clean_lbl = str(label_text or "").strip()[:120]
@@ -516,8 +777,29 @@ def _render_shape_onto_rgba(
         by1 = int(_clamp(cy - th - pad_y * 2 - 4, 4, max(4, h - th - pad_y * 2 - 4)))
         bx2 = bx1 + tw + pad_x * 2
         by2 = by1 + th + pad_y * 2
-        draw.rounded_rectangle((bx1, by1, bx2, by2), radius=max(6, int(round(8 * scale))), fill=(8, 12, 20, 215), outline=(base_rgba[0], base_rgba[1], base_rgba[2], 220), width=max(1, int(round(1.5 * scale))))
+        draw.rounded_rectangle(
+            (bx1, by1, bx2, by2),
+            radius=max(6, int(round(8 * scale))),
+            fill=(8, 12, 20, 215),
+            outline=(base_rgba[0], base_rgba[1], base_rgba[2], 220),
+            width=max(1, int(round(1.5 * scale))),
+        )
         draw.text((bx1 + pad_x, by1 + pad_y - bbox[1]), clean_lbl, font=fnt, fill=(244, 247, 251, 255))
+
+    def _draw_arrowhead_at(tip: tuple[float, float], prev: tuple[float, float], head_style: str) -> None:
+        ang = math.atan2(tip[1] - prev[1], tip[0] - prev[0])
+        if head_style == "dot":
+            r_dot = max(4.5 * scale, stroke_px * 1.45)
+            draw.ellipse((tip[0] - r_dot, tip[1] - r_dot, tip[0] + r_dot, tip[1] + r_dot), fill=stroke_rgba)
+            return
+        head_len = max(12.0 * scale, stroke_px * 3.1)
+        head_spread = 0.46
+        p1 = (tip[0] - head_len * math.cos(ang - head_spread), tip[1] - head_len * math.sin(ang - head_spread))
+        p2 = (tip[0] - head_len * math.cos(ang + head_spread), tip[1] - head_len * math.sin(ang + head_spread))
+        if head_style == "hollow":
+            draw.polygon([tip, p1, p2], fill=(8, 12, 20, 220), outline=stroke_rgba, width=max(2, int(round(stroke_px * 0.7))))
+        else:
+            draw.polygon([tip, p1, p2], fill=stroke_rgba)
 
     if raw_type == "freehand":
         raw_pts = shape.get("points")
@@ -534,15 +816,41 @@ def _render_shape_onto_rgba(
             if closed and render_pts[0] != render_pts[-1]:
                 render_pts.append(render_pts[0])
             if has_fill and len(render_pts) >= 3:
-                draw.polygon(render_pts, fill=fill_rgba)
-            _draw_thick_polyline(draw, render_pts, stroke_rgba, stroke_px, dashed=dashed)
+                if fill_gradient is not None:
+                    _fill_silhouette_with_gradient(lambda md: md.polygon(render_pts, fill=255))
+                else:
+                    draw.polygon(render_pts, fill=fill_rgba)
+            if brush == "airbrush":
+                _draw_airbrush_polyline(layer, render_pts, stroke_rgba, stroke_px)
+            elif (
+                not closed
+                and not dashed
+                and brush in ("marker", "pen", "pencil", "calligraphy")
+                and len(render_pts) >= 3
+            ):
+                nib_angle = 38.0 if brush == "calligraphy" else None
+                ribbon = build_tapered_ribbon_polygon(
+                    render_pts,
+                    float(stroke_px),
+                    taper_fraction=0.12,
+                    calligraphy_angle_deg=nib_angle,
+                )
+                if len(ribbon) >= 3:
+                    draw.polygon(ribbon, fill=stroke_rgba)
+                else:
+                    _draw_thick_polyline(draw, render_pts, stroke_rgba, stroke_px, dashed=dashed)
+            else:
+                _draw_thick_polyline(draw, render_pts, stroke_rgba, stroke_px, dashed=dashed)
             if shape.get("label"):
                 _draw_label_pill(pts[0][0], pts[0][1], str(shape["label"]))
             drew = True
         elif len(pts) == 1:
             px, py = pts[0]
-            rad = max(2.0, stroke_px / 2.0)
-            draw.ellipse((px - rad, py - rad, px + rad, py + rad), fill=stroke_rgba)
+            if brush == "airbrush":
+                _draw_airbrush_polyline(layer, pts, stroke_rgba, stroke_px)
+            else:
+                rad = max(2.0, stroke_px / 2.0)
+                draw.ellipse((px - rad, py - rad, px + rad, py + rad), fill=stroke_rgba)
             drew = True
 
     elif raw_type in ("line", "arrow"):
@@ -573,19 +881,27 @@ def _render_shape_onto_rgba(
                     qx = mt * mt * p_from[0] + 2 * mt * t * cx + t * t * p_to[0]
                     qy = mt * mt * p_from[1] + 2 * mt * t * cy + t * t * p_to[1]
                     curve_pts.append((qx, qy))
-                _draw_thick_polyline(draw, curve_pts, stroke_rgba, stroke_px, dashed=dashed)
-                prev_pt = curve_pts[-2]
+                if brush == "airbrush":
+                    _draw_airbrush_polyline(layer, curve_pts, stroke_rgba, stroke_px)
+                else:
+                    _draw_thick_polyline(draw, curve_pts, stroke_rgba, stroke_px, dashed=dashed)
+                prev_end = curve_pts[-2]
+                next_start = curve_pts[1]
             else:
-                _draw_thick_polyline(draw, [p_from, p_to], stroke_rgba, stroke_px, dashed=dashed)
-                prev_pt = p_from
+                if brush == "airbrush":
+                    _draw_airbrush_polyline(layer, [p_from, p_to], stroke_rgba, stroke_px)
+                else:
+                    _draw_thick_polyline(draw, [p_from, p_to], stroke_rgba, stroke_px, dashed=dashed)
+                prev_end = p_from
+                next_start = p_to
 
             if raw_type == "arrow":
-                ang = math.atan2(p_to[1] - prev_pt[1], p_to[0] - prev_pt[0])
-                head_len = max(12.0 * scale, stroke_px * 3.1)
-                head_spread = 0.46
-                p1 = (p_to[0] - head_len * math.cos(ang - head_spread), p_to[1] - head_len * math.sin(ang - head_spread))
-                p2 = (p_to[0] - head_len * math.cos(ang + head_spread), p_to[1] - head_len * math.sin(ang + head_spread))
-                draw.polygon([p_to, p1, p2], fill=stroke_rgba)
+                head_style = str(shape.get("arrow_head") or "single").strip().lower()
+                if head_style not in VALID_ARROW_HEADS:
+                    head_style = "single"
+                _draw_arrowhead_at(p_to, prev_end, head_style)
+                if head_style == "double":
+                    _draw_arrowhead_at(p_from, next_start, "single")
             if shape.get("label"):
                 _draw_label_pill((p_from[0] + p_to[0]) / 2.0, (p_from[1] + p_to[1]) / 2.0, str(shape["label"]))
             drew = True
@@ -596,18 +912,23 @@ def _render_shape_onto_rgba(
             cr_in = _coerce_float(shape.get("corner_radius") if shape.get("corner_radius") is not None else shape.get("rx"))
             default_cr = 14.0 if raw_type == "rounded_rect" else 0.0
             rad_px = int(round(_clamp(cr_in if cr_in is not None else default_cr, 0.0, 120.0) * scale))
+            if has_fill and fill_gradient is not None:
+                if rad_px > 0:
+                    _fill_silhouette_with_gradient(lambda md: md.rounded_rectangle(pbox, radius=rad_px, fill=255))
+                else:
+                    _fill_silhouette_with_gradient(lambda md: md.rectangle(pbox, fill=255))
             if rad_px > 0:
                 draw.rounded_rectangle(
                     pbox,
                     radius=rad_px,
-                    fill=fill_rgba if has_fill else None,
+                    fill=(fill_rgba if (has_fill and fill_gradient is None) else None),
                     outline=stroke_rgba,
                     width=stroke_px,
                 )
             else:
                 draw.rectangle(
                     pbox,
-                    fill=fill_rgba if has_fill else None,
+                    fill=(fill_rgba if (has_fill and fill_gradient is None) else None),
                     outline=stroke_rgba,
                     width=stroke_px,
                 )
@@ -639,14 +960,255 @@ def _render_shape_onto_rgba(
                     int(round(cy_px + ry_px)),
                 )
         if pbox is not None and pbox[2] > pbox[0] and pbox[3] > pbox[1]:
+            if has_fill and fill_gradient is not None:
+                _fill_silhouette_with_gradient(lambda md: md.ellipse(pbox, fill=255))
             draw.ellipse(
                 pbox,
-                fill=fill_rgba if has_fill else None,
+                fill=(fill_rgba if (has_fill and fill_gradient is None) else None),
                 outline=stroke_rgba,
                 width=stroke_px,
             )
             if shape.get("label"):
                 _draw_label_pill((pbox[0] + pbox[2]) / 2.0, float(pbox[1]), str(shape["label"]))
+            drew = True
+
+    elif raw_type in ("polygon", "star"):
+        raw_pts = shape.get("points")
+        pts_norm: list[list[float]] = []
+        if isinstance(raw_pts, list) and len(raw_pts) >= 3:
+            pts_norm = raw_pts
+        else:
+            cx_n = _coerce_float(shape.get("x") if shape.get("x") is not None else shape.get("cx"), 500.0) or 500.0
+            cy_n = _coerce_float(shape.get("y") if shape.get("y") is not None else shape.get("cy"), 500.0) or 500.0
+            rad_n = _clamp(_coerce_float(shape.get("radius") if shape.get("radius") is not None else shape.get("r"), 75.0) or 75.0, 6.0, 480.0)
+            sides = _coerce_int(shape.get("sides"), 5 if raw_type == "star" else 6) or (5 if raw_type == "star" else 6)
+            if raw_type == "star":
+                pts_norm = star_polygon_points(cx_n, cy_n, rad_n, _coerce_float(shape.get("inner_radius")), sides=sides)
+            else:
+                pts_norm = regular_polygon_points(cx_n, cy_n, rad_n, sides=sides)
+        pts_px = [p for p in (_norm_pt_to_px(pt, w, h) for pt in pts_norm) if p is not None]
+        if len(pts_px) >= 3:
+            if has_fill:
+                if fill_gradient is not None:
+                    _fill_silhouette_with_gradient(lambda md: md.polygon(pts_px, fill=255))
+                else:
+                    draw.polygon(pts_px, fill=fill_rgba)
+            closed_loop = [*pts_px, pts_px[0]]
+            if brush == "airbrush":
+                _draw_airbrush_polyline(layer, closed_loop, stroke_rgba, stroke_px)
+            else:
+                _draw_thick_polyline(draw, closed_loop, stroke_rgba, stroke_px, dashed=dashed)
+            if shape.get("label"):
+                cx_lbl = sum(p[0] for p in pts_px) / len(pts_px)
+                min_y = min(p[1] for p in pts_px)
+                _draw_label_pill(cx_lbl, min_y, str(shape["label"]))
+            drew = True
+
+    elif raw_type == "svg_path":
+        d_str = str(shape.get("d") or "").strip()
+        subpaths = parse_svg_path_to_subpaths(d_str, float(w), float(h))
+        if subpaths:
+            for sp_pts, is_closed in subpaths:
+                if len(sp_pts) < 2:
+                    continue
+                if has_fill and len(sp_pts) >= 3:
+                    if fill_gradient is not None:
+                        _fill_silhouette_with_gradient(lambda md, _pts=sp_pts: md.polygon(_pts, fill=255))
+                    else:
+                        draw.polygon(sp_pts, fill=fill_rgba)
+                if brush == "airbrush":
+                    _draw_airbrush_polyline(layer, sp_pts, stroke_rgba, stroke_px)
+                elif (
+                    not is_closed
+                    and not dashed
+                    and brush in ("marker", "pen", "pencil", "calligraphy")
+                    and len(sp_pts) >= 4
+                ):
+                    nib_angle = 38.0 if brush == "calligraphy" else None
+                    ribbon = build_tapered_ribbon_polygon(sp_pts, float(stroke_px), taper_fraction=0.12, calligraphy_angle_deg=nib_angle)
+                    if len(ribbon) >= 3:
+                        draw.polygon(ribbon, fill=stroke_rgba)
+                    else:
+                        _draw_thick_polyline(draw, sp_pts, stroke_rgba, stroke_px, dashed=dashed)
+                else:
+                    _draw_thick_polyline(draw, sp_pts, stroke_rgba, stroke_px, dashed=dashed)
+            if shape.get("label") and subpaths[0][0]:
+                anchor = subpaths[0][0][0]
+                _draw_label_pill(anchor[0], anchor[1], str(shape["label"]))
+            drew = True
+
+    elif raw_type == "callout":
+        x_n = _clamp(_coerce_float(shape.get("x"), 140.0) or 140.0, 0.0, 960.0)
+        y_n = _clamp(_coerce_float(shape.get("y"), 100.0) or 100.0, 0.0, 960.0)
+        w_n = _clamp(_coerce_float(shape.get("width") if shape.get("width") is not None else shape.get("w"), 260.0) or 260.0, 70.0, 920.0)
+        h_n = _clamp(_coerce_float(shape.get("height") if shape.get("height") is not None else shape.get("h"), 110.0) or 110.0, 44.0, 820.0)
+        bx1 = int(round(x_n * w / 1000.0))
+        by1 = int(round(y_n * h / 1000.0))
+        bx2 = min(w - 4, bx1 + max(40, int(round(w_n * w / 1000.0))))
+        by2 = min(h - 4, by1 + max(28, int(round(h_n * h / 1000.0))))
+        bstyle = str(shape.get("bubble_style") or "speech").strip().lower()
+        tail_px = _norm_pt_to_px(shape.get("tail"), w, h)
+        if tail_px is None:
+            tail_px = (bx1 + (bx2 - bx1) * 0.28, min(float(h - 6), by2 + max(20.0, (by2 - by1) * 0.42)))
+
+        bubble_fill = (
+            fill_rgba
+            if (isinstance(fill_raw, str) and fill_raw.strip() and fill_raw.strip().lower() not in ("true", "false", "none"))
+            else (10, 15, 26, 232)
+        )
+        rad_px = max(12, int(round((22 if bstyle == "thought" else 14) * scale)))
+        border_w = max(2, int(round(max(2.5, sw_norm * 0.5) * scale)))
+
+        if bstyle == "thought":
+            if fill_gradient is not None:
+                _fill_silhouette_with_gradient(lambda md: md.rounded_rectangle((bx1, by1, bx2, by2), radius=rad_px, fill=255), fallback_a=228)
+            draw.rounded_rectangle(
+                (bx1, by1, bx2, by2),
+                radius=rad_px,
+                fill=(None if fill_gradient is not None else bubble_fill),
+                outline=stroke_rgba,
+                width=border_w,
+            )
+            # 3 trailing thought bubbles toward tail_px
+            cx_b = (bx1 + bx2) / 2.0
+            cy_b = (by1 + by2) / 2.0
+            start_x = _clamp(tail_px[0], float(bx1 + rad_px), float(bx2 - rad_px))
+            start_y = float(by2) if tail_px[1] >= cy_b else float(by1)
+            for idx_dot, (frac, r_dot) in enumerate(((0.28, 8.5 * scale), (0.60, 5.8 * scale), (0.88, 3.6 * scale))):
+                dx_t = start_x + (tail_px[0] - start_x) * frac
+                dy_t = start_y + (tail_px[1] - start_y) * frac
+                draw.ellipse(
+                    (dx_t - r_dot, dy_t - r_dot, dx_t + r_dot, dy_t + r_dot),
+                    fill=bubble_fill,
+                    outline=stroke_rgba,
+                    width=max(1, border_w - 1),
+                )
+        else:
+            cx_b = (bx1 + bx2) / 2.0
+            cy_b = (by1 + by2) / 2.0
+            base_x = _clamp(tail_px[0], float(bx1 + rad_px + 8), float(bx2 - rad_px - 8))
+            base_y = float(by2 - 2) if tail_px[1] >= cy_b else float(by1 + 2)
+            spread = max(10.0 * scale, min((bx2 - bx1) * 0.16, 22.0 * scale))
+            tail_tri = [(base_x - spread, base_y), (base_x + spread, base_y), tail_px]
+            if fill_gradient is not None:
+                def _mask_speech(md: ImageDraw.ImageDraw) -> None:
+                    md.rounded_rectangle((bx1, by1, bx2, by2), radius=rad_px, fill=255)
+                    md.polygon(tail_tri, fill=255)
+                _fill_silhouette_with_gradient(_mask_speech, fallback_a=232)
+            else:
+                draw.polygon(tail_tri, fill=bubble_fill)
+                draw.rounded_rectangle((bx1, by1, bx2, by2), radius=rad_px, fill=bubble_fill)
+            draw.rounded_rectangle((bx1, by1, bx2, by2), radius=rad_px, outline=stroke_rgba, width=border_w)
+            draw.line([tail_tri[0], tail_px, tail_tri[1]], fill=stroke_rgba, width=border_w)
+            # Clean seam between bubble and tail interior
+            if fill_gradient is None:
+                draw.line([tail_tri[0], tail_tri[1]], fill=bubble_fill, width=max(2, border_w + 2))
+
+        txt = str(shape.get("text") or shape.get("label") or "").strip()[:600]
+        if txt:
+            size_n = _clamp(_coerce_float(shape.get("size") or shape.get("font_size"), 15.0) or 15.0, 10.0, 48.0)
+            fnt = _load_font(int(round(size_n * scale)), bold=False)
+            pad_x = max(10, int(round(12 * scale)))
+            pad_y = max(8, int(round(9 * scale)))
+            wrapped = _wrap_text_lines(draw, txt, fnt, max(32, (bx2 - bx1) - pad_x * 2))
+            line_h = int(round(size_n * scale * 1.32))
+            total_h = len(wrapped) * line_h
+            cur_y = by1 + max(pad_y, ((by2 - by1) - total_h) // 2)
+            lum = 0.299 * bubble_fill[0] + 0.587 * bubble_fill[1] + 0.114 * bubble_fill[2]
+            ink = (15, 23, 42, 255) if (lum > 160 and fill_gradient is None) else (244, 247, 251, 255)
+            for ln in wrapped:
+                if cur_y + line_h > by2 - 2:
+                    break
+                if ln:
+                    tw = draw.textlength(ln, font=fnt)
+                    tx = bx1 + max(pad_x, ((bx2 - bx1) - tw) / 2.0)
+                    draw.text((tx, cur_y), ln, font=fnt, fill=ink)
+                cur_y += line_h
+        drew = True
+
+    elif raw_type == "bracket":
+        p_from = _norm_pt_to_px(shape.get("from") if shape.get("from") is not None else shape.get("start"), w, h)
+        p_to = _norm_pt_to_px(shape.get("to") if shape.get("to") is not None else shape.get("end"), w, h)
+        if p_from is not None and p_to is not None:
+            bstyle = str(shape.get("style") or "curly").strip().lower()
+            bside = str(shape.get("side") or "left").strip().lower()
+            depth_px = max(12.0 * scale, stroke_px * 3.2)
+            bpts, tip_anchor = build_bracket_polyline(p_from, p_to, style=bstyle, side=bside, depth=depth_px)
+            _draw_thick_polyline(draw, bpts, stroke_rgba, stroke_px, dashed=dashed)
+            if shape.get("label"):
+                _draw_label_pill(tip_anchor[0], tip_anchor[1], str(shape["label"]))
+            drew = True
+
+    elif raw_type == "badge_icon":
+        x_n = _coerce_float(shape.get("x"), 500.0)
+        y_n = _coerce_float(shape.get("y"), 500.0)
+        if x_n is not None and y_n is not None:
+            icon_key = str(shape.get("icon") or "check").strip().lower()
+            if icon_key not in VALID_BADGE_ICONS:
+                icon_key = "check"
+            sz_n = _clamp(_coerce_float(shape.get("size"), 28.0) or 28.0, 12.0, 96.0)
+            rad = max(10.0, (sz_n * 0.65) * scale)
+            cx_px = _clamp(x_n, 0.0, 1000.0) * w / 1000.0
+            cy_px = _clamp(y_n, 0.0, 1000.0) * h / 1000.0
+            pbox = (cx_px - rad, cy_px - rad, cx_px + rad, cy_px + rad)
+
+            bg_col = (base_rgba[0], base_rgba[1], base_rgba[2], 235)
+            ring_w = max(2, int(round(2.2 * scale)))
+            if fill_gradient is not None:
+                _fill_silhouette_with_gradient(lambda md: md.ellipse(pbox, fill=255), fallback_a=240)
+                draw.ellipse(pbox, outline=(255, 255, 255, 220), width=ring_w)
+            else:
+                draw.ellipse(pbox, fill=bg_col, outline=(255, 255, 255, 220), width=ring_w)
+
+            lum = 0.299 * base_rgba[0] + 0.587 * base_rgba[1] + 0.114 * base_rgba[2]
+            fg_col = (12, 16, 24, 255) if lum > 165 else (255, 255, 255, 255)
+            icon_w = max(2, int(round(rad * 0.22)))
+
+            if icon_key == "check":
+                chk = [
+                    (cx_px - rad * 0.44, cy_px + rad * 0.02),
+                    (cx_px - rad * 0.10, cy_px + rad * 0.36),
+                    (cx_px + rad * 0.46, cy_px - rad * 0.32),
+                ]
+                _draw_thick_polyline(draw, chk, fg_col, icon_w)
+            elif icon_key == "cross":
+                d_r = rad * 0.38
+                _draw_thick_polyline(draw, [(cx_px - d_r, cy_px - d_r), (cx_px + d_r, cy_px + d_r)], fg_col, icon_w)
+                _draw_thick_polyline(draw, [(cx_px + d_r, cy_px - d_r), (cx_px - d_r, cy_px + d_r)], fg_col, icon_w)
+            elif icon_key == "warning":
+                tri = [
+                    (cx_px, cy_px - rad * 0.50),
+                    (cx_px + rad * 0.48, cy_px + rad * 0.38),
+                    (cx_px - rad * 0.48, cy_px + rad * 0.38),
+                ]
+                draw.polygon(tri, outline=fg_col, width=max(2, int(round(icon_w * 0.75))))
+                _draw_thick_polyline(draw, [(cx_px, cy_px - rad * 0.20), (cx_px, cy_px + rad * 0.10)], fg_col, max(2, int(round(icon_w * 0.8))))
+                dr = max(1.5, rad * 0.09)
+                draw.ellipse((cx_px - dr, cy_px + rad * 0.22 - dr, cx_px + dr, cy_px + rad * 0.22 + dr), fill=fg_col)
+            elif icon_key == "star":
+                s_pts_n = star_polygon_points(0.0, 0.0, rad * 0.56, rad * 0.25, sides=5)
+                s_pts = [(cx_px + p[0], cy_px + p[1]) for p in s_pts_n]
+                # Recompute directly around center so clamping in star_polygon_points doesn't clip negative coords
+                s_pts = []
+                rot = math.radians(-90.0)
+                for i in range(10):
+                    r_v = rad * 0.56 if i % 2 == 0 else rad * 0.25
+                    a_v = rot + (math.pi * i) / 5.0
+                    s_pts.append((cx_px + r_v * math.cos(a_v), cy_px + r_v * math.sin(a_v)))
+                draw.polygon(s_pts, fill=fg_col)
+            elif icon_key == "pin":
+                pr = rad * 0.28
+                draw.ellipse((cx_px - pr, cy_px - rad * 0.42, cx_px + pr, cy_px - rad * 0.42 + pr * 2), fill=fg_col)
+                _draw_thick_polyline(draw, [(cx_px, cy_px - rad * 0.02), (cx_px, cy_px + rad * 0.48)], fg_col, max(2, int(round(icon_w * 0.8))))
+            else:
+                # Digits "1".."9"
+                fnt = _load_font(int(round(rad * 1.18)), bold=True)
+                bbox = draw.textbbox((0, 0), icon_key, font=fnt)
+                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                draw.text((cx_px - tw / 2.0 - bbox[0], cy_px - th / 2.0 - bbox[1]), icon_key, font=fnt, fill=fg_col)
+
+            if shape.get("label"):
+                _draw_label_pill(cx_px, cy_px - rad, str(shape["label"]))
             drew = True
 
     elif raw_type == "text":
@@ -677,7 +1239,6 @@ def _render_shape_onto_rgba(
                     width=max(1, int(round(1.5 * scale))),
                 )
             else:
-                # Subtle contrast shadow for crisp readability
                 draw.text((tx + 1, ty + 1 - bbox[1]), txt, font=fnt, fill=(0, 0, 0, 175))
             text_fill = (base_rgba[0], base_rgba[1], base_rgba[2], 255)
             draw.text((tx, ty - bbox[1]), txt, font=fnt, fill=text_fill)
@@ -722,7 +1283,6 @@ def _render_shape_onto_rgba(
             by2 = min(h - 4, by1 + box_h)
             cr_px = int(round(_clamp(_coerce_float(shape.get("corner_radius"), 10.0) or 10.0, 0.0, 32.0) * scale))
 
-            # Palette per box_style
             explicit_color = shape.get("color") is not None or shape.get("text_color") is not None
             if box_style == "paper":
                 bg_rgba = (255, 255, 255, 242)
@@ -744,7 +1304,7 @@ def _render_shape_onto_rgba(
                 border_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], 235)
                 ink_rgba = (248, 250, 252, 255)
                 title_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], 255)
-            else:  # glass
+            else:
                 bg_rgba = (8, 12, 20, 224)
                 border_rgba = (base_rgba[0], base_rgba[1], base_rgba[2], 160)
                 ink_rgba = (244, 247, 251, 255)
@@ -788,6 +1348,31 @@ def _render_shape_onto_rgba(
     if not drew:
         return False
 
+    # Post-processing: Pencil graphite grain, Rotation, Opacity, Drop Shadow, Neon glow
+    if brush == "pencil" and raw_type not in ("text", "textbox"):
+        layer = _apply_pencil_grain(layer)
+
+    if abs(rotation_deg % 360.0) > 0.05:
+        lbbox = layer.getbbox()
+        if lbbox is not None:
+            rcx = (lbbox[0] + lbbox[2]) / 2.0
+            rcy = (lbbox[1] + lbbox[3]) / 2.0
+            layer = layer.rotate(-rotation_deg, resample=Image.Resampling.BICUBIC, center=(rcx, rcy))
+
+    if opacity_val < 0.999:
+        r_ch, g_ch, b_ch, a_ch = layer.split()
+        a_ch = a_ch.point(lambda v: int(round(v * opacity_val)))
+        layer = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
+
+    if use_shadow:
+        sh_off = max(2, int(round(4.0 * scale)))
+        a_sh = layer.split()[3]
+        shadow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        sh_fill = Image.new("RGBA", (w, h), (0, 0, 0, 145))
+        shadow_layer.paste(sh_fill, (sh_off, sh_off), mask=a_sh)
+        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=max(2.0, 3.2 * scale)))
+        canvas.alpha_composite(shadow_layer)
+
     if brush == "neon" and raw_type not in ("text", "textbox"):
         glow = layer.filter(ImageFilter.GaussianBlur(radius=max(2.0, stroke_px * 0.9)))
         canvas.alpha_composite(glow)
@@ -796,6 +1381,88 @@ def _render_shape_onto_rgba(
     else:
         canvas.alpha_composite(layer)
     return True
+
+
+def _apply_raster_eraser_stroke(
+    cur_rgb: Image.Image,
+    original_rgb: Image.Image | None,
+    shape: dict[str, Any],
+) -> Image.Image:
+    """Restores original pixels along an eraser stroke mask when no vector layers matched."""
+    if original_rgb is None:
+        return cur_rgb
+    w, h = cur_rgb.size
+    orig_fit = original_rgb if original_rgb.size == (w, h) else original_rgb.resize((w, h), Image.Resampling.LANCZOS)
+    mask = Image.new("L", (w, h), 0)
+    md = ImageDraw.Draw(mask)
+    scale = max(0.55, min(w, h) / 600.0)
+    sw_norm = _clamp(_coerce_float(shape.get("stroke_width"), 18.0) or 18.0, 4.0, 80.0)
+    rad = max(4, int(round(sw_norm * scale)))
+
+    raw_pts = shape.get("points")
+    pts_px: list[tuple[float, float]] = []
+    if isinstance(raw_pts, list):
+        for p in raw_pts[:MAX_DRAW_POINTS]:
+            conv = _norm_pt_to_px(p, w, h)
+            if conv is not None:
+                pts_px.append(conv)
+    elif shape.get("x") is not None and shape.get("y") is not None:
+        conv = _norm_pt_to_px([shape["x"], shape["y"]], w, h)
+        if conv is not None:
+            pts_px.append(conv)
+
+    if not pts_px:
+        return cur_rgb
+    if len(pts_px) == 1:
+        px, py = pts_px[0]
+        md.ellipse((px - rad, py - rad, px + rad, py + rad), fill=255)
+    else:
+        md.line(pts_px, fill=255, width=rad * 2, joint="curve")
+        for px, py in pts_px:
+            md.ellipse((px - rad, py - rad, px + rad, py + rad), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=1.5))
+    return Image.composite(orig_fit.convert("RGB"), cur_rgb.convert("RGB"), mask)
+
+
+def render_vector_layers_onto_image(
+    base_rgb: Image.Image,
+    shapes: list[dict[str, Any]],
+    *,
+    default_brush: str = "marker",
+) -> tuple[Image.Image, int]:
+    """
+    Phase 1: Renders vector draw layers onto a 2x supersampled RGBA buffer (clamped to max
+    3200px edge for speed) and downsamples via LANCZOS for razor-sharp anti-aliased strokes,
+    arrows, Bézier curves, polygons, callouts, and circles.
+    Returns `(composited_rgb_image, drawn_shape_count)`.
+    """
+    if not shapes:
+        return base_rgb.convert("RGB"), 0
+    w, h = base_rgb.size
+    max_edge = max(1, w, h)
+    ss = 2.0 if (max_edge * 2 <= MAX_SUPERSAMPLE_EDGE_PX) else max(1.0, MAX_SUPERSAMPLE_EDGE_PX / float(max_edge))
+    ss_w = max(1, int(round(w * ss)))
+    ss_h = max(1, int(round(h * ss)))
+
+    vec_buf = Image.new("RGBA", (ss_w, ss_h), (0, 0, 0, 0))
+    drawn_count = 0
+    for sh in shapes[:MAX_DRAW_SHAPES]:
+        if not isinstance(sh, dict):
+            continue
+        if _render_shape_onto_rgba(vec_buf, sh, default_brush=default_brush, render_scale=ss):
+            drawn_count += 1
+
+    if drawn_count == 0:
+        return base_rgb.convert("RGB"), 0
+
+    if (ss_w, ss_h) != (w, h):
+        vec_layer = vec_buf.resize((w, h), Image.Resampling.LANCZOS)
+    else:
+        vec_layer = vec_buf
+
+    out = base_rgb.convert("RGBA")
+    out.alpha_composite(vec_layer)
+    return out.convert("RGB"), drawn_count
 
 
 def _apply_caption_bar(img: Image.Image, op: dict[str, Any]) -> tuple[Image.Image, str | None]:
@@ -889,12 +1556,9 @@ def _apply_crop(img: Image.Image, op: dict[str, Any]) -> tuple[Image.Image, str 
 def _apply_warmth(img: Image.Image, amount: float) -> Image.Image:
     amt = _clamp(amount, -1.0, 1.0)
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
-    r_mul = 1.0 + amt * 0.24
-    g_mul = 1.0 + amt * 0.06
-    b_mul = 1.0 - amt * 0.24
-    arr[:, :, 0] *= r_mul
-    arr[:, :, 1] *= g_mul
-    arr[:, :, 2] *= b_mul
+    arr[:, :, 0] *= 1.0 + amt * 0.24
+    arr[:, :, 1] *= 1.0 + amt * 0.06
+    arr[:, :, 2] *= 1.0 - amt * 0.24
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
 
 
@@ -947,14 +1611,228 @@ def _apply_pixelate_image(img: Image.Image, block_size: int) -> Image.Image:
     return small.resize((w, h), Image.Resampling.NEAREST)
 
 
+def _extract_draw_shapes_from_op(raw_op: dict[str, Any], default_brush: str) -> tuple[list[dict[str, Any]], str]:
+    """Extracts normalized shape dicts from a draw operation dict."""
+    op_name = str(
+        raw_op.get("op")
+        or raw_op.get("operation")
+        or raw_op.get("action")
+        or raw_op.get("type")
+        or ""
+    ).strip().lower()
+    brush_ctx = _normalize_brush(raw_op.get("brush"), fallback=default_brush)
+    raw_shapes: list[dict[str, Any]] = []
+    if op_name == "draw":
+        inner = raw_op.get("shapes")
+        if isinstance(inner, list):
+            raw_shapes = [s for s in inner[:MAX_DRAW_SHAPES] if isinstance(s, dict)]
+        elif isinstance(raw_op.get("shape"), dict):
+            raw_shapes = [raw_op["shape"]]
+        elif raw_op.get("type") or raw_op.get("kind"):
+            raw_shapes = [raw_op]
+    else:
+        sh_copy = dict(raw_op)
+        sh_copy.setdefault("type", op_name)
+        raw_shapes = [sh_copy]
+
+    normalized: list[dict[str, Any]] = []
+    for idx, sh in enumerate(raw_shapes[:MAX_DRAW_SHAPES]):
+        nsh = normalize_canvas_shape(sh, default_brush=brush_ctx, stagger_index=idx)
+        if nsh is not None:
+            normalized.append(nsh)
+    return normalized, brush_ctx
+
+
+def _apply_single_raster_op(cur: Image.Image, op_name: str, raw_op: dict[str, Any]) -> tuple[Image.Image, str | None]:
+    """Applies one non-draw raster/geometry/filter operation to an RGB image."""
+    if op_name == "caption":
+        return _apply_caption_bar(cur, raw_op)
+
+    if op_name == "crop":
+        return _apply_crop(cur, raw_op)
+
+    if op_name == "rotate":
+        deg = _coerce_float(raw_op.get("degrees") if raw_op.get("degrees") is not None else raw_op.get("angle"), 90.0)
+        if deg is not None:
+            expand = _coerce_bool(raw_op.get("expand"), True)
+            bg = _parse_color_rgba(raw_op.get("bg_color"), default=(0, 0, 0, 255))[:3]
+            return cur.rotate(-deg, resample=Image.Resampling.BICUBIC, expand=expand, fillcolor=bg), f"rotate ({deg:g}°)"
+        return cur, None
+
+    if op_name == "flip":
+        direction = str(raw_op.get("direction") or raw_op.get("axis") or "horizontal").strip().lower()
+        if direction in ("vertical", "v", "y"):
+            return ImageOps.flip(cur), "flip (vertical)"
+        return ImageOps.mirror(cur), "flip (horizontal)"
+
+    if op_name == "resize":
+        scale_in = _coerce_float(raw_op.get("scale"))
+        w_in = _coerce_int(raw_op.get("width"))
+        h_in = _coerce_int(raw_op.get("height"))
+        nw, nh = cur.size
+        if scale_in is not None and w_in is None and h_in is None:
+            sc = _clamp(scale_in, 0.1, 4.0)
+            nw = max(32, min(4096, int(round(cur.width * sc))))
+            nh = max(32, min(4096, int(round(cur.height * sc))))
+        elif w_in is not None and h_in is not None:
+            nw = max(32, min(4096, w_in))
+            nh = max(32, min(4096, h_in))
+        elif w_in is not None:
+            nw = max(32, min(4096, w_in))
+            nh = max(32, min(4096, int(round(cur.height * (nw / max(1, cur.width))))))
+        elif h_in is not None:
+            nh = max(32, min(4096, h_in))
+            nw = max(32, min(4096, int(round(cur.width * (nh / max(1, cur.height))))))
+        if (nw, nh) != cur.size:
+            return cur.resize((nw, nh), Image.Resampling.LANCZOS), f"resize ({nw}x{nh})"
+        return cur, None
+
+    if op_name == "border":
+        bw = int(_clamp(_coerce_float(raw_op.get("width") or raw_op.get("size"), 16.0) or 16.0, 1, 200))
+        col = _parse_color_rgba(raw_op.get("color"), default=(240, 180, 76, 255))[:3]
+        return ImageOps.expand(cur, border=bw, fill=col), f"border ({bw}px)"
+
+    if op_name == "brightness":
+        delta = _coerce_float(raw_op.get("delta"))
+        raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"))
+        factor = (1.0 + delta) if (raw_f is None and delta is not None) else (raw_f if raw_f is not None else 1.2)
+        factor = _clamp(factor, 0.1, 3.0)
+        return ImageEnhance.Brightness(cur).enhance(factor), f"brightness ({factor:.2f})"
+
+    if op_name == "contrast":
+        delta = _coerce_float(raw_op.get("delta"))
+        raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"))
+        factor = (1.0 + delta) if (raw_f is None and delta is not None) else (raw_f if raw_f is not None else 1.25)
+        factor = _clamp(factor, 0.1, 3.0)
+        return ImageEnhance.Contrast(cur).enhance(factor), f"contrast ({factor:.2f})"
+
+    if op_name in ("saturation", "color"):
+        delta = _coerce_float(raw_op.get("delta"))
+        raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"))
+        factor = (1.0 + delta) if (raw_f is None and delta is not None) else (raw_f if raw_f is not None else 1.3)
+        factor = _clamp(factor, 0.0, 3.0)
+        return ImageEnhance.Color(cur).enhance(factor), f"saturation ({factor:.2f})"
+
+    if op_name in ("warmth", "temperature"):
+        raw_v = _coerce_float(raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value") if raw_op.get("value") is not None else raw_op.get("factor"), 0.25)
+        amt = float(raw_v if raw_v is not None else 0.25)
+        if amt > 1.0:
+            amt = amt - 1.0
+        return _apply_warmth(cur, amt), f"warmth ({amt:+.2f})"
+
+    if op_name in ("sharpness", "sharpen"):
+        raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"), 1.8)
+        factor = _clamp(raw_f if raw_f is not None else 1.8, 0.0, 4.0)
+        return ImageEnhance.Sharpness(cur).enhance(factor), f"sharpness ({factor:.2f})"
+
+    if op_name in ("auto_enhance", "enhance"):
+        out = ImageOps.autocontrast(cur, cutoff=1)
+        out = ImageEnhance.Contrast(out).enhance(1.08)
+        out = ImageEnhance.Color(out).enhance(1.08)
+        out = ImageEnhance.Sharpness(out).enhance(1.15)
+        return out, "auto_enhance"
+
+    if op_name in ("grayscale", "greyscale", "bw", "black_and_white"):
+        return ImageOps.grayscale(cur).convert("RGB"), "grayscale"
+
+    if op_name == "sepia":
+        strength = _clamp(_coerce_float(raw_op.get("strength") or raw_op.get("intensity"), 1.0) or 1.0, 0.0, 1.0)
+        return _apply_sepia(cur, strength), "sepia"
+
+    if op_name in ("invert", "negative"):
+        return ImageOps.invert(cur), "invert"
+
+    if op_name in ("blur", "gaussian_blur"):
+        radius = _clamp(_coerce_float(raw_op.get("radius") or raw_op.get("strength"), 4.0) or 4.0, 0.5, 40.0)
+        return cur.filter(ImageFilter.GaussianBlur(radius=radius)), f"blur (r={radius:g})"
+
+    if op_name in ("pixelate", "mosaic"):
+        bs = int(_clamp(_coerce_float(raw_op.get("block_size") or raw_op.get("size") or raw_op.get("strength"), 12.0) or 12.0, 2, 80))
+        return _apply_pixelate_image(cur, bs), f"pixelate ({bs}px)"
+
+    if op_name == "posterize":
+        bits = int(_clamp(_coerce_float(raw_op.get("bits") or raw_op.get("levels"), 3.0) or 3.0, 1, 6))
+        return ImageOps.posterize(cur, bits), f"posterize ({bits} bits)"
+
+    if op_name == "vignette":
+        strength = _clamp(_coerce_float(raw_op.get("strength") or raw_op.get("intensity"), 0.55) or 0.55, 0.05, 1.0)
+        return _apply_vignette(cur, strength), "vignette"
+
+    if op_name in ("sketch", "pencil_sketch"):
+        return _apply_sketch(cur), "sketch"
+
+    if op_name in ("edge_detect", "edges", "find_edges"):
+        out = cur.filter(ImageFilter.FIND_EDGES)
+        out = ImageEnhance.Contrast(out).enhance(1.35)
+        return out, "edge_detect"
+
+    if op_name == "blur_region":
+        pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
+        if pbox is not None:
+            radius = _clamp(_coerce_float(raw_op.get("radius") or raw_op.get("strength"), 18.0) or 18.0, 2.0, 60.0)
+            out = cur.copy()
+            sub = out.crop(pbox).filter(ImageFilter.GaussianBlur(radius=radius))
+            out.paste(sub, pbox[:2])
+            return out, "blur_region"
+        return cur, None
+
+    if op_name == "pixelate_region":
+        pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
+        if pbox is not None:
+            bs = int(_clamp(_coerce_float(raw_op.get("block_size") or raw_op.get("size"), 16.0) or 16.0, 3, 80))
+            out = cur.copy()
+            sub = _apply_pixelate_image(out.crop(pbox), bs)
+            out.paste(sub, pbox[:2])
+            return out, "pixelate_region"
+        return cur, None
+
+    if op_name == "redact_region":
+        pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
+        if pbox is not None:
+            out = cur.copy()
+            col = _parse_color_rgba(raw_op.get("color"), default=(10, 12, 16, 255))[:3]
+            draw = ImageDraw.Draw(out)
+            draw.rectangle(pbox, fill=col)
+            lbl = str(raw_op.get("label") or "").strip()[:48]
+            if lbl:
+                fnt = _load_font(max(11, min(32, (pbox[3] - pbox[1]) // 2)), bold=True)
+                bbox = draw.textbbox((0, 0), lbl, font=fnt)
+                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                tx = (pbox[0] + pbox[2] - tw) / 2.0
+                ty = (pbox[1] + pbox[3] - th) / 2.0 - bbox[1]
+                draw.text((tx, ty), lbl, font=fnt, fill=(244, 245, 247))
+            return out, "redact_region"
+        return cur, None
+
+    if op_name == "spotlight_region":
+        pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
+        if pbox is not None:
+            dim = _clamp(_coerce_float(raw_op.get("dim") or raw_op.get("opacity"), 0.62) or 0.62, 0.1, 0.95)
+            outside_blur = _clamp(_coerce_float(raw_op.get("blur_outside"), 2.0) or 0.0, 0.0, 20.0)
+            bg_img = cur.filter(ImageFilter.GaussianBlur(radius=outside_blur)) if outside_blur > 0.2 else cur.copy()
+            bg_img = ImageEnhance.Brightness(bg_img).enhance(1.0 - dim)
+            spot = cur.crop(pbox)
+            bg_img.paste(spot, pbox[:2])
+            border_w = int(_clamp(_coerce_float(raw_op.get("border_width"), 3.0) or 3.0, 0, 20))
+            if border_w > 0:
+                bcol = _parse_color_rgba(raw_op.get("border_color") or raw_op.get("color"), default=(240, 180, 76, 255))[:3]
+                ImageDraw.Draw(bg_img).rectangle(pbox, outline=bcol, width=border_w)
+            return bg_img, "spotlight_region"
+        return cur, None
+
+    return cur, None
+
+
 def apply_image_operations(
     img: Image.Image,
     operations: list[dict[str, Any]],
     default_brush: str = "marker",
+    *,
+    original_img: Image.Image | None = None,
 ) -> tuple[Image.Image, list[str]]:
     """
-    Applies a list of declarative image editing & drawing operations cleanly using Pillow + NumPy.
-    Returns (edited_rgb_image, applied_operation_descriptions).
+    Applies a list of declarative image editing & 2x-AA drawing operations cleanly using Pillow + NumPy.
+    Returns `(edited_rgb_image, applied_operation_descriptions)`.
     """
     cur = img.convert("RGB")
     applied: list[str] = []
@@ -972,256 +1850,122 @@ def apply_image_operations(
         if not op_name:
             continue
 
-        # --- Drawing ---
         if op_name == "draw" or op_name in _DRAW_SHAPE_OPS:
-            brush_ctx = _normalize_brush(raw_op.get("brush"), fallback=default_brush)
-            shapes: list[dict[str, Any]] = []
-            if op_name == "draw":
-                raw_shapes = raw_op.get("shapes")
-                if isinstance(raw_shapes, list):
-                    shapes = [s for s in raw_shapes[:MAX_DRAW_SHAPES] if isinstance(s, dict)]
-                elif isinstance(raw_op.get("shape"), dict):
-                    shapes = [raw_op["shape"]]
-                elif raw_op.get("type") or raw_op.get("kind"):
-                    shapes = [raw_op]
-            else:
-                sh_copy = dict(raw_op)
-                sh_copy.setdefault("type", op_name)
-                shapes = [sh_copy]
-
+            shapes, brush_ctx = _extract_draw_shapes_from_op(raw_op, default_brush)
             if shapes:
-                rgba = cur.convert("RGBA")
+                eraser_shapes = [s for s in shapes if s.get("brush") == "eraser"]
+                normal_shapes = [s for s in shapes if s.get("brush") != "eraser"]
                 drawn_count = 0
-                for sh in shapes:
-                    if _render_shape_onto_rgba(rgba, sh, default_brush=brush_ctx):
-                        drawn_count += 1
+                if normal_shapes:
+                    cur, drawn_count = render_vector_layers_onto_image(cur, normal_shapes, default_brush=brush_ctx)
+                for esh in eraser_shapes:
+                    cur = _apply_raster_eraser_stroke(cur, original_img, esh)
+                    drawn_count += 1
                 if drawn_count > 0:
-                    cur = rgba.convert("RGB")
                     applied.append(f"draw ({drawn_count} shape{'s' if drawn_count != 1 else ''})")
             continue
 
-        # --- Caption ---
-        if op_name == "caption":
-            cur, desc = _apply_caption_bar(cur, raw_op)
-            if desc:
-                applied.append(desc)
-            continue
-
-        # --- Geometry ---
-        if op_name == "crop":
-            cur, desc = _apply_crop(cur, raw_op)
-            if desc:
-                applied.append(desc)
-            continue
-
-        if op_name == "rotate":
-            deg = _coerce_float(raw_op.get("degrees") if raw_op.get("degrees") is not None else raw_op.get("angle"), 90.0)
-            if deg is not None:
-                expand = _coerce_bool(raw_op.get("expand"), True)
-                bg = _parse_color_rgba(raw_op.get("bg_color"), default=(0, 0, 0, 255))[:3]
-                # Positive degrees rotates clockwise (natural user expectation for Rotate 90 deg)
-                cur = cur.rotate(-deg, resample=Image.Resampling.BICUBIC, expand=expand, fillcolor=bg)
-                applied.append(f"rotate ({deg:g}°)")
-            continue
-
-        if op_name == "flip":
-            direction = str(raw_op.get("direction") or raw_op.get("axis") or "horizontal").strip().lower()
-            if direction in ("vertical", "v", "y"):
-                cur = ImageOps.flip(cur)
-                applied.append("flip (vertical)")
-            else:
-                cur = ImageOps.mirror(cur)
-                applied.append("flip (horizontal)")
-            continue
-
-        if op_name == "resize":
-            scale_in = _coerce_float(raw_op.get("scale"))
-            w_in = _coerce_int(raw_op.get("width"))
-            h_in = _coerce_int(raw_op.get("height"))
-            nw, nh = cur.size
-            if scale_in is not None and w_in is None and h_in is None:
-                sc = _clamp(scale_in, 0.1, 4.0)
-                nw = max(32, min(4096, int(round(cur.width * sc))))
-                nh = max(32, min(4096, int(round(cur.height * sc))))
-            elif w_in is not None and h_in is not None:
-                nw = max(32, min(4096, w_in))
-                nh = max(32, min(4096, h_in))
-            elif w_in is not None:
-                nw = max(32, min(4096, w_in))
-                nh = max(32, min(4096, int(round(cur.height * (nw / max(1, cur.width))))))
-            elif h_in is not None:
-                nh = max(32, min(4096, h_in))
-                nw = max(32, min(4096, int(round(cur.width * (nh / max(1, cur.height))))))
-            if (nw, nh) != cur.size:
-                cur = cur.resize((nw, nh), Image.Resampling.LANCZOS)
-                applied.append(f"resize ({nw}x{nh})")
-            continue
-
-        if op_name == "border":
-            bw = int(_clamp(_coerce_float(raw_op.get("width") or raw_op.get("size"), 16.0) or 16.0, 1, 200))
-            col = _parse_color_rgba(raw_op.get("color"), default=(240, 180, 76, 255))[:3]
-            cur = ImageOps.expand(cur, border=bw, fill=col)
-            applied.append(f"border ({bw}px)")
-            continue
-
-        # --- Color & Tone ---
-        if op_name == "brightness":
-            delta = _coerce_float(raw_op.get("delta"))
-            raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"))
-            factor = (1.0 + delta) if (raw_f is None and delta is not None) else (raw_f if raw_f is not None else 1.2)
-            factor = _clamp(factor, 0.1, 3.0)
-            cur = ImageEnhance.Brightness(cur).enhance(factor)
-            applied.append(f"brightness ({factor:.2f})")
-            continue
-
-        if op_name == "contrast":
-            delta = _coerce_float(raw_op.get("delta"))
-            raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"))
-            factor = (1.0 + delta) if (raw_f is None and delta is not None) else (raw_f if raw_f is not None else 1.25)
-            factor = _clamp(factor, 0.1, 3.0)
-            cur = ImageEnhance.Contrast(cur).enhance(factor)
-            applied.append(f"contrast ({factor:.2f})")
-            continue
-
-        if op_name in ("saturation", "color"):
-            delta = _coerce_float(raw_op.get("delta"))
-            raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"))
-            factor = (1.0 + delta) if (raw_f is None and delta is not None) else (raw_f if raw_f is not None else 1.3)
-            factor = _clamp(factor, 0.0, 3.0)
-            cur = ImageEnhance.Color(cur).enhance(factor)
-            applied.append(f"saturation ({factor:.2f})")
-            continue
-
-        if op_name in ("warmth", "temperature"):
-            raw_v = _coerce_float(raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value") if raw_op.get("value") is not None else raw_op.get("factor"), 0.25)
-            amt = float(raw_v if raw_v is not None else 0.25)
-            if amt > 1.0:
-                amt = amt - 1.0
-            cur = _apply_warmth(cur, amt)
-            applied.append(f"warmth ({amt:+.2f})")
-            continue
-
-        if op_name in ("sharpness", "sharpen"):
-            raw_f = _coerce_float(raw_op.get("factor") if raw_op.get("factor") is not None else raw_op.get("amount") if raw_op.get("amount") is not None else raw_op.get("value"), 1.8)
-            factor = _clamp(raw_f if raw_f is not None else 1.8, 0.0, 4.0)
-            cur = ImageEnhance.Sharpness(cur).enhance(factor)
-            applied.append(f"sharpness ({factor:.2f})")
-            continue
-
-        if op_name in ("auto_enhance", "enhance"):
-            cur = ImageOps.autocontrast(cur, cutoff=1)
-            cur = ImageEnhance.Contrast(cur).enhance(1.08)
-            cur = ImageEnhance.Color(cur).enhance(1.08)
-            cur = ImageEnhance.Sharpness(cur).enhance(1.15)
-            applied.append("auto_enhance")
-            continue
-
-        # --- Filters ---
-        if op_name in ("grayscale", "greyscale", "bw", "black_and_white"):
-            cur = ImageOps.grayscale(cur).convert("RGB")
-            applied.append("grayscale")
-            continue
-
-        if op_name == "sepia":
-            strength = _clamp(_coerce_float(raw_op.get("strength") or raw_op.get("intensity"), 1.0) or 1.0, 0.0, 1.0)
-            cur = _apply_sepia(cur, strength)
-            applied.append("sepia")
-            continue
-
-        if op_name in ("invert", "negative"):
-            cur = ImageOps.invert(cur)
-            applied.append("invert")
-            continue
-
-        if op_name in ("blur", "gaussian_blur"):
-            radius = _clamp(_coerce_float(raw_op.get("radius") or raw_op.get("strength"), 4.0) or 4.0, 0.5, 40.0)
-            cur = cur.filter(ImageFilter.GaussianBlur(radius=radius))
-            applied.append(f"blur (r={radius:g})")
-            continue
-
-        if op_name in ("pixelate", "mosaic"):
-            bs = int(_clamp(_coerce_float(raw_op.get("block_size") or raw_op.get("size") or raw_op.get("strength"), 12.0) or 12.0, 2, 80))
-            cur = _apply_pixelate_image(cur, bs)
-            applied.append(f"pixelate ({bs}px)")
-            continue
-
-        if op_name == "posterize":
-            bits = int(_clamp(_coerce_float(raw_op.get("bits") or raw_op.get("levels"), 3.0) or 3.0, 1, 6))
-            cur = ImageOps.posterize(cur, bits)
-            applied.append(f"posterize ({bits} bits)")
-            continue
-
-        if op_name == "vignette":
-            strength = _clamp(_coerce_float(raw_op.get("strength") or raw_op.get("intensity"), 0.55) or 0.55, 0.05, 1.0)
-            cur = _apply_vignette(cur, strength)
-            applied.append("vignette")
-            continue
-
-        if op_name in ("sketch", "pencil_sketch"):
-            cur = _apply_sketch(cur)
-            applied.append("sketch")
-            continue
-
-        if op_name in ("edge_detect", "edges", "find_edges"):
-            cur = cur.filter(ImageFilter.FIND_EDGES)
-            cur = ImageEnhance.Contrast(cur).enhance(1.35)
-            applied.append("edge_detect")
-            continue
-
-        # --- Privacy & Focus Regions (0..1000 [x1, y1, x2, y2]) ---
-        if op_name == "blur_region":
-            pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
-            if pbox is not None:
-                radius = _clamp(_coerce_float(raw_op.get("radius") or raw_op.get("strength"), 18.0) or 18.0, 2.0, 60.0)
-                sub = cur.crop(pbox).filter(ImageFilter.GaussianBlur(radius=radius))
-                cur.paste(sub, pbox[:2])
-                applied.append("blur_region")
-            continue
-
-        if op_name == "pixelate_region":
-            pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
-            if pbox is not None:
-                bs = int(_clamp(_coerce_float(raw_op.get("block_size") or raw_op.get("size"), 16.0) or 16.0, 3, 80))
-                sub = _apply_pixelate_image(cur.crop(pbox), bs)
-                cur.paste(sub, pbox[:2])
-                applied.append("pixelate_region")
-            continue
-
-        if op_name == "redact_region":
-            pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
-            if pbox is not None:
-                col = _parse_color_rgba(raw_op.get("color"), default=(10, 12, 16, 255))[:3]
-                draw = ImageDraw.Draw(cur)
-                draw.rectangle(pbox, fill=col)
-                lbl = str(raw_op.get("label") or "").strip()[:48]
-                if lbl:
-                    fnt = _load_font(max(11, min(32, (pbox[3] - pbox[1]) // 2)), bold=True)
-                    bbox = draw.textbbox((0, 0), lbl, font=fnt)
-                    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-                    tx = (pbox[0] + pbox[2] - tw) / 2.0
-                    ty = (pbox[1] + pbox[3] - th) / 2.0 - bbox[1]
-                    draw.text((tx, ty), lbl, font=fnt, fill=(244, 245, 247))
-                applied.append("redact_region")
-            continue
-
-        if op_name == "spotlight_region":
-            pbox = _resolve_pixel_box(raw_op, cur.width, cur.height)
-            if pbox is not None:
-                dim = _clamp(_coerce_float(raw_op.get("dim") or raw_op.get("opacity"), 0.62) or 0.62, 0.1, 0.95)
-                outside_blur = _clamp(_coerce_float(raw_op.get("blur_outside"), 2.0) or 0.0, 0.0, 20.0)
-                bg_img = cur.filter(ImageFilter.GaussianBlur(radius=outside_blur)) if outside_blur > 0.2 else cur.copy()
-                bg_img = ImageEnhance.Brightness(bg_img).enhance(1.0 - dim)
-                spot = cur.crop(pbox)
-                bg_img.paste(spot, pbox[:2])
-                border_w = int(_clamp(_coerce_float(raw_op.get("border_width"), 3.0) or 3.0, 0, 20))
-                if border_w > 0:
-                    bcol = _parse_color_rgba(raw_op.get("border_color") or raw_op.get("color"), default=(240, 180, 76, 255))[:3]
-                    ImageDraw.Draw(bg_img).rectangle(pbox, outline=bcol, width=border_w)
-                cur = bg_img
-                applied.append("spotlight_region")
-            continue
+        cur, desc = _apply_single_raster_op(cur, op_name, raw_op)
+        if desc:
+            applied.append(desc)
 
     return cur, applied
+
+
+def _apply_layered_operations_sync(
+    raster_base: Image.Image,
+    vector_layers: list[dict[str, Any]],
+    original_img: Image.Image,
+    operations: list[dict[str, Any]],
+    default_brush: str = "marker",
+) -> tuple[Image.Image, list[dict[str, Any]], list[str]]:
+    """
+    Phase 2 Non-Destructive Layer Engine:
+      - `draw` ops append normalized shapes with semantic IDs into `vector_layers`.
+      - `eraser` brush strokes remove intersecting vector shapes first; if none intersect,
+        they flatten & restore original raster pixels along the eraser stroke.
+      - Raster/geometry/filter ops automatically flatten `vector_layers` into `raster_base`,
+        clear `vector_layers`, and apply the raster op cleanly.
+    """
+    cur_raster = raster_base.convert("RGB")
+    cur_vectors = [copy.deepcopy(v) for v in vector_layers]
+    applied: list[str] = []
+
+    for raw_op in (operations or [])[:MAX_OPERATIONS_PER_CALL]:
+        if not isinstance(raw_op, dict):
+            continue
+        op_name = str(
+            raw_op.get("op")
+            or raw_op.get("operation")
+            or raw_op.get("action")
+            or raw_op.get("type")
+            or ""
+        ).strip().lower()
+        if not op_name:
+            continue
+
+        if op_name == "draw" or op_name in _DRAW_SHAPE_OPS:
+            shapes, _brush_ctx = _extract_draw_shapes_from_op(raw_op, default_brush)
+            if not shapes:
+                continue
+            added_count = 0
+            erased_count = 0
+            existing_ids = {str(s.get("id") or "") for s in cur_vectors}
+
+            for sh in shapes:
+                if sh.get("brush") == "eraser":
+                    probe_pts: list[tuple[float, float]] = []
+                    if isinstance(sh.get("points"), list):
+                        for p in sh["points"]:
+                            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                                px, py = _coerce_float(p[0]), _coerce_float(p[1])
+                                if px is not None and py is not None:
+                                    probe_pts.append((px, py))
+                    elif sh.get("x") is not None and sh.get("y") is not None:
+                        px, py = _coerce_float(sh.get("x")), _coerce_float(sh.get("y"))
+                        if px is not None and py is not None:
+                            probe_pts.append((px, py))
+
+                    erase_r = max(18.0, (_coerce_float(sh.get("stroke_width"), 18.0) or 18.0) * 1.4)
+                    kept_vecs: list[dict[str, Any]] = []
+                    hit_any = False
+                    for existing_sh in cur_vectors:
+                        if any(point_near_shape_norm(existing_sh, px, py, radius=erase_r) for px, py in probe_pts):
+                            hit_any = True
+                            erased_count += 1
+                        else:
+                            kept_vecs.append(existing_sh)
+                    if hit_any:
+                        cur_vectors = kept_vecs
+                    else:
+                        if cur_vectors:
+                            cur_raster, _ = render_vector_layers_onto_image(cur_raster, cur_vectors)
+                            cur_vectors = []
+                        cur_raster = _apply_raster_eraser_stroke(cur_raster, original_img, sh)
+                        erased_count += 1
+                else:
+                    if len(cur_vectors) >= MAX_DRAW_SHAPES:
+                        continue
+                    assigned = ensure_semantic_shape_ids([sh], existing_ids=existing_ids)[0]
+                    existing_ids.add(assigned["id"])
+                    cur_vectors.append(assigned)
+                    added_count += 1
+
+            if added_count > 0:
+                applied.append(f"draw ({added_count} shape{'s' if added_count != 1 else ''})")
+            if erased_count > 0:
+                applied.append(f"erase ({erased_count})")
+            continue
+
+        # Raster / geometry / filter op -> flatten existing vectors first so transforms align
+        if cur_vectors:
+            cur_raster, _ = render_vector_layers_onto_image(cur_raster, cur_vectors)
+            cur_vectors = []
+        cur_raster, desc = _apply_single_raster_op(cur_raster, op_name, raw_op)
+        if desc:
+            applied.append(desc)
+
+    return cur_raster, cur_vectors, applied
 
 
 def _extract_partial_dicts_from_truncated_json(raw: str) -> list[dict[str, Any]]:
@@ -1342,7 +2086,7 @@ def _sanitize_image_filename(raw_name: str | None) -> tuple[Path | None, str]:
 
 
 class ImageCanvasSession:
-    """In-memory editing session for a single floating Image Canvas window."""
+    """In-memory non-destructive editing session (`raster_base` + `vector_layers`) for one floating window."""
 
     def __init__(
         self,
@@ -1356,6 +2100,7 @@ class ImageCanvasSession:
         monitor_selector: str | None = None,
         region_box: list[float] | None = None,
         bounds: dict[str, Any] | None = None,
+        vector_layers: list[dict[str, Any]] | None = None,
     ) -> None:
         rgb = image.convert("RGB")
         now_ms = int(time.time() * 1000)
@@ -1367,9 +2112,12 @@ class ImageCanvasSession:
         self.monitor_selector = monitor_selector
         self.region_box = list(region_box) if region_box else None
         self.original: Image.Image = rgb.copy()
-        self.current: Image.Image = rgb.copy()
-        self.undo_stack: list[Image.Image] = []
-        self.redo_stack: list[Image.Image] = []
+        self.raster_base: Image.Image = rgb.copy()
+        self.vector_layers: list[dict[str, Any]] = ensure_semantic_shape_ids(
+            [copy.deepcopy(v) for v in (vector_layers or []) if isinstance(v, dict)]
+        )
+        self.undo_stack: list[tuple[Image.Image, list[dict[str, Any]]]] = []
+        self.redo_stack: list[tuple[Image.Image, list[dict[str, Any]]]] = []
         self.revision: int = 1
         self.bounds: dict[str, Any] = dict(
             bounds
@@ -1388,20 +2136,44 @@ class ImageCanvasSession:
         self.updated_at_ms = now_ms
         self.last_action = f"Captured from {source_detail}"
         self.last_saved_path: str | None = None
+        self._composed_cache: tuple[int, Image.Image] | None = None
         self._png_cache: tuple[int, bytes] | None = None
+        self._original_png_cache: bytes | None = None
+
+    @property
+    def current(self) -> Image.Image:
+        """Returns the composed RGB image (`raster_base` + live 2x-AA `vector_layers`), cached by revision."""
+        if not self.vector_layers:
+            return self.raster_base
+        if self._composed_cache is not None and self._composed_cache[0] == self.revision:
+            return self._composed_cache[1]
+        comp, _ = render_vector_layers_onto_image(self.raster_base, self.vector_layers)
+        self._composed_cache = (self.revision, comp)
+        return comp
 
     def push_undo_snapshot(self) -> None:
-        self.undo_stack.append(self.current.copy())
+        self.undo_stack.append((self.raster_base.copy(), copy.deepcopy(self.vector_layers)))
         if len(self.undo_stack) > MAX_HISTORY_STEPS:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
 
-    def set_image(self, new_img: Image.Image, action_label: str) -> None:
-        self.current = new_img.convert("RGB")
+    def set_state(
+        self,
+        new_raster: Image.Image,
+        new_vectors: list[dict[str, Any]],
+        action_label: str,
+    ) -> None:
+        self.raster_base = new_raster.convert("RGB")
+        self.vector_layers = ensure_semantic_shape_ids([copy.deepcopy(v) for v in new_vectors if isinstance(v, dict)])
         self.revision += 1
         self.updated_at_ms = int(time.time() * 1000)
         self.last_action = action_label[:160]
+        self._composed_cache = None
         self._png_cache = None
+
+    def set_image(self, new_img: Image.Image, action_label: str) -> None:
+        """Backward-compatible helper that replaces raster_base and clears flattened vector_layers."""
+        self.set_state(new_img, [], action_label)
 
     def png_bytes(self) -> bytes:
         if self._png_cache is not None and self._png_cache[0] == self.revision:
@@ -1412,6 +2184,14 @@ class ImageCanvasSession:
         self._png_cache = (self.revision, data)
         return data
 
+    def original_png_bytes(self) -> bytes:
+        if self._original_png_cache is not None:
+            return self._original_png_cache
+        buf = io.BytesIO()
+        self.original.save(buf, format="PNG", optimize=False)
+        self._original_png_cache = buf.getvalue()
+        return self._original_png_cache
+
     def jpeg_bytes(self, max_width: int = 1440, quality: int = 86) -> bytes:
         img = self.current
         if img.width > max_width:
@@ -1421,14 +2201,24 @@ class ImageCanvasSession:
         img.save(buf, format="JPEG", quality=quality, optimize=True)
         return buf.getvalue()
 
+    def _serialize_vector_layers_meta(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for sh in self.vector_layers:
+            item = copy.deepcopy(sh)
+            bbox = compute_shape_bbox_norm(sh)
+            if bbox is not None:
+                item["bbox"] = [round(bbox[0], 2), round(bbox[1], 2), round(bbox[2], 2), round(bbox[3], 2)]
+            out.append(item)
+        return out
+
     def to_meta(self) -> dict[str, Any]:
         return {
             "window_id": self.window_id,
             "title": self.title,
             "source": self.source,
             "source_detail": self.source_detail,
-            "width": self.current.width,
-            "height": self.current.height,
+            "width": self.raster_base.width,
+            "height": self.raster_base.height,
             "original_width": self.original.width,
             "original_height": self.original.height,
             "revision": self.revision,
@@ -1436,6 +2226,8 @@ class ImageCanvasSession:
             "can_redo": len(self.redo_stack) > 0,
             "undo_depth": len(self.undo_stack),
             "redo_depth": len(self.redo_stack),
+            "vector_layers": self._serialize_vector_layers_meta(),
+            "vector_count": len(self.vector_layers),
             "bounds": dict(self.bounds),
             "last_action": self.last_action,
             "last_saved_path": self.last_saved_path,
@@ -1474,7 +2266,6 @@ class ImageCanvasManager:
                 return self._sessions[self._active_window_id]
             if not self._sessions:
                 return None
-            # Most recently updated session
             return max(self._sessions.values(), key=lambda s: s.updated_at_ms)
 
     def get_image_png(self, window_id: str) -> bytes | None:
@@ -1484,12 +2275,78 @@ class ImageCanvasManager:
                 return None
             return sess.png_bytes()
 
+    def get_original_png(self, window_id: str) -> bytes | None:
+        with self._lock:
+            sess = self._sessions.get(window_id)
+            if sess is None:
+                return None
+            return sess.original_png_bytes()
+
     def get_image_jpeg(self, window_id: str | None = None, max_width: int = 1440) -> tuple[str, bytes] | None:
         with self._lock:
             sess = self.get_session(window_id)
             if sess is None:
                 return None
             return sess.window_id, sess.jpeg_bytes(max_width=max_width)
+
+    async def create_from_image(
+        self,
+        image: Image.Image,
+        *,
+        vector_layers: list[dict[str, Any]] | None = None,
+        source: str = "screen",
+        source_detail: str = "Promoted Screen Drawing",
+        title: str = "Screen Drawing",
+        position: str | None = "top_right",
+        width: int | None = 560,
+        height: int | None = 420,
+    ) -> dict[str, Any]:
+        """Creates a new floating Image Canvas window from an existing PIL image + live vector layers."""
+        pos = str(position or "top_right").strip().lower()
+        if pos not in VALID_POSITIONS:
+            pos = "top_right"
+        win_w = int(_clamp(width if width is not None else 560, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH))
+        win_h = int(_clamp(height if height is not None else 420, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT))
+
+        norm_vectors: list[dict[str, Any]] = []
+        for idx, sh in enumerate(vector_layers or []):
+            nsh = normalize_canvas_shape(sh, default_brush=str(sh.get("brush") or "marker"), stagger_index=idx)
+            if nsh is not None:
+                norm_vectors.append(nsh)
+
+        evicted_ids: list[str] = []
+        with self._lock:
+            while len(self._sessions) >= MAX_CANVAS_WINDOWS:
+                oldest = min(self._sessions.values(), key=lambda s: s.updated_at_ms)
+                del self._sessions[oldest.window_id]
+                evicted_ids.append(oldest.window_id)
+            wid = f"canvas_{uuid.uuid4().hex[:8]}"
+            sess = ImageCanvasSession(
+                window_id=wid,
+                image=image,
+                source=source if source in VALID_SOURCES else "screen",
+                source_detail=source_detail,
+                title=title or "Screen Drawing",
+                vector_layers=norm_vectors,
+                bounds={
+                    "x": None,
+                    "y": None,
+                    "width": win_w,
+                    "height": win_h,
+                    "position": pos,
+                    "pinned": True,
+                    "bounds_seq": 1,
+                },
+            )
+            sess.last_action = f"Promoted {len(sess.vector_layers)} vector shape(s) to studio window"
+            self._sessions[wid] = sess
+            self._active_window_id = wid
+            meta = sess.to_meta()
+
+        for eid in evicted_ids:
+            await self._broadcast({"type": "image_canvas_closed", "window_id": eid})
+        await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
+        return meta
 
     async def capture(
         self,
@@ -1575,7 +2432,8 @@ class ImageCanvasManager:
                 if title:
                     existing.title = title.strip()[:80]
                 existing.original = img.copy()
-                existing.set_image(img, f"Recaptured from {source_detail}")
+                existing._original_png_cache = None
+                existing.set_state(img, [], f"Recaptured from {source_detail}")
                 if position is not None or width is not None or height is not None:
                     if position is not None:
                         existing.bounds["position"] = pos
@@ -1636,10 +2494,19 @@ class ImageCanvasManager:
             sess = self.get_session(window_id)
             if sess is None:
                 return None, [], "No active Image Canvas window found. Capture a camera or screen image first."
-            src_img = sess.current.copy()
+            src_raster = sess.raster_base.copy()
+            src_vectors = copy.deepcopy(sess.vector_layers)
+            orig_img = sess.original.copy()
             wid = sess.window_id
 
-        edited, applied = await asyncio.to_thread(apply_image_operations, src_img, operations, default_brush)
+        new_raster, new_vectors, applied = await asyncio.to_thread(
+            _apply_layered_operations_sync,
+            src_raster,
+            src_vectors,
+            orig_img,
+            operations,
+            default_brush,
+        )
         if not applied:
             return None, [], "None of the supplied image operations were recognized or applicable."
 
@@ -1649,12 +2516,37 @@ class ImageCanvasManager:
                 return None, [], "Image Canvas window was closed during edit."
             sess.push_undo_snapshot()
             label = action_label or (", ".join(applied[:4]) + ("..." if len(applied) > 4 else ""))
-            sess.set_image(edited, f"Edited: {label}")
+            sess.set_state(new_raster, new_vectors, f"Edited: {label}")
             self._active_window_id = wid
             meta = sess.to_meta()
 
         await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
         return meta, applied, None
+
+    async def apply_painted_image(
+        self,
+        window_id: str | None,
+        painted_bytes: bytes,
+        *,
+        action_label: str = "AI Paint",
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Replaces raster_base with an AI-painted image, clears flattened vector_layers, pushes undo snapshot."""
+        try:
+            painted_img = await asyncio.to_thread(lambda: Image.open(io.BytesIO(painted_bytes)).convert("RGB"))
+        except Exception as exc:
+            return None, f"Could not decode AI-painted image: {exc}"
+
+        with self._lock:
+            sess = self.get_session(window_id)
+            if sess is None:
+                return None, "No active Image Canvas window found."
+            sess.push_undo_snapshot()
+            sess.set_state(painted_img, [], action_label[:160])
+            self._active_window_id = sess.window_id
+            meta = sess.to_meta()
+
+        await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
+        return meta, None
 
     async def apply_stroke(
         self,
@@ -1664,25 +2556,98 @@ class ImageCanvasManager:
         color: str = "amber",
         stroke_width: float = 7.0,
         brush: str = "marker",
+        opacity: float = 1.0,
     ) -> tuple[dict[str, Any] | None, str | None]:
         if not isinstance(points, list) or len(points) < 1:
             return None, "Stroke requires at least 1 point."
+        norm_brush = _normalize_brush(brush)
         op = {
             "op": "draw",
             "type": "freehand",
             "points": points[:MAX_DRAW_POINTS],
             "color": color,
             "stroke_width": stroke_width,
-            "brush": _normalize_brush(brush),
+            "brush": norm_brush,
+            "opacity": _clamp(opacity, 0.05, 1.0),
             "smooth": True,
         }
         meta, _applied, err = await self.apply_operations(
             window_id,
             [op],
-            default_brush=brush,
-            action_label=f"hand draw ({_normalize_brush(brush)})",
+            default_brush=norm_brush,
+            action_label=f"hand draw ({norm_brush})",
         )
         return meta, err
+
+    async def add_shape(
+        self,
+        window_id: str,
+        shape: dict[str, Any],
+        *,
+        default_brush: str = "marker",
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        if not isinstance(shape, dict):
+            return None, "Expected a shape object."
+        meta, _applied, err = await self.apply_operations(
+            window_id,
+            [{"op": "draw", "shapes": [shape]}],
+            default_brush=default_brush,
+            action_label=f"added {shape.get('type', 'shape')}",
+        )
+        return meta, err
+
+    async def modify_shapes(
+        self,
+        window_id: str | None,
+        patches: list[dict[str, Any]],
+        *,
+        default_brush: str = "marker",
+    ) -> tuple[dict[str, Any] | None, list[str], str | None]:
+        with self._lock:
+            sess = self.get_session(window_id)
+            if sess is None:
+                return None, [], "No active Image Canvas window found."
+            wid = sess.window_id
+            cur_vectors = copy.deepcopy(sess.vector_layers)
+
+        updated, applied = apply_shape_patches(
+            cur_vectors,
+            patches,
+            normalize_fn=lambda item, idx: normalize_canvas_shape(item, default_brush=default_brush, stagger_index=idx),
+            default_brush=default_brush,
+        )
+        if not applied:
+            return None, [], "No matching shapes were modified."
+
+        with self._lock:
+            sess = self._sessions.get(wid)
+            if sess is None:
+                return None, [], "Image Canvas window was closed during edit."
+            sess.push_undo_snapshot()
+            sess.set_state(sess.raster_base, updated, f"Modified: {', '.join(applied[:3])}")
+            self._active_window_id = wid
+            meta = sess.to_meta()
+
+        await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
+        return meta, applied, None
+
+    async def erase_at_point(
+        self,
+        window_id: str | None,
+        x: float,
+        y: float,
+        *,
+        radius: float = 28.0,
+    ) -> tuple[dict[str, Any] | None, list[str], str | None]:
+        """Removes vector shapes intersecting normalized (x, y), or restores original raster pixels there."""
+        op = {
+            "op": "draw",
+            "type": "freehand",
+            "brush": "eraser",
+            "points": [[_clamp(x, 0.0, 1000.0), _clamp(y, 0.0, 1000.0)]],
+            "stroke_width": max(10.0, radius),
+        }
+        return await self.apply_operations(window_id, [op], default_brush="eraser", action_label="erase")
 
     async def undo(self, window_id: str | None = None) -> tuple[bool, dict[str, Any] | None, str]:
         with self._lock:
@@ -1691,11 +2656,11 @@ class ImageCanvasManager:
                 return False, None, "No active Image Canvas window found."
             if not sess.undo_stack:
                 return False, sess.to_meta(), "Nothing to undo."
-            sess.redo_stack.append(sess.current.copy())
+            sess.redo_stack.append((sess.raster_base.copy(), copy.deepcopy(sess.vector_layers)))
             if len(sess.redo_stack) > MAX_HISTORY_STEPS:
                 sess.redo_stack.pop(0)
-            prev = sess.undo_stack.pop()
-            sess.set_image(prev, "Undo")
+            prev_raster, prev_vectors = sess.undo_stack.pop()
+            sess.set_state(prev_raster, prev_vectors, "Undo")
             self._active_window_id = sess.window_id
             meta = sess.to_meta()
         await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
@@ -1708,11 +2673,11 @@ class ImageCanvasManager:
                 return False, None, "No active Image Canvas window found."
             if not sess.redo_stack:
                 return False, sess.to_meta(), "Nothing to redo."
-            sess.undo_stack.append(sess.current.copy())
+            sess.undo_stack.append((sess.raster_base.copy(), copy.deepcopy(sess.vector_layers)))
             if len(sess.undo_stack) > MAX_HISTORY_STEPS:
                 sess.undo_stack.pop(0)
-            nxt = sess.redo_stack.pop()
-            sess.set_image(nxt, "Redo")
+            nxt_raster, nxt_vectors = sess.redo_stack.pop()
+            sess.set_state(nxt_raster, nxt_vectors, "Redo")
             self._active_window_id = sess.window_id
             meta = sess.to_meta()
         await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
@@ -1724,7 +2689,7 @@ class ImageCanvasManager:
             if sess is None:
                 return False, None, "No active Image Canvas window found."
             sess.push_undo_snapshot()
-            sess.set_image(sess.original.copy(), "Reset to original")
+            sess.set_state(sess.original.copy(), [], "Reset to original")
             self._active_window_id = sess.window_id
             meta = sess.to_meta()
         await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
@@ -1923,19 +2888,27 @@ def _build_canvas_editor_vision_prompt(user_prompt: str, default_brush: str, img
         f"Image Canvas Edit Request: {user_prompt}\n"
         f"Current canvas image resolution: {img_w}x{img_h}.\n"
         f"Default drawing brush: '{default_brush}'.\n\n"
+        "A translucent 10x10 0..1000 calibration grid (ticks 100..900 along top & left borders) is temporarily "
+        "overlaid on this image for exact coordinate measurement ONLY — read exact coordinates off the grid and NEVER redraw the grid itself!\n"
         "Inspect the provided canvas image carefully and produce a SINGLE-LINE COMPACT JSON object "
         "with key 'operations' containing the exact pixel-aligned editing & drawing operations to fulfill the request!\n"
         "Coordinate system: ALL coordinates & boxes are normalized 0..1000 where x=0 is left, x=1000 is right, "
         "y=0 is top, y=1000 is bottom. Boxes are ALWAYS [x1, y1, x2, y2].\n\n"
         "Supported operations:\n"
-        '- Draw: {"op":"draw","shapes":[...]} where each shape can be:\n'
-        '    {"type":"freehand","brush":"marker|highlighter|pen|neon","points":[[x,y],...],"color":"amber","stroke_width":7,"smooth":true,"closed":false,"fill":false}\n'
-        '    {"type":"arrow","brush":"marker","from":[x1,y1],"to":[x2,y2],"curve":0.2,"color":"red","stroke_width":7,"label":"Look here"}\n'
-        '    {"type":"line","brush":"highlighter","from":[x1,y1],"to":[x2,y2],"color":"yellow","stroke_width":24}\n'
+        '- Draw: {"op":"draw","shapes":[...]} where each shape supports optional semantic "id", "opacity" (0.05..1), "rotation" (deg), "fill_gradient" ([c1,c2] or {"from":c1,"to":c2,"type":"linear|radial","angle":45}), "shadow":true, and brush ("marker|highlighter|pen|neon|pencil|airbrush|calligraphy|eraser"):\n'
+        '    {"id":"hat_brim","type":"freehand","brush":"marker","points":[[x,y],...],"color":"amber","stroke_width":7,"smooth":true,"closed":false,"fill":false}\n'
+        '    {"id":"main_arrow","type":"arrow","brush":"marker","from":[x1,y1],"to":[x2,y2],"curve":0.2,"arrow_head":"single|double|hollow|dot","color":"red","stroke_width":7,"label":"Look here"}\n'
+        '    {"type":"line","brush":"highlighter","from":[x1,y1],"to":[x2,y2],"color":"yellow","stroke_width":26}\n'
         '    {"type":"rect"|"rounded_rect","box":[x1,y1,x2,y2],"color":"cyan","stroke_width":6,"fill":false,"label":"Subject"}\n'
         '    {"type":"circle"|"ellipse","x":500,"y":400,"rx":120,"ry":90,"color":"emerald","stroke_width":7,"fill":false}\n'
+        '    {"type":"polygon"|"star","x":500,"y":400,"radius":70,"inner_radius":30,"sides":5,"color":"amber","fill":true}\n'
+        '    {"type":"callout","x":120,"y":80,"width":260,"height":100,"tail":[420,280],"text":"Nice!","bubble_style":"speech|thought","color":"cyan"}\n'
+        '    {"type":"bracket","from":[100,200],"to":[100,500],"style":"curly|square","side":"left|right|top|bottom","color":"amber","label":"Group"}\n'
+        '    {"type":"badge_icon","icon":"check|cross|warning|star|pin|1..9","x":300,"y":200,"size":28,"color":"emerald"}\n'
+        '    {"type":"svg_path","brush":"calligraphy","d":"M 200 400 C 300 200 500 200 600 400","color":"amber","stroke_width":8}\n'
         '    {"type":"text","x":500,"y":120,"text":"Label","size":22,"color":"white","badge":true}\n'
         '    {"type":"textbox","x":550,"y":100,"width":360,"title":"Note","text":"Line 1\\nLine 2","box_style":"glass|paper|sticky|transparent|outline","color":"amber","size":16}\n'
+        '- AI Generative Paint: {"op":"ai_paint","prompt":"photorealistic / painterly transformation..."}\n'
         '- Caption bar: {"op":"caption","text":"Bottom caption","position":"bottom|top"}\n'
         '- Geometry: {"op":"crop","box":[x1,y1,x2,y2]} or {"op":"crop","aspect":"1:1|16:9|4:3|9:16"}, '
         '{"op":"rotate","degrees":90}, {"op":"flip","direction":"horizontal|vertical"}, '
@@ -1951,8 +2924,8 @@ def _build_canvas_editor_vision_prompt(user_prompt: str, default_brush: str, img
         '{"op":"spotlight_region","box":[x1,y1,x2,y2],"dim":0.65,"color":"amber"}\n\n'
         "Rules:\n"
         "- Return ONLY valid minified JSON: {\"operations\":[...]} with ZERO markdown fences and ZERO extra prose.\n"
-        "- Align every region box, arrow, circle, hat, mustache, label, or blur/spotlight box pixel-accurately onto the real objects/faces/text in the image!\n"
-        "- Keep freehand curves smooth and concise (<= 16 points per curve, <= 24 shapes total)."
+        "- Align every region box, arrow, circle, hat, mustache, label, callout, or blur/spotlight box pixel-accurately onto the real objects/faces/text using the calibration grid!\n"
+        "- Use 1 to 48 shapes and up to 32 points per smooth freehand curve; give shapes descriptive semantic IDs."
     )
 
 
@@ -2074,30 +3047,42 @@ class EditImageWindowTool(JarvisTool):
     spec = ToolSpec(
         name="edit_image_window",
         description=(
-            "Edits or draws directly onto an open floating Image Canvas window (with 20-step Undo/Redo). "
-            "Pass `operations_json` for instant deterministic edits/filters/crops/region-redaction/captions/drawings, "
-            "OR pass `prompt` for Vision-guided smart edits (inspects the CURRENT canvas image with auto-routed Gemini 4 Vision "
-            "and applies pixel-aligned shapes, region blur/spotlight, crops, captions, and filters automatically)."
+            "Edits, draws vector layers, or runs AI generative paint directly onto an open floating Image Canvas window "
+            "(2x anti-aliased non-destructive vector layers + 20-step Undo/Redo). "
+            "Pass `operations_json` for instant deterministic edits/filters/crops/region-redaction/captions/drawings/ai_paint, "
+            "OR pass `prompt` for Calibration-Grid Vision-guided edits with optional 2-pass visual self-verification (`verify`) "
+            "or generative photorealistic/painterly editing (`mode='paint'` or auto-detected)."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
                 "operations_json",
                 "string",
-                "JSON array of operations (draw, caption, crop, rotate, flip, resize, border, brightness, contrast, "
+                "JSON array of operations (draw, ai_paint, caption, crop, rotate, flip, resize, border, brightness, contrast, "
                 "saturation, warmth, sharpness, auto_enhance, grayscale, sepia, invert, blur, pixelate, posterize, "
                 "vignette, sketch, edge_detect, blur_region, pixelate_region, redact_region, spotlight_region).",
             ),
             ToolParam(
                 "prompt",
                 "string",
-                "Natural-language Vision-guided edit or drawing instruction applied pixel-accurately to the current canvas image.",
+                "Natural-language Vision-guided edit, vector drawing, or AI generative paint instruction.",
             ),
             ToolParam(
                 "brush",
                 "string",
-                "Default brush style for drawing operations ('marker', 'highlighter', 'pen', 'neon').",
+                "Default brush style for drawing operations ('marker', 'highlighter', 'pen', 'neon', 'pencil', 'airbrush', 'calligraphy', 'eraser').",
                 enum=list(VALID_BRUSHES),
+            ),
+            ToolParam(
+                "mode",
+                "string",
+                "Editing mode: 'auto' (default — auto-selects AI Paint for photorealistic/painterly prompts, else crisp vector/filter ops), 'vector', or 'paint' (Gemini native multimodal image editing).",
+                enum=list(VALID_EDIT_MODES),
+            ),
+            ToolParam(
+                "verify",
+                "boolean",
+                "Optional 2-pass visual self-verification toggle (auto-enabled on complex sketches/portraits/diagrams or >=5 shapes; set false to skip).",
             ),
             ToolParam(
                 "complexity",
@@ -2116,6 +3101,113 @@ class EditImageWindowTool(JarvisTool):
     def __init__(self, manager: ImageCanvasManager | None = None) -> None:
         self._manager = manager
 
+    async def _run_ai_paint(
+        self,
+        manager: ImageCanvasManager,
+        target_wid: str,
+        paint_prompt: str,
+        ctx: ToolContext,
+        aspect_ratio: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str, str, str | None]:
+        """Executes Phase 4 Gemini native image editing (`edit_image_with_ai`) and updates the canvas session."""
+        if not ctx.settings_store.current.gemini_api_key.strip():
+            return None, "", "", "Gemini API key is required for AI generative paint mode."
+        jpg_info = manager.get_image_jpeg(target_wid, max_width=1440)
+        if jpg_info is None:
+            return None, "", "", "Target Image Canvas window is no longer available."
+        _, jpg_bytes = jpg_info
+        client = ctx.gemini_factory()
+        if not hasattr(client, "edit_image_with_ai"):
+            return None, "", "", "Active LLM client does not support native AI image editing."
+        painted_bytes, note_or_err, model_used = await client.edit_image_with_ai(
+            jpg_bytes,
+            paint_prompt,
+            mime_type="image/jpeg",
+            aspect_ratio=aspect_ratio,
+        )
+        if not painted_bytes:
+            return None, "", model_used, f"AI Paint failed: {note_or_err}"
+        meta, err = await manager.apply_painted_image(
+            target_wid,
+            painted_bytes,
+            action_label=f"AI Paint: {paint_prompt[:64]}",
+        )
+        if err or meta is None:
+            return None, "", model_used, err or "Could not apply AI-painted image."
+        return meta, note_or_err, model_used, None
+
+    async def _verify_and_refine_draw_ops(
+        self,
+        base_img: Image.Image,
+        ops: list[dict[str, Any]],
+        user_prompt: str,
+        default_brush: str,
+        ctx: ToolContext,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """
+        Pass 2 Visual Self-Verification for Image Canvas drawings:
+        Composites Pass-1 draw shapes onto an off-screen copy of `base_img` (with light edge ticks),
+        asks Gemini Vision (`gemini-4-hydrogen`, `LOW`, JSON) to critique alignment/overlaps/clipping/legibility,
+        and applies returned surgical patches before displaying.
+        """
+        draw_shapes: list[dict[str, Any]] = []
+        non_draw_ops: list[dict[str, Any]] = []
+        for op in ops:
+            op_name = str(op.get("op") or op.get("operation") or op.get("action") or op.get("type") or "").strip().lower()
+            if op_name == "draw" or op_name in _DRAW_SHAPE_OPS:
+                extracted, _ = _extract_draw_shapes_from_op(op, default_brush)
+                draw_shapes.extend(extracted)
+            else:
+                non_draw_ops.append(op)
+
+        if not draw_shapes:
+            return ops, False
+
+        draw_shapes = ensure_semantic_shape_ids(draw_shapes)
+
+        def _render_preview_jpeg() -> bytes:
+            comp, _ = render_vector_layers_onto_image(base_img, draw_shapes, default_brush=default_brush)
+            if comp.width > 1280:
+                ratio = 1280.0 / float(comp.width)
+                comp = comp.resize((1280, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            comp.save(buf, format="JPEG", quality=86, optimize=True)
+            return overlay_calibration_grid_jpeg(buf.getvalue(), light_ticks_only=True)
+
+        preview_jpg = await asyncio.to_thread(_render_preview_jpeg)
+        verify_prompt = build_verification_prompt(user_prompt, draw_shapes, surface_label="image canvas")
+        critic_client = _build_routed_gemini_client(ctx, "gemini-4-hydrogen", "LOW")
+        try:
+            raw_critique = await _invoke_vision_json(
+                critic_client,
+                [("Pass-1 Rendered Canvas Preview", preview_jpg)],
+                verify_prompt,
+                "You are J.A.R.V.I.S. Visual Verification Critic. Return strictly valid single-line JSON only.",
+                max_output_tokens=4096,
+                response_mime_type="application/json",
+            )
+        except Exception as exc:
+            log.debug("Image canvas Pass-2 verification skipped due to error: %s", exc)
+            return ops, False
+
+        critique = parse_verification_response(raw_critique)
+        if not isinstance(critique, dict):
+            return ops, False
+        if critique.get("ok") is True:
+            return [{"op": "draw", "shapes": draw_shapes}, *non_draw_ops], True
+
+        patches = critique.get("patches")
+        if not isinstance(patches, list) or not patches:
+            return [{"op": "draw", "shapes": draw_shapes}, *non_draw_ops], True
+
+        refined, _applied = apply_shape_patches(
+            draw_shapes,
+            patches,
+            normalize_fn=lambda item, idx: normalize_canvas_shape(item, default_brush=default_brush, stagger_index=idx),
+            default_brush=default_brush,
+        )
+        return [{"op": "draw", "shapes": refined}, *non_draw_ops], True
+
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         manager = _resolve_canvas_manager(self._manager, ctx)
         if manager is None:
@@ -2129,22 +3221,50 @@ class EditImageWindowTool(JarvisTool):
             )
         target_wid = sess.window_id
         brush = _normalize_brush(args.get("brush"), fallback="marker")
+        mode = str(args.get("mode") or "auto").strip().lower()
+        if mode not in VALID_EDIT_MODES:
+            mode = "auto"
+        verify_param = coerce_optional_bool(args.get("verify"))
 
         ops = parse_operations_payload(args.get("operations_json"))
         prompt = str(args.get("prompt") or "").strip()
         model_used = ""
+        verified = False
 
         if not ops and not prompt:
             return ToolResult.fail("edit_image_window requires 'operations_json' or 'prompt'.")
+
+        # Phase 4: Direct or auto-detected AI Generative Paint mode via prompt
+        auto_paint = mode == "paint" or (
+            mode == "auto" and bool(prompt) and not ops and bool(_AI_PAINT_PROMPT_HINT_RE.search(prompt))
+        )
+        if auto_paint and prompt:
+            meta, note, paint_model, err = await self._run_ai_paint(manager, target_wid, prompt, ctx)
+            if err or meta is None:
+                return ToolResult.fail(err or "AI Paint failed.")
+            note_suffix = f" Note: {note[:140]}" if note else ""
+            return ToolResult.ok(
+                f"AI-painted canvas '{meta['title']}' (window_id={meta['window_id']}, rev {meta['revision']}, "
+                f"{meta['width']}x{meta['height']}) via {paint_model}.{note_suffix}",
+                data={
+                    "canvas": meta,
+                    "applied": ["ai_paint"],
+                    "model_used": paint_model,
+                    "ai_paint": True,
+                    "note": note or None,
+                },
+            )
+
+        route_tier = "fast"
+        complexity = str(args.get("complexity") or "auto").strip().lower()
+        if complexity not in VALID_COMPLEXITY_CHOICES:
+            complexity = "auto"
 
         if prompt:
             if not ctx.settings_store.current.gemini_api_key.strip():
                 return ToolResult.fail(
                     "Gemini API key is required for Vision-guided prompt editing (or pass operations_json directly)."
                 )
-            complexity = str(args.get("complexity") or "auto").strip().lower()
-            if complexity not in VALID_COMPLEXITY_CHOICES:
-                complexity = "auto"
             route = route_model_for_task(
                 prompt,
                 ctx.settings_store.current,
@@ -2152,12 +3272,14 @@ class EditImageWindowTool(JarvisTool):
                 requested_complexity=complexity,
             )
             model_used = route.model
-            # Force LOW thinking for crisp, fast, zero-truncation JSON operation output
+            route_tier = route.tier
             client = _build_routed_gemini_client(ctx, route.model, "LOW")
             jpg_info = manager.get_image_jpeg(target_wid, max_width=1440)
             if jpg_info is None:
                 return ToolResult.fail("Target Image Canvas window is no longer available.")
-            _, jpg_bytes = jpg_info
+            _, raw_jpg_bytes = jpg_info
+            # Phase 1: Overlay calibration grid ONLY on the temporary Vision copy
+            gridded_jpg = await asyncio.to_thread(overlay_calibration_grid_jpeg, raw_jpg_bytes)
             vision_prompt = _build_canvas_editor_vision_prompt(
                 prompt,
                 default_brush=brush,
@@ -2172,7 +3294,7 @@ class EditImageWindowTool(JarvisTool):
             )
             raw_resp = await _invoke_vision_json(
                 client,
-                [(f"Canvas '{sess.title}' ({sess.current.width}x{sess.current.height})", jpg_bytes)],
+                [(f"Canvas '{sess.title}' ({sess.current.width}x{sess.current.height})", gridded_jpg)],
                 vision_prompt,
                 "You are J.A.R.V.I.S. pixel-accurate Image Canvas Vision Editor. Return strictly valid minified JSON only.",
                 max_output_tokens=8192,
@@ -2185,23 +3307,95 @@ class EditImageWindowTool(JarvisTool):
                 )
             ops = [*ops, *vision_ops]
 
-        meta, applied, err = await manager.apply_operations(
-            target_wid,
-            ops,
-            default_brush=brush,
-            action_label=prompt[:80] if prompt else "",
+        # Phase 4: Execute any inline `{"op": "ai_paint", ...}` ops in sequence with standard ops
+        has_ai_paint_op = any(
+            str(o.get("op") or o.get("operation") or o.get("action") or "").strip().lower() == "ai_paint"
+            for o in ops
+            if isinstance(o, dict)
         )
-        if err or meta is None:
-            return ToolResult.fail(err or "Failed to edit canvas image.")
+
+        # Phase 1: Optional Pass-2 Visual Self-Verification for draw ops before applying
+        if not has_ai_paint_op and ctx.settings_store.current.gemini_api_key.strip():
+            draw_shape_count = 0
+            for o in ops:
+                oname = str(o.get("op") or o.get("operation") or o.get("action") or o.get("type") or "").strip().lower()
+                if oname == "draw":
+                    draw_shape_count += len(o.get("shapes") or [o]) if isinstance(o.get("shapes"), list) else 1
+                elif oname in _DRAW_SHAPE_OPS:
+                    draw_shape_count += 1
+            if draw_shape_count > 0 and should_verify_drawing(
+                prompt=prompt,
+                complexity=complexity,
+                verify_param=verify_param,
+                route_tier=route_tier,
+                shape_count=draw_shape_count,
+            ):
+                base_copy = sess.current.copy()
+                ops, verified = await self._verify_and_refine_draw_ops(
+                    base_copy,
+                    ops,
+                    prompt or "Align canvas vector drawing cleanly",
+                    brush,
+                    ctx,
+                )
+
+        if has_ai_paint_op:
+            applied_all: list[str] = []
+            last_meta: dict[str, Any] | None = None
+            batch: list[dict[str, Any]] = []
+            for o in ops:
+                oname = str(o.get("op") or o.get("operation") or o.get("action") or "").strip().lower()
+                if oname == "ai_paint":
+                    if batch:
+                        m_b, ap_b, err_b = await manager.apply_operations(target_wid, batch, default_brush=brush)
+                        if err_b or m_b is None:
+                            return ToolResult.fail(err_b or "Edit failed before ai_paint.")
+                        last_meta = m_b
+                        applied_all.extend(ap_b)
+                        batch = []
+                    p_txt = str(o.get("prompt") or prompt or "").strip()
+                    p_ar = str(o.get("aspect_ratio") or "").strip() or None
+                    m_p, _note, p_model, err_p = await self._run_ai_paint(manager, target_wid, p_txt, ctx, aspect_ratio=p_ar)
+                    if err_p or m_p is None:
+                        return ToolResult.fail(err_p or "AI Paint failed.")
+                    last_meta = m_p
+                    model_used = p_model or model_used
+                    applied_all.append("ai_paint")
+                else:
+                    batch.append(o)
+            if batch:
+                m_b, ap_b, err_b = await manager.apply_operations(target_wid, batch, default_brush=brush)
+                if err_b or m_b is None:
+                    return ToolResult.fail(err_b or "Edit failed after ai_paint.")
+                last_meta = m_b
+                applied_all.extend(ap_b)
+            if last_meta is None:
+                return ToolResult.fail("No operations were applied.")
+            meta = last_meta
+            applied = applied_all
+        else:
+            meta, applied, err = await manager.apply_operations(
+                target_wid,
+                ops,
+                default_brush=brush,
+                action_label=prompt[:80] if prompt else "",
+            )
+            if err or meta is None:
+                return ToolResult.fail(err or "Failed to edit canvas image.")
 
         model_suffix = f" via {model_used}" if model_used else ""
+        verify_suffix = " [verified]" if verified else ""
+        shape_summary = summarize_shapes_brief(meta.get("vector_layers") or [])
+        shapes_note = f" Shapes: {shape_summary}." if shape_summary else ""
         return ToolResult.ok(
             f"Updated canvas '{meta['title']}' (window_id={meta['window_id']}, rev {meta['revision']}, "
-            f"{meta['width']}x{meta['height']}){model_suffix}: {', '.join(applied)}.",
+            f"{meta['width']}x{meta['height']}){model_suffix}{verify_suffix}: {', '.join(applied)}.{shapes_note}",
             data={
                 "canvas": meta,
                 "applied": applied,
                 "model_used": model_used or None,
+                "verified": verified,
+                "vector_count": meta.get("vector_count", 0),
             },
         )
 

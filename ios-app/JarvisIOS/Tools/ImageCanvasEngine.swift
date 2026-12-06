@@ -45,6 +45,9 @@ struct ImageCanvasSessionState: Equatable {
     var bounds: ImageCanvasBounds
     var isMinimized: Bool
     var lastSummary: String
+    var vectorLayerCount: Int = 0
+    var vectorLayerIds: [String] = []
+    var hasOriginalComparison: Bool = false
 
     static func == (lhs: ImageCanvasSessionState, rhs: ImageCanvasSessionState) -> Bool {
         lhs.windowId == rhs.windowId
@@ -61,7 +64,17 @@ struct ImageCanvasSessionState: Equatable {
             && lhs.bounds == rhs.bounds
             && lhs.isMinimized == rhs.isMinimized
             && lhs.lastSummary == rhs.lastSummary
+            && lhs.vectorLayerCount == rhs.vectorLayerCount
+            && lhs.vectorLayerIds == rhs.vectorLayerIds
+            && lhs.hasOriginalComparison == rhs.hasOriginalComparison
     }
+}
+
+/// Parsed outcome from Pass-2 visual self-verification ("Draw -> Inspect -> Refine").
+struct DrawingVerificationVerdict {
+    let approved: Bool
+    let issues: String
+    let patches: [[String: Any]]
 }
 
 /// Result returned after applying one or more edit operations to a `UIImage`.
@@ -71,12 +84,14 @@ struct ImageCanvasApplyResult {
     let skipped: [String]
 }
 
-/// Pure CoreImage + CoreGraphics / UIKit image editing engine for J.A.R.V.I.S. v5.9.0.
-/// Supports 25+ geometry, tone, filter, privacy-region, caption, and vector/freehand drawing ops.
+/// Pure CoreImage + CoreGraphics / UIKit image editing & studio vector engine for J.A.R.V.I.S. v6.0.0.
+/// Supports 25+ geometry, tone, filter, privacy-region, caption, calibration-grid grounding,
+/// 2-pass visual self-verification, 8 studio brushes, SVG Bézier paths, and non-destructive vector layers.
 enum ImageCanvasEngine {
     static let maxWorkingDimension: CGFloat = 1600.0
     static let maxUndoSteps: Int = 20
-    static let maxOperationsPerCall: Int = 64
+    static let maxShapes: Int = 96
+    static let maxOperationsPerCall: Int = 96
 
     private static let sharedCIContext: CIContext = CIContext(options: [
         .useSoftwareRenderer: false
@@ -132,6 +147,761 @@ enum ImageCanvasEngine {
         let w = max(1, Int((image.size.width * image.scale).rounded()))
         let h = max(1, Int((image.size.height * image.scale).rounded()))
         return (w, h)
+    }
+
+    // MARK: - Phase 1: Calibration-Grid Vision Grounding & 2-Pass Self-Verification
+
+    /// Renders a crisp translucent 10x10 `0..1000` coordinate calibration grid (hairline lines at 100..900
+    /// + compact edge coordinate ticks 100..900 along top & left borders) onto a NEW off-screen copy ONLY
+    /// for Gemini Vision grounding (never mutates or displays to the user).
+    static func overlayCalibrationGrid(
+        on image: UIImage,
+        lightEdgeTicksOnly: Bool = false
+    ) -> UIImage {
+        let base = normalizeWorkingImage(image, maxDim: 1280.0)
+        let size = base.size
+        guard size.width >= 16.0, size.height >= 16.0 else { return base }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            base.draw(in: CGRect(origin: .zero, size: size))
+            let cg = ctx.cgContext
+            cg.saveGState()
+
+            let minDim = min(size.width, size.height)
+            let fontSize = CGFloat(max(8.5, min(14.0, Double(minDim) * 0.017)))
+            let tickFont = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)
+            let textAttrs: [NSAttributedString.Key: Any] = [
+                .font: tickFont,
+                .foregroundColor: UIColor(red: 0.72, green: 0.94, blue: 1.0, alpha: 0.95)
+            ]
+
+            let darkLineColor = UIColor.black.withAlphaComponent(lightEdgeTicksOnly ? 0.14 : 0.30).cgColor
+            let brightLineColor = UIColor(red: 0.32, green: 0.84, blue: 0.99, alpha: lightEdgeTicksOnly ? 0.16 : 0.42).cgColor
+            let tickLen = CGFloat(max(6.0, min(14.0, Double(minDim) * 0.018)))
+
+            for step in 1...9 {
+                let frac = CGFloat(step) / 10.0
+                let x = (size.width * frac).rounded() + 0.5
+                let y = (size.height * frac).rounded() + 0.5
+                let label = "\(step * 100)"
+                let nsLabel = NSString(string: label)
+                let labelSz = nsLabel.size(withAttributes: textAttrs)
+
+                // Hairline grid lines (full lines for Pass-1 grounding; subtle guide hairlines + crisp ticks for Pass-2)
+                cg.setLineWidth(lightEdgeTicksOnly ? 1.0 : 1.6)
+                cg.setStrokeColor(darkLineColor)
+                cg.move(to: CGPoint(x: x, y: 0.0))
+                cg.addLine(to: CGPoint(x: x, y: size.height))
+                cg.move(to: CGPoint(x: 0.0, y: y))
+                cg.addLine(to: CGPoint(x: size.width, y: y))
+                cg.strokePath()
+
+                cg.setLineWidth(0.8)
+                cg.setStrokeColor(brightLineColor)
+                cg.move(to: CGPoint(x: x, y: 0.0))
+                cg.addLine(to: CGPoint(x: x, y: size.height))
+                cg.move(to: CGPoint(x: 0.0, y: y))
+                cg.addLine(to: CGPoint(x: size.width, y: y))
+                cg.strokePath()
+
+                // Crisp edge tick marks along top and left borders
+                cg.setLineWidth(1.4)
+                cg.setStrokeColor(UIColor(red: 0.32, green: 0.84, blue: 0.99, alpha: 0.85).cgColor)
+                cg.move(to: CGPoint(x: x, y: 0.0))
+                cg.addLine(to: CGPoint(x: x, y: tickLen))
+                cg.move(to: CGPoint(x: 0.0, y: y))
+                cg.addLine(to: CGPoint(x: tickLen, y: y))
+                cg.strokePath()
+
+                // Top border coordinate pill ("100".."900")
+                let padX: CGFloat = 3.0
+                let padY: CGFloat = 1.5
+                let topW = labelSz.width + padX * 2.0
+                let topH = labelSz.height + padY * 2.0
+                let topX = max(2.0, min(size.width - topW - 2.0, x - topW * 0.5))
+                let topRect = CGRect(x: topX, y: 2.0, width: topW, height: topH)
+                UIColor(red: 0.03, green: 0.05, blue: 0.09, alpha: 0.72).setFill()
+                UIBezierPath(roundedRect: topRect, cornerRadius: 3.0).fill()
+                nsLabel.draw(at: CGPoint(x: topRect.minX + padX, y: topRect.minY + padY), withAttributes: textAttrs)
+
+                // Left border coordinate pill ("100".."900")
+                let leftW = labelSz.width + padX * 2.0
+                let leftH = labelSz.height + padY * 2.0
+                let leftY = max(topRect.maxY + 2.0, min(size.height - leftH - 2.0, y - leftH * 0.5))
+                let leftRect = CGRect(x: 2.0, y: leftY, width: leftW, height: leftH)
+                UIColor(red: 0.03, green: 0.05, blue: 0.09, alpha: 0.72).setFill()
+                UIBezierPath(roundedRect: leftRect, cornerRadius: 3.0).fill()
+                nsLabel.draw(at: CGPoint(x: leftRect.minX + padX, y: leftRect.minY + padY), withAttributes: textAttrs)
+            }
+
+            cg.restoreGState()
+        }
+    }
+
+    /// Overlays the translucent 10x10 `0..1000` coordinate calibration grid onto encoded JPEG bytes
+    /// for temporary Gemini Vision transmission ONLY.
+    static func overlayCalibrationGridJpeg(_ data: Data, lightEdgeTicksOnly: Bool = false) -> Data {
+        guard let img = UIImage(data: data) else { return data }
+        let gridded = overlayCalibrationGrid(on: img, lightEdgeTicksOnly: lightEdgeTicksOnly)
+        return gridded.jpegData(compressionQuality: 0.84) ?? data
+    }
+
+    private static let verificationHintKeywords: [String] = [
+        "sketch", "hat", "worksheet", "diagram", "illustration", "portrait",
+        "precise", "exact", "skizze", "hut", "arbeitsblatt", "diagramm",
+        "genau", "präzise", "praezise", "porträt", "portraet", "align", "ausrichten"
+    ]
+
+    /// Decides whether Pass-2 Visual Self-Verification ("Draw -> Inspect -> Refine") should run.
+    static func shouldVerifyDrawing(
+        prompt: String,
+        complexity: String,
+        verifyParam: Bool?,
+        routeTier: ModelTier,
+        shapeCount: Int
+    ) -> Bool {
+        if let explicit = verifyParam {
+            return explicit
+        }
+        let normComp = complexity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normComp == "complex" || normComp == "frontier" || normComp == "deep" || normComp == "neon" || normComp == "carbon" {
+            return true
+        }
+        if routeTier != .fast {
+            return true
+        }
+        if shapeCount >= 5 {
+            return true
+        }
+        let lowerPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for hint in verificationHintKeywords {
+            if hint == "hat" || hint == "hut" {
+                let tokens = lowerPrompt.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                if tokens.contains(hint) { return true }
+            } else if lowerPrompt.contains(hint) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static let aiPaintHintKeywords: [String] = [
+        "photorealistic", "photo realistic", "oil painting", "watercolor", "watercolour",
+        "replace background", "change background", "remove background", "remove object",
+        "remove the", "inpaint", "make it look like", "style transfer", "anime style",
+        "cyberpunk style", "turn into", "studio lighting", "photoshop", "cinematic lighting",
+        "relight", "generative fill", "ai paint", "hintergrund ersetzen", "hintergrund ändern",
+        "fotorealistisch", "ölbild", "oelbild", "aquarell", "retuschier", "entferne das", "entferne den"
+    ]
+
+    /// Decides whether `edit_image_window` should invoke native Gemini AI generative paint mode.
+    static func shouldUseAiPaintMode(prompt: String, mode: String) -> Bool {
+        let normMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normMode == "paint" || normMode == "ai_paint" || normMode == "generative" {
+            return true
+        }
+        if normMode == "vector" || normMode == "draw" {
+            return false
+        }
+        let lower = prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        for cue in aiPaintHintKeywords {
+            if lower.contains(cue) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Parses Pass-2 Visual QA JSON response (`{"ok":true}` or targeted patches / `replace_all`).
+    static func parseVerificationResponse(_ raw: String) -> DrawingVerificationVerdict {
+        let cleaned = stripCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            return DrawingVerificationVerdict(approved: true, issues: "", patches: [])
+        }
+        var jsonSlice = cleaned
+        if let first = cleaned.firstIndex(of: "{"),
+           let last = cleaned.lastIndex(of: "}"),
+           first <= last {
+            jsonSlice = String(cleaned[first...last])
+        }
+        guard let data = jsonSlice.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return DrawingVerificationVerdict(approved: true, issues: "", patches: [])
+        }
+
+        let okFlag = firstBool(in: dict, keys: ["ok", "approved", "valid"]) ?? true
+        let issues = firstString(in: dict, keys: ["issues", "reason", "notes", "critique"])
+        if okFlag {
+            return DrawingVerificationVerdict(approved: true, issues: issues, patches: [])
+        }
+
+        var patches: [[String: Any]] = []
+        if let replaceArr = dict["replace_all"] as? [Any], !replaceArr.isEmpty {
+            let patch: [String: Any] = ["action": "replace_all", "shapes": replaceArr]
+            patches.append(patch)
+        } else if let rawPatches = dict["patches"] as? [Any] {
+            for item in rawPatches {
+                if let d = item as? [String: Any] {
+                    patches.append(d)
+                }
+            }
+        } else if let rawOps = dict["operations"] as? [Any], !rawOps.isEmpty {
+            let patch: [String: Any] = ["action": "replace_all", "shapes": rawOps]
+            patches.append(patch)
+        }
+
+        return DrawingVerificationVerdict(approved: patches.isEmpty, issues: issues, patches: patches)
+    }
+
+    /// Creates a clean dark Stark canvas image used when verifying screen drawings without a shared photo.
+    static func makeBlankCanvasImage(width: Int = 800, height: Int = 600) -> UIImage {
+        let size = CGSize(width: CGFloat(max(64, width)), height: CGFloat(max(64, height)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            ctx.cgContext.setFillColor(UIColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1.0).cgColor)
+            ctx.cgContext.fill(CGRect(origin: .zero, size: size))
+        }
+    }
+
+    /// Composites Pass-1 `DrawShape`s onto an off-screen copy of `baseJpeg` (with light edge ticks)
+    /// for Pass-2 Gemini Vision self-verification.
+    static func renderShapesForVerification(_ shapes: [DrawShape], baseJpeg: Data?) -> Data? {
+        guard !shapes.isEmpty else { return nil }
+        let baseImg: UIImage
+        if let raw = baseJpeg, let decoded = UIImage(data: raw) {
+            baseImg = normalizeWorkingImage(decoded, maxDim: 1024.0)
+        } else {
+            baseImg = makeBlankCanvasImage(width: 800, height: 600)
+        }
+        let vectorDicts = shapes.map { $0.toVectorDict() }
+        let composited = compositeVectorLayers(vectorDicts, onto: baseImg)
+        let withTicks = overlayCalibrationGrid(on: composited, lightEdgeTicksOnly: true)
+        return withTicks.jpegData(compressionQuality: 0.82)
+    }
+
+    /// Composites Pass-1 vector layer dicts onto an off-screen copy of `baseImage` (with light edge ticks)
+    /// for Pass-2 Gemini Vision self-verification in `EditImageWindowTool`.
+    static func renderVectorLayersForVerification(_ layers: [[String: Any]], onto baseImage: UIImage) -> Data? {
+        guard !layers.isEmpty else { return nil }
+        let resized = normalizeWorkingImage(baseImage, maxDim: 1024.0)
+        let composited = compositeVectorLayers(layers, onto: resized)
+        let withTicks = overlayCalibrationGrid(on: composited, lightEdgeTicksOnly: true)
+        return withTicks.jpegData(compressionQuality: 0.82)
+    }
+
+    // MARK: - Phase 2: Non-Destructive Editable Vector Layer Engine
+
+    static func isVectorDrawOperation(_ dict: [String: Any]) -> Bool {
+        let op = resolvedOpName(for: dict)
+        return op == "draw" || op == "annotate" || op == "markup"
+    }
+
+    /// Expands draw operations (including nested `shapes: [...]`) into individual editable vector layer dicts
+    /// with guaranteed unique semantic `"id"` keys.
+    static func expandVectorDrawOperations(
+        _ ops: [[String: Any]],
+        existingIds: Set<String> = [],
+        defaultBrush: DrawBrush = .marker
+    ) -> [[String: Any]] {
+        var usedIds = existingIds
+        var result: [[String: Any]] = []
+        var counter = existingIds.count
+
+        for op in ops {
+            guard isVectorDrawOperation(op) else { continue }
+            let parentBrush = firstString(in: op, keys: ["brush", "brush_style"])
+            let parentColor = firstString(in: op, keys: ["color", "stroke_color", "accent_color"])
+
+            var rawList: [[String: Any]] = []
+            if let nested = op["shapes"] as? [Any] {
+                for item in nested {
+                    if let d = item as? [String: Any] {
+                        rawList.append(d)
+                    }
+                }
+            } else {
+                rawList.append(op)
+            }
+
+            for rawItem in rawList {
+                if result.count >= maxShapes { break }
+                var copy = rawItem
+                copy["op"] = "draw"
+                if firstString(in: copy, keys: ["brush", "brush_style"]).isEmpty {
+                    copy["brush"] = parentBrush.isEmpty ? defaultBrush.rawValue : parentBrush
+                }
+                if firstString(in: copy, keys: ["color", "stroke", "stroke_color", "accent_color"]).isEmpty && !parentColor.isEmpty {
+                    copy["color"] = parentColor
+                }
+
+                let explicitId = firstString(in: copy, keys: ["id", "shape_id"])
+                let inferredShape = inferVectorShapeType(copy)
+                let label = firstString(in: copy, keys: ["label"])
+                let title = firstString(in: copy, keys: ["title", "header"])
+                let target = firstString(in: copy, keys: ["target"])
+                let iconName = firstString(in: copy, keys: ["icon", "badge_icon", "symbol"])
+                let assignedId = VisualOverlayParser.makeSemanticShapeId(
+                    explicitId: explicitId,
+                    type: inferredShape,
+                    label: label,
+                    title: title,
+                    target: target,
+                    iconName: iconName,
+                    index: counter,
+                    usedIds: &usedIds
+                )
+                copy["id"] = assignedId
+                if firstString(in: copy, keys: ["shape", "type"]).isEmpty {
+                    copy["shape"] = inferredShape
+                }
+                result.append(copy)
+                counter += 1
+            }
+        }
+        return result
+    }
+
+    /// Dynamically composites all non-destructive `vectorLayers` over `baseImage` without mutating `baseImage`.
+    static func compositeVectorLayers(
+        _ layers: [[String: Any]],
+        onto baseImage: UIImage,
+        originalImage: UIImage? = nil
+    ) -> UIImage {
+        guard !layers.isEmpty else { return baseImage }
+        let working = normalizeWorkingImage(baseImage, maxDim: maxWorkingDimension)
+        return renderOverImage(working) { cgCtx in
+            for layer in layers.prefix(maxShapes) {
+                let brush = DrawBrush.fromWire(firstString(in: layer, keys: ["brush", "brush_style"]))
+                if brush == .eraser, let orig = originalImage {
+                    eraseToOriginalPixels(layer, in: cgCtx, imageSize: working.size, originalImage: orig)
+                } else {
+                    _ = drawSingleShape(
+                        layer,
+                        in: cgCtx,
+                        imageSize: working.size,
+                        defaultBrush: .marker,
+                        defaultColorStr: "amber"
+                    )
+                }
+            }
+        }
+    }
+
+    /// Computes normalized `0..1` bounding rect of a vector layer dictionary for hit-testing & selection UI.
+    static func vectorLayerBoundingBox01(_ dict: [String: Any]) -> CGRect {
+        let unitSize = CGSize(width: 1000.0, height: 1000.0)
+        let shapeType = inferVectorShapeType(dict)
+
+        switch shapeType {
+        case "freehand", "stroke", "polyline", "sketch":
+            if let rawPts = dict["points"] as? [Any] {
+                let pts = parseNormalizedPoints(rawPts, imageSize: unitSize)
+                if !pts.isEmpty {
+                    var minX = CGFloat(1000.0); var minY = CGFloat(1000.0)
+                    var maxX = CGFloat(0.0); var maxY = CGFloat(0.0)
+                    for pt in pts {
+                        minX = min(minX, pt.x); minY = min(minY, pt.y)
+                        maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                    }
+                    return CGRect(
+                        x: minX / 1000.0,
+                        y: minY / 1000.0,
+                        width: max(0.03, (maxX - minX) / 1000.0),
+                        height: max(0.03, (maxY - minY) / 1000.0)
+                    )
+                }
+            }
+        case "line", "segment", "underline", "arrow", "pointer", "vector", "bracket", "brace", "curly_brace", "square_bracket":
+            if let (p1, p2) = parseEndpoints(dict, imageSize: unitSize) {
+                let minX = min(p1.x, p2.x) / 1000.0
+                let minY = min(p1.y, p2.y) / 1000.0
+                let maxX = max(p1.x, p2.x) / 1000.0
+                let maxY = max(p1.y, p2.y) / 1000.0
+                return CGRect(x: minX, y: minY, width: max(0.04, maxX - minX), height: max(0.04, maxY - minY))
+            }
+        case "circle", "ellipse", "oval", "ring":
+            if let oval = parseOvalRect(dict, imageSize: unitSize, forceCircle: shapeType == "circle") {
+                return CGRect(x: oval.minX / 1000.0, y: oval.minY / 1000.0, width: max(0.04, oval.width / 1000.0), height: max(0.04, oval.height / 1000.0))
+            }
+        case "polygon", "poly", "triangle", "hexagon", "pentagon", "diamond", "star":
+            let pts = resolvePolygonOrStarPoints(dict, imageSize: unitSize, isStar: shapeType == "star", shapeAlias: shapeType)
+            if !pts.isEmpty {
+                var minX = CGFloat(1000.0); var minY = CGFloat(1000.0)
+                var maxX = CGFloat(0.0); var maxY = CGFloat(0.0)
+                for pt in pts {
+                    minX = min(minX, pt.x); minY = min(minY, pt.y)
+                    maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                }
+                return CGRect(x: minX / 1000.0, y: minY / 1000.0, width: max(0.04, (maxX - minX) / 1000.0), height: max(0.04, (maxY - minY) / 1000.0))
+            }
+        case "svg_path", "svg", "svgpath":
+            let d = firstString(in: dict, keys: ["svg_path", "svgPath", "d", "path"])
+            if let b = VisualOverlayParser.svgPathBoundingBox01(d) {
+                return CGRect(
+                    x: CGFloat(b.minX),
+                    y: CGFloat(b.minY),
+                    width: CGFloat(max(0.04, b.maxX - b.minX)),
+                    height: CGFloat(max(0.04, b.maxY - b.minY))
+                )
+            }
+        case "badge_icon", "stamp", "icon", "pin_badge", "step_badge":
+            let xRaw = firstDouble(in: dict, keys: ["x", "cx", "x1"]) ?? 500.0
+            let yRaw = firstDouble(in: dict, keys: ["y", "cy", "y1"]) ?? 500.0
+            let pt = normalizedPoint(x: xRaw, y: yRaw, imageSize: unitSize)
+            let rRaw = firstDouble(in: dict, keys: ["radius", "r", "size"]) ?? 26.0
+            let rNorm = CGFloat(max(0.025, rRaw > 1.0 ? (rRaw / 1000.0) : rRaw))
+            return CGRect(x: pt.x / 1000.0 - rNorm, y: pt.y / 1000.0 - rNorm, width: rNorm * 2.0, height: rNorm * 2.0)
+        case "text", "label":
+            let xRaw = firstDouble(in: dict, keys: ["x", "cx", "x1"]) ?? 500.0
+            let yRaw = firstDouble(in: dict, keys: ["y", "cy", "y1"]) ?? 500.0
+            let pt = normalizedPoint(x: xRaw, y: yRaw, imageSize: unitSize)
+            return CGRect(x: max(0.0, pt.x / 1000.0 - 0.10), y: max(0.0, pt.y / 1000.0 - 0.035), width: 0.20, height: 0.07)
+        case "textbox", "text_box", "sticky", "sticky_note", "note", "callout", "speech_bubble", "thought_bubble", "bubble":
+            if let box = parseBoxFromParams(dict, imageSize: unitSize) {
+                return CGRect(x: box.minX / 1000.0, y: box.minY / 1000.0, width: max(0.08, box.width / 1000.0), height: max(0.06, box.height / 1000.0))
+            }
+            let xRaw = firstDouble(in: dict, keys: ["x", "x1"]) ?? 100.0
+            let yRaw = firstDouble(in: dict, keys: ["y", "y1"]) ?? 100.0
+            let wRaw = firstDouble(in: dict, keys: ["width", "w"]) ?? 340.0
+            let hRaw = firstDouble(in: dict, keys: ["height", "h"]) ?? 120.0
+            let pt = normalizedPoint(x: xRaw, y: yRaw, imageSize: unitSize)
+            let wN = CGFloat(max(0.08, wRaw > 1.0 ? (wRaw / 1000.0) : wRaw))
+            let hN = CGFloat(max(0.07, hRaw > 1.0 ? (hRaw / 1000.0) : hRaw))
+            return CGRect(x: pt.x / 1000.0, y: pt.y / 1000.0, width: wN, height: hN)
+        default:
+            break
+        }
+
+        if let box = parseBoxFromParams(dict, imageSize: unitSize) {
+            return CGRect(x: box.minX / 1000.0, y: box.minY / 1000.0, width: max(0.04, box.width / 1000.0), height: max(0.04, box.height / 1000.0))
+        }
+        return CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)
+    }
+
+    static func vectorLayerIntersectsStroke(
+        _ dict: [String: Any],
+        strokePoints01: [CGPoint],
+        hitPadding01: Double = 0.032
+    ) -> Bool {
+        guard !strokePoints01.isEmpty else { return false }
+        let unitSize = CGSize(width: 1.0, height: 1.0)
+        if let rawPts = dict["points"] as? [Any] {
+            let pts = parseNormalizedPoints(rawPts, imageSize: unitSize)
+            if !pts.isEmpty {
+                for sp in strokePoints01 {
+                    for pt in pts {
+                        if Double(hypot(sp.x - pt.x, sp.y - pt.y)) <= hitPadding01 {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+        }
+        let pad = CGFloat(hitPadding01)
+        let expanded = vectorLayerBoundingBox01(dict).insetBy(dx: -pad, dy: -pad)
+        for sp in strokePoints01 {
+            if expanded.contains(sp) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Translates all coordinate fields of a vector layer dictionary by `(dx01, dy01)` in `0..1` normalized units.
+    static func translateVectorDict(_ dict: [String: Any], dx01: Double, dy01: Double) -> [String: Any] {
+        var copy = dict
+        let dx1000 = dx01 * 1000.0
+        let dy1000 = dy01 * 1000.0
+
+        func shiftScalar(_ val: Double, delta01: Double, delta1000: Double, use1000: Bool) -> Double {
+            if use1000 {
+                return clampDouble(val + delta1000, min: 0.0, max: 1000.0)
+            }
+            return clampDouble(val + delta01, min: 0.0, max: 1.0)
+        }
+
+        if let rawPts = copy["points"] as? [Any] {
+            let unitPts = parseNormalizedPoints(rawPts, imageSize: CGSize(width: 1000.0, height: 1000.0))
+            if !unitPts.isEmpty {
+                let shifted: [[Double]] = unitPts.map { (pt: CGPoint) -> [Double] in
+                    [
+                        clampDouble(Double(pt.x) + dx1000, min: 0.0, max: 1000.0),
+                        clampDouble(Double(pt.y) + dy1000, min: 0.0, max: 1000.0)
+                    ]
+                }
+                copy["points"] = shifted
+            }
+        }
+
+        if let boxRaw = copy["box"], let rect = parseNormalizedBox(boxRaw, imageSize: CGSize(width: 1000.0, height: 1000.0)) {
+            let nx1 = clampDouble(Double(rect.minX) + dx1000, min: 0.0, max: 1000.0)
+            let ny1 = clampDouble(Double(rect.minY) + dy1000, min: 0.0, max: 1000.0)
+            let nx2 = clampDouble(Double(rect.maxX) + dx1000, min: 0.0, max: 1000.0)
+            let ny2 = clampDouble(Double(rect.maxY) + dy1000, min: 0.0, max: 1000.0)
+            copy["box"] = [nx1, ny1, nx2, ny2]
+        }
+
+        if let box2d = copy["box_2d"] as? [Any], box2d.count >= 4 {
+            let vals = box2d.prefix(4).compactMap { asDouble($0) }
+            if vals.count == 4 {
+                let use1000 = (vals.map { abs($0) }.max() ?? 0.0) > 1.0
+                copy["box_2d"] = [
+                    shiftScalar(vals[0], delta01: dy01, delta1000: dy1000, use1000: use1000),
+                    shiftScalar(vals[1], delta01: dx01, delta1000: dx1000, use1000: use1000),
+                    shiftScalar(vals[2], delta01: dy01, delta1000: dy1000, use1000: use1000),
+                    shiftScalar(vals[3], delta01: dx01, delta1000: dx1000, use1000: use1000)
+                ]
+            }
+        }
+
+        if let x1 = asDouble(copy["x1"]), let y1 = asDouble(copy["y1"]) {
+            let x2 = asDouble(copy["x2"])
+            let y2 = asDouble(copy["y2"])
+            let maxV = max(max(abs(x1), abs(y1)), max(abs(x2 ?? 0.0), abs(y2 ?? 0.0)))
+            let use1000 = maxV > 1.0
+            copy["x1"] = shiftScalar(x1, delta01: dx01, delta1000: dx1000, use1000: use1000)
+            copy["y1"] = shiftScalar(y1, delta01: dy01, delta1000: dy1000, use1000: use1000)
+            if let x2v = x2 { copy["x2"] = shiftScalar(x2v, delta01: dx01, delta1000: dx1000, use1000: use1000) }
+            if let y2v = y2 { copy["y2"] = shiftScalar(y2v, delta01: dy01, delta1000: dy1000, use1000: use1000) }
+        }
+
+        if let cx = asDouble(copy["cx"]), let cy = asDouble(copy["cy"]) {
+            let use1000 = max(abs(cx), abs(cy)) > 1.0
+            copy["cx"] = shiftScalar(cx, delta01: dx01, delta1000: dx1000, use1000: use1000)
+            copy["cy"] = shiftScalar(cy, delta01: dy01, delta1000: dy1000, use1000: use1000)
+        }
+
+        if let x = asDouble(copy["x"]), let y = asDouble(copy["y"]) {
+            let use1000 = max(abs(x), abs(y)) > 1.0
+            copy["x"] = shiftScalar(x, delta01: dx01, delta1000: dx1000, use1000: use1000)
+            copy["y"] = shiftScalar(y, delta01: dy01, delta1000: dy1000, use1000: use1000)
+        }
+
+        if let tailArr = copy["tail"] as? [Any], tailArr.count >= 2,
+           let tx = asDouble(tailArr[0]), let ty = asDouble(tailArr[1]) {
+            let use1000 = max(abs(tx), abs(ty)) > 1.0
+            copy["tail"] = [
+                shiftScalar(tx, delta01: dx01, delta1000: dx1000, use1000: use1000),
+                shiftScalar(ty, delta01: dy01, delta1000: dy1000, use1000: use1000)
+            ]
+        } else if let tx = asDouble(copy["tail_x"]), let ty = asDouble(copy["tail_y"]) {
+            let use1000 = max(abs(tx), abs(ty)) > 1.0
+            copy["tail_x"] = shiftScalar(tx, delta01: dx01, delta1000: dx1000, use1000: use1000)
+            copy["tail_y"] = shiftScalar(ty, delta01: dy01, delta1000: dy1000, use1000: use1000)
+        }
+
+        for svgKey in ["svg_path", "svgPath", "d"] {
+            if let d = copy[svgKey] as? String, !d.isEmpty {
+                copy[svgKey] = VisualOverlayParser.translateSvgPath(d, dx01: dx01, dy01: dy01)
+            }
+        }
+
+        return copy
+    }
+
+    /// Surgically applies `move`, `restyle`, `delete`, `add`, or `replace_all` patches to non-destructive vector layers.
+    static func applyVectorPatches(
+        to layers: [[String: Any]],
+        patches: [[String: Any]],
+        defaultBrush: DrawBrush = .marker
+    ) -> (layers: [[String: Any]], modifiedCount: Int) {
+        var current = layers
+        var modified = 0
+
+        func matchingIndices(for rawTargetId: String) -> [Int] {
+            let clean = rawTargetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if clean.isEmpty || clean == "last" {
+                return current.isEmpty ? [] : [current.count - 1]
+            }
+            if clean == "all" || clean == "*" {
+                return Array(current.indices)
+            }
+            let exact = current.indices.filter {
+                firstString(in: current[$0], keys: ["id", "shape_id"]).lowercased() == clean
+            }
+            if !exact.isEmpty { return exact }
+            return current.indices.filter {
+                let idL = firstString(in: current[$0], keys: ["id", "shape_id"]).lowercased()
+                let lblL = firstString(in: current[$0], keys: ["label"]).lowercased()
+                let titleL = firstString(in: current[$0], keys: ["title"]).lowercased()
+                return idL.contains(clean) || lblL.contains(clean) || titleL.contains(clean)
+            }
+        }
+
+        for patch in patches {
+            let action = firstString(in: patch, keys: ["action", "op", "operation"])
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+                .replacingOccurrences(of: " ", with: "_")
+            let targetId = firstString(in: patch, keys: ["shape_id", "id", "target_id"])
+
+            switch action {
+            case "replace_all", "replace":
+                var replacementRaw: [[String: Any]] = []
+                if let rawShapes = patch["shapes"] as? [Any] {
+                    replacementRaw = rawShapes.compactMap { $0 as? [String: Any] }
+                } else if let rawStr = patch["shapes_json"] as? String {
+                    replacementRaw = parseOperationsJson(rawStr)
+                }
+                let expanded = expandVectorDrawOperations(replacementRaw, existingIds: [], defaultBrush: defaultBrush)
+                if !expanded.isEmpty {
+                    current = expanded
+                    modified += expanded.count
+                }
+
+            case "move", "shift", "translate":
+                let indices = matchingIndices(for: targetId)
+                guard !indices.isEmpty else { continue }
+                let dxRaw = firstDouble(in: patch, keys: ["dx", "delta_x"])
+                let dyRaw = firstDouble(in: patch, keys: ["dy", "delta_y"])
+                let xRaw = firstDouble(in: patch, keys: ["x", "cx"])
+                let yRaw = firstDouble(in: patch, keys: ["y", "cy"])
+
+                if dxRaw != nil || dyRaw != nil {
+                    let dxVal = dxRaw ?? 0.0
+                    let dyVal = dyRaw ?? 0.0
+                    let sc: Double = max(abs(dxVal), abs(dyVal)) > 1.0 ? 1000.0 : 1.0
+                    for idx in indices {
+                        current[idx] = translateVectorDict(current[idx], dx01: dxVal / sc, dy01: dyVal / sc)
+                        modified += 1
+                    }
+                } else if xRaw != nil || yRaw != nil {
+                    for idx in indices {
+                        let bbox = vectorLayerBoundingBox01(current[idx])
+                        let curX = Double(bbox.midX)
+                        let curY = Double(bbox.midY)
+                        let targetX: Double = xRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? curX
+                        let targetY: Double = yRaw.map { clampDouble(abs($0) > 1.0 ? ($0 / 1000.0) : $0, min: 0.0, max: 1.0) } ?? curY
+                        current[idx] = translateVectorDict(current[idx], dx01: targetX - curX, dy01: targetY - curY)
+                        modified += 1
+                    }
+                }
+
+            case "restyle", "style", "update", "edit":
+                let indices = matchingIndices(for: targetId)
+                guard !indices.isEmpty else { continue }
+                let colorStr = firstString(in: patch, keys: ["color", "stroke_color", "accent_color"])
+                let brushStr = firstString(in: patch, keys: ["brush", "brush_style"])
+                let strokeW = firstDouble(in: patch, keys: ["stroke_width", "strokeWidth", "thickness"])
+                let opacityVal = firstDouble(in: patch, keys: ["opacity", "alpha"])
+                let rotVal = firstDouble(in: patch, keys: ["rotation", "angle"])
+                let fillVal = firstBool(in: patch, keys: ["fill", "filled"])
+                let textStr = firstString(in: patch, keys: ["text", "content"])
+                let labelStr = firstString(in: patch, keys: ["label"])
+                let shadowVal = firstBool(in: patch, keys: ["shadow"])
+                let arrowHeadStr = firstString(in: patch, keys: ["arrow_head", "arrowhead"])
+
+                for idx in indices {
+                    var copy = current[idx]
+                    if !colorStr.isEmpty { copy["color"] = colorStr }
+                    if !brushStr.isEmpty { copy["brush"] = DrawBrush.fromWire(brushStr).rawValue }
+                    if let sw = strokeW { copy["stroke_width"] = clampDouble(sw, min: 1.0, max: 36.0) }
+                    if let op = opacityVal { copy["opacity"] = clampDouble(op, min: 0.05, max: 1.0) }
+                    if let rot = rotVal { copy["rotation"] = rot }
+                    if let fl = fillVal { copy["fill"] = fl }
+                    if !textStr.isEmpty { copy["text"] = textStr }
+                    if !labelStr.isEmpty { copy["label"] = labelStr }
+                    if let sh = shadowVal { copy["shadow"] = sh }
+                    if !arrowHeadStr.isEmpty { copy["arrow_head"] = arrowHeadStr }
+                    current[idx] = copy
+                    modified += 1
+                }
+
+            case "delete", "remove", "erase":
+                let indices = Set(matchingIndices(for: targetId))
+                guard !indices.isEmpty else { continue }
+                let before = current.count
+                current = current.enumerated().compactMap { (pair: (offset: Int, element: [String: Any])) -> [String: Any]? in
+                    indices.contains(pair.offset) ? nil : pair.element
+                }
+                modified += (before - current.count)
+
+            case "add", "append", "insert":
+                var toAddRaw: [[String: Any]] = []
+                if let arr = patch["shapes"] as? [Any] {
+                    toAddRaw = arr.compactMap { $0 as? [String: Any] }
+                } else if let obj = patch["shape"] as? [String: Any] {
+                    toAddRaw = [obj]
+                } else if let rawStr = patch["shapes_json"] as? String, !rawStr.isEmpty {
+                    toAddRaw = parseOperationsJson(rawStr)
+                } else if patch["shape"] != nil || patch["type"] != nil || patch["points"] != nil || patch["svg_path"] != nil {
+                    var cleaned = patch
+                    cleaned["op"] = "draw"
+                    toAddRaw = [cleaned]
+                }
+                let existingIds = Set(current.map { firstString(in: $0, keys: ["id", "shape_id"]) }.filter { !$0.isEmpty })
+                let expanded = expandVectorDrawOperations(toAddRaw, existingIds: existingIds, defaultBrush: defaultBrush)
+                for item in expanded {
+                    if current.count >= maxShapes { break }
+                    current.append(item)
+                    modified += 1
+                }
+
+            default:
+                break
+            }
+        }
+        return (current, modified)
+    }
+
+    private static func inferVectorShapeType(_ dict: [String: Any]) -> String {
+        let rawShape = firstString(in: dict, keys: ["shape", "type", "kind", "op"])
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        if rawShape == "draw" || rawShape == "annotate" || rawShape == "markup" || rawShape.isEmpty {
+            if !firstString(in: dict, keys: ["svg_path", "svgPath", "d"]).isEmpty {
+                return "svg_path"
+            } else if dict["points"] != nil {
+                return "freehand"
+            } else if !firstString(in: dict, keys: ["icon", "badge_icon"]).isEmpty {
+                return "badge_icon"
+            } else if dict["tail"] != nil || dict["tail_x"] != nil {
+                return "callout"
+            } else if !firstString(in: dict, keys: ["box_style", "boxStyle"]).isEmpty {
+                return "textbox"
+            } else if !firstString(in: dict, keys: ["text"]).isEmpty && dict["x2"] == nil && dict["box"] == nil {
+                return "text"
+            } else {
+                return "rect"
+            }
+        }
+        return rawShape
+    }
+
+    private static func eraseToOriginalPixels(
+        _ dict: [String: Any],
+        in cgCtx: CGContext,
+        imageSize: CGSize,
+        originalImage: UIImage
+    ) {
+        guard let rawPts = dict["points"] as? [Any] else { return }
+        let pts = parseNormalizedPoints(rawPts, imageSize: imageSize)
+        guard pts.count >= 2 else { return }
+        let dimScale = Double(max(imageSize.width, imageSize.height)) / 700.0
+        let rawStroke = firstDouble(in: dict, keys: ["stroke_width", "strokeWidth", "thickness"]) ?? DrawBrush.eraser.defaultStrokeWidth
+        let width = CGFloat(max(8.0, rawStroke * max(0.85, min(2.4, dimScale))))
+        let smoothPath = buildSmoothPath(points: pts, closed: false)
+        let strokedCG = smoothPath.cgPath.copy(
+            strokingWithWidth: width,
+            lineCap: .round,
+            lineJoin: .round,
+            miterLimit: 4.0
+        )
+        cgCtx.saveGState()
+        cgCtx.addPath(strokedCG)
+        cgCtx.clip()
+        originalImage.draw(in: CGRect(origin: .zero, size: imageSize))
+        cgCtx.restoreGState()
     }
 
     // MARK: - Window Bounds & Preset Geometry Helpers
@@ -461,7 +1231,12 @@ enum ImageCanvasEngine {
     private static let directDrawShapeNames: Set<String> = [
         "freehand", "stroke", "polyline", "line", "arrow",
         "rect", "rectangle", "rounded_rect", "roundedrect",
-        "circle", "ellipse", "oval", "text", "label", "textbox", "text_box", "sticky", "note"
+        "circle", "ellipse", "oval", "text", "label", "textbox", "text_box", "sticky", "note",
+        "svg_path", "svg", "svgpath",
+        "callout", "speech_bubble", "thought_bubble", "bubble",
+        "polygon", "poly", "triangle", "hexagon", "pentagon", "diamond", "star",
+        "bracket", "brace", "curly_brace", "square_bracket",
+        "badge_icon", "stamp", "icon", "pin_badge", "step_badge"
     ]
 
     private static func resolvedOpName(for dict: [String: Any]) -> String {
@@ -1217,6 +1992,234 @@ enum ImageCanvasEngine {
         return drewCount > 0 ? output : nil
     }
 
+    /// Builds a crisp anti-aliased `UIBezierPath` from an SVG path string (`M/m, L/l, H/h, V/v, Q/q, C/c, S/s, T/t, Z/z`).
+    static func buildSvgBezierPath(from d: String, imageSize: CGSize) -> UIBezierPath? {
+        let commands = VisualOverlayParser.parseSvgPathCommands(d)
+        guard !commands.isEmpty else { return nil }
+
+        var maxCoord = 0.0
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, _), .lineTo(let x, let y, _), .smoothQuadCurveTo(let x, let y, _):
+                maxCoord = max(maxCoord, max(abs(x), abs(y)))
+            case .horizontalLineTo(let x, _):
+                maxCoord = max(maxCoord, abs(x))
+            case .verticalLineTo(let y, _):
+                maxCoord = max(maxCoord, abs(y))
+            case .quadCurveTo(let cx, let cy, let x, let y, _), .smoothCubicCurveTo(let cx, let cy, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(cx), abs(cy)), max(abs(x), abs(y))))
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, _):
+                let m1 = max(abs(c1x), abs(c1y))
+                let m2 = max(abs(c2x), abs(c2y))
+                maxCoord = max(maxCoord, max(m1, max(m2, max(abs(x), abs(y)))))
+            case .closePath:
+                break
+            }
+        }
+
+        let normDiv: Double = maxCoord > 1.0 ? 1000.0 : 1.0
+        let scaleX = Double(imageSize.width) / normDiv
+        let scaleY = Double(imageSize.height) / normDiv
+
+        let cgPath = CGMutablePath()
+        var curX = 0.0
+        var curY = 0.0
+        var startX = 0.0
+        var startY = 0.0
+        var lastCubicCtrl2: (Double, Double)? = nil
+        var lastQuadCtrl: (Double, Double)? = nil
+
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, let rel):
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                startX = curX
+                startY = curY
+                cgPath.move(to: CGPoint(x: CGFloat(curX * scaleX), y: CGFloat(curY * scaleY)))
+                lastCubicCtrl2 = nil
+                lastQuadCtrl = nil
+
+            case .lineTo(let x, let y, let rel):
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                cgPath.addLine(to: CGPoint(x: CGFloat(curX * scaleX), y: CGFloat(curY * scaleY)))
+                lastCubicCtrl2 = nil
+                lastQuadCtrl = nil
+
+            case .horizontalLineTo(let x, let rel):
+                curX = rel ? (curX + x) : x
+                cgPath.addLine(to: CGPoint(x: CGFloat(curX * scaleX), y: CGFloat(curY * scaleY)))
+                lastCubicCtrl2 = nil
+                lastQuadCtrl = nil
+
+            case .verticalLineTo(let y, let rel):
+                curY = rel ? (curY + y) : y
+                cgPath.addLine(to: CGPoint(x: CGFloat(curX * scaleX), y: CGFloat(curY * scaleY)))
+                lastCubicCtrl2 = nil
+                lastQuadCtrl = nil
+
+            case .quadCurveTo(let cx, let cy, let x, let y, let rel):
+                let acx = rel ? (curX + cx) : cx
+                let acy = rel ? (curY + cy) : cy
+                let ax = rel ? (curX + x) : x
+                let ay = rel ? (curY + y) : y
+                cgPath.addQuadCurve(
+                    to: CGPoint(x: CGFloat(ax * scaleX), y: CGFloat(ay * scaleY)),
+                    control: CGPoint(x: CGFloat(acx * scaleX), y: CGFloat(acy * scaleY))
+                )
+                lastQuadCtrl = (acx, acy)
+                lastCubicCtrl2 = nil
+                curX = ax
+                curY = ay
+
+            case .smoothQuadCurveTo(let x, let y, let rel):
+                let acx: Double
+                let acy: Double
+                if let prev = lastQuadCtrl {
+                    acx = 2.0 * curX - prev.0
+                    acy = 2.0 * curY - prev.1
+                } else {
+                    acx = curX
+                    acy = curY
+                }
+                let ax = rel ? (curX + x) : x
+                let ay = rel ? (curY + y) : y
+                cgPath.addQuadCurve(
+                    to: CGPoint(x: CGFloat(ax * scaleX), y: CGFloat(ay * scaleY)),
+                    control: CGPoint(x: CGFloat(acx * scaleX), y: CGFloat(acy * scaleY))
+                )
+                lastQuadCtrl = (acx, acy)
+                lastCubicCtrl2 = nil
+                curX = ax
+                curY = ay
+
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, let rel):
+                let ac1x = rel ? (curX + c1x) : c1x
+                let ac1y = rel ? (curY + c1y) : c1y
+                let ac2x = rel ? (curX + c2x) : c2x
+                let ac2y = rel ? (curY + c2y) : c2y
+                let ax = rel ? (curX + x) : x
+                let ay = rel ? (curY + y) : y
+                cgPath.addCurve(
+                    to: CGPoint(x: CGFloat(ax * scaleX), y: CGFloat(ay * scaleY)),
+                    control1: CGPoint(x: CGFloat(ac1x * scaleX), y: CGFloat(ac1y * scaleY)),
+                    control2: CGPoint(x: CGFloat(ac2x * scaleX), y: CGFloat(ac2y * scaleY))
+                )
+                lastCubicCtrl2 = (ac2x, ac2y)
+                lastQuadCtrl = nil
+                curX = ax
+                curY = ay
+
+            case .smoothCubicCurveTo(let c2x, let c2y, let x, let y, let rel):
+                let ac1x: Double
+                let ac1y: Double
+                if let prev = lastCubicCtrl2 {
+                    ac1x = 2.0 * curX - prev.0
+                    ac1y = 2.0 * curY - prev.1
+                } else {
+                    ac1x = curX
+                    ac1y = curY
+                }
+                let ac2x = rel ? (curX + c2x) : c2x
+                let ac2y = rel ? (curY + c2y) : c2y
+                let ax = rel ? (curX + x) : x
+                let ay = rel ? (curY + y) : y
+                cgPath.addCurve(
+                    to: CGPoint(x: CGFloat(ax * scaleX), y: CGFloat(ay * scaleY)),
+                    control1: CGPoint(x: CGFloat(ac1x * scaleX), y: CGFloat(ac1y * scaleY)),
+                    control2: CGPoint(x: CGFloat(ac2x * scaleX), y: CGFloat(ac2y * scaleY))
+                )
+                lastCubicCtrl2 = (ac2x, ac2y)
+                lastQuadCtrl = nil
+                curX = ax
+                curY = ay
+
+            case .closePath:
+                cgPath.closeSubpath()
+                curX = startX
+                curY = startY
+                lastCubicCtrl2 = nil
+                lastQuadCtrl = nil
+            }
+        }
+
+        return UIBezierPath(cgPath: cgPath)
+    }
+
+    private static func parseGradientUIColors(in dict: [String: Any]) -> [UIColor] {
+        var names: [String] = []
+        if let arr = dict["fill_gradient"] as? [Any] {
+            names = arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        } else if let arr = dict["gradient"] as? [Any] {
+            names = arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        } else if let s = dict["fill_gradient"] as? String {
+            names = s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        guard names.count >= 2 else { return [] }
+        return names.prefix(4).map { parseColor($0, fallback: parseColor("amber")) }
+    }
+
+    private static func resolvePolygonOrStarPoints(
+        _ dict: [String: Any],
+        imageSize: CGSize,
+        isStar: Bool,
+        shapeAlias: String
+    ) -> [CGPoint] {
+        if let rawPts = dict["points"] as? [Any], !isStar {
+            let parsed = parseNormalizedPoints(rawPts, imageSize: imageSize)
+            if parsed.count >= 3 { return parsed }
+        }
+        let defaultSides: Int
+        switch shapeAlias {
+        case "triangle": defaultSides = 3
+        case "diamond": defaultSides = 4
+        case "pentagon", "star": defaultSides = 5
+        default: defaultSides = 6
+        }
+        let sides = max(3, min(32, Int((firstDouble(in: dict, keys: ["sides", "points_count", "vertices", "n"]) ?? Double(defaultSides)).rounded())))
+        let cxRaw = firstDouble(in: dict, keys: ["cx", "x", "x1"]) ?? 500.0
+        let cyRaw = firstDouble(in: dict, keys: ["cy", "y", "y1"]) ?? 500.0
+        let center = normalizedPoint(x: cxRaw, y: cyRaw, imageSize: imageSize)
+        let radRaw = firstDouble(in: dict, keys: ["radius", "r", "rx"]) ?? 100.0
+        let radYRaw = firstDouble(in: dict, keys: ["ry"]) ?? radRaw
+        let innerRaw = firstDouble(in: dict, keys: ["inner_radius", "innerRadius", "ri"])
+
+        let minDim = min(imageSize.width, imageSize.height)
+        let radScale: Double = radRaw > 1.0 ? 1000.0 : 1.0
+        let rxPx = max(6.0, CGFloat(abs(radRaw) / radScale) * minDim)
+        let ryPx: CGFloat = (firstDouble(in: dict, keys: ["ry"]) != nil)
+            ? max(6.0, CGFloat(abs(radYRaw) / (radYRaw > 1.0 ? 1000.0 : 1.0)) * minDim)
+            : rxPx
+
+        var pts: [CGPoint] = []
+        if isStar {
+            let innerPx: CGFloat
+            if let ir = innerRaw {
+                let irScale: Double = ir > 1.0 ? 1000.0 : 1.0
+                innerPx = max(3.0, min(rxPx * 0.92, CGFloat(abs(ir) / irScale) * minDim))
+            } else {
+                innerPx = rxPx * 0.45
+            }
+            let innerRy = ryPx * (innerPx / max(1.0, rxPx))
+            let total = sides * 2
+            pts.reserveCapacity(total)
+            for idx in 0..<total {
+                let angle = -CGFloat.pi * 0.5 + (CGFloat(idx) * CGFloat.pi / CGFloat(sides))
+                let rx = (idx % 2 == 0) ? rxPx : innerPx
+                let ry = (idx % 2 == 0) ? ryPx : innerRy
+                pts.append(CGPoint(x: center.x + rx * cos(angle), y: center.y + ry * sin(angle)))
+            }
+        } else {
+            pts.reserveCapacity(sides)
+            for idx in 0..<sides {
+                let angle = -CGFloat.pi * 0.5 + (CGFloat(idx) * 2.0 * CGFloat.pi / CGFloat(sides))
+                pts.append(CGPoint(x: center.x + rxPx * cos(angle), y: center.y + ryPx * sin(angle)))
+            }
+        }
+        return pts
+    }
+
     @discardableResult
     private static func drawSingleShape(
         _ dict: [String: Any],
@@ -1225,25 +2228,7 @@ enum ImageCanvasEngine {
         defaultBrush: DrawBrush,
         defaultColorStr: String
     ) -> Bool {
-        let rawShape = firstString(in: dict, keys: ["shape", "type", "kind", "op"])
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-            .replacingOccurrences(of: " ", with: "_")
-
-        let shapeType: String
-        if rawShape == "draw" || rawShape == "annotate" || rawShape == "markup" || rawShape.isEmpty {
-            if dict["points"] != nil {
-                shapeType = "freehand"
-            } else if !firstString(in: dict, keys: ["box_style", "boxStyle"]).isEmpty {
-                shapeType = "textbox"
-            } else if !firstString(in: dict, keys: ["text"]).isEmpty && dict["x2"] == nil && dict["box"] == nil {
-                shapeType = "text"
-            } else {
-                shapeType = "rect"
-            }
-        } else {
-            shapeType = rawShape
-        }
+        let shapeType = inferVectorShapeType(dict)
 
         let brushStr = firstString(in: dict, keys: ["brush", "brush_style"])
         let brush = brushStr.isEmpty ? defaultBrush : DrawBrush.fromWire(brushStr)
@@ -1257,10 +2242,43 @@ enum ImageCanvasEngine {
             ?? brush.defaultStrokeWidth
         let baseStrokeWidth = CGFloat(max(1.5, rawStroke * max(0.75, min(2.4, dimScale))))
 
-        let fill = firstBool(in: dict, keys: ["fill", "filled"]) ?? false
+        let gradientColors = parseGradientUIColors(in: dict)
+        let gradTypeRaw = firstString(in: dict, keys: ["gradient_type", "gradientType"]).lowercased()
+        let isRadialGradient = (gradTypeRaw == "radial")
+        let fill = (firstBool(in: dict, keys: ["fill", "filled"]) ?? false) || !gradientColors.isEmpty
         let dashed = firstBool(in: dict, keys: ["dashed", "dash"]) ?? false
         let closed = firstBool(in: dict, keys: ["closed", "close"]) ?? false
         let label = firstString(in: dict, keys: ["label"])
+        let opacity = CGFloat(clampDouble(firstDouble(in: dict, keys: ["opacity", "alpha"]) ?? 1.0, min: 0.05, max: 1.0))
+        let rotationDeg = firstDouble(in: dict, keys: ["rotation", "angle", "rotate"]) ?? 0.0
+        let hasShadow = firstBool(in: dict, keys: ["shadow", "drop_shadow"]) ?? false
+        let arrowHeadStyle = firstString(in: dict, keys: ["arrow_head", "arrowhead", "head_style"]).lowercased()
+
+        let bbox01 = vectorLayerBoundingBox01(dict)
+        let pivot = CGPoint(
+            x: bbox01.midX * imageSize.width,
+            y: bbox01.midY * imageSize.height
+        )
+
+        cgCtx.saveGState()
+        cgCtx.setShouldAntialias(true)
+        cgCtx.setAllowsAntialiasing(true)
+        if opacity < 0.999 {
+            cgCtx.setAlpha(opacity)
+        }
+        if abs(rotationDeg) > 0.01 {
+            cgCtx.translateBy(x: pivot.x, y: pivot.y)
+            cgCtx.rotate(by: CGFloat(rotationDeg * Double.pi / 180.0))
+            cgCtx.translateBy(x: -pivot.x, y: -pivot.y)
+        }
+        if hasShadow && brush != .neon {
+            cgCtx.setShadow(
+                offset: CGSize(width: 0.0, height: 3.0),
+                blur: 8.0,
+                color: UIColor.black.withAlphaComponent(0.45).cgColor
+            )
+        }
+        defer { cgCtx.restoreGState() }
 
         switch shapeType {
         case "freehand", "stroke", "polyline", "sketch":
@@ -1268,7 +2286,26 @@ enum ImageCanvasEngine {
             let pts = parseNormalizedPoints(rawPoints, imageSize: imageSize)
             guard pts.count >= 2 else { return false }
             let path = buildSmoothPath(points: pts, closed: closed)
-            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed)
+            if fill && closed {
+                fillShapePath(path, in: cgCtx, color: baseColor, brush: brush, gradientColors: gradientColors, isRadial: isRadialGradient)
+            }
+            if !closed && !dashed && (brush == .marker || brush == .pen || brush == .pencil || brush == .calligraphy) {
+                drawTaperedFreehandStroke(points: pts, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth)
+            } else if brush == .airbrush {
+                drawAirbrushStroke(points: pts, in: cgCtx, color: baseColor, lineWidth: baseStrokeWidth)
+            } else {
+                strokeAndFillPath(
+                    path,
+                    in: cgCtx,
+                    color: baseColor,
+                    brush: brush,
+                    lineWidth: baseStrokeWidth,
+                    fill: false,
+                    dashed: dashed,
+                    gradientColors: gradientColors,
+                    isRadial: isRadialGradient
+                )
+            }
             if !label.isEmpty, let mid = pts[safe: pts.count / 2] {
                 drawBadgeLabel(label, at: mid, color: baseColor, imageSize: imageSize)
             }
@@ -1311,22 +2348,15 @@ enum ImageCanvasEngine {
 
             let tanX = abs(curve) > 0.01 ? (p2.x - ctrl.x) : dx
             let tanY = abs(curve) > 0.01 ? (p2.y - ctrl.y) : dy
-            let angle = atan2(tanY, tanX)
-            let headLen = max(14.0, baseStrokeWidth * 3.2)
-            let spread: CGFloat = 0.46
-            let leftWing = CGPoint(
-                x: p2.x - headLen * cos(angle - spread),
-                y: p2.y - headLen * sin(angle - spread)
-            )
-            let rightWing = CGPoint(
-                x: p2.x - headLen * cos(angle + spread),
-                y: p2.y - headLen * sin(angle + spread)
-            )
-            let headPath = UIBezierPath()
-            headPath.move(to: leftWing)
-            headPath.addLine(to: p2)
-            headPath.addLine(to: rightWing)
-            strokeAndFillPath(headPath, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: false, dashed: false)
+            let endAngle = atan2(tanY, tanX)
+            drawArrowTip(at: p2, angle: endAngle, style: arrowHeadStyle, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, in: cgCtx)
+
+            if arrowHeadStyle == "double" || arrowHeadStyle == "both" || arrowHeadStyle == "bidirectional" {
+                let startTanX = abs(curve) > 0.01 ? (p1.x - ctrl.x) : -dx
+                let startTanY = abs(curve) > 0.01 ? (p1.y - ctrl.y) : -dy
+                let startAngle = atan2(startTanY, startTanX)
+                drawArrowTip(at: p1, angle: startAngle, style: "single", color: baseColor, brush: brush, lineWidth: baseStrokeWidth, in: cgCtx)
+            }
 
             if !label.isEmpty {
                 let labelPt = CGPoint(
@@ -1339,8 +2369,9 @@ enum ImageCanvasEngine {
 
         case "rect", "rectangle", "box", "square":
             guard let rect = parseBoxFromParams(dict, imageSize: imageSize) else { return false }
-            let path = UIBezierPath(rect: rect)
-            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed)
+            let cornerR = CGFloat(clampDouble(firstDouble(in: dict, keys: ["corner_radius", "cornerRadius"]) ?? 0.0, min: 0.0, max: 80.0))
+            let path = cornerR > 0.0 ? UIBezierPath(roundedRect: rect, cornerRadius: cornerR) : UIBezierPath(rect: rect)
+            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed, gradientColors: gradientColors, isRadial: isRadialGradient)
             if !label.isEmpty {
                 drawBadgeLabel(label, at: CGPoint(x: rect.midX, y: max(18.0, rect.minY - 14.0)), color: baseColor, imageSize: imageSize)
             }
@@ -1350,7 +2381,7 @@ enum ImageCanvasEngine {
             guard let rect = parseBoxFromParams(dict, imageSize: imageSize) else { return false }
             let cornerR = CGFloat(clampDouble(firstDouble(in: dict, keys: ["corner_radius", "cornerRadius", "radius"]) ?? 14.0, min: 0.0, max: 80.0))
             let path = UIBezierPath(roundedRect: rect, cornerRadius: cornerR)
-            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed)
+            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed, gradientColors: gradientColors, isRadial: isRadialGradient)
             if !label.isEmpty {
                 drawBadgeLabel(label, at: CGPoint(x: rect.midX, y: max(18.0, rect.minY - 14.0)), color: baseColor, imageSize: imageSize)
             }
@@ -1361,11 +2392,50 @@ enum ImageCanvasEngine {
                 return false
             }
             let path = UIBezierPath(ovalIn: ovalRect)
-            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed)
+            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed, gradientColors: gradientColors, isRadial: isRadialGradient)
             if !label.isEmpty {
                 drawBadgeLabel(label, at: CGPoint(x: ovalRect.midX, y: max(18.0, ovalRect.minY - 14.0)), color: baseColor, imageSize: imageSize)
             }
             return true
+
+        case "svg_path", "svg", "svgpath":
+            let d = firstString(in: dict, keys: ["svg_path", "svgPath", "d", "path"])
+            guard let path = buildSvgBezierPath(from: d, imageSize: imageSize) else { return false }
+            if closed { path.close() }
+            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed, gradientColors: gradientColors, isRadial: isRadialGradient)
+            if !label.isEmpty {
+                let bounds = path.bounds
+                let lx = bounds.isEmpty ? imageSize.width * 0.5 : bounds.midX
+                let ly = bounds.isEmpty ? imageSize.height * 0.2 : max(18.0, bounds.minY - 14.0)
+                drawBadgeLabel(label, at: CGPoint(x: lx, y: ly), color: baseColor, imageSize: imageSize)
+            }
+            return true
+
+        case "polygon", "poly", "triangle", "hexagon", "pentagon", "diamond", "star":
+            let isStar = (shapeType == "star")
+            let pts = resolvePolygonOrStarPoints(dict, imageSize: imageSize, isStar: isStar, shapeAlias: shapeType)
+            guard pts.count >= 3 else { return false }
+            let path = UIBezierPath()
+            path.move(to: pts[0])
+            for idx in 1..<pts.count {
+                path.addLine(to: pts[idx])
+            }
+            path.close()
+            strokeAndFillPath(path, in: cgCtx, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, fill: fill, dashed: dashed, gradientColors: gradientColors, isRadial: isRadialGradient)
+            if !label.isEmpty {
+                let bounds = path.bounds
+                drawBadgeLabel(label, at: CGPoint(x: bounds.midX, y: max(18.0, bounds.minY - 14.0)), color: baseColor, imageSize: imageSize)
+            }
+            return true
+
+        case "callout", "speech_bubble", "thought_bubble", "bubble":
+            return drawCalloutBubble(dict, in: cgCtx, imageSize: imageSize, accentColor: baseColor, lineWidth: baseStrokeWidth, shapeAlias: shapeType, gradientColors: gradientColors, isRadial: isRadialGradient)
+
+        case "bracket", "brace", "curly_brace", "square_bracket":
+            return drawBracketOrBrace(dict, in: cgCtx, imageSize: imageSize, color: baseColor, brush: brush, lineWidth: baseStrokeWidth, dashed: dashed, shapeAlias: shapeType, label: label)
+
+        case "badge_icon", "stamp", "icon", "pin_badge", "step_badge":
+            return drawBadgeIconStamp(dict, in: cgCtx, imageSize: imageSize, color: baseColor, label: label)
 
         case "text", "label":
             let text = firstString(in: dict, keys: ["text", "content", "label"])
@@ -1401,6 +2471,258 @@ enum ImageCanvasEngine {
         }
     }
 
+    private static func drawArrowTip(
+        at tip: CGPoint,
+        angle: CGFloat,
+        style: String,
+        color: UIColor,
+        brush: DrawBrush,
+        lineWidth: CGFloat,
+        in cgCtx: CGContext
+    ) {
+        if style == "dot" || style == "circle" || style == "bullet" {
+            let r = max(5.0, lineWidth * 1.45)
+            let dotRect = CGRect(x: tip.x - r, y: tip.y - r, width: r * 2.0, height: r * 2.0)
+            let dotPath = UIBezierPath(ovalIn: dotRect)
+            cgCtx.saveGState()
+            color.withAlphaComponent(brush == .highlighter ? 0.55 : 0.96).setFill()
+            dotPath.fill()
+            UIColor.white.withAlphaComponent(0.75).setStroke()
+            dotPath.lineWidth = max(1.0, lineWidth * 0.3)
+            dotPath.stroke()
+            cgCtx.restoreGState()
+            return
+        }
+
+        let headLen = max(14.0, lineWidth * 3.2)
+        let spread: CGFloat = 0.46
+        let leftWing = CGPoint(x: tip.x - headLen * cos(angle - spread), y: tip.y - headLen * sin(angle - spread))
+        let rightWing = CGPoint(x: tip.x - headLen * cos(angle + spread), y: tip.y - headLen * sin(angle + spread))
+
+        if style == "hollow" || style == "open" || style == "outline" {
+            let tri = UIBezierPath()
+            tri.move(to: tip)
+            tri.addLine(to: leftWing)
+            tri.addLine(to: rightWing)
+            tri.close()
+            cgCtx.saveGState()
+            UIColor(red: 0.04, green: 0.06, blue: 0.10, alpha: 0.92).setFill()
+            tri.fill()
+            color.withAlphaComponent(0.96).setStroke()
+            tri.lineWidth = max(1.8, lineWidth * 0.85)
+            tri.lineJoinStyle = .round
+            tri.stroke()
+            cgCtx.restoreGState()
+            return
+        }
+
+        let headPath = UIBezierPath()
+        headPath.move(to: leftWing)
+        headPath.addLine(to: tip)
+        headPath.addLine(to: rightWing)
+        strokeAndFillPath(headPath, in: cgCtx, color: color, brush: brush, lineWidth: lineWidth, fill: false, dashed: false)
+    }
+
+    private static func fillShapePath(
+        _ path: UIBezierPath,
+        in cgCtx: CGContext,
+        color: UIColor,
+        brush: DrawBrush,
+        gradientColors: [UIColor],
+        isRadial: Bool
+    ) {
+        let alpha: CGFloat
+        switch brush {
+        case .highlighter: alpha = 0.28
+        case .pen, .pencil: alpha = 0.22
+        case .neon: alpha = 0.20
+        case .airbrush: alpha = 0.18
+        case .calligraphy, .marker, .eraser: alpha = 0.30
+        }
+
+        if gradientColors.count >= 2 {
+            cgCtx.saveGState()
+            path.addClip()
+            let cgColors = gradientColors.map { $0.withAlphaComponent(max(0.45, alpha * 2.2)).cgColor } as CFArray
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            if let gradient = CGGradient(colorsSpace: colorSpace, colors: cgColors, locations: nil) {
+                let bounds = path.bounds
+                if isRadial {
+                    let center = CGPoint(x: bounds.midX, y: bounds.midY)
+                    let radius = max(4.0, hypot(bounds.width, bounds.height) * 0.5)
+                    cgCtx.drawRadialGradient(gradient, startCenter: center, startRadius: 0.0, endCenter: center, endRadius: radius, options: [.drawsAfterEndLocation])
+                } else {
+                    cgCtx.drawLinearGradient(gradient, start: CGPoint(x: bounds.minX, y: bounds.minY), end: CGPoint(x: bounds.maxX, y: bounds.maxY), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+                }
+            }
+            cgCtx.restoreGState()
+        } else {
+            color.withAlphaComponent(alpha).setFill()
+            path.fill()
+        }
+    }
+
+    /// Natural tapered freehand stroke rendering: tapers the first 12% and final 12% of the path smoothly
+    /// for `marker`, `pen`, `pencil` (graphite grain), and `calligraphy` (45° chisel-nib width modulation).
+    private static func drawTaperedFreehandStroke(
+        points: [CGPoint],
+        in cgCtx: CGContext,
+        color: UIColor,
+        brush: DrawBrush,
+        lineWidth: CGFloat
+    ) {
+        guard points.count >= 2 else { return }
+
+        // Densify curve via quadratic midpoint interpolation so taper & calligraphy nib look silky smooth
+        var dense: [CGPoint] = [points[0]]
+        if points.count == 2 {
+            let steps = 12
+            for s in 1...steps {
+                let t = CGFloat(s) / CGFloat(steps)
+                dense.append(CGPoint(
+                    x: points[0].x + (points[1].x - points[0].x) * t,
+                    y: points[0].y + (points[1].y - points[0].y) * t
+                ))
+            }
+        } else {
+            var prevAnchor = points[0]
+            for idx in 1..<(points.count - 1) {
+                let ctrl = points[idx]
+                let mid = CGPoint(x: (ctrl.x + points[idx + 1].x) * 0.5, y: (ctrl.y + points[idx + 1].y) * 0.5)
+                let subSteps = 6
+                for s in 1...subSteps {
+                    let t = CGFloat(s) / CGFloat(subSteps)
+                    let inv = 1.0 - t
+                    let qx = inv * inv * prevAnchor.x + 2.0 * inv * t * ctrl.x + t * t * mid.x
+                    let qy = inv * inv * prevAnchor.y + 2.0 * inv * t * ctrl.y + t * t * mid.y
+                    dense.append(CGPoint(x: qx, y: qy))
+                }
+                prevAnchor = mid
+            }
+            if let last = points.last {
+                dense.append(last)
+            }
+        }
+
+        // Compute cumulative arc length
+        var cumDist: [CGFloat] = [0.0]
+        cumDist.reserveCapacity(dense.count)
+        for idx in 1..<dense.count {
+            let d = hypot(dense[idx].x - dense[idx - 1].x, dense[idx].y - dense[idx - 1].y)
+            cumDist.append(cumDist[idx - 1] + d)
+        }
+        let totalLen = max(1.0, cumDist.last ?? 1.0)
+
+        let baseW: CGFloat
+        let strokeAlpha: CGFloat
+        switch brush {
+        case .pen:
+            baseW = max(1.5, lineWidth * 0.72)
+            strokeAlpha = 1.0
+        case .pencil:
+            baseW = max(1.6, lineWidth * 0.78)
+            strokeAlpha = 0.78
+        case .calligraphy:
+            baseW = max(3.0, lineWidth * 1.35)
+            strokeAlpha = 0.96
+        default: // .marker
+            baseW = lineWidth
+            strokeAlpha = 0.94
+        }
+
+        let nibAngle: CGFloat = CGFloat.pi / 4.0
+
+        cgCtx.saveGState()
+        cgCtx.setLineCap(.round)
+        cgCtx.setLineJoin(.round)
+
+        for idx in 1..<dense.count {
+            let p0 = dense[idx - 1]
+            let p1 = dense[idx]
+            let midDist = (cumDist[idx - 1] + cumDist[idx]) * 0.5
+            let progress = midDist / totalLen
+
+            // Natural 12% taper at start and end of freehand stroke
+            let taper: CGFloat
+            if progress < 0.12 {
+                taper = 0.28 + 0.72 * (progress / 0.12)
+            } else if progress > 0.88 {
+                taper = 0.28 + 0.72 * ((1.0 - progress) / 0.12)
+            } else {
+                taper = 1.0
+            }
+
+            var segW = max(1.0, baseW * taper)
+            if brush == .calligraphy {
+                let segAngle = atan2(p1.y - p0.y, p1.x - p0.x)
+                let nibFactor = 0.24 + 0.76 * abs(sin(segAngle - nibAngle))
+                segW = max(1.2, segW * nibFactor)
+            }
+
+            cgCtx.setLineWidth(segW)
+            cgCtx.setStrokeColor(color.withAlphaComponent(strokeAlpha).cgColor)
+            cgCtx.beginPath()
+            cgCtx.move(to: p0)
+            cgCtx.addLine(to: p1)
+            cgCtx.strokePath()
+
+            // Graphite grain texture passes for `.pencil`
+            if brush == .pencil {
+                let jitter = CGFloat(((idx * 37) % 5) - 2) * max(0.35, segW * 0.16)
+                cgCtx.setLineWidth(max(0.8, segW * 0.45))
+                cgCtx.setStrokeColor(color.withAlphaComponent(0.32).cgColor)
+                cgCtx.beginPath()
+                cgCtx.move(to: CGPoint(x: p0.x + jitter, y: p0.y - jitter * 0.6))
+                cgCtx.addLine(to: CGPoint(x: p1.x - jitter * 0.5, y: p1.y + jitter * 0.7))
+                cgCtx.strokePath()
+            }
+        }
+        cgCtx.restoreGState()
+    }
+
+    /// Soft feathered spray / shadow dabbing along freehand points for `.airbrush`.
+    private static func drawAirbrushStroke(
+        points: [CGPoint],
+        in cgCtx: CGContext,
+        color: UIColor,
+        lineWidth: CGFloat
+    ) {
+        guard points.count >= 2 else { return }
+        let radius = max(10.0, lineWidth * 1.4)
+        let stepDist = max(3.0, radius * 0.28)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let cgColors = [
+            color.withAlphaComponent(0.22).cgColor,
+            color.withAlphaComponent(0.08).cgColor,
+            color.withAlphaComponent(0.0).cgColor
+        ] as CFArray
+        let locations: [CGFloat] = [0.0, 0.55, 1.0]
+        guard let gradient = CGGradient(colorsSpace: colorSpace, colors: cgColors, locations: locations) else {
+            return
+        }
+
+        cgCtx.saveGState()
+        for idx in 1..<points.count {
+            let p0 = points[idx - 1]
+            let p1 = points[idx]
+            let dist = hypot(p1.x - p0.x, p1.y - p0.y)
+            let steps = max(1, Int((dist / stepDist).rounded(.up)))
+            for s in 0...steps {
+                let t = CGFloat(s) / CGFloat(steps)
+                let center = CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t)
+                cgCtx.drawRadialGradient(
+                    gradient,
+                    startCenter: center,
+                    startRadius: 0.0,
+                    endCenter: center,
+                    endRadius: radius,
+                    options: []
+                )
+            }
+        }
+        cgCtx.restoreGState()
+    }
+
     private static func strokeAndFillPath(
         _ path: UIBezierPath,
         in cgCtx: CGContext,
@@ -1408,12 +2730,18 @@ enum ImageCanvasEngine {
         brush: DrawBrush,
         lineWidth: CGFloat,
         fill: Bool,
-        dashed: Bool
+        dashed: Bool,
+        gradientColors: [UIColor] = [],
+        isRadial: Bool = false
     ) {
         cgCtx.saveGState()
         if dashed {
             let pattern: [CGFloat] = [max(8.0, lineWidth * 2.2), max(5.0, lineWidth * 1.4)]
             path.setLineDash(pattern, count: pattern.count, phase: 0.0)
+        }
+
+        if fill {
+            fillShapePath(path, in: cgCtx, color: color, brush: brush, gradientColors: gradientColors, isRadial: isRadial)
         }
 
         switch brush {
@@ -1422,10 +2750,6 @@ enum ImageCanvasEngine {
             path.lineCapStyle = .butt
             path.lineJoinStyle = .round
             path.lineWidth = wideW
-            if fill {
-                color.withAlphaComponent(0.28).setFill()
-                path.fill()
-            }
             color.withAlphaComponent(0.38).setStroke()
             path.stroke()
 
@@ -1434,21 +2758,12 @@ enum ImageCanvasEngine {
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
             path.lineWidth = thinW
-            if fill {
-                color.withAlphaComponent(0.22).setFill()
-                path.fill()
-            }
             color.withAlphaComponent(1.0).setStroke()
             path.stroke()
 
         case .neon:
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
-            if fill {
-                color.withAlphaComponent(0.18).setFill()
-                path.fill()
-            }
-            // Outer glow halo
             cgCtx.saveGState()
             cgCtx.setShadow(offset: .zero, blur: max(10.0, lineWidth * 2.8), color: color.withAlphaComponent(0.90).cgColor)
             path.lineWidth = lineWidth * 1.45
@@ -1456,28 +2771,398 @@ enum ImageCanvasEngine {
             path.stroke()
             cgCtx.restoreGState()
 
-            // Vivid core
             path.lineWidth = lineWidth * 0.92
             color.withAlphaComponent(0.98).setStroke()
             path.stroke()
 
-            // Crisp bright inner laser center
             path.lineWidth = max(1.2, lineWidth * 0.35)
             UIColor.white.withAlphaComponent(0.85).setStroke()
+            path.stroke()
+
+        case .pencil:
+            let baseW = max(1.6, lineWidth * 0.78)
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            // Soft outer graphite tooth
+            path.lineWidth = baseW * 1.35
+            color.withAlphaComponent(0.28).setStroke()
+            path.stroke()
+            // Textured dotted graphite core
+            let grainPath = path.copy() as? UIBezierPath ?? path
+            let grainPattern: [CGFloat] = [max(2.0, baseW * 0.9), max(1.0, baseW * 0.45)]
+            grainPath.setLineDash(grainPattern, count: grainPattern.count, phase: 0.0)
+            grainPath.lineWidth = baseW
+            color.withAlphaComponent(0.84).setStroke()
+            grainPath.stroke()
+
+        case .airbrush:
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            let softW = max(10.0, lineWidth * 2.0)
+            cgCtx.saveGState()
+            cgCtx.setShadow(offset: .zero, blur: softW * 0.75, color: color.withAlphaComponent(0.55).cgColor)
+            path.lineWidth = softW
+            color.withAlphaComponent(0.20).setStroke()
+            path.stroke()
+            cgCtx.restoreGState()
+
+            path.lineWidth = softW * 0.55
+            color.withAlphaComponent(0.32).setStroke()
+            path.stroke()
+
+        case .calligraphy:
+            // Angled chisel-nib twin pass for vector shapes
+            path.lineCapStyle = .square
+            path.lineJoinStyle = .bevel
+            path.lineWidth = max(2.5, lineWidth * 1.15)
+            color.withAlphaComponent(0.94).setStroke()
+            path.stroke()
+
+            cgCtx.saveGState()
+            cgCtx.translateBy(x: max(1.0, lineWidth * 0.25), y: -max(1.0, lineWidth * 0.25))
+            path.lineWidth = max(1.4, lineWidth * 0.55)
+            color.withAlphaComponent(0.70).setStroke()
+            path.stroke()
+            cgCtx.restoreGState()
+
+        case .eraser:
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.lineWidth = max(10.0, lineWidth * 1.8)
+            cgCtx.setBlendMode(.clear)
+            UIColor.clear.setStroke()
             path.stroke()
 
         case .marker:
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
             path.lineWidth = lineWidth
-            if fill {
-                color.withAlphaComponent(0.26).setFill()
-                path.fill()
-            }
             color.withAlphaComponent(0.94).setStroke()
             path.stroke()
         }
         cgCtx.restoreGState()
+    }
+
+    // MARK: - Phase 3 Rich Primitives (`callout`, `bracket`/`brace`, `badge_icon`)
+
+    private static func drawCalloutBubble(
+        _ dict: [String: Any],
+        in cgCtx: CGContext,
+        imageSize: CGSize,
+        accentColor: UIColor,
+        lineWidth: CGFloat,
+        shapeAlias: String,
+        gradientColors: [UIColor],
+        isRadial: Bool
+    ) -> Bool {
+        let title = firstString(in: dict, keys: ["title", "header"])
+        let body = firstString(in: dict, keys: ["text", "content", "label"])
+            .replacingOccurrences(of: "\\n", with: "\n")
+        guard !title.isEmpty || !body.isEmpty else { return false }
+
+        let boxRect: CGRect
+        if let parsed = parseBoxFromParams(dict, imageSize: imageSize) {
+            boxRect = parsed
+        } else {
+            let xRaw = firstDouble(in: dict, keys: ["x", "x1"]) ?? 220.0
+            let yRaw = firstDouble(in: dict, keys: ["y", "y1"]) ?? 160.0
+            let wRaw = firstDouble(in: dict, keys: ["width", "w"]) ?? 340.0
+            let hRaw = firstDouble(in: dict, keys: ["height", "h"]) ?? 140.0
+            let origin = normalizedPoint(x: xRaw, y: yRaw, imageSize: imageSize)
+            let wPx = max(100.0, CGFloat(wRaw > 1.0 ? (wRaw / 1000.0) : wRaw) * imageSize.width)
+            let hPx = max(60.0, CGFloat(hRaw > 1.0 ? (hRaw / 1000.0) : hRaw) * imageSize.height)
+            boxRect = CGRect(
+                x: max(8.0, min(imageSize.width - wPx - 8.0, origin.x)),
+                y: max(8.0, min(imageSize.height - hPx - 8.0, origin.y)),
+                width: wPx,
+                height: hPx
+            )
+        }
+
+        let tailPt: CGPoint
+        if let tailArr = dict["tail"] as? [Any], tailArr.count >= 2,
+           let tx = asDouble(tailArr[0]), let ty = asDouble(tailArr[1]) {
+            tailPt = normalizedPoint(x: tx, y: ty, imageSize: imageSize)
+        } else if let tx = firstDouble(in: dict, keys: ["tail_x", "tx"]),
+                  let ty = firstDouble(in: dict, keys: ["tail_y", "ty"]) {
+            tailPt = normalizedPoint(x: tx, y: ty, imageSize: imageSize)
+        } else {
+            tailPt = CGPoint(x: boxRect.midX, y: min(imageSize.height - 8.0, boxRect.maxY + 36.0))
+        }
+
+        let styleRaw = firstString(in: dict, keys: ["callout_style", "bubble_style", "style"]).lowercased()
+        let isThought = (shapeAlias == "thought_bubble" || styleRaw == "thought")
+        let cornerR = CGFloat(clampDouble(firstDouble(in: dict, keys: ["corner_radius", "cornerRadius"]) ?? 16.0, min: 6.0, max: 32.0))
+
+        cgCtx.saveGState()
+        let bubblePath = UIBezierPath(roundedRect: boxRect, cornerRadius: cornerR)
+
+        if isThought {
+            // Draw 3 descending circular thought dots from bubble edge to tailPt
+            let anchor = CGPoint(
+                x: max(boxRect.minX + 16.0, min(boxRect.maxX - 16.0, tailPt.x)),
+                y: tailPt.y >= boxRect.midY ? boxRect.maxY : boxRect.minY
+            )
+            let dotFracs: [(CGFloat, CGFloat)] = [(0.25, 7.5), (0.58, 5.2), (0.88, 3.4)]
+            for (f, rad) in dotFracs {
+                let cx = anchor.x + (tailPt.x - anchor.x) * f
+                let cy = anchor.y + (tailPt.y - anchor.y) * f
+                let dot = UIBezierPath(ovalIn: CGRect(x: cx - rad, y: cy - rad, width: rad * 2.0, height: rad * 2.0))
+                UIColor(red: 0.04, green: 0.06, blue: 0.11, alpha: 0.92).setFill()
+                dot.fill()
+                accentColor.withAlphaComponent(0.90).setStroke()
+                dot.lineWidth = max(1.4, lineWidth * 0.45)
+                dot.stroke()
+            }
+        } else {
+            // Pointed speech tail from closest horizontal edge
+            let anchorX = max(boxRect.minX + 22.0, min(boxRect.maxX - 22.0, tailPt.x))
+            let anchorY: CGFloat = tailPt.y >= boxRect.midY ? (boxRect.maxY - 2.0) : (boxRect.minY + 2.0)
+            let baseHalfW = min(14.0, boxRect.width * 0.14)
+            let tailPath = UIBezierPath()
+            tailPath.move(to: CGPoint(x: anchorX - baseHalfW, y: anchorY))
+            tailPath.addLine(to: tailPt)
+            tailPath.addLine(to: CGPoint(x: anchorX + baseHalfW, y: anchorY))
+            tailPath.close()
+            UIColor(red: 0.04, green: 0.06, blue: 0.11, alpha: 0.92).setFill()
+            tailPath.fill()
+            accentColor.withAlphaComponent(0.90).setStroke()
+            tailPath.lineWidth = max(1.8, lineWidth * 0.55)
+            tailPath.lineJoinStyle = .round
+            tailPath.stroke()
+        }
+
+        if gradientColors.count >= 2 {
+            fillShapePath(bubblePath, in: cgCtx, color: accentColor, brush: .marker, gradientColors: gradientColors, isRadial: isRadial)
+        } else {
+            UIColor(red: 0.04, green: 0.06, blue: 0.11, alpha: 0.92).setFill()
+            bubblePath.fill()
+        }
+        accentColor.withAlphaComponent(0.92).setStroke()
+        bubblePath.lineWidth = max(1.8, lineWidth * 0.55)
+        bubblePath.stroke()
+
+        // Wrapped text inside callout
+        let dimScale = Double(max(imageSize.width, imageSize.height)) / 700.0
+        let fontRaw = firstDouble(in: dict, keys: ["font_size", "text_size", "size"]) ?? 15.0
+        let bodyFontSize = CGFloat(clampDouble(fontRaw * max(0.85, min(1.9, dimScale)), min: 11.0, max: 44.0))
+        let padX: CGFloat = 12.0
+        let padY: CGFloat = 8.0
+        let innerRect = boxRect.insetBy(dx: padX, dy: padY)
+        let para = NSMutableParagraphStyle()
+        para.alignment = .left
+        para.lineBreakMode = .byWordWrapping
+        let combined = title.isEmpty ? body : (body.isEmpty ? title : "\(title)\n\(body)")
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: bodyFontSize, weight: .semibold),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.96),
+            .paragraphStyle: para
+        ]
+        NSString(string: combined).draw(in: innerRect, withAttributes: attrs)
+        cgCtx.restoreGState()
+        return true
+    }
+
+    private static func drawBracketOrBrace(
+        _ dict: [String: Any],
+        in cgCtx: CGContext,
+        imageSize: CGSize,
+        color: UIColor,
+        brush: DrawBrush,
+        lineWidth: CGFloat,
+        dashed: Bool,
+        shapeAlias: String,
+        label: String
+    ) -> Bool {
+        guard let (p1, p2) = parseEndpoints(dict, imageSize: imageSize) else { return false }
+        let dx = p2.x - p1.x
+        let dy = p2.y - p1.y
+        let span = hypot(dx, dy)
+        guard span >= 8.0 else { return false }
+
+        let styleRaw = firstString(in: dict, keys: ["brace_style", "bracket_style", "style"]).lowercased()
+        let isSquare = (shapeAlias == "square_bracket" || styleRaw == "square")
+        let sideRaw = firstString(in: dict, keys: ["side", "direction", "facing"]).lowercased()
+
+        // Unit direction vector along span and outward normal vector
+        let ux = dx / span
+        let uy = dy / span
+        var nx = -uy
+        var ny = ux
+        if sideRaw == "left" && nx > 0.0 { nx = -nx; ny = -ny }
+        else if sideRaw == "right" && nx < 0.0 { nx = -nx; ny = -ny }
+        else if sideRaw == "top" && ny > 0.0 { nx = -nx; ny = -ny }
+        else if sideRaw == "bottom" && ny < 0.0 { nx = -nx; ny = -ny }
+
+        let depth = max(12.0, min(36.0, span * 0.14))
+        let mid = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
+        let tip = CGPoint(x: mid.x + nx * depth, y: mid.y + ny * depth)
+
+        let path = UIBezierPath()
+        if isSquare {
+            let c1 = CGPoint(x: p1.x + nx * depth, y: p1.y + ny * depth)
+            let c2 = CGPoint(x: p2.x + nx * depth, y: p2.y + ny * depth)
+            path.move(to: p1)
+            path.addLine(to: c1)
+            path.addLine(to: c2)
+            path.addLine(to: p2)
+        } else {
+            // Smooth curly brace with two symmetric S-curves meeting at `tip`
+            let halfDepth = depth * 0.52
+            let q1 = CGPoint(x: p1.x + ux * (span * 0.25) + nx * halfDepth, y: p1.y + uy * (span * 0.25) + ny * halfDepth)
+            let q2 = CGPoint(x: p1.x + ux * (span * 0.75) + nx * halfDepth, y: p1.y + uy * (span * 0.75) + ny * halfDepth)
+            let c1 = CGPoint(x: p1.x + nx * halfDepth, y: p1.y + ny * halfDepth)
+            let c2 = CGPoint(x: mid.x + nx * halfDepth, y: mid.y + ny * halfDepth)
+            let c3 = CGPoint(x: p2.x + nx * halfDepth, y: p2.y + ny * halfDepth)
+            path.move(to: p1)
+            path.addQuadCurve(to: q1, controlPoint: c1)
+            path.addQuadCurve(to: tip, controlPoint: c2)
+            path.addQuadCurve(to: q2, controlPoint: c2)
+            path.addQuadCurve(to: p2, controlPoint: c3)
+        }
+
+        strokeAndFillPath(path, in: cgCtx, color: color, brush: brush, lineWidth: lineWidth, fill: false, dashed: dashed)
+        if !label.isEmpty {
+            let lblPos = CGPoint(x: tip.x + nx * 24.0, y: tip.y + ny * 24.0)
+            drawBadgeLabel(label, at: lblPos, color: color, imageSize: imageSize)
+        }
+        return true
+    }
+
+    private static func drawBadgeIconStamp(
+        _ dict: [String: Any],
+        in cgCtx: CGContext,
+        imageSize: CGSize,
+        color: UIColor,
+        label: String
+    ) -> Bool {
+        let xRaw = firstDouble(in: dict, keys: ["x", "cx", "x1"]) ?? 500.0
+        let yRaw = firstDouble(in: dict, keys: ["y", "cy", "y1"]) ?? 500.0
+        let center = normalizedPoint(x: xRaw, y: yRaw, imageSize: imageSize)
+        let radRaw = firstDouble(in: dict, keys: ["radius", "r", "size"]) ?? 26.0
+        let rScale: Double = radRaw > 1.0 ? 1000.0 : 1.0
+        let minDim = min(imageSize.width, imageSize.height)
+        let radius = max(14.0, min(64.0, CGFloat(abs(radRaw) / rScale) * minDim))
+        let rawIcon = firstString(in: dict, keys: ["icon", "badge_icon", "symbol", "name", "text"]).lowercased()
+        let iconKey: String
+        switch rawIcon {
+        case "cross", "x", "error", "wrong": iconKey = "cross"
+        case "warning", "warn", "alert", "!": iconKey = "warning"
+        case "star", "favorite": iconKey = "star"
+        case "pin", "location": iconKey = "pin"
+        case "1", "2", "3", "4", "5", "6", "7", "8", "9": iconKey = rawIcon
+        default: iconKey = "check"
+        }
+
+        cgCtx.saveGState()
+        switch iconKey {
+        case "warning":
+            let tri = UIBezierPath()
+            tri.move(to: CGPoint(x: center.x, y: center.y - radius))
+            tri.addLine(to: CGPoint(x: center.x + radius * 0.96, y: center.y + radius * 0.82))
+            tri.addLine(to: CGPoint(x: center.x - radius * 0.96, y: center.y + radius * 0.82))
+            tri.close()
+            color.withAlphaComponent(0.94).setFill()
+            tri.fill()
+            UIColor.white.withAlphaComponent(0.92).setStroke()
+            tri.lineWidth = max(1.8, radius * 0.10)
+            tri.lineJoinStyle = .round
+            tri.stroke()
+
+            let ex = UIBezierPath()
+            ex.move(to: CGPoint(x: center.x, y: center.y - radius * 0.35))
+            ex.addLine(to: CGPoint(x: center.x, y: center.y + radius * 0.22))
+            UIColor.black.setStroke()
+            ex.lineWidth = max(2.2, radius * 0.16)
+            ex.lineCapStyle = .round
+            ex.stroke()
+            let dotR = max(1.8, radius * 0.10)
+            UIColor.black.setFill()
+            UIBezierPath(ovalIn: CGRect(x: center.x - dotR, y: center.y + radius * 0.42 - dotR, width: dotR * 2.0, height: dotR * 2.0)).fill()
+
+        case "pin":
+            let pin = UIBezierPath()
+            let topCenter = CGPoint(x: center.x, y: center.y - radius * 0.30)
+            let headR = radius * 0.65
+            pin.addArc(withCenter: topCenter, radius: headR, startAngle: CGFloat.pi * 0.82, endAngle: CGFloat.pi * 0.18, clockwise: true)
+            pin.addLine(to: CGPoint(x: center.x, y: center.y + radius))
+            pin.close()
+            color.withAlphaComponent(0.95).setFill()
+            pin.fill()
+            UIColor.white.withAlphaComponent(0.90).setStroke()
+            pin.lineWidth = max(1.6, radius * 0.09)
+            pin.stroke()
+            let holeR = headR * 0.38
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: CGRect(x: topCenter.x - holeR, y: topCenter.y - holeR, width: holeR * 2.0, height: holeR * 2.0)).fill()
+
+        case "star":
+            let bg = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2.0, height: radius * 2.0))
+            UIColor(red: 0.05, green: 0.07, blue: 0.12, alpha: 0.90).setFill()
+            bg.fill()
+            color.withAlphaComponent(0.92).setStroke()
+            bg.lineWidth = max(1.8, radius * 0.10)
+            bg.stroke()
+
+            let starPath = UIBezierPath()
+            let outerR = radius * 0.68
+            let innerR = outerR * 0.44
+            for i in 0..<10 {
+                let ang = -CGFloat.pi * 0.5 + CGFloat(i) * CGFloat.pi / 5.0
+                let rr = (i % 2 == 0) ? outerR : innerR
+                let pt = CGPoint(x: center.x + rr * cos(ang), y: center.y + rr * sin(ang))
+                if i == 0 { starPath.move(to: pt) } else { starPath.addLine(to: pt) }
+            }
+            starPath.close()
+            color.setFill()
+            starPath.fill()
+
+        default:
+            // Circular badge for check, cross, or numbered step 1..9
+            let circle = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2.0, height: radius * 2.0))
+            color.withAlphaComponent(0.94).setFill()
+            circle.fill()
+            UIColor.white.withAlphaComponent(0.92).setStroke()
+            circle.lineWidth = max(1.8, radius * 0.10)
+            circle.stroke()
+
+            if iconKey == "check" {
+                let ck = UIBezierPath()
+                ck.move(to: CGPoint(x: center.x - radius * 0.42, y: center.y + radius * 0.04))
+                ck.addLine(to: CGPoint(x: center.x - radius * 0.10, y: center.y + radius * 0.36))
+                ck.addLine(to: CGPoint(x: center.x + radius * 0.46, y: center.y - radius * 0.30))
+                UIColor.white.setStroke()
+                ck.lineWidth = max(2.4, radius * 0.16)
+                ck.lineCapStyle = .round
+                ck.lineJoinStyle = .round
+                ck.stroke()
+            } else if iconKey == "cross" {
+                let cr = UIBezierPath()
+                let off = radius * 0.36
+                cr.move(to: CGPoint(x: center.x - off, y: center.y - off))
+                cr.addLine(to: CGPoint(x: center.x + off, y: center.y + off))
+                cr.move(to: CGPoint(x: center.x + off, y: center.y - off))
+                cr.addLine(to: CGPoint(x: center.x - off, y: center.y + off))
+                UIColor.white.setStroke()
+                cr.lineWidth = max(2.4, radius * 0.16)
+                cr.lineCapStyle = .round
+                cr.stroke()
+            } else {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: radius * 1.12, weight: .heavy),
+                    .foregroundColor: UIColor.white
+                ]
+                let ns = NSString(string: iconKey)
+                let sz = ns.size(withAttributes: attrs)
+                ns.draw(at: CGPoint(x: center.x - sz.width * 0.5, y: center.y - sz.height * 0.5), withAttributes: attrs)
+            }
+        }
+
+        if !label.isEmpty && label.lowercased() != iconKey {
+            drawBadgeLabel(label, at: CGPoint(x: center.x, y: min(imageSize.height - 18.0, center.y + radius + 16.0)), color: color, imageSize: imageSize)
+        }
+        cgCtx.restoreGState()
+        return true
     }
 
     private static func drawBadgeLabel(

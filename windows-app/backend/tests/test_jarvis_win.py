@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "5.9.0"
-    assert is_newer_version("5.10.0", "5.9.0") is True
-    assert is_newer_version("6.0.0", "5.9.0") is True
-    assert is_newer_version("5.9.0", "5.9.0") is False
-    assert is_newer_version("5.8.0", "5.9.0") is False
+    assert __version__ == "6.0.0"
+    assert is_newer_version("6.1.0", "6.0.0") is True
+    assert is_newer_version("7.0.0", "6.0.0") is True
+    assert is_newer_version("6.0.0", "6.0.0") is False
+    assert is_newer_version("5.9.0", "6.0.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "5.9.0"
-        assert body["build"] == 38
+        assert body["version"] == "6.0.0"
+        assert body["build"] == 39
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -3598,7 +3598,7 @@ async def test_v540_visual_overlay_lifecycle_ttl_rest_and_ws(
     )
 
     assert VALID_OVERLAY_KINDS == ("draw", "project")
-    assert VALID_BRUSHES == ("marker", "highlighter", "pen", "neon")
+    assert VALID_BRUSHES == ("marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser")
 
     events: list[dict] = []
 
@@ -4112,7 +4112,7 @@ async def test_v560_marker_scene_projection_and_auto_model_router(
     assert not hasattr(vo_mod, "ShowVisualOverlayTool")
     assert not hasattr(vo_mod, "VALID_VISUAL_PRESETS")
     assert VALID_OVERLAY_KINDS == ("draw", "project")
-    assert VALID_BRUSHES == ("marker", "highlighter", "pen", "neon")
+    assert VALID_BRUSHES == ("marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser")
 
     # 2) Multi-tier model router verification (FAST / DEEP / FRONTIER & NEVER gemini-4-argon!)
     store = SettingsStore(tmp_path / "v560_settings.json")
@@ -5725,7 +5725,7 @@ async def test_v590_image_canvas_manager_tools_vision_and_rest(
         image_canvas_tools,
     )
 
-    assert __version__ == "5.9.0" and APP_BUILD == 38 and BUILD_NUMBER == 38
+    assert __version__ == "6.0.0" and APP_BUILD == 39 and BUILD_NUMBER == 39
 
     def _make_jpeg(rgb: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
         buf = io.BytesIO()
@@ -5937,3 +5937,796 @@ async def test_v590_image_canvas_manager_tools_vision_and_rest(
 
 
 
+
+
+# ==============================================================================
+# J.A.R.V.I.S. v6.0.0 (Build 39) — 5-Phase Drawing Studio Upgrade Tests
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_v600_phase1_calibration_grid_2pass_verify_supersampling_and_svg_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 1: Calibration-Grid JPEG helper, 2-pass visual self-verification (critique & patch),
+    MAX_DRAW_SHAPES=96, 2x AA supersampled vector rendering, and full Bézier svg_path."""
+    import io
+    from PIL import Image
+    from jarvis_win.tools import drawing_primitives as dp
+    from jarvis_win.tools import image_canvas as ic_mod
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.image_canvas import (
+        EditImageWindowTool,
+        ImageCanvasManager,
+        render_vector_layers_onto_image,
+    )
+    from jarvis_win.tools.visual_overlay import (
+        MAX_DRAW_SHAPES,
+        DrawOnScreenTool,
+        VisualOverlayManager,
+        _build_marker_artist_prompt,
+    )
+
+    assert MAX_DRAW_SHAPES == 96
+    assert dp.MAX_DRAW_SHAPES == 96
+
+    # 1) Calibration grid JPEG helper
+    base_img = Image.new("RGB", (640, 480), (24, 34, 52))
+    buf = io.BytesIO()
+    base_img.save(buf, format="JPEG", quality=92)
+    orig_jpg = buf.getvalue()
+
+    gridded_jpg = dp.overlay_calibration_grid_jpeg(orig_jpg)
+    assert gridded_jpg != orig_jpg
+    g_img = Image.open(io.BytesIO(gridded_jpg))
+    assert g_img.size == (640, 480)
+    # Confirm grid & top-edge ticks modified pixels without crashing
+    assert g_img.tobytes() != Image.open(io.BytesIO(orig_jpg)).tobytes()
+    # Non-image mock bytes pass through untouched
+    assert dp.overlay_calibration_grid_jpeg(b"not-a-jpeg") == b"not-a-jpeg"
+
+    # 2) should_verify_drawing trigger logic
+    assert dp.should_verify_drawing("Circle button", "simple", True, "fast", 1) is True
+    assert dp.should_verify_drawing("Draw a portrait hat", "frontier", False, "deep", 12) is False
+    assert dp.should_verify_drawing("Quick mark", "complex", None, "fast", 1) is True
+    assert dp.should_verify_drawing("Quick mark", "auto", None, "deep", 1) is True
+    assert dp.should_verify_drawing("Quick mark", "auto", None, "fast", 5) is True
+    assert dp.should_verify_drawing("Draw a top hat on the portrait", "auto", None, "fast", 1) is True
+    assert dp.should_verify_drawing("Circle the button", "auto", None, "fast", 1) is False
+
+    # 3) Marker artist prompt limits & grid instructions
+    prompt_str = _build_marker_artist_prompt("Draw a crown", "marker", has_screenshots=True)
+    assert "1 to 48 shapes" in prompt_str
+    assert "up to 32 points" in prompt_str
+    assert "calibration grid" in prompt_str.lower()
+
+    # 4) 2x AA vector supersampling + full Bézier svg_path (M/m, L/l, H/h, V/v, Q/q, T/t, C/c, S/s, Z/z)
+    full_bezier_d = (
+        "M 100 100 L 220 120 l 40 30 H 360 h 40 V 240 v 30 "
+        "Q 450 180 520 260 T 640 240 "
+        "C 680 140 760 140 800 240 S 880 340 900 280 "
+        "c -20 60 -80 80 -140 60 s -90 -20 -120 40 q -60 40 -120 0 t -100 -20 Z"
+    )
+    subpaths = dp.parse_svg_path_to_subpaths(full_bezier_d, 640.0, 480.0)
+    assert len(subpaths) == 1 and subpaths[0][1] is True and len(subpaths[0][0]) > 40
+
+    rendered, drawn_n = render_vector_layers_onto_image(
+        base_img,
+        [
+            {
+                "id": "bezier_ribbon",
+                "type": "svg_path",
+                "d": full_bezier_d,
+                "brush": "marker",
+                "color": "cyan",
+                "stroke_width": 6,
+                "fill": True,
+            }
+        ],
+    )
+    assert drawn_n == 1
+    assert rendered.size == base_img.size
+    assert rendered.tobytes() != base_img.tobytes()
+
+    # 5) 2-Pass visual self-verification on BOTH draw_on_screen AND edit_image_window
+    store = SettingsStore(tmp_path / "v600_p1_settings.json")
+    store.update({"gemini_api_key": "fake-v600-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v600_p1.db")
+
+    calls: list[dict] = []
+
+    class _VerifyVisionClient:
+        def __init__(self, model=None, thinking=None) -> None:
+            self.model = model
+            self.thinking = thinking
+
+        async def analyze_images(self, images, prompt, system_instruction="", max_output_tokens=4096, response_mime_type=None):
+            calls.append(
+                {
+                    "model": self.model,
+                    "thinking": self.thinking,
+                    "max_output_tokens": max_output_tokens,
+                    "response_mime_type": response_mime_type,
+                    "prompt": prompt,
+                }
+            )
+            if "Visual Self-Verification Pass (Pass 2)" in prompt:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "issues": "Hat sits 40 units too low",
+                        "patches": [
+                            {"action": "move", "shape_id": "top_hat_brim", "dx": 15, "dy": -40},
+                            {"action": "restyle", "shape_id": "top_hat_brim", "color": "amber"},
+                        ],
+                    }
+                )
+            if "Image Canvas Edit Request:" in prompt:
+                return json.dumps(
+                    {
+                        "operations": [
+                            {
+                                "op": "draw",
+                                "shapes": [
+                                    {
+                                        "id": "top_hat_brim",
+                                        "type": "rect",
+                                        "x": 400,
+                                        "y": 300,
+                                        "width": 200,
+                                        "height": 40,
+                                        "color": "red",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                )
+            return json.dumps(
+                {
+                    "monitor_number": 1,
+                    "title": "Portrait Hat",
+                    "shapes": [
+                        {
+                            "id": "top_hat_brim",
+                            "type": "rect",
+                            "x": 400,
+                            "y": 300,
+                            "width": 200,
+                            "height": 40,
+                            "color": "red",
+                        }
+                    ],
+                }
+            )
+
+    vm = VisualOverlayManager()
+    cm = ImageCanvasManager()
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _VerifyVisionClient(m, t),
+        phone_hub=None,
+        image_canvas_manager=cm,
+    )
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Photos")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [("Monitor 1 (Primary, 640x480)", orig_jpg)],
+    )
+    monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 1)
+
+    draw_tool = DrawOnScreenTool(vm)
+    r_screen = await draw_tool.execute({"prompt": "Draw a top hat on the portrait", "duration_sec": 0}, ctx)
+    assert r_screen.success and r_screen.data is not None
+    assert r_screen.data["verified"] is True
+    # Pass 2 critic ran on gemini-4-hydrogen LOW with JSON MIME & 4096 max_output_tokens
+    assert len(calls) == 2
+    assert calls[1]["model"] == "gemini-4-hydrogen"
+    assert calls[1]["thinking"] == "LOW"
+    assert calls[1]["response_mime_type"] == "application/json"
+    assert calls[1]["max_output_tokens"] == 4096
+    # Verify patch was actually applied before displaying
+    hat_shape = r_screen.data["overlay"]["shapes"][0]
+    assert hat_shape["id"] == "top_hat_brim"
+    assert hat_shape["x"] == 415.0 and hat_shape["y"] == 260.0 and hat_shape["color"] == "amber"
+    assert "top_hat_brim" in r_screen.output
+
+    # Same 2-pass verification in edit_image_window
+    calls.clear()
+    meta_c = await cm.create_from_image(base_img, title="Verify Canvas")
+    edit_tool = EditImageWindowTool(cm)
+    r_canvas = await edit_tool.execute(
+        {"prompt": "Draw a top hat on the portrait", "window_id": meta_c["window_id"]},
+        ctx,
+    )
+    assert r_canvas.success and r_canvas.data is not None
+    assert r_canvas.data["verified"] is True
+    assert len(calls) == 2
+    v_layers = r_canvas.data["canvas"]["vector_layers"]
+    assert len(v_layers) == 1
+    assert v_layers[0]["id"] == "top_hat_brim"
+    assert v_layers[0]["x"] == 415.0 and v_layers[0]["y"] == 260.0 and v_layers[0]["color"] == "amber"
+
+    vm.stop()
+    cm.stop()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v600_phase2_non_destructive_layers_semantic_ids_and_modify_drawing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 2: Deterministic semantic IDs, non-destructive (raster_base + vector_layers) undo/redo,
+    VisualOverlayManager undo/redo/pin/60s default, ModifyDrawingTool (all actions + promote_to_window),
+    and CURATED_LIVE_TOOL_NAMES <= MAX_LIVE_TOOLS."""
+    import io
+    from PIL import Image
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.image_canvas import ImageCanvasManager
+    from jarvis_win.tools.visual_overlay import (
+        DEFAULT_DRAW_DURATION_SEC,
+        DrawOnScreenTool,
+        ModifyDrawingTool,
+        VisualOverlayManager,
+        parse_draw_shapes,
+    )
+
+    assert DEFAULT_DRAW_DURATION_SEC == 60.0
+    assert "modify_drawing" in CURATED_LIVE_TOOL_NAMES
+    assert len(CURATED_LIVE_TOOL_NAMES) <= MAX_LIVE_TOOLS
+
+    # 1) Deterministic unique semantic IDs
+    parsed = parse_draw_shapes(
+        [
+            {"type": "rect", "x": 100, "y": 100, "width": 120, "height": 60, "label": "Top Hat Brim"},
+            {"type": "arrow", "from": [100, 200], "to": [300, 200]},
+            {"type": "arrow", "from": [120, 240], "to": [320, 240]},
+            {"type": "textbox", "x": 500, "y": 100, "title": "Summary", "text": "Key points"},
+        ]
+    )
+    assert [s["id"] for s in parsed] == ["top_hat_brim", "arrow_1", "arrow_2", "note_summary"]
+
+    # 2) Non-destructive ImageCanvasSession: vector_layers + raster auto-flatten + undo/redo preservation
+    cm = ImageCanvasManager()
+    base_img = Image.new("RGB", (400, 300), (20, 30, 45))
+    meta = await cm.create_from_image(base_img, title="Layered Studio")
+    wid = meta["window_id"]
+
+    m1, applied1, err1 = await cm.apply_operations(
+        wid,
+        [{"op": "draw", "shapes": [{"id": "focus_ring", "type": "circle", "x": 200, "y": 200, "radius": 60, "color": "cyan"}]}],
+    )
+    assert err1 is None and m1 is not None and m1["vector_count"] == 1
+    assert m1["vector_layers"][0]["id"] == "focus_ring"
+    # raster_base remains clean original, while current has rendered vector layer!
+    sess = cm.get_session(wid)
+    assert sess is not None
+    assert sess.raster_base.tobytes() == sess.original.tobytes()
+    assert sess.current.tobytes() != sess.original.tobytes()
+
+    # Raster op auto-flattens vector_layers into raster_base
+    m2, _, err2 = await cm.apply_operations(wid, [{"op": "rotate", "degrees": 90}])
+    assert err2 is None and m2 is not None and m2["vector_count"] == 0 and m2["width"] == 300 and m2["height"] == 400
+
+    # Undo restores BOTH prior raster_base AND live vector_layers!
+    ok_u, m_u, _ = await cm.undo(wid)
+    assert ok_u and m_u is not None and m_u["vector_count"] == 1 and m_u["width"] == 400
+    assert m_u["vector_layers"][0]["id"] == "focus_ring"
+
+    # Redo returns to flattened rotated state
+    ok_r, m_r, _ = await cm.redo(wid)
+    assert ok_r and m_r is not None and m_r["vector_count"] == 0 and m_r["width"] == 300
+    await cm.undo(wid)  # back to vector layer state
+
+    # 3) Screen VisualOverlayManager default 60s, pin/unpin, undo/redo & ModifyDrawingTool
+    vm = VisualOverlayManager()
+    draw_tool = DrawOnScreenTool(vm)
+    mod_tool = ModifyDrawingTool(vm, cm)
+
+    store = SettingsStore(tmp_path / "v600_p2_settings.json")
+    db = JarvisDatabase(tmp_path / "v600_p2.db")
+    ctx = ToolContext(settings_store=store, db=db, gemini_factory=lambda *a, **kw: None, phone_hub=None, image_canvas_manager=cm)
+
+    r_draw = await draw_tool.execute(
+        {
+            "shapes_json": json.dumps(
+                [
+                    {"id": "hero_box", "type": "rect", "x": 200, "y": 200, "width": 160, "height": 90, "color": "cyan"},
+                    {"id": "step_arrow", "type": "arrow", "from": [100, 100], "to": [200, 200], "color": "amber"},
+                ]
+            ),
+        },
+        ctx,
+    )
+    assert r_draw.success and r_draw.data is not None
+    ov = r_draw.data["overlay"]
+    assert ov["duration_sec"] == 60.0 and ov["pinned"] is False
+
+    # Pin -> duration_sec becomes 0.0; Unpin -> duration_sec returns to 60.0
+    r_pin = await mod_tool.execute({"action": "pin", "target": "screen"}, ctx)
+    assert r_pin.success and r_pin.data["overlay"]["duration_sec"] == 0.0 and r_pin.data["overlay"]["pinned"] is True
+    r_unpin = await mod_tool.execute({"action": "unpin", "target": "screen"}, ctx)
+    assert r_unpin.success and r_unpin.data["overlay"]["duration_sec"] == 60.0 and r_unpin.data["overlay"]["pinned"] is False
+
+    # List shapes, move, restyle, delete, add, undo, redo on screen
+    r_list = await mod_tool.execute({"action": "list_shapes", "target": "screen"}, ctx)
+    assert r_list.success and "hero_box" in r_list.output and "step_arrow" in r_list.output
+
+    r_mv = await mod_tool.execute({"action": "move", "target": "screen", "shape_id": "hero_box", "dx": 50, "dy": -30}, ctx)
+    assert r_mv.success and r_mv.data["overlay"]["shapes"][0]["x"] == 250.0 and r_mv.data["overlay"]["shapes"][0]["y"] == 170.0
+
+    r_re = await mod_tool.execute(
+        {"action": "restyle", "target": "screen", "shape_id": "hero_box", "color": "emerald", "opacity": 0.7, "rotation": 15},
+        ctx,
+    )
+    assert r_re.success
+    hb = r_re.data["overlay"]["shapes"][0]
+    assert hb["color"] == "emerald" and hb["opacity"] == 0.7 and hb["rotation"] == 15.0
+
+    r_del = await mod_tool.execute({"action": "delete", "target": "screen", "shape_id": "step_arrow"}, ctx)
+    assert r_del.success and len(r_del.data["overlay"]["shapes"]) == 1
+
+    r_add = await mod_tool.execute(
+        {"action": "add", "target": "screen", "shapes_json": json.dumps([{"type": "star", "x": 600, "y": 400, "radius": 50}])},
+        ctx,
+    )
+    assert r_add.success and len(r_add.data["overlay"]["shapes"]) == 2
+
+    r_u = await mod_tool.execute({"action": "undo", "target": "screen"}, ctx)
+    assert r_u.success and len(vm.get_latest_draw_overlay()["shapes"]) == 1
+    r_rd = await mod_tool.execute({"action": "redo", "target": "screen"}, ctx)
+    assert r_rd.success and len(vm.get_latest_draw_overlay()["shapes"]) == 2
+
+    # Move & restyle on image_window target via ModifyDrawingTool
+    r_cmv = await mod_tool.execute(
+        {"action": "move", "target": "image_window", "window_id": wid, "shape_id": "focus_ring", "dx": 40, "dy": 25},
+        ctx,
+    )
+    assert r_cmv.success and r_cmv.data["canvas"]["vector_layers"][0]["x"] == 240.0
+
+    # promote_to_window: captures screen + migrates shapes as live vector_layers + dismisses screen overlay!
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360), (45, 70, 95)).save(buf, format="JPEG", quality=90)
+    scr_jpg = buf.getvalue()
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Code")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [("Monitor 1 (Primary, 640x360)", scr_jpg)],
+    )
+    r_prom = await mod_tool.execute({"action": "promote_to_window"}, ctx)
+    assert r_prom.success and r_prom.data is not None and r_prom.data["promoted"] is True
+    prom_canvas = r_prom.data["canvas"]
+    assert prom_canvas["vector_count"] == 2
+    assert vm.get_latest_draw_overlay() is None  # static screen overlay cleanly dismissed!
+
+    # Verify runtime registration & select_live_tools
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    live_names = [sp.name for sp in select_live_tools(app.state.runtime.registry.specs())]
+    assert app.state.runtime.registry.get("modify_drawing") is not None
+    assert "modify_drawing" in live_names
+    assert len(live_names) <= MAX_LIVE_TOOLS
+
+    vm.stop()
+    cm.stop()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v600_phase3_brushes_primitives_and_styling() -> None:
+    """Phase 3: All 8 studio brushes (incl. pencil, airbrush, calligraphy, eraser),
+    all new primitives (callout, polygon, star, bracket/brace, badge_icon),
+    styling (opacity, rotation, fill_gradient, shadow, arrow_head), and tapered ribbons."""
+    from PIL import Image
+    from jarvis_win.tools.drawing_primitives import VALID_BRUSHES, build_tapered_ribbon_polygon
+    from jarvis_win.tools.image_canvas import ImageCanvasManager, apply_image_operations
+    from jarvis_win.tools.visual_overlay import parse_draw_shapes
+
+    assert VALID_BRUSHES == ("marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser")
+
+    # Tapered freehand ribbon polygon has smooth tapering at ends + angled calligraphy width modulation
+    pts = [(100.0 + i * 25.0, 200.0 + (i % 3) * 15.0) for i in range(12)]
+    rib_marker = build_tapered_ribbon_polygon(pts, 12.0, taper_fraction=0.12)
+    rib_callig = build_tapered_ribbon_polygon(pts, 12.0, taper_fraction=0.12, calligraphy_angle_deg=38.0)
+    assert len(rib_marker) == len(pts) * 2
+    assert len(rib_callig) == len(pts) * 2
+
+    all_phase3_shapes = [
+        {
+            "id": "pencil_stroke",
+            "type": "freehand",
+            "brush": "pencil",
+            "points": [[60, 80], [160, 110], [260, 90], [340, 120]],
+            "color": "white",
+            "stroke_width": 5,
+            "opacity": 0.85,
+        },
+        {
+            "id": "airbrush_cloud",
+            "type": "freehand",
+            "brush": "airbrush",
+            "points": [[120, 220], [220, 200], [320, 220]],
+            "color": "cyan",
+            "stroke_width": 24,
+            "opacity": 0.65,
+        },
+        {
+            "id": "callig_swash",
+            "type": "freehand",
+            "brush": "calligraphy",
+            "points": [[80, 320], [180, 280], [280, 340], [380, 290]],
+            "color": "amber",
+            "stroke_width": 11,
+            "shadow": True,
+        },
+        {
+            "id": "speech_callout",
+            "type": "callout",
+            "x": 450,
+            "y": 60,
+            "width": 260,
+            "height": 110,
+            "tail": [380, 210],
+            "text": "Speech bubble!",
+            "bubble_style": "speech",
+            "color": "cyan",
+            "shadow": True,
+        },
+        {
+            "id": "thought_callout",
+            "type": "callout",
+            "x": 660,
+            "y": 210,
+            "width": 240,
+            "height": 100,
+            "tail": [580, 360],
+            "text": "Thinking...",
+            "bubble_style": "thought",
+            "color": "pink",
+        },
+        {
+            "id": "hex_poly",
+            "type": "polygon",
+            "x": 200,
+            "y": 540,
+            "radius": 70,
+            "sides": 6,
+            "color": "emerald",
+            "fill_gradient": ["#34D399", "#38BDF8"],
+            "rotation": 25,
+        },
+        {
+            "id": "gold_star",
+            "type": "star",
+            "x": 420,
+            "y": 540,
+            "radius": 72,
+            "inner_radius": 30,
+            "sides": 5,
+            "color": "amber",
+            "fill_gradient": {"from": "amber", "to": "red", "type": "radial", "angle": 0},
+            "shadow": True,
+        },
+        {
+            "id": "curly_brace",
+            "type": "bracket",
+            "from": [560, 440],
+            "to": [560, 660],
+            "style": "curly",
+            "side": "left",
+            "color": "amber",
+            "label": "Group A",
+        },
+        {
+            "id": "square_bracket",
+            "type": "bracket",
+            "from": [640, 440],
+            "to": [640, 660],
+            "style": "square",
+            "side": "right",
+            "color": "cyan",
+        },
+        {"id": "stamp_ok", "type": "badge_icon", "icon": "check", "x": 140, "y": 760, "size": 30, "color": "emerald"},
+        {"id": "stamp_x", "type": "badge_icon", "icon": "cross", "x": 240, "y": 760, "size": 30, "color": "red"},
+        {"id": "stamp_warn", "type": "badge_icon", "icon": "warning", "x": 340, "y": 760, "size": 30, "color": "yellow"},
+        {"id": "stamp_star", "type": "badge_icon", "icon": "star", "x": 440, "y": 760, "size": 30, "color": "amber"},
+        {"id": "stamp_pin", "type": "badge_icon", "icon": "pin", "x": 540, "y": 760, "size": 30, "color": "pink"},
+        {"id": "stamp_num", "type": "badge_icon", "icon": "3", "x": 640, "y": 760, "size": 30, "color": "cyan"},
+        {"id": "dbl_arrow", "type": "arrow", "from": [120, 880], "to": [360, 880], "arrow_head": "double", "color": "amber"},
+        {"id": "hollow_arrow", "type": "arrow", "from": [420, 880], "to": [620, 880], "arrow_head": "hollow", "color": "cyan"},
+        {"id": "dot_arrow", "type": "arrow", "from": [680, 880], "to": [880, 880], "arrow_head": "dot", "color": "emerald"},
+    ]
+
+    # Verify visual_overlay normalization preserves every primitive & styling field
+    norm_screen = parse_draw_shapes(all_phase3_shapes)
+    assert len(norm_screen) == len(all_phase3_shapes)
+    by_id = {s["id"]: s for s in norm_screen}
+    assert by_id["pencil_stroke"]["brush"] == "pencil" and by_id["pencil_stroke"]["opacity"] == 0.85
+    assert by_id["airbrush_cloud"]["brush"] == "airbrush"
+    assert by_id["callig_swash"]["brush"] == "calligraphy" and by_id["callig_swash"]["shadow"] is True
+    assert by_id["speech_callout"]["bubble_style"] == "speech" and by_id["thought_callout"]["bubble_style"] == "thought"
+    assert by_id["hex_poly"]["rotation"] == 25.0 and by_id["hex_poly"]["fill_gradient"]["type"] == "linear"
+    assert by_id["gold_star"]["fill_gradient"]["type"] == "radial"
+    assert by_id["curly_brace"]["style"] == "curly" and by_id["square_bracket"]["style"] == "square"
+    assert by_id["stamp_num"]["icon"] == "3"
+    assert by_id["dbl_arrow"]["arrow_head"] == "double"
+    assert by_id["hollow_arrow"]["arrow_head"] == "hollow"
+    assert by_id["dot_arrow"]["arrow_head"] == "dot"
+
+    # Verify image_canvas renders all shapes cleanly onto an image
+    base = Image.new("RGB", (600, 600), (14, 18, 28))
+    edited, applied = apply_image_operations(base, [{"op": "draw", "shapes": all_phase3_shapes}])
+    assert applied == [f"draw ({len(all_phase3_shapes)} shapes)"]
+    assert edited.tobytes() != base.tobytes()
+
+    # Verify eraser brush removes intersecting vector shapes on ImageCanvasManager
+    cm = ImageCanvasManager()
+    meta = await cm.create_from_image(base, title="Eraser Test")
+    wid = meta["window_id"]
+    await cm.add_shape(wid, {"id": "erase_me", "type": "circle", "x": 500, "y": 500, "radius": 60, "color": "red"})
+    assert cm.get_session(wid).to_meta()["vector_count"] == 1
+    meta_er, err_er = await cm.apply_stroke(wid, [[490, 490], [510, 510]], brush="eraser", stroke_width=24)
+    assert err_er is None and meta_er is not None and meta_er["vector_count"] == 0
+    cm.stop()
+
+
+@pytest.mark.asyncio
+async def test_v600_phase4_ai_paint_and_token_pricing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4: Gemini native multimodal edit_image_with_ai (model cascade, cache, usageMetadata),
+    token_usage image model pricing (0.50, 30.00, 0.05), and edit_image_window ai_paint + undo/redo."""
+    import base64
+    import io
+    from PIL import Image
+    import httpx
+    from jarvis_win.agent import gemini_client as gc_mod
+    from jarvis_win.agent.gemini_client import GeminiClient
+    from jarvis_win.agent.token_usage import (
+        register_token_usage_sink,
+        resolve_model_pricing_usd,
+        unregister_token_usage_sink,
+    )
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.image_canvas import EditImageWindowTool, ImageCanvasManager
+
+    # 1) Token pricing for image generation models
+    for m in ("gemini-3.1-flash-image-preview", "gemini-2.5-flash-image", "gemini-2.0-flash-preview-image-generation"):
+        assert resolve_model_pricing_usd(m) == (0.50, 30.00, 0.05)
+
+    # 2) Mock GeminiClient.edit_image_with_ai (first model 404 -> cascades to second & caches)
+    painted_img = Image.new("RGB", (320, 240), (220, 120, 40))
+    p_buf = io.BytesIO()
+    painted_img.save(p_buf, format="PNG")
+    painted_png = p_buf.getvalue()
+    painted_b64 = base64.b64encode(painted_png).decode("ascii")
+
+    posted_urls: list[str] = []
+    posted_bodies: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url: str, json: dict | None = None):
+            posted_urls.append(url)
+            posted_bodies.append(json or {})
+            if "gemini-3.1-flash-image-preview" in url:
+                return _FakeResp(404, {"error": {"message": "Model not found"}})
+            return _FakeResp(
+                200,
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "Painted in vibrant watercolor."},
+                                    {"inlineData": {"mimeType": "image/png", "data": painted_b64}},
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "candidatesTokenCount": 1200,
+                        "totalTokenCount": 1700,
+                    },
+                },
+            )
+
+    monkeypatch.setattr(gc_mod, "_CACHED_AI_IMAGE_MODEL", None)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    usage_events: list[dict] = []
+    prev_sink = register_token_usage_sink(lambda ev: usage_events.append(ev))
+    try:
+        client = GeminiClient(api_key="fake-paint-key")
+        orig_img = Image.new("RGB", (320, 240), (30, 50, 90))
+        o_buf = io.BytesIO()
+        orig_img.save(o_buf, format="JPEG", quality=90)
+        orig_jpg = o_buf.getvalue()
+
+        img_out, note, model_used = await client.edit_image_with_ai(
+            orig_jpg, "Repaint as a warm sunset watercolor", aspect_ratio="4:3"
+        )
+        assert img_out == painted_png
+        assert "watercolor" in note.lower()
+        assert model_used == "gemini-2.5-flash-image"
+        assert gc_mod._CACHED_AI_IMAGE_MODEL == "gemini-2.5-flash-image"
+        assert posted_bodies[-1]["generationConfig"]["responseModalities"] == ["TEXT", "IMAGE"]
+        assert posted_bodies[-1]["generationConfig"]["imageConfig"]["aspectRatio"] == "4:3"
+        assert len(usage_events) == 1
+        assert usage_events[0]["model"] == "gemini-2.5-flash-image"
+        assert usage_events[0]["cost_usd"] > 0.0
+
+        # 3) edit_image_window mode='auto' painterly prompt + op='ai_paint' + Undo/Redo back to vector layer
+        cm = ImageCanvasManager()
+        meta = await cm.create_from_image(
+            orig_img,
+            vector_layers=[{"id": "sketch_line", "type": "line", "from": [50, 50], "to": [250, 250], "color": "amber"}],
+            title="AI Paint Canvas",
+        )
+        wid = meta["window_id"]
+        store = SettingsStore(tmp_path / "v600_p4_settings.json")
+        store.update({"gemini_api_key": "fake-paint-key"})
+        db = JarvisDatabase(tmp_path / "v600_p4.db")
+        ctx = ToolContext(
+            settings_store=store,
+            db=db,
+            gemini_factory=lambda *a, **kw: GeminiClient(api_key="fake-paint-key"),
+            phone_hub=None,
+            image_canvas_manager=cm,
+        )
+        edit_tool = EditImageWindowTool(cm)
+
+        # Auto-detected painterly prompt
+        r_paint = await edit_tool.execute(
+            {"prompt": "Turn this sketch into a photorealistic oil painting", "window_id": wid},
+            ctx,
+        )
+        assert r_paint.success and r_paint.data is not None and r_paint.data["ai_paint"] is True
+        assert r_paint.data["canvas"]["vector_count"] == 0
+        assert r_paint.data["canvas"]["can_undo"] is True
+
+        # Undo restores previous vector layer!
+        ok_u, meta_u, _ = await cm.undo(wid)
+        assert ok_u and meta_u is not None and meta_u["vector_count"] == 1
+        assert meta_u["vector_layers"][0]["id"] == "sketch_line"
+
+        # Explicit operations_json `op: "ai_paint"` also works
+        r_op_paint = await edit_tool.execute(
+            {"operations_json": json.dumps([{"op": "ai_paint", "prompt": "Add dramatic neon lighting"}]), "window_id": wid},
+            ctx,
+        )
+        assert r_op_paint.success and "ai_paint" in (r_op_paint.data or {}).get("applied", [])
+
+        cm.stop()
+        db.close()
+    finally:
+        unregister_token_usage_sink(usage_events.append)  # type: ignore[arg-type]
+        register_token_usage_sink(prev_sink)
+
+
+@pytest.mark.asyncio
+async def test_v600_phase5_rest_endpoints_persona_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 5: All new REST endpoints (/image-canvas/{id}/shape, /modify-shape, /original.png;
+    /visual-overlay/{id}/pin, /undo, /redo, /stroke, /promote-to-window), persona guidance,
+    and v6.0.0 build 39."""
+    import io
+    from PIL import Image
+    from jarvis_win import APP_BUILD, BUILD_NUMBER, __version__
+    from jarvis_win.agent.persona import build_system_prompt
+    from jarvis_win.tools import image_canvas as ic_mod
+    from jarvis_win.tools import visual_overlay as vo_mod
+
+    assert __version__ == "6.0.0" and APP_BUILD == 39 and BUILD_NUMBER == 39
+
+    store = SettingsStore(tmp_path / "v600_p5_settings.json")
+    store.update({"tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v600_p5.db")
+
+    persona = build_system_prompt(store.current, "CPU 10%", "Not connected.", [], [])
+    assert "modify_drawing" in persona
+    assert "ai_paint" in persona
+    assert "self-verification" in persona.lower()
+    assert "co-drawing" in persona.lower()
+
+    buf = io.BytesIO()
+    Image.new("RGB", (480, 320), (35, 65, 110)).save(buf, format="JPEG", quality=90)
+    fake_jpg = buf.getvalue()
+    monkeypatch.setattr(ic_mod, "capture_camera_jpegs_sync", lambda sel="0", max_width=1600: [("Camera 0", fake_jpg)])
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Desktop")
+    monkeypatch.setattr(
+        vo_mod,
+        "capture_monitors_jpeg_sync",
+        lambda monitor="all", max_width=1600: [("Monitor 1 (Primary, 480x320)", fake_jpg)],
+    )
+
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app) as client:
+        # 1) Image Canvas new REST endpoints
+        meta, err = await app.state.runtime.image_canvas_manager.capture(source="camera", title="Studio REST")
+        assert err is None and meta is not None
+        wid = meta["window_id"]
+
+        orig_resp = client.get(f"/image-canvas/{wid}/original.png")
+        assert orig_resp.status_code == 200
+        assert orig_resp.headers["content-type"] == "image/png"
+        assert orig_resp.content.startswith(b"\x89PNG")
+
+        sh_resp = client.post(
+            f"/image-canvas/{wid}/shape",
+            json={
+                "shape": {
+                    "id": "user_callout",
+                    "type": "callout",
+                    "x": 120,
+                    "y": 100,
+                    "width": 220,
+                    "height": 90,
+                    "tail": [320, 240],
+                    "text": "Hello Studio",
+                    "color": "cyan",
+                }
+            },
+        )
+        assert sh_resp.status_code == 200 and sh_resp.json()["canvas"]["vector_count"] == 1
+
+        mv_resp = client.post(
+            f"/image-canvas/{wid}/modify-shape",
+            json={"action": "move", "shape_id": "user_callout", "dx": 30, "dy": 20},
+        )
+        assert mv_resp.status_code == 200
+        assert mv_resp.json()["canvas"]["vector_layers"][0]["x"] == 150.0
+
+        er_resp = client.post(
+            f"/image-canvas/{wid}/modify-shape",
+            json={"action": "erase", "x": 200, "y": 160, "radius": 40},
+        )
+        assert er_resp.status_code == 200 and er_resp.json()["canvas"]["vector_count"] == 0
+
+        # 2) Visual Overlay new REST endpoints (stroke, pin, undo, redo, promote-to-window)
+        st_resp = client.post(
+            "/visual-overlay/stroke",
+            json={"points": [[100, 100], [220, 180], [340, 140]], "color": "#F0B44C", "brush": "calligraphy"},
+        )
+        assert st_resp.status_code == 200 and st_resp.json()["ok"] is True
+        oid = st_resp.json()["overlay"]["id"]
+
+        pin_resp = client.post(f"/visual-overlay/{oid}/pin", json={"pinned": False})
+        assert pin_resp.status_code == 200 and pin_resp.json()["overlay"]["pinned"] is False
+        pin_resp2 = client.post(f"/visual-overlay/{oid}/pin", json={"pinned": True})
+        assert pin_resp2.status_code == 200 and pin_resp2.json()["overlay"]["duration_sec"] == 0.0
+
+        undo_resp = client.post("/visual-overlay/undo")
+        assert undo_resp.status_code == 200 and undo_resp.json()["ok"] is True
+        redo_resp = client.post("/visual-overlay/redo")
+        assert redo_resp.status_code == 200 and redo_resp.json()["ok"] is True
+
+        prom_resp = client.post("/visual-overlay/promote-to-window", json={})
+        assert prom_resp.status_code == 200 and prom_resp.json()["ok"] is True
+        assert prom_resp.json()["canvas"]["vector_count"] >= 1
+        assert client.get("/ui/visuals").json()["items"] == []
+    db.close()

@@ -46,7 +46,10 @@ struct JarvisMainView: View {
             VisualOverlayStageView(
                 store: orchestrator.visualOverlayStore,
                 theme: theme,
-                sharedImageData: orchestrator.pendingSharedImage
+                sharedImageData: orchestrator.pendingSharedImage,
+                onPromoteToWindow: {
+                    orchestrator.promoteScreenDrawingToWindow()
+                }
             )
 
             ImageCanvasWindowView(

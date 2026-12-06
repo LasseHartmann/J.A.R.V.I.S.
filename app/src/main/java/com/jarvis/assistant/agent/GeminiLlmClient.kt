@@ -270,6 +270,82 @@ class GeminiLlmClient(
         throw IOException("Gemini Deep Think returned an empty response (token budget exhausted).")
     }
 
+    /**
+     * Phase 4 Hybrid AI Generative Paint Mode: calls Gemini native multimodal image-editing
+     * models with `responseModalities = ["TEXT", "IMAGE"]`, trying the cached working model
+     * first and falling back through [DEFAULT_IMAGE_EDIT_MODELS].
+     *
+     * @return Triple of `(editedImageBytes, noteOrError, modelUsed)`.
+     */
+    suspend fun editImageWithAi(
+        imageBytes: ByteArray,
+        prompt: String,
+        mimeType: String = "image/jpeg"
+    ): Triple<ByteArray?, String, String> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) {
+            return@withContext Triple(null, "Gemini API key is not configured for AI paint.", "")
+        }
+        if (imageBytes.isEmpty()) {
+            return@withContext Triple(null, "Source image is empty.", "")
+        }
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isBlank()) {
+            return@withContext Triple(null, "AI paint prompt is required.", "")
+        }
+
+        val candidates = buildList {
+            cachedWorkingImageEditModel?.takeIf { it.isNotBlank() }?.let { add(it) }
+            DEFAULT_IMAGE_EDIT_MODELS.forEach { m -> if (m !in this) add(m) }
+        }
+        val payload = buildImageEditRequestBody(imageBytes, cleanPrompt, mimeType)
+        val payloadStr = payload.toString()
+        var lastError = "No image-editing model returned an edited image."
+        var lastModel = candidates.firstOrNull().orEmpty()
+
+        for (candidate in candidates) {
+            currentCoroutineContext().ensureActive()
+            lastModel = candidate
+            val url = "${baseUrl.trimEnd('/')}/models/$candidate:generateContent?key=${apiKey.trim()}"
+            val req = Request.Builder()
+                .url(url)
+                .post(payloadStr.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            try {
+                val attemptResult = httpClient.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
+                        lastError = "Gemini AI Paint ($candidate, HTTP ${resp.code}): $errMsg"
+                        Log.w(TAG, lastError)
+                        if (cachedWorkingImageEditModel == candidate && (resp.code == 404 || resp.code == 400)) {
+                            cachedWorkingImageEditModel = null
+                        }
+                        return@use null
+                    }
+                    TokenUsageTracker.emitFromGeminiResponse(candidate, bodyStr, baseUrl)
+                    val (editedBytes, _, note) = parseImageEditResponse(bodyStr)
+                    if (editedBytes != null && editedBytes.isNotEmpty()) {
+                        cachedWorkingImageEditModel = candidate
+                        Triple(editedBytes, note, candidate)
+                    } else {
+                        lastError = note.ifBlank { "Model $candidate returned no edited image payload." }
+                        Log.w(TAG, "AI paint no-image response from $candidate: $lastError")
+                        null
+                    }
+                }
+                if (attemptResult != null) {
+                    return@withContext attemptResult
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = "Gemini AI Paint ($candidate) failed: ${e.message ?: e::class.java.simpleName}"
+                Log.w(TAG, lastError, e)
+            }
+        }
+        Triple(null, lastError, lastModel)
+    }
+
     internal fun buildDeepThinkRequestBody(
         task: String,
         imagesJpeg: List<Pair<String, ByteArray>> = emptyList(),
@@ -811,6 +887,115 @@ class GeminiLlmClient(
     companion object {
         private const val TAG = "GeminiLlm"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        val DEFAULT_IMAGE_EDIT_MODELS: List<String> = listOf(
+            "gemini-3.1-flash-image-preview",
+            "gemini-2.5-flash-image",
+            "gemini-2.0-flash-preview-image-generation"
+        )
+
+        @Volatile
+        private var cachedWorkingImageEditModel: String? = null
+
+        internal fun clearCachedWorkingImageEditModel() {
+            cachedWorkingImageEditModel = null
+        }
+
+        internal fun getCachedWorkingImageEditModel(): String? = cachedWorkingImageEditModel
+
+        /**
+         * Pure-JVM builder for Gemini native multimodal image-editing requests
+         * (`generationConfig.responseModalities = ["TEXT", "IMAGE"]`).
+         */
+        fun buildImageEditRequestBody(
+            imageBytes: ByteArray,
+            prompt: String,
+            mimeType: String = "image/jpeg"
+        ): JSONObject {
+            val safeMime = mimeType.trim().ifBlank { "image/jpeg" }
+            val b64 = java.util.Base64.getEncoder().encodeToString(imageBytes)
+            val editDirective =
+                "Edit the provided image according to this instruction while preserving the original framing, " +
+                    "aspect ratio, and untouched regions as faithfully as possible:\n$prompt"
+            val parts = JSONArray()
+                .put(JSONObject().put("text", editDirective))
+                .put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", safeMime)
+                            .put("data", b64)
+                    )
+                )
+            val genConfig = JSONObject()
+                .put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
+            return JSONObject()
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", parts)
+                    )
+                )
+                .put("generationConfig", genConfig)
+        }
+
+        /**
+         * Pure-JVM parser extracting decoded image bytes, returned MIME type, and optional text note
+         * from a Gemini multimodal `generateContent` JSON response.
+         *
+         * @return Triple of `(imageBytesOrNull, mimeType, textNote)`.
+         */
+        fun parseImageEditResponse(bodyStr: String): Triple<ByteArray?, String, String> {
+            val root = runCatching { JSONObject(bodyStr) }.getOrNull()
+                ?: return Triple(null, "", "Invalid JSON response from Gemini image edit.")
+            val candidates = root.optJSONArray("candidates")
+            if (candidates == null || candidates.length() == 0) {
+                val blockReason = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+                val msg = if (blockReason.isNotBlank()) {
+                    "Image edit blocked by safety filter ($blockReason)."
+                } else {
+                    "No candidates returned by Gemini image edit."
+                }
+                return Triple(null, "", msg)
+            }
+            var decodedBytes: ByteArray? = null
+            var detectedMime = ""
+            val textParts = mutableListOf<String>()
+
+            for (cIdx in 0 until candidates.length()) {
+                val parts = candidates.optJSONObject(cIdx)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?: continue
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    if (part.optBoolean("thought", false)) continue
+                    val txt = part.optString("text", "").trim()
+                    if (txt.isNotBlank()) textParts.add(txt)
+
+                    if (decodedBytes == null) {
+                        val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
+                        val rawB64 = inline?.optString("data", "").orEmpty().trim()
+                        if (rawB64.isNotBlank()) {
+                            val bytes = runCatching {
+                                java.util.Base64.getDecoder().decode(rawB64.replace("\\s+".toRegex(), ""))
+                            }.getOrNull()
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                decodedBytes = bytes
+                                detectedMime = inline?.optString("mimeType", "")
+                                    .orEmpty()
+                                    .ifBlank { inline?.optString("mime_type", "").orEmpty() }
+                                    .ifBlank { "image/png" }
+                            }
+                        }
+                    }
+                }
+                if (decodedBytes != null) break
+            }
+            return Triple(decodedBytes, detectedMime, textParts.joinToString("\n").trim())
+        }
 
         fun supportsMinimalThinking(modelId: String): Boolean {
             val lower = modelId.trim().removePrefix("models/").lowercase()

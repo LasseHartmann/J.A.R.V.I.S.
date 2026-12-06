@@ -86,6 +86,8 @@ def resolve_model_pricing_usd(model: str, is_local_endpoint: bool = False) -> tu
         return (0.75, 3.75, 0.075)
     if "tts" in low:
         return (0.50, 10.00, 0.05)
+    if any(k in low for k in ("image-preview", "flash-image", "image-generation")):
+        return (0.50, 30.00, 0.05)
     if "flash-lite" in low:
         return (0.30, 2.50, 0.03)
     if "flash" in low:

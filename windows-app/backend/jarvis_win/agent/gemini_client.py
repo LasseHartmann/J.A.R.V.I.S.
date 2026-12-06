@@ -26,6 +26,12 @@ log = logging.getLogger("jarvis.llm")
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 VALID_THINKING_LEVELS = ("MINIMAL", "LOW", "MEDIUM")
+AI_IMAGE_EDIT_MODELS: tuple[str, ...] = (
+    "gemini-3.1-flash-image-preview",
+    "gemini-2.5-flash-image",
+    "gemini-2.0-flash-preview-image-generation",
+)
+_CACHED_AI_IMAGE_MODEL: str | None = None
 
 
 def supports_minimal_thinking(model: str) -> bool:
@@ -668,6 +674,122 @@ class GeminiClient:
         except Exception:
             pass
         return "UNKNOWN"
+
+    async def edit_image_with_ai(
+        self,
+        image_bytes: bytes,
+        prompt: str,
+        *,
+        mime_type: str = "image/jpeg",
+        aspect_ratio: str | None = None,
+    ) -> tuple[bytes | None, str, str]:
+        """
+        Phase 4 Native Multimodal AI Image Editing (Gemini `responseModalities: ["TEXT", "IMAGE"]`).
+        Tries the model cascade, caches the first working model per process, emits token usage,
+        and returns `(edited_image_bytes_or_none, text_note_or_error, model_used)`.
+        """
+        global _CACHED_AI_IMAGE_MODEL
+        if not self.api_key:
+            return None, "Gemini API key is required for AI generative paint mode.", ""
+        clean_prompt = str(prompt or "").strip()
+        if not clean_prompt:
+            return None, "AI paint requires a non-empty editing prompt.", ""
+
+        candidates: list[str] = []
+        if _CACHED_AI_IMAGE_MODEL:
+            candidates.append(_CACHED_AI_IMAGE_MODEL)
+        for m in AI_IMAGE_EDIT_MODELS:
+            if m not in candidates:
+                candidates.append(m)
+
+        gen_config: dict[str, Any] = {
+            "responseModalities": ["TEXT", "IMAGE"],
+        }
+        if aspect_ratio and str(aspect_ratio).strip():
+            gen_config["imageConfig"] = {"aspectRatio": str(aspect_ratio).strip()}
+
+        img_b64 = base64.b64encode(image_bytes).decode("ascii")
+        body = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": mime_type or "image/jpeg",
+                                "data": img_b64,
+                            }
+                        },
+                        {"text": clean_prompt},
+                    ],
+                }
+            ],
+            "generationConfig": gen_config,
+        }
+
+        last_err = "No Gemini image editing model returned an image."
+        last_model = ""
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
+            for model in candidates:
+                last_model = model
+                url = f"{self.base_url}/models/{model}:generateContent?key={self.api_key}"
+                try:
+                    resp = await client.post(url, json=body)
+                except Exception as exc:
+                    last_err = f"{model}: {exc}"
+                    if _CACHED_AI_IMAGE_MODEL == model:
+                        _CACHED_AI_IMAGE_MODEL = None
+                    continue
+
+                if resp.status_code >= 400:
+                    last_err = f"{model} ({resp.status_code}): {_extract_error(resp.text)}"
+                    if _CACHED_AI_IMAGE_MODEL == model:
+                        _CACHED_AI_IMAGE_MODEL = None
+                    log.warning("AI image edit model %s failed (%d); trying fallback", model, resp.status_code)
+                    continue
+
+                try:
+                    data = resp.json()
+                except Exception as exc:
+                    last_err = f"{model}: invalid JSON ({exc})"
+                    continue
+
+                u = extract_gemini_usage(data)
+                if u is not None:
+                    emit_token_usage(
+                        model,
+                        prompt_tokens=u[0],
+                        output_tokens=u[2],
+                        thought_tokens=u[3],
+                        cached_tokens=u[1],
+                    )
+
+                img_out: bytes | None = None
+                text_notes: list[str] = []
+                for cand in data.get("candidates") or []:
+                    parts = (cand.get("content") or {}).get("parts") or []
+                    for part in parts:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("text") and not part.get("thought"):
+                            text_notes.append(str(part["text"]).strip())
+                        inline = part.get("inlineData") or part.get("inline_data")
+                        if isinstance(inline, dict) and inline.get("data") and img_out is None:
+                            try:
+                                img_out = base64.b64decode(str(inline["data"]))
+                            except Exception:
+                                img_out = None
+
+                if img_out:
+                    _CACHED_AI_IMAGE_MODEL = model
+                    return img_out, "\n".join(t for t in text_notes if t).strip(), model
+
+                last_err = (
+                    f"{model} returned no image payload"
+                    + (f" ({text_notes[0][:120]})" if text_notes else ".")
+                )
+
+        return None, last_err, last_model
 
 
 def _extract_error(body: str) -> str:

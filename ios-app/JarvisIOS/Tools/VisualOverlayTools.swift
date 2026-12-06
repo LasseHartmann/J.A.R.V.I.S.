@@ -1,4 +1,10 @@
+import CoreGraphics
 import Foundation
+import UIKit
+
+typealias VisualDrawBrush = DrawBrush
+typealias ImageCanvasBrush = DrawBrush
+typealias VisualDrawShape = DrawShape
 
 /// Preset-free visual overlay category rendered by `VisualOverlayStageView`.
 enum VisualOverlayKind: String, Codable, Sendable {
@@ -26,12 +32,21 @@ enum ProjectionMode: String, Codable, Sendable {
     }
 }
 
-/// Physical and holographic brush styles for `draw_on_screen` screen marker strokes.
+/// Physical, studio, and holographic brush styles for `draw_on_screen` and `edit_image_window`.
 enum DrawBrush: String, Codable, CaseIterable, Sendable {
     case marker
     case highlighter
     case pen
     case neon
+    case pencil
+    case airbrush
+    case calligraphy
+    case eraser
+
+    /// The 7 active drawing brushes (excluding eraser, which has its own dedicated tool button).
+    static let drawingBrushes: [DrawBrush] = [
+        .marker, .pen, .highlighter, .neon, .pencil, .airbrush, .calligraphy
+    ]
 
     var defaultStrokeWidth: Double {
         switch self {
@@ -39,6 +54,23 @@ enum DrawBrush: String, Codable, CaseIterable, Sendable {
         case .highlighter: return 16.0
         case .pen: return 2.2
         case .neon: return 3.5
+        case .pencil: return 2.8
+        case .airbrush: return 18.0
+        case .calligraphy: return 7.0
+        case .eraser: return 18.0
+        }
+    }
+
+    var shortDisplayName: String {
+        switch self {
+        case .marker: return "Marker"
+        case .highlighter: return "Hi-Lite"
+        case .pen: return "Pen"
+        case .neon: return "Neon"
+        case .pencil: return "Pencil"
+        case .airbrush: return "Airbrush"
+        case .calligraphy: return "Callig"
+        case .eraser: return "Eraser"
         }
     }
 
@@ -51,10 +83,18 @@ enum DrawBrush: String, Codable, CaseIterable, Sendable {
         switch normalized {
         case "highlighter", "highlight", "chisel", "translucent":
             return .highlighter
-        case "pen", "fine", "ink", "thin", "stylus", "pencil":
+        case "pen", "fine", "ink", "thin", "stylus":
             return .pen
         case "neon", "laser", "glow", "hologram", "holo", "stark":
             return .neon
+        case "pencil", "graphite", "sketch_pencil", "charcoal":
+            return .pencil
+        case "airbrush", "spray", "mist", "soft_brush", "feather", "shadow_brush":
+            return .airbrush
+        case "calligraphy", "nib", "fountain", "chisel_nib", "broad_nib", "brush_pen":
+            return .calligraphy
+        case "eraser", "erase", "rubber", "clear_stroke":
+            return .eraser
         case "marker", "felt", "sharpie", "bold", "whiteboard", "":
             return .marker
         default:
@@ -100,14 +140,16 @@ struct DrawPoint: Codable, Equatable, Sendable {
     let y: Double
 }
 
-/// Pure-Swift SVG path command parsed from an `svg_path` `d` string (`M/m`, `L/l`, `H/h`, `V/v`, `Q/q`, `C/c`, `Z/z`).
+/// Pure-Swift SVG path command parsed from an `svg_path` `d` string (`M/m`, `L/l`, `H/h`, `V/v`, `Q/q`, `C/c`, `S/s`, `T/t`, `Z/z`).
 enum SvgPathCommand: Equatable, Sendable {
     case moveTo(x: Double, y: Double, relative: Bool)
     case lineTo(x: Double, y: Double, relative: Bool)
     case horizontalLineTo(x: Double, relative: Bool)
     case verticalLineTo(y: Double, relative: Bool)
     case quadCurveTo(cx: Double, cy: Double, x: Double, y: Double, relative: Bool)
+    case smoothQuadCurveTo(x: Double, y: Double, relative: Bool)
     case cubicCurveTo(c1x: Double, c1y: Double, c2x: Double, c2y: Double, x: Double, y: Double, relative: Bool)
+    case smoothCubicCurveTo(c2x: Double, c2y: Double, x: Double, y: Double, relative: Bool)
     case closePath
 }
 
@@ -144,6 +186,21 @@ struct DrawShape: Identifiable, Equatable, Sendable {
     let boxStyle: TextBoxStyle
     let textAlign: String
     let editable: Bool
+    // Phase 3 styling & rich primitives
+    let opacity: Double
+    let rotation: Double
+    let fillGradient: [String]
+    let gradientType: String
+    let shadow: Bool
+    let arrowHead: String
+    let tailX: Double
+    let tailY: Double
+    let calloutStyle: String
+    let sides: Int
+    let innerRadius: Double
+    let braceStyle: String
+    let braceSide: String
+    let iconName: String
 
     init(
         id: String = "shp_\(UUID().uuidString.prefix(8))",
@@ -176,7 +233,21 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         title: String = "",
         boxStyle: TextBoxStyle = .glass,
         textAlign: String = "left",
-        editable: Bool = true
+        editable: Bool = true,
+        opacity: Double = 1.0,
+        rotation: Double = 0.0,
+        fillGradient: [String] = [],
+        gradientType: String = "linear",
+        shadow: Bool = false,
+        arrowHead: String = "single",
+        tailX: Double = -1.0,
+        tailY: Double = -1.0,
+        calloutStyle: String = "speech",
+        sides: Int = 5,
+        innerRadius: Double = 0.0,
+        braceStyle: String = "curly",
+        braceSide: String = "auto",
+        iconName: String = ""
     ) {
         self.id = id
         self.type = type
@@ -209,6 +280,20 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         self.boxStyle = boxStyle
         self.textAlign = textAlign
         self.editable = editable
+        self.opacity = max(0.05, min(1.0, opacity))
+        self.rotation = rotation
+        self.fillGradient = fillGradient
+        self.gradientType = gradientType
+        self.shadow = shadow
+        self.arrowHead = arrowHead
+        self.tailX = tailX
+        self.tailY = tailY
+        self.calloutStyle = calloutStyle
+        self.sides = max(3, min(32, sides))
+        self.innerRadius = max(0.0, innerRadius)
+        self.braceStyle = braceStyle
+        self.braceSide = braceSide
+        self.iconName = iconName
     }
 
     func withGeometry(
@@ -250,8 +335,304 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             title: title,
             boxStyle: boxStyle,
             textAlign: textAlign,
-            editable: editable
+            editable: editable,
+            opacity: opacity,
+            rotation: rotation,
+            fillGradient: fillGradient,
+            gradientType: gradientType,
+            shadow: shadow,
+            arrowHead: arrowHead,
+            tailX: tailX,
+            tailY: tailY,
+            calloutStyle: calloutStyle,
+            sides: sides,
+            innerRadius: innerRadius,
+            braceStyle: braceStyle,
+            braceSide: braceSide,
+            iconName: iconName
         )
+    }
+
+    func boundingBox01() -> (minX: Double, minY: Double, maxX: Double, maxY: Double) {
+        switch type {
+        case "freehand", "polygon", "star":
+            if !points.isEmpty {
+                var minX = 1.0
+                var minY = 1.0
+                var maxX = 0.0
+                var maxY = 0.0
+                for pt in points {
+                    minX = min(minX, pt.x)
+                    minY = min(minY, pt.y)
+                    maxX = max(maxX, pt.x)
+                    maxY = max(maxY, pt.y)
+                }
+                return (minX, minY, maxX, maxY)
+            }
+            return (max(0.0, x1 - rx), max(0.0, y1 - ry), min(1.0, x1 + rx), min(1.0, y1 + ry))
+        case "circle":
+            let rX = max(0.015, rx)
+            let rY = max(0.015, ry)
+            return (max(0.0, x1 - rX), max(0.0, y1 - rY), min(1.0, x1 + rX), min(1.0, y1 + rY))
+        case "badge_icon":
+            let r = max(0.025, rx > 0.0 ? rx : 0.03)
+            return (max(0.0, x1 - r), max(0.0, y1 - r), min(1.0, x1 + r), min(1.0, y1 + r))
+        case "text":
+            return (max(0.0, x1 - 0.08), max(0.0, y1 - 0.03), min(1.0, x1 + 0.08), min(1.0, y1 + 0.03))
+        case "textbox":
+            let left = min(x1, x2 > x1 ? x2 : min(1.0, x1 + 0.30))
+            let right = max(x1 + 0.08, x2 > x1 ? x2 : min(1.0, x1 + 0.30))
+            let bottom = y2 > y1 ? y2 : min(1.0, y1 + 0.12)
+            return (left, y1, right, bottom)
+        case "svg_path":
+            if let b = VisualOverlayParser.svgPathBoundingBox01(svgPath) {
+                return b
+            }
+            return (0.1, 0.1, 0.9, 0.9)
+        default:
+            let minX = min(x1, x2)
+            let maxX = max(x1, x2)
+            let minY = min(y1, y2)
+            let maxY = max(y1, y2)
+            return (minX, minY, maxX, maxY)
+        }
+    }
+
+    func translated(dx01: Double, dy01: Double) -> DrawShape {
+        let clamp = VisualOverlayParser.clamp01
+        let shiftedPts: [DrawPoint] = points.map { (pt: DrawPoint) -> DrawPoint in
+            DrawPoint(x: clamp(pt.x + dx01), y: clamp(pt.y + dy01))
+        }
+        let shiftedTailX: Double = tailX >= 0.0 ? clamp(tailX + dx01) : tailX
+        let shiftedTailY: Double = tailY >= 0.0 ? clamp(tailY + dy01) : tailY
+        let shiftedSvg = svgPath.isEmpty
+            ? svgPath
+            : VisualOverlayParser.translateSvgPath(svgPath, dx01: dx01, dy01: dy01)
+        let nextY2: Double = (type == "textbox" && y2 <= 0.0) ? 0.0 : clamp(y2 + dy01)
+        return DrawShape(
+            id: id,
+            type: type,
+            points: shiftedPts,
+            x1: clamp(x1 + dx01),
+            y1: clamp(y1 + dy01),
+            x2: clamp(x2 + dx01),
+            y2: nextY2,
+            rx: rx,
+            ry: ry,
+            cornerRadius: cornerRadius,
+            curve: curve,
+            text: text,
+            label: label,
+            color: color,
+            strokeWidth: strokeWidth,
+            brush: brush,
+            delayMs: delayMs,
+            smooth: smooth,
+            closed: closed,
+            fill: fill,
+            dashed: dashed,
+            badge: badge,
+            textSize: textSize,
+            svgPath: shiftedSvg,
+            target: target,
+            fromTarget: fromTarget,
+            toTarget: toTarget,
+            title: title,
+            boxStyle: boxStyle,
+            textAlign: textAlign,
+            editable: editable,
+            opacity: opacity,
+            rotation: rotation,
+            fillGradient: fillGradient,
+            gradientType: gradientType,
+            shadow: shadow,
+            arrowHead: arrowHead,
+            tailX: shiftedTailX,
+            tailY: shiftedTailY,
+            calloutStyle: calloutStyle,
+            sides: sides,
+            innerRadius: innerRadius,
+            braceStyle: braceStyle,
+            braceSide: braceSide,
+            iconName: iconName
+        )
+    }
+
+    func movedTo(x01: Double, y01: Double) -> DrawShape {
+        let bbox = boundingBox01()
+        let curCenterX = (bbox.minX + bbox.maxX) * 0.5
+        let curCenterY = (bbox.minY + bbox.maxY) * 0.5
+        return translated(dx01: x01 - curCenterX, dy01: y01 - curCenterY)
+    }
+
+    func restyled(
+        color: String? = nil,
+        brush: DrawBrush? = nil,
+        strokeWidth: Double? = nil,
+        opacity: Double? = nil,
+        rotation: Double? = nil,
+        fill: Bool? = nil,
+        text: String? = nil,
+        label: String? = nil,
+        shadow: Bool? = nil,
+        arrowHead: String? = nil
+    ) -> DrawShape {
+        DrawShape(
+            id: id,
+            type: type,
+            points: points,
+            x1: x1,
+            y1: y1,
+            x2: x2,
+            y2: y2,
+            rx: rx,
+            ry: ry,
+            cornerRadius: cornerRadius,
+            curve: curve,
+            text: text ?? self.text,
+            label: label ?? self.label,
+            color: color ?? self.color,
+            strokeWidth: strokeWidth ?? self.strokeWidth,
+            brush: brush ?? self.brush,
+            delayMs: delayMs,
+            smooth: smooth,
+            closed: closed,
+            fill: fill ?? self.fill,
+            dashed: dashed,
+            badge: badge,
+            textSize: textSize,
+            svgPath: svgPath,
+            target: target,
+            fromTarget: fromTarget,
+            toTarget: toTarget,
+            title: title,
+            boxStyle: boxStyle,
+            textAlign: textAlign,
+            editable: editable,
+            opacity: opacity ?? self.opacity,
+            rotation: rotation ?? self.rotation,
+            fillGradient: fillGradient,
+            gradientType: gradientType,
+            shadow: shadow ?? self.shadow,
+            arrowHead: arrowHead ?? self.arrowHead,
+            tailX: tailX,
+            tailY: tailY,
+            calloutStyle: calloutStyle,
+            sides: sides,
+            innerRadius: innerRadius,
+            braceStyle: braceStyle,
+            braceSide: braceSide,
+            iconName: iconName
+        )
+    }
+
+    /// Serializes this screen shape into a normalized `0..1000` `ImageCanvasEngine` vector layer dictionary.
+    func toVectorDict(defaultColor: String = "amber") -> [String: Any] {
+        let resolvedColor = color.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultColor : color
+        var dict: [String: Any] = [
+            "op": "draw",
+            "id": id,
+            "shape": type,
+            "type": type,
+            "brush": brush.rawValue,
+            "color": resolvedColor,
+            "stroke_width": strokeWidth,
+            "opacity": opacity,
+            "rotation": rotation,
+            "fill": fill,
+            "dashed": dashed,
+            "closed": closed,
+            "smooth": smooth,
+            "shadow": shadow,
+            "badge": badge,
+            "font_size": textSize,
+            "corner_radius": cornerRadius
+        ]
+        if !fillGradient.isEmpty {
+            dict["fill_gradient"] = fillGradient
+            dict["gradient_type"] = gradientType
+        }
+        if !label.isEmpty {
+            dict["label"] = label
+        }
+        if !text.isEmpty {
+            dict["text"] = text
+        }
+        if !title.isEmpty {
+            dict["title"] = title
+        }
+
+        switch type {
+        case "freehand":
+            let pairs: [[Double]] = points.map { (pt: DrawPoint) -> [Double] in
+                [pt.x * 1000.0, pt.y * 1000.0]
+            }
+            dict["points"] = pairs
+        case "line", "arrow":
+            dict["x1"] = x1 * 1000.0
+            dict["y1"] = y1 * 1000.0
+            dict["x2"] = x2 * 1000.0
+            dict["y2"] = y2 * 1000.0
+            dict["curve"] = curve
+            dict["arrow_head"] = arrowHead
+        case "rect":
+            dict["box"] = [x1 * 1000.0, y1 * 1000.0, x2 * 1000.0, y2 * 1000.0]
+        case "circle":
+            dict["cx"] = x1 * 1000.0
+            dict["cy"] = y1 * 1000.0
+            dict["rx"] = rx * 1000.0
+            dict["ry"] = ry * 1000.0
+        case "text":
+            dict["x"] = x1 * 1000.0
+            dict["y"] = y1 * 1000.0
+        case "textbox":
+            dict["x"] = x1 * 1000.0
+            dict["y"] = y1 * 1000.0
+            dict["width"] = max(80.0, (x2 - x1) * 1000.0)
+            if y2 > y1 {
+                dict["height"] = (y2 - y1) * 1000.0
+            }
+            dict["box_style"] = boxStyle.rawValue
+            dict["align"] = textAlign
+        case "svg_path":
+            dict["svg_path"] = svgPath
+        case "callout":
+            dict["box"] = [x1 * 1000.0, y1 * 1000.0, x2 * 1000.0, y2 * 1000.0]
+            if tailX >= 0.0 && tailY >= 0.0 {
+                dict["tail"] = [tailX * 1000.0, tailY * 1000.0]
+            }
+            dict["callout_style"] = calloutStyle
+            dict["align"] = textAlign
+        case "polygon", "star":
+            if !points.isEmpty {
+                let pairs: [[Double]] = points.map { (pt: DrawPoint) -> [Double] in
+                    [pt.x * 1000.0, pt.y * 1000.0]
+                }
+                dict["points"] = pairs
+            }
+            dict["cx"] = x1 * 1000.0
+            dict["cy"] = y1 * 1000.0
+            dict["radius"] = max(rx, ry) * 1000.0
+            dict["sides"] = sides
+            if innerRadius > 0.0 {
+                dict["inner_radius"] = innerRadius * 1000.0
+            }
+        case "bracket":
+            dict["x1"] = x1 * 1000.0
+            dict["y1"] = y1 * 1000.0
+            dict["x2"] = x2 * 1000.0
+            dict["y2"] = y2 * 1000.0
+            dict["brace_style"] = braceStyle
+            dict["side"] = braceSide
+        case "badge_icon":
+            dict["x"] = x1 * 1000.0
+            dict["y"] = y1 * 1000.0
+            dict["radius"] = max(0.015, rx > 0.0 ? rx : 0.026) * 1000.0
+            dict["icon"] = iconName.isEmpty ? "check" : iconName
+        default:
+            break
+        }
+        return dict
     }
 }
 
@@ -272,6 +653,7 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
     let createdAt: Date
     let expiresAt: Date?
     let attachToSharedImage: Bool
+    let pinned: Bool
 
     init(
         id: String = "vis_\(UUID().uuidString.prefix(8))",
@@ -285,10 +667,11 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
         accentColor: String = "theme",
         cardWidth: Double = 420.0,
         cardHeight: Double = 360.0,
-        durationSec: Double = 30.0,
+        durationSec: Double = 60.0,
         createdAt: Date = Date(),
         expiresAt: Date? = nil,
-        attachToSharedImage: Bool = false
+        attachToSharedImage: Bool = false,
+        pinned: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -303,8 +686,58 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
         self.cardHeight = max(140.0, min(720.0, cardHeight))
         self.durationSec = max(0.0, durationSec)
         self.createdAt = createdAt
-        self.expiresAt = expiresAt ?? (durationSec > 0.0 ? createdAt.addingTimeInterval(durationSec) : nil)
+        self.pinned = pinned
+        if pinned {
+            self.expiresAt = nil
+        } else {
+            self.expiresAt = expiresAt ?? (self.durationSec > 0.0 ? createdAt.addingTimeInterval(self.durationSec) : nil)
+        }
         self.attachToSharedImage = attachToSharedImage
+    }
+
+    func withShapes(_ newShapes: [DrawShape]) -> VisualOverlayItem {
+        VisualOverlayItem(
+            id: id,
+            kind: kind,
+            projectionMode: projectionMode,
+            title: title,
+            html: html,
+            shapes: newShapes,
+            modelUsed: modelUsed,
+            position: position,
+            accentColor: accentColor,
+            cardWidth: cardWidth,
+            cardHeight: cardHeight,
+            durationSec: durationSec,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            attachToSharedImage: attachToSharedImage,
+            pinned: pinned
+        )
+    }
+
+    func withPinned(_ isPinned: Bool) -> VisualOverlayItem {
+        let nextExpires: Date? = isPinned
+            ? nil
+            : (durationSec > 0.0 ? Date().addingTimeInterval(durationSec) : nil)
+        return VisualOverlayItem(
+            id: id,
+            kind: kind,
+            projectionMode: projectionMode,
+            title: title,
+            html: html,
+            shapes: shapes,
+            modelUsed: modelUsed,
+            position: position,
+            accentColor: accentColor,
+            cardWidth: cardWidth,
+            cardHeight: cardHeight,
+            durationSec: durationSec,
+            createdAt: createdAt,
+            expiresAt: nextExpires,
+            attachToSharedImage: attachToSharedImage,
+            pinned: isPinned
+        )
     }
 }
 
@@ -550,9 +983,9 @@ struct GroundedVisionBox: Equatable, Sendable {
 
 /// Tolerant parser for screen-marker shapes, pure-Swift SVG paths, and multi-target Gemini Vision grounding boxes.
 enum VisualOverlayParser {
-    static let maxDrawShapes = 48
-    static let maxPointsPerStroke = 256
-    static let maxSvgCommands = 512
+    static let maxDrawShapes = 96
+    static let maxPointsPerStroke = 512
+    static let maxSvgCommands = 1024
 
     // MARK: - Draw Shape Parser (v5.6.0 Brush + Delay Support)
 
@@ -818,6 +1251,7 @@ enum VisualOverlayParser {
     ) -> [DrawShape] {
         var shapes: [DrawShape] = []
         shapes.reserveCapacity(min(array.count, maxDrawShapes))
+        var usedIds = Set<String>()
         let normDefaultAlign = normalizeTextAlign(defaultAlign)
         let clampedFontSize = max(10.0, min(44.0, defaultFontSize))
 
@@ -854,7 +1288,7 @@ enum VisualOverlayParser {
                 dict["color"] = defaultColor
             }
 
-            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: .pen, defaultDelayMs: index * 110) {
+            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: .pen, defaultDelayMs: index * 110, usedIds: &usedIds) {
                 shapes.append(shape)
             }
         }
@@ -883,14 +1317,80 @@ enum VisualOverlayParser {
         return String(normalized.prefix(maxLength))
     }
 
+    /// Generates a clean unique semantic shape ID (e.g. `"top_hat_brim"`, `"arrow_1"`, `"note_1"`).
+    static func makeSemanticShapeId(
+        explicitId: String = "",
+        type: String,
+        label: String = "",
+        title: String = "",
+        target: String = "",
+        iconName: String = "",
+        index: Int,
+        usedIds: inout Set<String>
+    ) -> String {
+        func slugify(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { return "" }
+            var out = ""
+            var lastWasUnderscore = false
+            for ch in trimmed {
+                if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                    out.append(ch)
+                    lastWasUnderscore = false
+                } else if !out.isEmpty && !lastWasUnderscore {
+                    out.append("_")
+                    lastWasUnderscore = true
+                }
+                if out.count >= 28 { break }
+            }
+            while out.hasSuffix("_") { out.removeLast() }
+            return out
+        }
+
+        let cleanExplicit = slugify(explicitId)
+        let base: String
+        if !cleanExplicit.isEmpty {
+            base = cleanExplicit
+        } else {
+            let semanticSource = [label, title, target, iconName]
+                .map { slugify($0) }
+                .first { !$0.isEmpty } ?? ""
+            if !semanticSource.isEmpty {
+                base = semanticSource
+            } else {
+                let typeSlug: String
+                switch type {
+                case "textbox": typeSlug = "note"
+                case "svg_path": typeSlug = "path"
+                case "badge_icon": typeSlug = "badge"
+                default: typeSlug = slugify(type).isEmpty ? "shape" : slugify(type)
+                }
+                base = "\(typeSlug)_\(index + 1)"
+            }
+        }
+
+        if usedIds.insert(base).inserted {
+            return base
+        }
+        var suffix = 2
+        while true {
+            let candidate = "\(base)_\(suffix)"
+            if usedIds.insert(candidate).inserted {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
     static func parseDrawShapeArray(_ array: [Any], defaultBrush: DrawBrush = .marker) -> [DrawShape] {
         var shapes: [DrawShape] = []
         shapes.reserveCapacity(min(array.count, maxDrawShapes))
+        var usedIds = Set<String>()
 
         for (index, entry) in array.enumerated() {
             if shapes.count >= maxDrawShapes { break }
             guard let dict = entry as? [String: Any] else { continue }
-            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: defaultBrush, defaultDelayMs: 0) {
+            if let shape = parseSingleDrawShape(dict, index: index, defaultBrush: defaultBrush, defaultDelayMs: 0, usedIds: &usedIds) {
                 shapes.append(shape)
             }
         }
@@ -901,7 +1401,8 @@ enum VisualOverlayParser {
         _ dict: [String: Any],
         index: Int,
         defaultBrush: DrawBrush,
-        defaultDelayMs: Int = 0
+        defaultDelayMs: Int = 0,
+        usedIds: inout Set<String>
     ) -> DrawShape? {
         let rawType = firstString(in: dict, keys: ["type", "shape", "kind"])
             .lowercased()
@@ -915,13 +1416,13 @@ enum VisualOverlayParser {
 
         let normalizedType: String
         switch rawType {
-        case "freehand", "stroke", "polyline", "sketch", "pen", "doodle", "marker", "highlighter":
+        case "freehand", "stroke", "polyline", "sketch", "pen", "doodle", "marker", "highlighter", "pencil", "airbrush", "calligraphy", "eraser":
             normalizedType = "freehand"
         case "line", "segment", "underline":
             normalizedType = "line"
         case "arrow", "pointer", "vector":
             normalizedType = "arrow"
-        case "rect", "rectangle", "box", "square", "highlight":
+        case "rect", "rectangle", "box", "square", "highlight", "rounded_rect", "roundedrect":
             normalizedType = "rect"
         case "circle", "ellipse", "oval", "ring", "dot":
             normalizedType = "circle"
@@ -931,6 +1432,16 @@ enum VisualOverlayParser {
             normalizedType = "textbox"
         case "svg_path", "svg", "svgpath":
             normalizedType = "svg_path"
+        case "callout", "speech_bubble", "thought_bubble", "bubble":
+            normalizedType = "callout"
+        case "polygon", "poly", "triangle", "hexagon", "pentagon", "diamond":
+            normalizedType = "polygon"
+        case "star":
+            normalizedType = "star"
+        case "bracket", "brace", "curly_brace", "square_bracket":
+            normalizedType = "bracket"
+        case "badge_icon", "stamp", "icon", "pin_badge", "step_badge":
+            normalizedType = "badge_icon"
         case "":
             if !svgPathRaw.isEmpty {
                 normalizedType = "svg_path"
@@ -945,17 +1456,29 @@ enum VisualOverlayParser {
             return nil
         }
 
-        let explicitId = firstString(in: dict, keys: ["id"])
-        let shapeId = explicitId.isEmpty ? "shp_\(index)_\(UUID().uuidString.prefix(6))" : explicitId
+        let explicitId = firstString(in: dict, keys: ["id", "shape_id"])
+        let rawTitleForId = firstString(in: dict, keys: ["title", "header", "heading"])
+        let rawTargetForId = firstString(in: dict, keys: ["target"])
+        let rawIconForId = firstString(in: dict, keys: ["icon", "badge_icon", "symbol", "name"])
+        let shapeId = makeSemanticShapeId(
+            explicitId: explicitId,
+            type: normalizedType,
+            label: label,
+            title: rawTitleForId,
+            target: rawTargetForId,
+            iconName: rawIconForId,
+            index: index,
+            usedIds: &usedIds
+        )
         let color = firstString(in: dict, keys: ["color", "stroke", "stroke_color", "accent_color", "accent"])
 
-        let explicitBrushRaw = normalizedType == "textbox"
+        let explicitBrushRaw = (normalizedType == "textbox" || normalizedType == "callout" || normalizedType == "bracket")
             ? firstString(in: dict, keys: ["brush", "brush_style"])
             : firstString(in: dict, keys: ["brush", "brush_style", "style"])
         let brush: DrawBrush
         if !explicitBrushRaw.isEmpty {
             brush = DrawBrush.fromWire(explicitBrushRaw)
-        } else if rawType == "highlighter" || rawType == "pen" {
+        } else if ["highlighter", "pen", "pencil", "airbrush", "calligraphy", "eraser"].contains(rawType) {
             brush = DrawBrush.fromWire(rawType)
         } else {
             brush = defaultBrush
@@ -979,6 +1502,23 @@ enum VisualOverlayParser {
         let curveRaw = firstDouble(in: dict, keys: ["curve", "bend", "arc"]) ?? 0.0
         let curveScaled = abs(curveRaw) > 1.0 ? (curveRaw / 100.0) : curveRaw
         let curve = max(-0.6, min(0.6, curveScaled))
+
+        // Phase 3 styling fields
+        let opacityRaw = firstDouble(in: dict, keys: ["opacity", "alpha"]) ?? 1.0
+        let opacity = max(0.05, min(1.0, opacityRaw))
+        let rotation = firstDouble(in: dict, keys: ["rotation", "angle", "rotate"]) ?? 0.0
+        let fillGradient = parseGradientColors(in: dict)
+        let gradTypeRaw = firstString(in: dict, keys: ["gradient_type", "gradientType"]).lowercased()
+        let gradientType = gradTypeRaw == "radial" ? "radial" : "linear"
+        let shadow = optionalBool(in: dict, key: "shadow") ?? optionalBool(in: dict, key: "drop_shadow") ?? false
+        let arrowHeadRaw = firstString(in: dict, keys: ["arrow_head", "arrowhead", "head_style"]).lowercased()
+        let arrowHead: String
+        switch arrowHeadRaw {
+        case "double", "both", "bidirectional": arrowHead = "double"
+        case "hollow", "open", "outline": arrowHead = "hollow"
+        case "dot", "circle", "bullet": arrowHead = "dot"
+        default: arrowHead = "single"
+        }
 
         let target = firstString(in: dict, keys: ["target"])
         let fromTarget = firstString(in: dict, keys: ["from_target", "fromTarget", "start_target", "startTarget"])
@@ -1031,7 +1571,13 @@ enum VisualOverlayParser {
                 textSize: textSize,
                 target: target,
                 fromTarget: fromTarget,
-                toTarget: toTarget
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                arrowHead: arrowHead
             )
 
         case "line", "arrow":
@@ -1080,7 +1626,13 @@ enum VisualOverlayParser {
                 textSize: textSize,
                 target: target,
                 fromTarget: fromTarget,
-                toTarget: toTarget
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                arrowHead: arrowHead
             )
 
         case "rect":
@@ -1105,7 +1657,13 @@ enum VisualOverlayParser {
                     textSize: textSize,
                     target: target,
                     fromTarget: fromTarget,
-                    toTarget: toTarget
+                    toTarget: toTarget,
+                    opacity: opacity,
+                    rotation: rotation,
+                    fillGradient: fillGradient,
+                    gradientType: gradientType,
+                    shadow: shadow,
+                    arrowHead: arrowHead
                 )
             }
 
@@ -1176,7 +1734,13 @@ enum VisualOverlayParser {
                 textSize: textSize,
                 target: target,
                 fromTarget: fromTarget,
-                toTarget: toTarget
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                arrowHead: arrowHead
             )
 
         case "circle":
@@ -1206,7 +1770,13 @@ enum VisualOverlayParser {
                     textSize: textSize,
                     target: target,
                     fromTarget: fromTarget,
-                    toTarget: toTarget
+                    toTarget: toTarget,
+                    opacity: opacity,
+                    rotation: rotation,
+                    fillGradient: fillGradient,
+                    gradientType: gradientType,
+                    shadow: shadow,
+                    arrowHead: arrowHead
                 )
             }
 
@@ -1250,7 +1820,13 @@ enum VisualOverlayParser {
                 textSize: textSize,
                 target: target,
                 fromTarget: fromTarget,
-                toTarget: toTarget
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                arrowHead: arrowHead
             )
 
         case "text":
@@ -1284,7 +1860,13 @@ enum VisualOverlayParser {
                 textSize: textSize,
                 target: target,
                 fromTarget: fromTarget,
-                toTarget: toTarget
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                arrowHead: arrowHead
             )
 
         case "textbox":
@@ -1397,7 +1979,12 @@ enum VisualOverlayParser {
                 title: cleanTitle,
                 boxStyle: resolvedBoxStyle,
                 textAlign: resolvedAlign,
-                editable: resolvedEditable
+                editable: resolvedEditable,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow
             )
 
         case "svg_path":
@@ -1419,12 +2006,315 @@ enum VisualOverlayParser {
                 svgPath: svgPathRaw,
                 target: target,
                 fromTarget: fromTarget,
-                toTarget: toTarget
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow
+            )
+
+        case "callout":
+            let calloutText = normalizeMultilineText(
+                firstString(in: dict, keys: ["text", "content", "label"]),
+                maxLength: 600
+            )
+            let calloutTitle = firstString(in: dict, keys: ["title", "header"])
+            guard !calloutText.isEmpty || !calloutTitle.isEmpty else { return nil }
+
+            var left01 = 0.25
+            var top01 = 0.16
+            var right01 = 0.65
+            var bottom01 = 0.34
+            if let box = extractBox2d(from: dict) {
+                left01 = box.left01
+                top01 = box.top01
+                right01 = max(box.left01 + 0.10, box.right01)
+                bottom01 = max(box.top01 + 0.06, box.bottom01)
+            } else if let boxArr = dict["box"] as? [Any], boxArr.count >= 4 {
+                let vals = boxArr.prefix(4).compactMap { asDouble($0) }
+                if vals.count == 4 {
+                    let maxC = max(max(abs(vals[0]), abs(vals[1])), max(abs(vals[2]), abs(vals[3])))
+                    let sc: Double = maxC > 1.0 ? 1000.0 : 1.0
+                    left01 = clamp01(min(vals[0], vals[2]) / sc)
+                    right01 = max(left01 + 0.10, clamp01(max(vals[0], vals[2]) / sc))
+                    top01 = clamp01(min(vals[1], vals[3]) / sc)
+                    bottom01 = max(top01 + 0.06, clamp01(max(vals[1], vals[3]) / sc))
+                }
+            } else {
+                let rx = firstDouble(in: dict, keys: ["x", "x1", "left"]) ?? 240.0
+                let ry = firstDouble(in: dict, keys: ["y", "y1", "top"]) ?? 160.0
+                let rw = firstDouble(in: dict, keys: ["width", "w"]) ?? 340.0
+                let rh = firstDouble(in: dict, keys: ["height", "h"]) ?? 140.0
+                let maxC = max(max(abs(rx), abs(ry)), max(abs(rw), abs(rh)))
+                let sc: Double = maxC > 1.0 ? 1000.0 : 1.0
+                left01 = clamp01(rx / sc)
+                top01 = clamp01(ry / sc)
+                right01 = clamp01(left01 + max(0.10, abs(rw) / sc))
+                bottom01 = clamp01(top01 + max(0.06, abs(rh) / sc))
+            }
+
+            var tailX01 = -1.0
+            var tailY01 = -1.0
+            if let tailPt = firstPoint(in: dict, keys: ["tail", "tail_point", "pointer", "to"]) {
+                let sc: Double = max(abs(tailPt.0), abs(tailPt.1)) > 1.0 ? 1000.0 : 1.0
+                tailX01 = clamp01(tailPt.0 / sc)
+                tailY01 = clamp01(tailPt.1 / sc)
+            } else if let tx = firstDouble(in: dict, keys: ["tail_x", "tx", "target_x"]),
+                      let ty = firstDouble(in: dict, keys: ["tail_y", "ty", "target_y"]) {
+                let sc: Double = max(abs(tx), abs(ty)) > 1.0 ? 1000.0 : 1.0
+                tailX01 = clamp01(tx / sc)
+                tailY01 = clamp01(ty / sc)
+            } else {
+                tailX01 = clamp01((left01 + right01) * 0.5)
+                tailY01 = clamp01(bottom01 + 0.08)
+            }
+
+            let cStyleRaw = firstString(in: dict, keys: ["callout_style", "bubble_style", "style"]).lowercased()
+            let calloutStyle = (rawType == "thought_bubble" || cStyleRaw == "thought") ? "thought" : "speech"
+            let cAlign = normalizeTextAlign(firstString(in: dict, keys: ["align", "text_align"]))
+            return DrawShape(
+                id: shapeId,
+                type: "callout",
+                x1: left01,
+                y1: top01,
+                x2: right01,
+                y2: bottom01,
+                cornerRadius: max(12.0, cornerRadius),
+                text: calloutText,
+                label: label,
+                color: color,
+                strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
+                fill: fill,
+                dashed: dashed,
+                badge: badge,
+                textSize: max(11.0, textSize),
+                target: target,
+                fromTarget: fromTarget,
+                toTarget: toTarget,
+                title: calloutTitle,
+                textAlign: cAlign,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                tailX: tailX01,
+                tailY: tailY01,
+                calloutStyle: calloutStyle
+            )
+
+        case "polygon", "star":
+            let isStar = (normalizedType == "star")
+            var pts: [DrawPoint] = []
+            var cx01 = 0.5
+            var cy01 = 0.5
+            var rx01 = 0.10
+            var ry01 = 0.10
+            let defaultSides: Int
+            switch rawType {
+            case "triangle": defaultSides = 3
+            case "diamond": defaultSides = 4
+            case "pentagon", "star": defaultSides = 5
+            default: defaultSides = 6
+            }
+            let rawSides = firstDouble(in: dict, keys: ["sides", "points_count", "vertices", "n"])
+            let sidesCount = max(3, min(32, Int((rawSides ?? Double(defaultSides)).rounded())))
+            var innerR01 = 0.0
+
+            if let rawPoints = dict["points"] as? [Any], !isStar {
+                let pairs = extractPointPairs(from: rawPoints, cap: maxPointsPerStroke)
+                if pairs.count >= 3 {
+                    var maxC = 0.0
+                    for p in pairs { maxC = max(maxC, max(abs(p.0), abs(p.1))) }
+                    let sc: Double = maxC > 1.0 ? 1000.0 : 1.0
+                    pts = pairs.map { (p: (Double, Double)) -> DrawPoint in
+                        DrawPoint(x: clamp01(p.0 / sc), y: clamp01(p.1 / sc))
+                    }
+                }
+            }
+
+            if pts.isEmpty {
+                let rawCx = firstDouble(in: dict, keys: ["cx", "x", "x1"]) ?? 500.0
+                let rawCy = firstDouble(in: dict, keys: ["cy", "y", "y1"]) ?? 500.0
+                let rawRad = firstDouble(in: dict, keys: ["radius", "r", "rx"]) ?? 100.0
+                let rawRadY = firstDouble(in: dict, keys: ["ry"]) ?? rawRad
+                let rawInner = firstDouble(in: dict, keys: ["inner_radius", "innerRadius", "ri"])
+                let maxC = max(max(abs(rawCx), abs(rawCy)), max(abs(rawRad), abs(rawInner ?? 0.0)))
+                let sc: Double = maxC > 1.0 ? 1000.0 : 1.0
+                cx01 = clamp01(rawCx / sc)
+                cy01 = clamp01(rawCy / sc)
+                rx01 = max(0.015, min(0.50, abs(rawRad) / sc))
+                ry01 = max(0.015, min(0.50, abs(rawRadY) / sc))
+                if isStar {
+                    innerR01 = rawInner.map { max(0.005, min(rx01 * 0.95, abs($0) / sc)) } ?? (rx01 * 0.45)
+                    let innerRy = ry01 * (innerR01 / max(0.001, rx01))
+                    let totalVertices = sidesCount * 2
+                    for idx in 0..<totalVertices {
+                        let angle = -Double.pi * 0.5 + (Double(idx) * Double.pi / Double(sidesCount))
+                        let rX = (idx % 2 == 0) ? rx01 : innerR01
+                        let rY = (idx % 2 == 0) ? ry01 : innerRy
+                        pts.append(DrawPoint(x: clamp01(cx01 + rX * cos(angle)), y: clamp01(cy01 + rY * sin(angle))))
+                    }
+                } else {
+                    for idx in 0..<sidesCount {
+                        let angle = -Double.pi * 0.5 + (Double(idx) * 2.0 * Double.pi / Double(sidesCount))
+                        pts.append(DrawPoint(x: clamp01(cx01 + rx01 * cos(angle)), y: clamp01(cy01 + ry01 * sin(angle))))
+                    }
+                }
+            } else {
+                var minX = 1.0; var minY = 1.0; var maxX = 0.0; var maxY = 0.0
+                for pt in pts {
+                    minX = min(minX, pt.x); minY = min(minY, pt.y)
+                    maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                }
+                cx01 = (minX + maxX) * 0.5
+                cy01 = (minY + maxY) * 0.5
+                rx01 = max(0.015, (maxX - minX) * 0.5)
+                ry01 = max(0.015, (maxY - minY) * 0.5)
+            }
+
+            return DrawShape(
+                id: shapeId,
+                type: normalizedType,
+                points: pts,
+                x1: cx01,
+                y1: cy01,
+                x2: clamp01(cx01 + rx01),
+                y2: clamp01(cy01 + ry01),
+                rx: rx01,
+                ry: ry01,
+                text: explicitText,
+                label: label,
+                color: color,
+                strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
+                smooth: false,
+                closed: true,
+                fill: fill || !fillGradient.isEmpty,
+                dashed: dashed,
+                badge: badge,
+                textSize: textSize,
+                target: target,
+                fromTarget: fromTarget,
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                sides: sidesCount,
+                innerRadius: innerR01
+            )
+
+        case "bracket":
+            guard let ep = extractEndpoints(from: dict) else { return nil }
+            let maxC = max(max(abs(ep.0), abs(ep.1)), max(abs(ep.2), abs(ep.3)))
+            let sc: Double = maxC > 1.0 ? 1000.0 : 1.0
+            let bx1 = clamp01(ep.0 / sc)
+            let by1 = clamp01(ep.1 / sc)
+            let bx2 = clamp01(ep.2 / sc)
+            let by2 = clamp01(ep.3 / sc)
+            let bStyleRaw = firstString(in: dict, keys: ["brace_style", "bracket_style", "style"]).lowercased()
+            let bStyle = (rawType == "square_bracket" || bStyleRaw == "square") ? "square" : "curly"
+            let sideRaw = firstString(in: dict, keys: ["side", "direction", "facing"]).lowercased()
+            let bSide = ["left", "right", "top", "bottom"].contains(sideRaw) ? sideRaw : "auto"
+            return DrawShape(
+                id: shapeId,
+                type: "bracket",
+                x1: bx1,
+                y1: by1,
+                x2: bx2,
+                y2: by2,
+                text: explicitText,
+                label: label,
+                color: color,
+                strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
+                dashed: dashed,
+                badge: badge,
+                textSize: textSize,
+                target: target,
+                fromTarget: fromTarget,
+                toTarget: toTarget,
+                opacity: opacity,
+                rotation: rotation,
+                shadow: shadow,
+                braceStyle: bStyle,
+                braceSide: bSide
+            )
+
+        case "badge_icon":
+            let rawX = firstDouble(in: dict, keys: ["x", "cx", "x1"]) ?? 500.0
+            let rawY = firstDouble(in: dict, keys: ["y", "cy", "y1"]) ?? 500.0
+            let rawR = firstDouble(in: dict, keys: ["radius", "r", "size"]) ?? 26.0
+            let maxC = max(abs(rawX), abs(rawY))
+            let sc: Double = maxC > 1.0 ? 1000.0 : 1.0
+            let rSc: Double = rawR > 1.0 ? 1000.0 : 1.0
+            let ix01 = clamp01(rawX / sc)
+            let iy01 = clamp01(rawY / sc)
+            let ir01 = max(0.014, min(0.14, abs(rawR) / rSc))
+            let rawIcon = firstString(in: dict, keys: ["icon", "badge_icon", "symbol", "name", "text", "label"]).lowercased()
+            let resolvedIcon: String
+            switch rawIcon {
+            case "check", "checkmark", "ok", "tick", "done": resolvedIcon = "check"
+            case "cross", "x", "error", "wrong", "close": resolvedIcon = "cross"
+            case "warning", "warn", "alert", "caution", "!": resolvedIcon = "warning"
+            case "star", "favorite", "fav": resolvedIcon = "star"
+            case "pin", "location", "marker": resolvedIcon = "pin"
+            case "1", "2", "3", "4", "5", "6", "7", "8", "9": resolvedIcon = rawIcon
+            default: resolvedIcon = "check"
+            }
+            return DrawShape(
+                id: shapeId,
+                type: "badge_icon",
+                x1: ix01,
+                y1: iy01,
+                x2: clamp01(ix01 + ir01),
+                y2: clamp01(iy01 + ir01),
+                rx: ir01,
+                ry: ir01,
+                text: explicitText,
+                label: label,
+                color: color,
+                strokeWidth: strokeWidth,
+                brush: brush,
+                delayMs: delayMs,
+                fill: true,
+                badge: badge,
+                textSize: textSize,
+                target: target,
+                opacity: opacity,
+                rotation: rotation,
+                fillGradient: fillGradient,
+                gradientType: gradientType,
+                shadow: shadow,
+                iconName: resolvedIcon
             )
 
         default:
             return nil
         }
+    }
+
+    private static func parseGradientColors(in dict: [String: Any]) -> [String] {
+        if let arr = dict["fill_gradient"] as? [Any] {
+            let strs = arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if strs.count >= 2 { return Array(strs.prefix(4)) }
+        }
+        if let arr = dict["gradient"] as? [Any] {
+            let strs = arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if strs.count >= 2 { return Array(strs.prefix(4)) }
+        }
+        if let s = dict["fill_gradient"] as? String {
+            let parts = s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if parts.count >= 2 { return Array(parts.prefix(4)) }
+        }
+        return []
     }
 
     private static func extractPointPairs(from rawPoints: [Any], cap: Int) -> [(Double, Double)] {
@@ -1666,6 +2556,14 @@ enum VisualOverlayParser {
                 }
                 commands.append(.quadCurveTo(cx: cx, cy: cy, x: x, y: y, relative: cmd == "q"))
 
+            case "T", "t":
+                guard let x = readNumber(),
+                      let y = readNumber() else {
+                    activeCmd = nil
+                    continue
+                }
+                commands.append(.smoothQuadCurveTo(x: x, y: y, relative: cmd == "t"))
+
             case "C", "c":
                 guard let c1x = readNumber(),
                       let c1y = readNumber(),
@@ -1686,6 +2584,22 @@ enum VisualOverlayParser {
                     relative: cmd == "c"
                 ))
 
+            case "S", "s":
+                guard let c2x = readNumber(),
+                      let c2y = readNumber(),
+                      let x = readNumber(),
+                      let y = readNumber() else {
+                    activeCmd = nil
+                    continue
+                }
+                commands.append(.smoothCubicCurveTo(
+                    c2x: c2x,
+                    c2y: c2y,
+                    x: x,
+                    y: y,
+                    relative: cmd == "s"
+                ))
+
             default:
                 if readNumber() == nil {
                     activeCmd = nil
@@ -1694,6 +2608,401 @@ enum VisualOverlayParser {
         }
 
         return commands
+    }
+
+    /// Computes normalized `0..1` bounding box of an SVG path string.
+    static func svgPathBoundingBox01(_ d: String) -> (minX: Double, minY: Double, maxX: Double, maxY: Double)? {
+        let commands = parseSvgPathCommands(d)
+        guard !commands.isEmpty else { return nil }
+        var maxCoord = 0.0
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, _), .lineTo(let x, let y, _), .smoothQuadCurveTo(let x, let y, _):
+                maxCoord = max(maxCoord, max(abs(x), abs(y)))
+            case .horizontalLineTo(let x, _):
+                maxCoord = max(maxCoord, abs(x))
+            case .verticalLineTo(let y, _):
+                maxCoord = max(maxCoord, abs(y))
+            case .quadCurveTo(let cx, let cy, let x, let y, _), .smoothCubicCurveTo(let cx, let cy, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(cx), abs(cy)), max(abs(x), abs(y))))
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, _):
+                let m1 = max(abs(c1x), abs(c1y))
+                let m2 = max(abs(c2x), abs(c2y))
+                maxCoord = max(maxCoord, max(m1, max(m2, max(abs(x), abs(y)))))
+            case .closePath:
+                break
+            }
+        }
+        let div: Double = maxCoord > 1.0 ? 1000.0 : 1.0
+        var curX = 0.0; var curY = 0.0
+        var startX = 0.0; var startY = 0.0
+        var minX = 1.0; var minY = 1.0; var maxX = 0.0; var maxY = 0.0
+        var any = false
+
+        func include(_ x: Double, _ y: Double) {
+            let nx = clamp01(x / div)
+            let ny = clamp01(y / div)
+            minX = min(minX, nx); maxX = max(maxX, nx)
+            minY = min(minY, ny); maxY = max(maxY, ny)
+            any = true
+        }
+
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, let rel):
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                startX = curX; startY = curY
+                include(curX, curY)
+            case .lineTo(let x, let y, let rel), .smoothQuadCurveTo(let x, let y, let rel):
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                include(curX, curY)
+            case .horizontalLineTo(let x, let rel):
+                curX = rel ? (curX + x) : x
+                include(curX, curY)
+            case .verticalLineTo(let y, let rel):
+                curY = rel ? (curY + y) : y
+                include(curX, curY)
+            case .quadCurveTo(let cx, let cy, let x, let y, let rel), .smoothCubicCurveTo(let cx, let cy, let x, let y, let rel):
+                let acx = rel ? (curX + cx) : cx
+                let acy = rel ? (curY + cy) : cy
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                include(acx, acy)
+                include(curX, curY)
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, let rel):
+                include(rel ? (curX + c1x) : c1x, rel ? (curY + c1y) : c1y)
+                include(rel ? (curX + c2x) : c2x, rel ? (curY + c2y) : c2y)
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                include(curX, curY)
+            case .closePath:
+                curX = startX; curY = startY
+            }
+        }
+        return any ? (minX, minY, maxX, maxY) : nil
+    }
+
+    /// Translates an SVG path `d` string by `(dx01, dy01)` in normalized `0..1` coordinates (preserving `0..1000` scale).
+    static func translateSvgPath(_ d: String, dx01: Double, dy01: Double) -> String {
+        let commands = parseSvgPathCommands(d)
+        guard !commands.isEmpty else { return d }
+        var maxCoord = 0.0
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, _), .lineTo(let x, let y, _), .smoothQuadCurveTo(let x, let y, _):
+                maxCoord = max(maxCoord, max(abs(x), abs(y)))
+            case .horizontalLineTo(let x, _):
+                maxCoord = max(maxCoord, abs(x))
+            case .verticalLineTo(let y, _):
+                maxCoord = max(maxCoord, abs(y))
+            case .quadCurveTo(let cx, let cy, let x, let y, _), .smoothCubicCurveTo(let cx, let cy, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(cx), abs(cy)), max(abs(x), abs(y))))
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(c1x), abs(c1y)), max(max(abs(c2x), abs(c2y)), max(abs(x), abs(y)))))
+            case .closePath:
+                break
+            }
+        }
+        let scale: Double = maxCoord > 1.0 ? 1000.0 : 1.0
+        let dx = dx01 * scale
+        let dy = dy01 * scale
+        func fmt(_ v: Double) -> String {
+            scale > 1.0 ? String(format: "%.1f", v) : String(format: "%.4f", v)
+        }
+        var parts: [String] = []
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, let rel):
+                if rel {
+                    parts.append("m \(fmt(x)) \(fmt(y))")
+                } else {
+                    parts.append("M \(fmt(x + dx)) \(fmt(y + dy))")
+                }
+            case .lineTo(let x, let y, let rel):
+                if rel {
+                    parts.append("l \(fmt(x)) \(fmt(y))")
+                } else {
+                    parts.append("L \(fmt(x + dx)) \(fmt(y + dy))")
+                }
+            case .horizontalLineTo(let x, let rel):
+                if rel {
+                    parts.append("h \(fmt(x))")
+                } else {
+                    parts.append("H \(fmt(x + dx))")
+                }
+            case .verticalLineTo(let y, let rel):
+                if rel {
+                    parts.append("v \(fmt(y))")
+                } else {
+                    parts.append("V \(fmt(y + dy))")
+                }
+            case .quadCurveTo(let cx, let cy, let x, let y, let rel):
+                if rel {
+                    parts.append("q \(fmt(cx)) \(fmt(cy)) \(fmt(x)) \(fmt(y))")
+                } else {
+                    parts.append("Q \(fmt(cx + dx)) \(fmt(cy + dy)) \(fmt(x + dx)) \(fmt(y + dy))")
+                }
+            case .smoothQuadCurveTo(let x, let y, let rel):
+                if rel {
+                    parts.append("t \(fmt(x)) \(fmt(y))")
+                } else {
+                    parts.append("T \(fmt(x + dx)) \(fmt(y + dy))")
+                }
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, let rel):
+                if rel {
+                    parts.append("c \(fmt(c1x)) \(fmt(c1y)) \(fmt(c2x)) \(fmt(c2y)) \(fmt(x)) \(fmt(y))")
+                } else {
+                    parts.append("C \(fmt(c1x + dx)) \(fmt(c1y + dy)) \(fmt(c2x + dx)) \(fmt(c2y + dy)) \(fmt(x + dx)) \(fmt(y + dy))")
+                }
+            case .smoothCubicCurveTo(let c2x, let c2y, let x, let y, let rel):
+                if rel {
+                    parts.append("s \(fmt(c2x)) \(fmt(c2y)) \(fmt(x)) \(fmt(y))")
+                } else {
+                    parts.append("S \(fmt(c2x + dx)) \(fmt(c2y + dy)) \(fmt(x + dx)) \(fmt(y + dy))")
+                }
+            case .closePath:
+                parts.append("Z")
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// Applies surgical `move`, `restyle`, `delete`, `add`, or `replace_all` patches to a list of `DrawShape`s.
+    static func applyShapePatches(
+        to shapes: [DrawShape],
+        patches: [[String: Any]],
+        defaultBrush: DrawBrush = .marker
+    ) -> (shapes: [DrawShape], modifiedCount: Int) {
+        var current = shapes
+        var modified = 0
+
+        func matchingIndices(for rawTargetId: String) -> [Int] {
+            let clean = rawTargetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if clean.isEmpty || clean == "last" {
+                return current.isEmpty ? [] : [current.count - 1]
+            }
+            if clean == "all" || clean == "*" {
+                return Array(current.indices)
+            }
+            let exact = current.indices.filter { current[$0].id.lowercased() == clean }
+            if !exact.isEmpty { return exact }
+            let partial = current.indices.filter {
+                let idL = current[$0].id.lowercased()
+                let lblL = current[$0].label.lowercased()
+                let titleL = current[$0].title.lowercased()
+                return idL.contains(clean) || lblL.contains(clean) || titleL.contains(clean)
+            }
+            return partial
+        }
+
+        for patch in patches {
+            let action = firstString(in: patch, keys: ["action", "op", "operation"])
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+                .replacingOccurrences(of: " ", with: "_")
+            let targetId = firstString(in: patch, keys: ["shape_id", "id", "target_id"])
+
+            switch action {
+            case "replace_all", "replace":
+                if let rawShapes = patch["shapes"] as? [Any] {
+                    let parsed = parseDrawShapeArray(rawShapes, defaultBrush: defaultBrush)
+                    if !parsed.isEmpty {
+                        current = parsed
+                        modified += parsed.count
+                    }
+                } else if let rawStr = patch["shapes_json"] as? String {
+                    let parsed = parseDrawShapes(raw: rawStr, defaultBrush: defaultBrush)
+                    if !parsed.isEmpty {
+                        current = parsed
+                        modified += parsed.count
+                    }
+                }
+
+            case "move", "shift", "translate":
+                let indices = matchingIndices(for: targetId)
+                guard !indices.isEmpty else { continue }
+                let dxRaw = firstDouble(in: patch, keys: ["dx", "delta_x"])
+                let dyRaw = firstDouble(in: patch, keys: ["dy", "delta_y"])
+                let xRaw = firstDouble(in: patch, keys: ["x", "cx"])
+                let yRaw = firstDouble(in: patch, keys: ["y", "cy"])
+
+                if dxRaw != nil || dyRaw != nil {
+                    let dxVal = dxRaw ?? 0.0
+                    let dyVal = dyRaw ?? 0.0
+                    let sc: Double = max(abs(dxVal), abs(dyVal)) > 1.0 ? 1000.0 : 1.0
+                    let dx01 = dxVal / sc
+                    let dy01 = dyVal / sc
+                    for idx in indices {
+                        current[idx] = current[idx].translated(dx01: dx01, dy01: dy01)
+                        modified += 1
+                    }
+                } else if xRaw != nil || yRaw != nil {
+                    for idx in indices {
+                        let bbox = current[idx].boundingBox01()
+                        let curX = (bbox.minX + bbox.maxX) * 0.5
+                        let curY = (bbox.minY + bbox.maxY) * 0.5
+                        let nx01: Double
+                        if let xv = xRaw {
+                            nx01 = clamp01(abs(xv) > 1.0 ? (xv / 1000.0) : xv)
+                        } else {
+                            nx01 = curX
+                        }
+                        let ny01: Double
+                        if let yv = yRaw {
+                            ny01 = clamp01(abs(yv) > 1.0 ? (yv / 1000.0) : yv)
+                        } else {
+                            ny01 = curY
+                        }
+                        current[idx] = current[idx].movedTo(x01: nx01, y01: ny01)
+                        modified += 1
+                    }
+                }
+
+            case "restyle", "style", "update", "edit":
+                let indices = matchingIndices(for: targetId)
+                guard !indices.isEmpty else { continue }
+                let colorStr = firstString(in: patch, keys: ["color", "stroke_color", "accent_color"])
+                let brushStr = firstString(in: patch, keys: ["brush", "brush_style"])
+                let strokeW = firstDouble(in: patch, keys: ["stroke_width", "strokeWidth", "thickness"])
+                let opacityVal = firstDouble(in: patch, keys: ["opacity", "alpha"])
+                let rotVal = firstDouble(in: patch, keys: ["rotation", "angle"])
+                let fillVal = optionalBool(in: patch, key: "fill") ?? optionalBool(in: patch, key: "filled")
+                let textStr = firstString(in: patch, keys: ["text", "content"])
+                let labelStr = firstString(in: patch, keys: ["label"])
+                let shadowVal = optionalBool(in: patch, key: "shadow")
+                let arrowHeadStr = firstString(in: patch, keys: ["arrow_head", "arrowhead"])
+                for idx in indices {
+                    current[idx] = current[idx].restyled(
+                        color: colorStr.isEmpty ? nil : colorStr,
+                        brush: brushStr.isEmpty ? nil : DrawBrush.fromWire(brushStr),
+                        strokeWidth: strokeW.map { max(1.0, min(36.0, $0)) },
+                        opacity: opacityVal.map { max(0.05, min(1.0, $0)) },
+                        rotation: rotVal,
+                        fill: fillVal,
+                        text: textStr.isEmpty ? nil : textStr,
+                        label: labelStr.isEmpty ? nil : labelStr,
+                        shadow: shadowVal,
+                        arrowHead: arrowHeadStr.isEmpty ? nil : arrowHeadStr
+                    )
+                    modified += 1
+                }
+
+            case "delete", "remove", "erase":
+                let indices = Set(matchingIndices(for: targetId))
+                guard !indices.isEmpty else { continue }
+                let before = current.count
+                current = current.enumerated().compactMap { (pair: (offset: Int, element: DrawShape)) -> DrawShape? in
+                    indices.contains(pair.offset) ? nil : pair.element
+                }
+                modified += (before - current.count)
+
+            case "add", "append", "insert":
+                var added: [DrawShape] = []
+                if let rawShapes = patch["shapes"] as? [Any] {
+                    added = parseDrawShapeArray(rawShapes, defaultBrush: defaultBrush)
+                } else if let shapeObj = patch["shape"] as? [String: Any] {
+                    added = parseDrawShapeArray([shapeObj], defaultBrush: defaultBrush)
+                } else if let rawStr = patch["shapes_json"] as? String, !rawStr.isEmpty {
+                    added = parseDrawShapes(raw: rawStr, defaultBrush: defaultBrush)
+                } else if patch["type"] != nil || patch["points"] != nil || patch["svg_path"] != nil {
+                    added = parseDrawShapeArray([patch], defaultBrush: defaultBrush)
+                }
+                if !added.isEmpty {
+                    var usedIds = Set(current.map { $0.id })
+                    for (offset, shp) in added.enumerated() {
+                        if current.count >= maxDrawShapes { break }
+                        let finalId = usedIds.contains(shp.id)
+                            ? makeSemanticShapeId(explicitId: shp.id, type: shp.type, label: shp.label, title: shp.title, target: shp.target, iconName: shp.iconName, index: current.count + offset, usedIds: &usedIds)
+                            : { usedIds.insert(shp.id); return shp.id }()
+                        let adjusted = (finalId == shp.id) ? shp : DrawShape(
+                            id: finalId,
+                            type: shp.type,
+                            points: shp.points,
+                            x1: shp.x1,
+                            y1: shp.y1,
+                            x2: shp.x2,
+                            y2: shp.y2,
+                            rx: shp.rx,
+                            ry: shp.ry,
+                            cornerRadius: shp.cornerRadius,
+                            curve: shp.curve,
+                            text: shp.text,
+                            label: shp.label,
+                            color: shp.color,
+                            strokeWidth: shp.strokeWidth,
+                            brush: shp.brush,
+                            delayMs: shp.delayMs,
+                            smooth: shp.smooth,
+                            closed: shp.closed,
+                            fill: shp.fill,
+                            dashed: shp.dashed,
+                            badge: shp.badge,
+                            textSize: shp.textSize,
+                            svgPath: shp.svgPath,
+                            target: shp.target,
+                            fromTarget: shp.fromTarget,
+                            toTarget: shp.toTarget,
+                            title: shp.title,
+                            boxStyle: shp.boxStyle,
+                            textAlign: shp.textAlign,
+                            editable: shp.editable,
+                            opacity: shp.opacity,
+                            rotation: shp.rotation,
+                            fillGradient: shp.fillGradient,
+                            gradientType: shp.gradientType,
+                            shadow: shp.shadow,
+                            arrowHead: shp.arrowHead,
+                            tailX: shp.tailX,
+                            tailY: shp.tailY,
+                            calloutStyle: shp.calloutStyle,
+                            sides: shp.sides,
+                            innerRadius: shp.innerRadius,
+                            braceStyle: shp.braceStyle,
+                            braceSide: shp.braceSide,
+                            iconName: shp.iconName
+                        )
+                        current.append(adjusted)
+                        modified += 1
+                    }
+                }
+
+            default:
+                break
+            }
+        }
+
+        return (current, modified)
+    }
+
+    /// Hit-tests whether a normalized `0..1` eraser stroke intersects a `DrawShape`.
+    static func shapesIntersectStroke(
+        shape: DrawShape,
+        strokePoints01: [DrawPoint],
+        hitPadding01: Double = 0.032
+    ) -> Bool {
+        guard !strokePoints01.isEmpty else { return false }
+        if !shape.points.isEmpty {
+            for sp in strokePoints01 {
+                for pt in shape.points {
+                    if hypot(sp.x - pt.x, sp.y - pt.y) <= hitPadding01 {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        let bbox = shape.boundingBox01()
+        for sp in strokePoints01 {
+            if sp.x >= (bbox.minX - hitPadding01)
+                && sp.x <= (bbox.maxX + hitPadding01)
+                && sp.y >= (bbox.minY - hitPadding01)
+                && sp.y <= (bbox.maxY + hitPadding01) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Multi-Target Vision Grounding Parser & Applier
@@ -1971,6 +3280,7 @@ private enum DrawVisionGrounder {
         let visionPrompt = """
         Locate EVERY requested UI element or object on this image:
         \(targetListText)
+        A translucent 10x10 coordinate calibration grid (100..900) is overlaid ONLY on this reference copy so you can read exact 0..1000 coordinates accurately — ignore the grid lines as objects.
         Return ONLY a valid JSON object matching this exact schema:
         {"targets": {"<exact target string>": {"found": true, "box_2d": [ymin, xmin, ymax, xmax]}}}
         Coordinates in box_2d MUST be integers from 0 to 1000 relative to the full image (ymin=top, xmin=left, ymax=bottom, xmax=right).
@@ -1979,8 +3289,9 @@ private enum DrawVisionGrounder {
         let visionSystem = "You are J.A.R.V.I.S. precision multi-target visual grounding core. Output strictly raw JSON only, no markdown or extra text."
 
         do {
+            let calibratedJpeg = ImageCanvasEngine.overlayCalibrationGridJpeg(jpegData)
             let rawVision = try await ctx.geminiFactory().analyzeImage(
-                jpegData: jpegData,
+                jpegData: calibratedJpeg,
                 prompt: visionPrompt,
                 systemInstruction: visionSystem
             )
@@ -1999,18 +3310,29 @@ private enum DrawVisionGrounder {
     }
 }
 
-/// MainActor observable store managing active screen-marker drawings and holographic scene projections (max 8 stacked).
+/// MainActor observable store managing active screen-marker drawings and holographic scene projections
+/// (max 8 stacked, 20-step Undo/Redo for drawings, pin/unpin, live user co-drawing, and surgical shape patching).
 @MainActor
 final class VisualOverlayStore: ObservableObject {
     static let maxActiveOverlays = 8
+    static let maxUndoSteps = 20
 
     @Published private(set) var activeOverlays: [VisualOverlayItem] = []
+    @Published private(set) var canUndo: Bool = false
+    @Published private(set) var canRedo: Bool = false
+    @Published private(set) var undoCount: Int = 0
+    @Published private(set) var redoCount: Int = 0
 
     private var dismissalTasks: [String: Task<Void, Never>] = [:]
+    private var undoStack: [[VisualOverlayItem]] = []
+    private var redoStack: [[VisualOverlayItem]] = []
 
     init() {}
 
     func show(_ item: VisualOverlayItem, replace: Bool = true) {
+        if item.kind == .draw {
+            pushUndoSnapshot()
+        }
         if replace {
             for task in dismissalTasks.values {
                 task.cancel()
@@ -2031,17 +3353,181 @@ final class VisualOverlayStore: ObservableObject {
             }
         }
 
-        if item.durationSec > 0.0 {
-            let overlayId = item.id
-            let clampedSec = min(86_400.0, max(0.5, item.durationSec))
-            let delayNs = UInt64(clampedSec * 1_000_000_000.0)
-            let task = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled else { return }
-                self?.dismiss(id: overlayId)
-            }
-            dismissalTasks[overlayId] = task
+        scheduleAutoDismissIfNeeded(for: item)
+    }
+
+    @discardableResult
+    func setPinned(id: String? = nil, pinned: Bool) -> Bool {
+        guard let targetIdx = resolveDrawOverlayIndex(id: id) ?? resolveAnyOverlayIndex(id: id) else {
+            return false
         }
+        let existing = activeOverlays[targetIdx]
+        let updated = existing.withPinned(pinned)
+        activeOverlays[targetIdx] = updated
+        dismissalTasks[updated.id]?.cancel()
+        dismissalTasks.removeValue(forKey: updated.id)
+        if !pinned {
+            scheduleAutoDismissIfNeeded(for: updated)
+        }
+        return true
+    }
+
+    @discardableResult
+    func undo() -> Bool {
+        guard let previous = undoStack.popLast() else { return false }
+        redoStack.append(activeOverlays)
+        while redoStack.count > Self.maxUndoSteps {
+            redoStack.removeFirst()
+        }
+        restoreOverlaysSnapshot(previous)
+        refreshHistoryState()
+        return true
+    }
+
+    @discardableResult
+    func redo() -> Bool {
+        guard let next = redoStack.popLast() else { return false }
+        undoStack.append(activeOverlays)
+        while undoStack.count > Self.maxUndoSteps {
+            undoStack.removeFirst()
+        }
+        restoreOverlaysSnapshot(next)
+        refreshHistoryState()
+        return true
+    }
+
+    /// Appends a user-drawn finger / Apple Pencil stroke directly onto the active draw overlay
+    /// (or removes intersecting shapes when `brush == .eraser`).
+    @discardableResult
+    func addUserStroke(
+        pointsNormalized01: [CGPoint],
+        colorName: String = "amber",
+        brush: DrawBrush = .marker,
+        strokeWidth: Double? = nil,
+        opacity: Double = 1.0,
+        overlayId: String? = nil
+    ) -> DrawShape? {
+        guard pointsNormalized01.count >= 2 else { return nil }
+        let drawPts: [DrawPoint] = pointsNormalized01.map { (pt: CGPoint) -> DrawPoint in
+            DrawPoint(
+                x: VisualOverlayParser.clamp01(Double(pt.x)),
+                y: VisualOverlayParser.clamp01(Double(pt.y))
+            )
+        }
+
+        if brush == .eraser {
+            guard let targetIdx = resolveDrawOverlayIndex(id: overlayId) else { return nil }
+            let target = activeOverlays[targetIdx]
+            let remaining = target.shapes.filter { (shape: DrawShape) -> Bool in
+                !VisualOverlayParser.shapesIntersectStroke(shape: shape, strokePoints01: drawPts)
+            }
+            guard remaining.count != target.shapes.count else { return nil }
+            pushUndoSnapshot()
+            activeOverlays[targetIdx] = target.withShapes(remaining)
+            return nil
+        }
+
+        var minX = 1.0; var minY = 1.0; var maxX = 0.0; var maxY = 0.0
+        for pt in drawPts {
+            minX = min(minX, pt.x); minY = min(minY, pt.y)
+            maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+        }
+
+        pushUndoSnapshot()
+        if let targetIdx = resolveDrawOverlayIndex(id: overlayId) {
+            let existing = activeOverlays[targetIdx]
+            var usedIds = Set(existing.shapes.map { $0.id })
+            let newId = VisualOverlayParser.makeSemanticShapeId(
+                type: "user_stroke",
+                index: existing.shapes.count,
+                usedIds: &usedIds
+            )
+            let stroke = DrawShape(
+                id: newId,
+                type: "freehand",
+                points: drawPts,
+                x1: minX,
+                y1: minY,
+                x2: maxX,
+                y2: maxY,
+                color: colorName,
+                strokeWidth: strokeWidth ?? brush.defaultStrokeWidth,
+                brush: brush,
+                delayMs: 0,
+                smooth: true,
+                opacity: opacity
+            )
+            var nextShapes = existing.shapes
+            nextShapes.append(stroke)
+            activeOverlays[targetIdx] = existing.withShapes(nextShapes)
+            return stroke
+        } else {
+            let stroke = DrawShape(
+                id: "user_stroke_1",
+                type: "freehand",
+                points: drawPts,
+                x1: minX,
+                y1: minY,
+                x2: maxX,
+                y2: maxY,
+                color: colorName,
+                strokeWidth: strokeWidth ?? brush.defaultStrokeWidth,
+                brush: brush,
+                delayMs: 0,
+                smooth: true,
+                opacity: opacity
+            )
+            let newOverlay = VisualOverlayItem(
+                id: "drw_\(UUID().uuidString.prefix(8))",
+                kind: .draw,
+                projectionMode: .fullscreen,
+                title: "Whiteboard",
+                shapes: [stroke],
+                accentColor: colorName,
+                durationSec: 60.0,
+                pinned: true
+            )
+            activeOverlays.append(newOverlay)
+            return stroke
+        }
+    }
+
+    /// Surgically patches shapes (`move`, `restyle`, `delete`, `add`, `replace_all`) in an active draw overlay.
+    @discardableResult
+    func modifyShapes(
+        overlayId: String? = nil,
+        patches: [[String: Any]],
+        defaultBrush: DrawBrush = .marker
+    ) -> (modifiedCount: Int, overlayId: String?, shapeIds: [String]) {
+        guard !patches.isEmpty,
+              let targetIdx = resolveDrawOverlayIndex(id: overlayId) else {
+            return (0, nil, [])
+        }
+        let target = activeOverlays[targetIdx]
+        let result = VisualOverlayParser.applyShapePatches(
+            to: target.shapes,
+            patches: patches,
+            defaultBrush: defaultBrush
+        )
+        guard result.modifiedCount > 0 else {
+            return (0, target.id, target.shapes.map { $0.id })
+        }
+        pushUndoSnapshot()
+        activeOverlays[targetIdx] = target.withShapes(result.shapes)
+        return (result.modifiedCount, target.id, result.shapes.map { $0.id })
+    }
+
+    func latestDrawOverlay(id: String? = nil) -> VisualOverlayItem? {
+        guard let idx = resolveDrawOverlayIndex(id: id) else { return nil }
+        return activeOverlays[idx]
+    }
+
+    func allActiveDrawShapes(overlayId: String? = nil) -> [DrawShape] {
+        let cleanId = (overlayId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanId.isEmpty, let match = activeOverlays.first(where: { $0.id == cleanId && $0.kind == .draw }) {
+            return match.shapes
+        }
+        return activeOverlays.filter { $0.kind == .draw }.flatMap { $0.shapes }
     }
 
     @discardableResult
@@ -2068,6 +3554,68 @@ final class VisualOverlayStore: ObservableObject {
         dismissalTasks.removeAll()
         activeOverlays.removeAll()
     }
+
+    // MARK: - Internal History & Timer Helpers
+
+    private func resolveDrawOverlayIndex(id: String?) -> Int? {
+        let cleanId = (id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanId.isEmpty {
+            return activeOverlays.lastIndex { $0.id == cleanId && $0.kind == .draw }
+        }
+        return activeOverlays.lastIndex { $0.kind == .draw }
+    }
+
+    private func resolveAnyOverlayIndex(id: String?) -> Int? {
+        let cleanId = (id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanId.isEmpty {
+            return activeOverlays.lastIndex { $0.id == cleanId }
+        }
+        return activeOverlays.indices.last
+    }
+
+    private func pushUndoSnapshot() {
+        undoStack.append(activeOverlays)
+        while undoStack.count > Self.maxUndoSteps {
+            undoStack.removeFirst()
+        }
+        redoStack.removeAll()
+        refreshHistoryState()
+    }
+
+    private func refreshHistoryState() {
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+        undoCount = undoStack.count
+        redoCount = redoStack.count
+    }
+
+    private func restoreOverlaysSnapshot(_ items: [VisualOverlayItem]) {
+        for task in dismissalTasks.values {
+            task.cancel()
+        }
+        dismissalTasks.removeAll()
+        activeOverlays = items
+        for item in items {
+            scheduleAutoDismissIfNeeded(for: item)
+        }
+    }
+
+    private func scheduleAutoDismissIfNeeded(for item: VisualOverlayItem) {
+        guard !item.pinned, item.durationSec > 0.0 else { return }
+        let overlayId = item.id
+        let clampedSec = min(86_400.0, max(0.5, item.durationSec))
+        let delayNs = UInt64(clampedSec * 1_000_000_000.0)
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            if let cur = self.activeOverlays.first(where: { $0.id == overlayId }), cur.pinned {
+                return
+            }
+            self.dismiss(id: overlayId)
+        }
+        dismissalTasks[overlayId] = task
+    }
 }
 
 private enum VisualToolArgHelper {
@@ -2077,6 +3625,25 @@ private enum VisualToolArgHelper {
 
     static func stringArg(_ args: [String: Any], _ key: String) -> String {
         ((args[key] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func optionalBoolArg(_ args: [String: Any], _ key: String) -> Bool? {
+        guard let raw = args[key] else { return nil }
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.intValue != 0 }
+        if let s = raw as? String {
+            let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ["true", "1", "yes"].contains(lower) { return true }
+            if ["false", "0", "no"].contains(lower) { return false }
+        }
+        return nil
+    }
+
+    static func formatShapeIdsSummary(_ shapes: [DrawShape], limit: Int = 12) -> String {
+        guard !shapes.isEmpty else { return "" }
+        let ids = shapes.prefix(limit).map { $0.id }
+        let suffix = shapes.count > limit ? ", +\(shapes.count - limit) more" : ""
+        return " shape_ids=[\(ids.joined(separator: ", "))\(suffix)]"
     }
 
     static func boolArg(_ args: [String: Any], _ key: String, defaultValue: Bool) -> Bool {
@@ -2198,8 +3765,8 @@ private enum VisualToolArgHelper {
     }
 }
 
-/// Draws live screen-marker strokes (marker, highlighter, pen, neon) directly over the workspace or a shared photo/screenshot.
-/// Supports both instant direct `shapes_json` and Vision Scene Marker Artist mode via `prompt`.
+/// Draws live studio screen-marker strokes (marker, highlighter, pen, neon, pencil, airbrush, calligraphy, eraser)
+/// directly over the workspace or a shared photo/screenshot with Calibration-Grid Vision Grounding & 2-Pass Self-Verification.
 struct DrawOnScreenTool: JarvisTool {
     private let overlayStore: VisualOverlayStore
 
@@ -2209,32 +3776,33 @@ struct DrawOnScreenTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "draw_on_screen",
-        description: "Draws live screen-marker strokes (marker, highlighter, pen, neon) directly over the J.A.R.V.I.S. workspace or a shared photo/screenshot. Pass 'shapes_json' for instant 0ms vector/freehand strokes (with optional multi-target Vision grounding via target/from_target/to_target), OR pass 'prompt' for Vision Scene Marker Artist mode (automatically routes via ModelRouter to Hydrogen, Neon, or Carbon and aligns marker strokes directly onto objects in the shared photo when inspect_screen=true).",
+        description: "Draws live studio screen-marker strokes (marker, highlighter, pen, neon, pencil, airbrush, calligraphy, eraser) directly over the J.A.R.V.I.S. workspace or a shared photo/screenshot. Pass 'shapes_json' for instant 0ms vector/freehand strokes (freehand|line|arrow|rect|circle|text|textbox|svg_path|callout|polygon|star|bracket|badge_icon with optional semantic id, opacity, rotation, fill_gradient, shadow, arrow_head, and multi-target Vision grounding), OR pass 'prompt' for Calibration-Grid Vision Artist mode with automatic 2-Pass visual self-verification.",
         riskLevel: .safe,
         params: [
             ToolParamSpec("prompt", "string", "Natural-language drawing instruction for the Vision Scene Marker Artist (e.g. 'Circle the lighthouse and draw a marker arrow to the storm cloud')."),
-            ToolParamSpec("shapes_json", "string", "Optional JSON array of direct shapes (freehand|line|arrow|rect|circle|text|textbox|svg_path) in 0..1000 or 0..1 coordinates with optional brush, delay_ms, color, stroke_width, smooth, closed, fill, dashed, curve, corner_radius, badge, text_size, label, text, title, box_style, align, svg_path, target, from_target, to_target."),
+            ToolParamSpec("shapes_json", "string", "Optional JSON array of direct shapes (freehand|line|arrow|rect|circle|text|textbox|svg_path|callout|polygon|star|bracket|badge_icon) in 0..1000 or 0..1 coordinates with optional id, brush, delay_ms, color, stroke_width, opacity, rotation, fill_gradient, gradient_type, shadow, arrow_head, smooth, closed, fill, dashed, curve, corner_radius, badge, text_size, label, text, title, box_style, align, svg_path, tail, sides, inner_radius, brace_style, side, icon, target, from_target, to_target."),
             ToolParamSpec(
                 "brush",
                 "string",
-                "Default brush style: 'marker' (bold felt marker), 'highlighter' (wide translucent chisel), 'pen' (crisp fine ink), or 'neon' (glowing Stark laser).",
-                enumValues: ["marker", "highlighter", "pen", "neon"]
+                "Default brush style: 'marker', 'highlighter', 'pen', 'neon', 'pencil', 'airbrush', 'calligraphy', or 'eraser'.",
+                enumValues: ["marker", "highlighter", "pen", "neon", "pencil", "airbrush", "calligraphy", "eraser"]
             ),
-            ToolParamSpec("inspect_screen", "boolean", "When true (default), inspects the currently shared photo/screenshot with Gemini Vision so marker strokes align pixel-accurately onto the real scene."),
+            ToolParamSpec("inspect_screen", "boolean", "When true (default), inspects the currently shared photo/screenshot with a temporary 0..1000 calibration grid so strokes align pixel-accurately onto the real scene."),
+            ToolParamSpec("verify", "boolean", "Optional 2-Pass visual self-verification toggle (auto-enables for complex sketches, >=5 shapes, or non-fast tiers; set false to skip)."),
             ToolParamSpec(
                 "complexity",
                 "string",
                 "Optional model tier override for prompt artist mode: 'auto' (default), 'simple' (Hydrogen), 'complex' (Neon), or 'frontier' (Carbon).",
                 enumValues: ["auto", "simple", "complex", "frontier"]
             ),
-            ToolParamSpec("title", "string", "Optional short title shown on the clear pill."),
+            ToolParamSpec("title", "string", "Optional short title shown on the overlay pill."),
             ToolParamSpec(
                 "accent_color",
                 "string",
                 "Default color override ('theme', 'amber', 'cyan', 'emerald', 'red', 'white', 'yellow', 'pink', 'black', 'navy', 'blue', or #RRGGBB hex).",
                 enumValues: ["theme", "amber", "cyan", "emerald", "red", "white", "yellow", "pink", "black", "navy", "blue"]
             ),
-            ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 30, clamped 0..180; 0 stays until dismissed)."),
+            ToolParamSpec("duration_sec", "number", "Auto-dismiss timeout in seconds (default 60, clamped 0..180; 0 stays until dismissed)."),
             ToolParamSpec("replace", "boolean", "If false (default), layers new strokes onto existing drawings; if true, replaces active overlays.")
         ]
     )
@@ -2243,13 +3811,14 @@ struct DrawOnScreenTool: JarvisTool {
         let prompt = VisualToolArgHelper.stringArg(args, "prompt")
         let brush = DrawBrush.fromWire(VisualToolArgHelper.stringArg(args, "brush"))
         let inspectScreen = VisualToolArgHelper.boolArg(args, "inspect_screen", defaultValue: true)
+        let verifyParam = VisualToolArgHelper.optionalBoolArg(args, "verify")
         let complexity = VisualToolArgHelper.stringArg(args, "complexity").isEmpty
             ? "auto"
             : VisualToolArgHelper.stringArg(args, "complexity")
         let title = VisualToolArgHelper.stringArg(args, "title")
         let accentColor = VisualToolArgHelper.normalizeAccent(VisualToolArgHelper.stringArg(args, "accent_color"))
         let replace = VisualToolArgHelper.boolArg(args, "replace", defaultValue: false)
-        let rawDuration = VisualOverlayParser.asDouble(args["duration_sec"]) ?? 30.0
+        let rawDuration = VisualOverlayParser.asDouble(args["duration_sec"]) ?? 60.0
         let durationSec = min(180.0, max(0.0, rawDuration))
 
         let directShapes = VisualToolArgHelper.parseShapesArg(args, defaultBrush: brush)
@@ -2297,8 +3866,9 @@ struct DrawOnScreenTool: JarvisTool {
                 thinkingLevel: artistThinking
             )
             let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
-            let sceneContext = sharedJpeg != nil
-                ? "An exact photo/screenshot is attached. Inspect the real visual regions and objects carefully, and align EVERY circle, freehand stroke, arrow, highlight, and label directly onto those exact coordinates (0..1000)."
+            let calibratedJpeg: Data? = sharedJpeg.map { ImageCanvasEngine.overlayCalibrationGridJpeg($0) }
+            let sceneContext = calibratedJpeg != nil
+                ? "An exact photo/screenshot is attached with a temporary translucent 10x10 coordinate calibration grid (lines & edge ticks at 100..900) overlaid ONLY for your coordinate reading. Read exact 0..1000 coordinates directly off the calibration grid so EVERY shape aligns pixel-accurately onto the real objects, and NEVER reproduce or draw the calibration grid itself."
                 : "No photo is attached; compose a clean, well-balanced sketch across the 0..1000 workspace canvas leaving breathing room around edges (80..920)."
 
             let artistPrompt = """
@@ -2309,27 +3879,34 @@ struct DrawOnScreenTool: JarvisTool {
             Default accent: \(accentColor)
             \(sceneContext)
 
-            Output ONLY compact single-line minified JSON (NO indentation, NO newlines, NO markdown fences, NO commentary): a JSON array of 1 to 24 shape objects.
-            Keep every smooth freehand curve concise with at most 14 [x,y] points (the renderer applies smooth Catmull-Rom curves automatically).
+            Output ONLY compact single-line minified JSON (NO indentation, NO newlines, NO markdown fences, NO commentary): a JSON array of 1 to 48 shape objects.
+            Give every key shape a concise semantic "id" (e.g. "top_hat_brim", "arrow_1", "note_1") so follow-up edits can target it directly.
+            Keep every smooth freehand curve concise with at most 32 [x,y] points (the renderer applies smooth tapered Catmull-Rom curves automatically).
+            Supported brushes: marker, highlighter, pen, neon, pencil, airbrush, calligraphy.
+            Optional styling on any shape: "opacity":0.05..1.0, "rotation":degrees, "fill_gradient":["#hex1","#hex2"], "gradient_type":"linear|radial", "shadow":true|false.
             Supported shape types in 0..1000 normalized coordinates:
-            - {"type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|black|navy|blue|#RRGGBB","stroke_width":5,"smooth":true,"closed":false,"delay_ms":0,"label":""}
-            - {"type":"arrow","x1":200,"y1":300,"x2":500,"y2":450,"curve":0.2,"brush":"\(brush.rawValue)","color":"amber","stroke_width":5,"delay_ms":150,"label":"short label"}
-            - {"type":"line","x1":100,"y1":700,"x2":850,"y2":700,"brush":"\(brush.rawValue)","dashed":false,"color":"cyan","delay_ms":100}
-            - {"type":"rect","x1":200,"y1":200,"x2":500,"y2":400,"brush":"\(brush.rawValue)","fill":false,"corner_radius":12,"color":"yellow","delay_ms":200,"label":""}
-            - {"type":"circle","cx":500,"cy":500,"rx":120,"ry":90,"brush":"\(brush.rawValue)","fill":false,"color":"pink","delay_ms":250,"label":""}
-            - {"type":"text","x":500,"y":120,"text":"Concise Label","badge":true,"text_size":15,"color":"white","delay_ms":300}
-            - {"type":"textbox","x":120,"y":180,"width":360,"title":"Optional Header","text":"Wrapped multi-line\\ntext box note","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|white|amber","delay_ms":280}
-            - {"type":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","brush":"\(brush.rawValue)","color":"cyan","stroke_width":5,"delay_ms":200}
+            - {"id":"stroke_1","type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|black|navy|blue|#RRGGBB","stroke_width":5,"smooth":true,"closed":false,"delay_ms":0,"label":""}
+            - {"id":"arrow_1","type":"arrow","x1":200,"y1":300,"x2":500,"y2":450,"curve":0.2,"arrow_head":"single|double|hollow|dot","brush":"\(brush.rawValue)","color":"amber","stroke_width":5,"delay_ms":150,"label":"short label"}
+            - {"id":"line_1","type":"line","x1":100,"y1":700,"x2":850,"y2":700,"brush":"\(brush.rawValue)","dashed":false,"color":"cyan","delay_ms":100}
+            - {"id":"box_1","type":"rect","x1":200,"y1":200,"x2":500,"y2":400,"brush":"\(brush.rawValue)","fill":false,"corner_radius":12,"color":"yellow","delay_ms":200,"label":""}
+            - {"id":"ring_1","type":"circle","cx":500,"cy":500,"rx":120,"ry":90,"brush":"\(brush.rawValue)","fill":false,"color":"pink","delay_ms":250,"label":""}
+            - {"id":"callout_1","type":"callout","box":[180,120,520,260],"tail":[480,380],"callout_style":"speech|thought","text":"Concise callout","color":"cyan","delay_ms":220}
+            - {"id":"poly_1","type":"polygon","cx":500,"cy":500,"radius":110,"sides":6,"fill":true,"color":"amber"} OR {"id":"star_1","type":"star","cx":500,"cy":500,"radius":110,"inner_radius":50,"sides":5,"fill":true,"color":"yellow"}
+            - {"id":"brace_1","type":"bracket","x1":180,"y1":200,"x2":180,"y2":600,"brace_style":"curly|square","side":"left|right|top|bottom","label":"Group"}
+            - {"id":"step_1","type":"badge_icon","x":300,"y":240,"radius":24,"icon":"check|cross|warning|star|pin|1..9","color":"emerald"}
+            - {"id":"lbl_1","type":"text","x":500,"y":120,"text":"Concise Label","badge":true,"text_size":15,"color":"white","delay_ms":300}
+            - {"id":"note_1","type":"textbox","x":120,"y":180,"width":360,"title":"Optional Header","text":"Wrapped multi-line\\ntext box note","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|white|amber","delay_ms":280}
+            - {"id":"curve_1","type":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","brush":"\(brush.rawValue)","color":"cyan","stroke_width":5,"delay_ms":200}
 
             For filling static worksheets or writing multi-line answers/notes directly onto blanks or panels, use "type":"textbox" with "box_style":"paper" or "transparent" and crisp contrasting ink ("navy"/"black"/"#1D4ED8" on white paper; "glass"/"sticky" for notes on dark screens), OR "type":"text" with "badge":false and "brush":"pen" for single short blanks.
-            Use staggered delay_ms (0, 140, 280, 420...) so strokes draw naturally one after another like a human hand with a real \(brush.rawValue).
+            Use staggered delay_ms (0, 100, 200, 300...) so strokes draw naturally one after another.
             """
-            let artistSystem = "You are J.A.R.V.I.S. Vision Scene Marker Artist. Output strictly a single-line minified JSON array of 1-24 drawing shape objects (<=14 points per freehand curve) with zero whitespace formatting, zero prose, and zero code fences."
+            let artistSystem = "You are J.A.R.V.I.S. Vision Studio Artist. Output strictly a single-line minified JSON array of 1-48 drawing shape objects (<=32 points per freehand curve) aligned precisely using the temporary calibration grid (never drawing the grid itself), with zero prose and zero code fences."
 
             do {
                 let rawJson = try await artistClient.generateDeepResponse(
                     prompt: artistPrompt,
-                    imageJpeg: sharedJpeg,
+                    imageJpeg: calibratedJpeg,
                     systemInstruction: artistSystem,
                     maxOutputTokens: 8192,
                     responseMimeType: "application/json"
@@ -2341,9 +3918,71 @@ struct DrawOnScreenTool: JarvisTool {
                 finalShapes = generated
                 attachToSharedImage = (sharedJpeg != nil)
                 modelUsed = route.model
+
+                // Phase 1: 2-Pass Visual Self-Verification ("Draw -> Inspect -> Refine")
+                var verifyNote = ""
+                if ImageCanvasEngine.shouldVerifyDrawing(
+                    prompt: prompt,
+                    complexity: complexity,
+                    verifyParam: verifyParam,
+                    routeTier: route.tier,
+                    shapeCount: finalShapes.count
+                ), let previewJpeg = ImageCanvasEngine.renderShapesForVerification(finalShapes, baseJpeg: sharedJpeg) {
+                    let shapeSummary: String = finalShapes.prefix(48).map { (s: DrawShape) -> String in
+                        let b = s.boundingBox01()
+                        let x1i = Int((b.minX * 1000.0).rounded())
+                        let y1i = Int((b.minY * 1000.0).rounded())
+                        let x2i = Int((b.maxX * 1000.0).rounded())
+                        let y2i = Int((b.maxY * 1000.0).rounded())
+                        return "{\"id\":\"\(s.id)\",\"type\":\"\(s.type)\",\"box\":[\(x1i),\(y1i),\(x2i),\(y2i)],\"color\":\"\(s.color)\",\"label\":\"\(s.label)\"}"
+                    }.joined(separator: ",")
+
+                    let verifierClient = GeminiClient(
+                        provider: .gemini,
+                        apiKey: apiKey,
+                        model: GeminiModel.hydrogen.rawValue,
+                        thinkingLevel: .low
+                    )
+                    let verifyPrompt = """
+                    Inspect this rendered Pass-1 drawing preview (with light 100..900 edge ticks ONLY for coordinate reference) against the user's request:
+                    "\(prompt)"
+
+                    Current shapes: [\(shapeSummary)]
+
+                    Check alignment with the underlying scene, unwanted overlaps, edge clipping, and text legibility.
+                    If the drawing looks well-aligned and clean, return strictly: {"ok":true}
+                    Otherwise return strictly compact JSON:
+                    {"ok":false,"issues":"brief note","patches":[{"action":"move","shape_id":"...","dx":0,"dy":-40},{"action":"restyle","shape_id":"...","color":"cyan","stroke_width":5},{"action":"delete","shape_id":"..."},{"action":"add","shape":{...}}]}
+                    Or if major redraw is needed: {"ok":false,"replace_all":[...full shapes array...]}.
+                    """
+                    let verifySystem = "You are J.A.R.V.I.S. Visual QA Verifier. Return strictly compact JSON only ({\"ok\":true} or targeted patches)."
+                    if let rawVerify = try? await verifierClient.generateDeepResponse(
+                        prompt: verifyPrompt,
+                        imageJpeg: previewJpeg,
+                        systemInstruction: verifySystem,
+                        maxOutputTokens: 4096,
+                        responseMimeType: "application/json"
+                    ) {
+                        let verdict = ImageCanvasEngine.parseVerificationResponse(rawVerify)
+                        if verdict.approved {
+                            verifyNote = " [verified ok]"
+                        } else if !verdict.patches.isEmpty {
+                            let patched = VisualOverlayParser.applyShapePatches(
+                                to: finalShapes,
+                                patches: verdict.patches,
+                                defaultBrush: brush
+                            )
+                            if patched.modifiedCount > 0 && !patched.shapes.isEmpty {
+                                finalShapes = patched.shapes
+                                verifyNote = " [refined \(patched.modifiedCount) adjustment(s)]"
+                            }
+                        }
+                    }
+                }
+
                 detailNote = sharedJpeg != nil
-                    ? " via \(route.model) (scene-grounded on shared image)"
-                    : " via \(route.model)"
+                    ? " via \(route.model) (calibrated on shared image)\(verifyNote)"
+                    : " via \(route.model)\(verifyNote)"
             } catch {
                 return .fail("Scene marker artist failed: \(error.localizedDescription)")
             }
@@ -2374,7 +4013,8 @@ struct DrawOnScreenTool: JarvisTool {
         await overlayStore.show(item, replace: replace)
 
         let titleSummary = title.isEmpty ? "" : " '\(title)'"
-        return .ok("Drew \(finalShapes.count) \(brush.rawValue) shape(s) on screen\(titleSummary) (overlay_id=\(overlayId))\(detailNote).")
+        let idsNote = VisualToolArgHelper.formatShapeIdsSummary(finalShapes)
+        return .ok("Drew \(finalShapes.count) \(brush.rawValue) shape(s) on screen\(titleSummary) (overlay_id=\(overlayId)\(idsNote))\(detailNote).")
     }
 }
 
@@ -2563,8 +4203,9 @@ struct AddTextBoxTool: JarvisTool {
                 thinkingLevel: composerThinking
             )
             let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
-            let sceneContext = sharedJpeg != nil
-                ? "An exact photo/worksheet is attached. Inspect every blank, question, region, or object carefully and align each text box onto exact 0..1000 coordinates (using box_2d or x/y/width) without overlapping neighboring text."
+            let calibratedJpeg: Data? = sharedJpeg.map { ImageCanvasEngine.overlayCalibrationGridJpeg($0) }
+            let sceneContext = calibratedJpeg != nil
+                ? "An exact photo/worksheet is attached with a temporary translucent 10x10 coordinate calibration grid (lines & edge ticks at 100..900) overlaid ONLY for your coordinate reading. Read exact 0..1000 coordinates directly off the calibration grid to align every text box onto blanks/regions without overlapping neighboring text, and NEVER reproduce the grid itself."
                 : "No photo is attached; lay out clean, well-spaced text boxes across the 0..1000 workspace canvas leaving breathing room around edges (60..940)."
 
             let boxPrompt = """
@@ -2577,18 +4218,18 @@ struct AddTextBoxTool: JarvisTool {
             Default color: \(accentColor)
             \(sceneContext)
 
-            Output ONLY compact single-line minified JSON (NO indentation, NO markdown fences, NO commentary): a JSON array of 1 to 24 text box objects.
+            Output ONLY compact single-line minified JSON (NO indentation, NO markdown fences, NO commentary): a JSON array of 1 to 48 text box objects.
             Schema for each text box object (0..1000 normalized coordinates):
-            {"type":"textbox","x":120,"y":180,"width":360,"title":"Optional short header","text":"Wrapped multi-line\\ntext content","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|white|amber|cyan|emerald|red|yellow|pink|#RRGGBB","delay_ms":0}
+            {"id":"note_1","type":"textbox","x":120,"y":180,"width":360,"title":"Optional short header","text":"Wrapped multi-line\\ntext content","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|white|amber|cyan|emerald|red|yellow|pink|#RRGGBB","delay_ms":0}
             You may also use "box_2d":[ymin,xmin,ymax,xmax] instead of x/y/width when aligning tightly to a worksheet blank or visual box.
             For white worksheets or static forms, prefer "box_style":"paper" or "transparent" with crisp "navy" or "black" ink. For notes on dark screens, prefer "glass" or "sticky".
             """
-            let boxSystem = "You are J.A.R.V.I.S. Vision Text Box Composer. Output strictly a single-line minified JSON array of 1-24 textbox objects with zero prose and zero markdown fences."
+            let boxSystem = "You are J.A.R.V.I.S. Vision Text Box Composer. Output strictly a single-line minified JSON array of 1-48 textbox objects aligned using the temporary calibration grid (never drawing the grid), with zero prose and zero markdown fences."
 
             do {
                 let rawJson = try await composerClient.generateDeepResponse(
                     prompt: boxPrompt,
-                    imageJpeg: sharedJpeg,
+                    imageJpeg: calibratedJpeg,
                     systemInstruction: boxSystem,
                     maxOutputTokens: 8192,
                     responseMimeType: "application/json"
@@ -2639,7 +4280,8 @@ struct AddTextBoxTool: JarvisTool {
         await overlayStore.show(item, replace: replace)
 
         let titleSummary = title.isEmpty ? "" : " '\(title)'"
-        return .ok("Added \(finalShapes.count) \(defaultStyle.rawValue) text box(es) on screen\(titleSummary) (overlay_id=\(overlayId))\(detailNote).")
+        let idsNote = VisualToolArgHelper.formatShapeIdsSummary(finalShapes)
+        return .ok("Added \(finalShapes.count) \(defaultStyle.rawValue) text box(es) on screen\(titleSummary) (overlay_id=\(overlayId)\(idsNote))\(detailNote).")
     }
 }
 

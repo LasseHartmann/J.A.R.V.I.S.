@@ -210,6 +210,16 @@ class JarvisAppContainer(context: Context) {
         }
         repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
         repository.setActiveMeshId(settingsStore.current().meshId)
+        visualOverlayManager.onPromoteToWindowRequested = {
+            val res = toolRegistry.execute(
+                com.jarvis.assistant.agent.ToolCall(
+                    id = "promote_chip",
+                    name = "modify_drawing",
+                    arguments = org.json.JSONObject().put("action", "promote_to_window")
+                )
+            )
+            res.success to res.output
+        }
 
         val lastTokenSyncPushMs = AtomicLong(0L)
         val pendingTokenSyncScheduled = AtomicBoolean(false)

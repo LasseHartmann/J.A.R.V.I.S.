@@ -120,6 +120,32 @@ final class GeminiClient: @unchecked Sendable {
         return URLSession(configuration: cfg)
     }()
 
+    /// Priority cascade for Gemini native multimodal image editing (`op: "ai_paint"`).
+    static let imageEditModels: [String] = [
+        "gemini-3.1-flash-image-preview",
+        "gemini-2.5-flash-image",
+        "gemini-2.0-flash-preview-image-generation"
+    ]
+
+    private static let imageModelLock = NSLock()
+    private static var cachedImageEditModel: String? = nil
+
+    static func orderedImageEditModels() -> [String] {
+        imageModelLock.lock()
+        let cached = cachedImageEditModel
+        imageModelLock.unlock()
+        if let cached, imageEditModels.contains(cached) {
+            return [cached] + imageEditModels.filter { $0 != cached }
+        }
+        return imageEditModels
+    }
+
+    private static func cacheWorkingImageEditModel(_ modelName: String) {
+        imageModelLock.lock()
+        cachedImageEditModel = modelName
+        imageModelLock.unlock()
+    }
+
     private let provider: AiProvider
     private let apiKey: String
     private let model: String
@@ -792,6 +818,149 @@ final class GeminiClient: @unchecked Sendable {
         if raw.contains("APPROVE") { return "APPROVE" }
         if raw.contains("REJECT") { return "REJECT" }
         return "UNCLEAR"
+    }
+
+    /// Builds the Gemini native multimodal image-editing request payload (`responseModalities: ["TEXT", "IMAGE"]`).
+    static func buildImageEditRequestPayload(
+        imageData: Data,
+        prompt: String,
+        mimeType: String = "image/jpeg"
+    ) -> [String: Any] {
+        let cleanMime = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "image/jpeg" : mimeType
+        let inlineObj: [String: Any] = [
+            "mimeType": cleanMime,
+            "data": imageData.base64EncodedString()
+        ]
+        let parts: [[String: Any]] = [
+            ["inlineData": inlineObj],
+            ["text": prompt]
+        ]
+        let userContent: [String: Any] = [
+            "role": "user",
+            "parts": parts
+        ]
+        let genConfig: [String: Any] = [
+            "responseModalities": ["TEXT", "IMAGE"]
+        ]
+        let payload: [String: Any] = [
+            "contents": [userContent],
+            "generationConfig": genConfig
+        ]
+        return payload
+    }
+
+    /// Parses a Gemini native image-editing response payload into decoded image bytes, optional text, and token usage.
+    static func parseImageEditResponse(
+        from data: Data
+    ) -> (imageData: Data?, text: String, usage: ExtractedTokenUsage?) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, "", nil)
+        }
+        let usage = TokenUsageTracker.extractGeminiUsage(from: root)
+        guard let candidates = root["candidates"] as? [[String: Any]],
+              let first = candidates.first,
+              let content = first["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else {
+            return (nil, "", usage)
+        }
+
+        var decodedImage: Data? = nil
+        var texts: [String] = []
+        for part in parts {
+            if (part["thought"] as? Bool) == true { continue }
+            if let t = part["text"] as? String {
+                let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { texts.append(clean) }
+            }
+            if decodedImage == nil {
+                let inlineDict: [String: Any]?
+                if let d1 = part["inlineData"] as? [String: Any] {
+                    inlineDict = d1
+                } else if let d2 = part["inline_data"] as? [String: Any] {
+                    inlineDict = d2
+                } else {
+                    inlineDict = nil
+                }
+                if let inline = inlineDict,
+                   let b64 = inline["data"] as? String,
+                   !b64.isEmpty {
+                    let cleanB64 = b64
+                        .replacingOccurrences(of: "\n", with: "")
+                        .replacingOccurrences(of: "\r", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let rawBytes = Data(base64Encoded: cleanB64, options: .ignoreUnknownCharacters),
+                       !rawBytes.isEmpty {
+                        decodedImage = rawBytes
+                    }
+                }
+            }
+        }
+        return (decodedImage, texts.joined(separator: "\n"), usage)
+    }
+
+    /// Performs Gemini native multimodal image editing (`op: "ai_paint"`) with model fallback cascade,
+    /// synchronous lock-safe model caching, and automatic `TokenUsageTracker` spend emission.
+    func editImageWithAI(
+        imageData: Data,
+        prompt: String,
+        mimeType: String = "image/jpeg"
+    ) async -> (imageData: Data?, text: String, modelUsed: String) {
+        guard !apiKey.isEmpty else {
+            return (nil, "Gemini API key is required for AI generative paint mode.", "")
+        }
+        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrompt.isEmpty else {
+            return (nil, "Prompt is required for AI generative paint mode.", "")
+        }
+
+        let payload = Self.buildImageEditRequestPayload(
+            imageData: imageData,
+            prompt: cleanPrompt,
+            mimeType: mimeType
+        )
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return (nil, "Could not encode AI image edit request payload.", "")
+        }
+
+        let candidates = Self.orderedImageEditModels()
+        var lastError = "AI image generation model returned no image."
+
+        for candidate in candidates {
+            guard let url = URL(
+                string: "https://generativelanguage.googleapis.com/v1beta/models/\(candidate):generateContent?key=\(apiKey)"
+            ) else { continue }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
+
+            do {
+                let (data, response) = try await session.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    let bodyText = String(data: data, encoding: .utf8) ?? ""
+                    lastError = "Gemini image edit HTTP \(http.statusCode) (\(candidate)): \(String(bodyText.prefix(180)))"
+                    continue
+                }
+                let parsed = Self.parseImageEditResponse(from: data)
+                if let usage = parsed.usage {
+                    TokenUsageTracker.emit(model: candidate, usage: usage)
+                }
+                if let outImg = parsed.imageData, !outImg.isEmpty {
+                    Self.cacheWorkingImageEditModel(candidate)
+                    return (outImg, parsed.text, candidate)
+                }
+                if !parsed.text.isEmpty {
+                    lastError = parsed.text
+                } else {
+                    lastError = "Model \(candidate) did not return an edited image."
+                }
+            } catch {
+                lastError = "Gemini image edit failed (\(candidate)): \(error.localizedDescription)"
+            }
+        }
+
+        return (nil, lastError, "")
     }
 
     private func emitGeminiUsageIfPresent(from data: Data) {

@@ -7,9 +7,11 @@ import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PathMeasure
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
@@ -60,7 +62,7 @@ data class ImageCropRect(
 }
 
 /**
- * Normalized 0..1 vector drawing shape for painting onto an image canvas bitmap.
+ * Normalized 0..1 vector drawing shape for painting onto an image canvas bitmap (v6.0.0 Drawing Studio).
  */
 data class NormalizedCanvasShape(
     val type: String,
@@ -87,7 +89,23 @@ data class NormalizedCanvasShape(
     val smooth: Boolean = true,
     val closed: Boolean = false,
     val badge: Boolean = true,
-    val svgPath: String = ""
+    val svgPath: String = "",
+    val id: String = "",
+    val opacity: Float = 1f,
+    val rotation: Float = 0f,
+    val fillGradientStart: String = "",
+    val fillGradientEnd: String = "",
+    val gradientType: String = "linear",
+    val shadow: Boolean = false,
+    val arrowHead: String = "single",
+    val tailX: Float = Float.NaN,
+    val tailY: Float = Float.NaN,
+    val tailStyle: String = "speech",
+    val sides: Int = 5,
+    val innerRadiusRatio: Float = 0.45f,
+    val bracketStyle: String = "curly",
+    val bracketSide: String = "auto",
+    val icon: String = ""
 )
 
 /**
@@ -119,6 +137,7 @@ sealed class ImageEditOp(val opName: String) {
     data class SpotlightRegion(val box: DoubleArray, val boxIsYMinFirst: Boolean, val opacity: Float, val borderColor: String, val oval: Boolean = false) : ImageEditOp("spotlight_region")
     data class Caption(val text: String, val position: String = "bottom", val bgColor: String = "#D9080C14", val textColor: String = "#F8FAFC", val fontSize: Float = 26f) : ImageEditOp("caption")
     data class Draw(val shapes: List<NormalizedCanvasShape>) : ImageEditOp("draw")
+    data class AiPaint(val prompt: String) : ImageEditOp("ai_paint")
 }
 
 /**
@@ -132,8 +151,8 @@ object ImageCanvasEngine {
 
     const val MAX_WORKING_DIMENSION = 1600
     const val MAX_VISION_DIMENSION = 1280
-    const val MAX_OPERATIONS_PER_BATCH = 48
-    const val MAX_DRAW_SHAPES_PER_OP = 48
+    const val MAX_OPERATIONS_PER_BATCH = 96
+    const val MAX_DRAW_SHAPES_PER_OP = 96
     const val MAX_DRAW_POINTS = 256
     const val MIN_WINDOW_WIDTH_DP = 210
     const val MIN_WINDOW_HEIGHT_DP = 190
@@ -148,6 +167,10 @@ object ImageCanvasEngine {
         "circle", "ellipse", "oval", "ring", "dot",
         "text", "label", "badge",
         "textbox", "text_box", "note", "sticky", "sticky_note",
+        "callout", "speech_bubble", "thought_bubble",
+        "polygon", "star",
+        "bracket", "brace", "curly_brace",
+        "badge_icon", "stamp", "icon_badge",
         "svg_path", "svgpath", "svg"
     )
 
@@ -684,20 +707,26 @@ object ImageCanvasEngine {
                 }
             }
 
+            "ai_paint", "generative_edit", "inpaint", "restyle_image" -> {
+                val p = firstMultilineStr(obj, "prompt", "instruction", "description", "text").take(800)
+                if (p.isBlank()) null else ImageEditOp.AiPaint(p)
+            }
+
             "draw", "annotate", "paint" -> {
                 val opBrush = DrawBrush.fromWire(firstStr(obj, "brush", "tool"), defaultBrush)
                 val shapes = mutableListOf<NormalizedCanvasShape>()
+                val usedIds = mutableSetOf<String>()
                 val shapesArr = obj.optJSONArray("shapes") ?: obj.optJSONArray("elements") ?: obj.optJSONArray("items")
                 if (shapesArr != null) {
                     for (i in 0 until shapesArr.length()) {
                         if (shapes.size >= MAX_DRAW_SHAPES_PER_OP) break
                         shapesArr.optJSONObject(i)?.let { sObj ->
-                            normalizeShape(sObj, opBrush)?.let { shapes.add(it) }
+                            normalizeShape(sObj, opBrush, usedIds)?.let { shapes.add(it) }
                         }
                     }
                 } else {
                     val nested = obj.optJSONObject("shape") ?: obj
-                    normalizeShape(nested, opBrush)?.let { shapes.add(it) }
+                    normalizeShape(nested, opBrush, usedIds)?.let { shapes.add(it) }
                 }
                 if (shapes.isEmpty()) null else ImageEditOp.Draw(shapes)
             }
@@ -710,11 +739,12 @@ object ImageCanvasEngine {
     }
 
     /**
-     * Pure-JVM normalizer for a vector shape painted onto an image canvas.
+     * Pure-JVM normalizer for a vector shape painted onto an image canvas (v6.0.0 Drawing Studio).
      */
     fun normalizeShape(
         obj: JSONObject,
-        defaultBrush: DrawBrush = DrawBrush.MARKER
+        defaultBrush: DrawBrush = DrawBrush.MARKER,
+        existingIds: MutableSet<String>? = null
     ): NormalizedCanvasShape? {
         val rawType = firstStr(obj, "shape", "type", "kind", "op")
             .lowercase()
@@ -724,19 +754,26 @@ object ImageCanvasEngine {
         val pts = parsePointsList(obj)
 
         val canonicalType = when (rawType) {
-            "freehand", "polyline", "stroke", "scribble", "curve", "polygon" -> "freehand"
+            "freehand", "polyline", "stroke", "scribble", "curve" -> "freehand"
+            "polygon", "poly", "triangle", "hexagon", "pentagon", "diamond" -> "polygon"
+            "star", "sparkle" -> "star"
             "line", "segment", "underline", "highlighter" -> "line"
             "arrow", "pointer", "vector" -> "arrow"
             "rounded_rect", "round_rect", "rounded_rectangle" -> "rounded_rect"
             "rect", "rectangle", "box", "frame", "square" -> "rect"
             "ellipse", "oval" -> "ellipse"
             "circle", "ring", "dot" -> "circle"
+            "callout", "speech_bubble", "thought_bubble", "bubble" -> "callout"
+            "bracket", "brace", "curly_brace", "square_bracket" -> "bracket"
+            "badge_icon", "stamp", "icon_badge", "icon" -> "badge_icon"
             "textbox", "text_box", "note", "sticky", "sticky_note", "callout_box" -> "textbox"
-            "text", "label", "badge", "callout" -> "text"
+            "text", "label", "badge" -> "text"
             "svg_path", "svgpath", "svg" -> "svg_path"
             "draw", "annotate", "" -> when {
                 explicitSvg.isNotBlank() -> "svg_path"
+                firstStr(obj, "icon", "stamp").isNotBlank() -> "badge_icon"
                 pts.size >= 2 -> "freehand"
+                obj.has("tx") || obj.has("tail_x") || obj.has("tail") -> "callout"
                 firstMultilineStr(obj, "text", "content").isNotBlank() && (
                     firstStr(obj, "box_style", "boxStyle", "style").isNotBlank() ||
                         obj.has("title") || obj.has("width") || obj.has("w")
@@ -747,7 +784,7 @@ object ImageCanvasEngine {
             else -> return null
         }
 
-        val brushStr = if (canonicalType == "textbox") firstStr(obj, "brush", "tool")
+        val brushStr = if (canonicalType in setOf("textbox", "callout", "bracket")) firstStr(obj, "brush", "tool")
         else firstStr(obj, "brush", "tool", "style")
         val brush = when {
             brushStr.isNotBlank() -> DrawBrush.fromWire(brushStr, defaultBrush)
@@ -757,14 +794,14 @@ object ImageCanvasEngine {
         val color = firstStr(obj, "color", "stroke", "accent_color").ifBlank { "amber" }
         val strokeWidth = (optDouble(obj, "stroke_width", "strokeWidth", "thickness", "line_width")
             ?: brush.defaultStrokeDp.toDouble()).toFloat().coerceIn(1f, 56f)
-        val fill = obj.optBoolean("fill", false)
+        val fill = obj.optBoolean("fill", canonicalType == "badge_icon")
         val dashed = obj.optBoolean("dashed", false)
-        val smooth = obj.optBoolean("smooth", true)
-        val closed = obj.optBoolean("closed", rawType == "polygon")
+        val smooth = obj.optBoolean("smooth", canonicalType == "freehand")
+        val closed = obj.optBoolean("closed", canonicalType in setOf("polygon", "star"))
         val badge = obj.optBoolean("badge", true)
         val defaultCorner = when (canonicalType) {
             "rounded_rect" -> 18.0
-            "textbox" -> 12.0
+            "textbox", "callout" -> 14.0
             else -> 0.0
         }
         val cornerRadius = (optDouble(obj, "corner_radius", "cornerRadius", "radius_px") ?: defaultCorner)
@@ -772,8 +809,27 @@ object ImageCanvasEngine {
         val rawCurve = optDouble(obj, "curve", "bend") ?: 0.0
         val curve = (if (abs(rawCurve) > 1.5) rawCurve / 1000.0 else rawCurve).toFloat().coerceIn(-0.8f, 0.8f)
         val fontSize = (optDouble(obj, "font_size", "text_size", "text_size_sp", "size")
-            ?: if (canonicalType == "textbox") 20.0 else 24.0).toFloat().coerceIn(10f, 72f)
+            ?: if (canonicalType in setOf("textbox", "callout")) 20.0 else 24.0).toFloat().coerceIn(10f, 72f)
         val label = firstStr(obj, "label", "caption")
+
+        // Phase 3 shared styling
+        val rawOpacity = optDouble(obj, "opacity", "alpha") ?: 1.0
+        val opacity = (if (rawOpacity > 1.0) rawOpacity / 100.0 else rawOpacity).toFloat().coerceIn(0.05f, 1f)
+        val rotation = (optDouble(obj, "rotation", "angle", "rotate") ?: 0.0).toFloat()
+        val (gradStart, gradEnd, gradType) = DrawingStudioHelper.parseFillGradient(obj)
+        val shadow = obj.optBoolean("shadow", false)
+        val arrowHead = DrawingStudioHelper.normalizeArrowHead(firstStr(obj, "arrow_head", "arrowHead", "head_style"))
+
+        val rawId = firstStr(obj, "id", "shape_id", "shapeId", "name")
+        val idSet = existingIds ?: mutableSetOf()
+        fun resolveId(txt: String = "", ttl: String = ""): String = ShapeIdGenerator.ensureSemanticId(
+            rawId = rawId,
+            type = canonicalType,
+            label = label,
+            text = txt,
+            title = ttl,
+            existingIds = idSet
+        )
 
         val (rawBox, boxYFirst) = extractBox(obj)
         val x1Raw = optDouble(obj, "x1", "left")
@@ -787,12 +843,16 @@ object ImageCanvasEngine {
         val rRaw = optDouble(obj, "r", "radius")
         val rxRaw = optDouble(obj, "rx")
         val ryRaw = optDouble(obj, "ry")
+        val innerRRaw = optDouble(obj, "inner_radius", "innerRadius")
         val fromPair = optPointPair(obj, "from") ?: optPointPair(obj, "start")
         val toPair = optPointPair(obj, "to") ?: optPointPair(obj, "end")
+        val tailPair = optPointPair(obj, "tail") ?: optPointPair(obj, "pointer")
+        val txRaw = optDouble(obj, "tx", "tail_x", "tailX") ?: tailPair?.first
+        val tyRaw = optDouble(obj, "ty", "tail_y", "tailY") ?: tailPair?.second
 
         val geomCandidates = listOfNotNull(
-            x1Raw, y1Raw, x2Raw, y2Raw, xRaw, yRaw, wRaw, hRaw, rRaw, rxRaw, ryRaw,
-            fromPair?.first, fromPair?.second, toPair?.first, toPair?.second
+            x1Raw, y1Raw, x2Raw, y2Raw, xRaw, yRaw, wRaw, hRaw, rRaw, rxRaw, ryRaw, innerRRaw,
+            fromPair?.first, fromPair?.second, toPair?.first, toPair?.second, txRaw, tyRaw
         )
         val geomScale = if (geomCandidates.any { abs(it) > 1.0 }) 1000.0 else 1.0
         fun norm(v: Double): Float = (v / geomScale).toFloat().coerceIn(0f, 1f)
@@ -818,6 +878,7 @@ object ImageCanvasEngine {
                 if (pts.size < 2) return null
                 NormalizedCanvasShape(
                     type = "freehand",
+                    id = resolveId(),
                     points = pts,
                     label = label,
                     color = color,
@@ -826,7 +887,92 @@ object ImageCanvasEngine {
                     fill = fill,
                     dashed = dashed,
                     smooth = smooth,
-                    closed = closed
+                    closed = closed,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
+                )
+            }
+
+            "polygon", "star" -> {
+                val defaultSides = when (rawType) {
+                    "triangle" -> 3
+                    "diamond" -> 4
+                    "pentagon" -> 5
+                    "hexagon" -> 6
+                    else -> if (canonicalType == "star") 5 else 6
+                }
+                val sides = (optDouble(obj, "sides", "vertices", "points_count", "n") ?: defaultSides.toDouble())
+                    .roundToInt().coerceIn(3, 24)
+                val cx = when {
+                    normBox != null -> (normBox[0] + normBox[2]) * 0.5f
+                    xRaw != null -> norm(xRaw)
+                    x1Raw != null -> norm(x1Raw)
+                    else -> 0.5f
+                }
+                val cy = when {
+                    normBox != null -> (normBox[1] + normBox[3]) * 0.5f
+                    yRaw != null -> norm(yRaw)
+                    y1Raw != null -> norm(y1Raw)
+                    else -> 0.5f
+                }
+                val rx = when {
+                    normBox != null -> ((normBox[2] - normBox[0]) * 0.5f).coerceIn(0.01f, 0.5f)
+                    rxRaw != null -> normSize(rxRaw).coerceIn(0.01f, 0.5f)
+                    rRaw != null -> normSize(rRaw).coerceIn(0.01f, 0.5f)
+                    else -> 0.10f
+                }
+                val ry = when {
+                    normBox != null -> ((normBox[3] - normBox[1]) * 0.5f).coerceIn(0.01f, 0.5f)
+                    ryRaw != null -> normSize(ryRaw).coerceIn(0.01f, 0.5f)
+                    rRaw != null -> normSize(rRaw).coerceIn(0.01f, 0.5f)
+                    else -> rx
+                }
+                val innerRatio = if (canonicalType == "star") {
+                    val explicitRatio = optDouble(obj, "inner_radius_ratio", "innerRadiusRatio")?.toFloat()
+                    when {
+                        explicitRatio != null -> explicitRatio.coerceIn(0.15f, 0.90f)
+                        innerRRaw != null -> (normSize(innerRRaw) / rx.coerceAtLeast(0.01f)).coerceIn(0.15f, 0.90f)
+                        else -> 0.45f
+                    }
+                } else 1f
+                val vertices = if (pts.size >= 3) pts else DrawingStudioHelper.computeRegularPolygonPoints(
+                    cx = cx,
+                    cy = cy,
+                    rx = rx,
+                    ry = ry,
+                    sides = sides,
+                    rotationDeg = 0f, // rotation applied via canvas matrix around center
+                    innerRadiusRatio = if (canonicalType == "star") innerRatio else null
+                )
+                if (vertices.size < 3) return null
+                NormalizedCanvasShape(
+                    type = canonicalType,
+                    id = resolveId(),
+                    points = vertices,
+                    x1 = cx,
+                    y1 = cy,
+                    rx = rx,
+                    ry = ry,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    brush = brush,
+                    fill = fill,
+                    dashed = dashed,
+                    smooth = false,
+                    closed = true,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow,
+                    sides = sides,
+                    innerRadiusRatio = innerRatio
                 )
             }
 
@@ -849,13 +995,98 @@ object ImageCanvasEngine {
                 }
                 NormalizedCanvasShape(
                     type = canonicalType,
+                    id = resolveId(),
                     x1 = sx, y1 = sy, x2 = ex, y2 = ey,
                     curve = if (canonicalType == "arrow") curve else 0f,
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
                     brush = brush,
-                    dashed = dashed
+                    dashed = dashed,
+                    opacity = opacity,
+                    rotation = rotation,
+                    shadow = shadow,
+                    arrowHead = if (canonicalType == "arrow") arrowHead else "single"
+                )
+            }
+
+            "bracket" -> {
+                val sx: Float; val sy: Float; val ex: Float; val ey: Float
+                when {
+                    fromPair != null && toPair != null -> {
+                        sx = norm(fromPair.first); sy = norm(fromPair.second)
+                        ex = norm(toPair.first); ey = norm(toPair.second)
+                    }
+                    x1Raw != null && y1Raw != null && x2Raw != null && y2Raw != null -> {
+                        sx = norm(x1Raw); sy = norm(y1Raw)
+                        ex = norm(x2Raw); ey = norm(y2Raw)
+                    }
+                    normBox != null -> {
+                        sx = normBox[0]; sy = normBox[1]; ex = normBox[2]; ey = normBox[3]
+                    }
+                    else -> return null
+                }
+                val defaultStyle = if (rawType in setOf("brace", "curly_brace")) "curly" else "square"
+                val rawStyle = firstStr(obj, "style", "bracket_style", "bracketStyle").lowercase()
+                val bStyle = when (rawStyle) {
+                    "curly", "brace", "curly_brace" -> "curly"
+                    "square", "bracket", "square_bracket" -> "square"
+                    else -> defaultStyle
+                }
+                val bSide = firstStr(obj, "side", "direction", "facing").lowercase().ifBlank { "auto" }
+                NormalizedCanvasShape(
+                    type = "bracket",
+                    id = resolveId(),
+                    x1 = sx, y1 = sy, x2 = ex, y2 = ey,
+                    label = label.ifBlank { firstStr(obj, "text") },
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    brush = brush,
+                    dashed = dashed,
+                    opacity = opacity,
+                    rotation = rotation,
+                    shadow = shadow,
+                    bracketStyle = bStyle,
+                    bracketSide = bSide
+                )
+            }
+
+            "badge_icon" -> {
+                val cx = when {
+                    normBox != null -> (normBox[0] + normBox[2]) * 0.5f
+                    xRaw != null -> norm(xRaw)
+                    x1Raw != null -> norm(x1Raw)
+                    else -> 0.5f
+                }
+                val cy = when {
+                    normBox != null -> (normBox[1] + normBox[3]) * 0.5f
+                    yRaw != null -> norm(yRaw)
+                    y1Raw != null -> norm(y1Raw)
+                    else -> 0.5f
+                }
+                val rad = when {
+                    rxRaw != null -> normSize(rxRaw).coerceIn(0.018f, 0.25f)
+                    rRaw != null -> normSize(rRaw).coerceIn(0.018f, 0.25f)
+                    normBox != null -> ((normBox[2] - normBox[0]) * 0.5f).coerceIn(0.018f, 0.25f)
+                    else -> 0.036f
+                }
+                val icon = DrawingStudioHelper.normalizeBadgeIcon(firstStr(obj, "icon", "stamp", "symbol", "number", "text"))
+                NormalizedCanvasShape(
+                    type = "badge_icon",
+                    id = resolveId(txt = icon),
+                    x1 = cx, y1 = cy, rx = rad, ry = rad,
+                    label = label,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    brush = brush,
+                    fill = true,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow,
+                    icon = icon
                 )
             }
 
@@ -884,6 +1115,7 @@ object ImageCanvasEngine {
                 }
                 NormalizedCanvasShape(
                     type = canonicalType,
+                    id = resolveId(),
                     x1 = l, y1 = t, x2 = r, y2 = b,
                     cornerRadius = if (canonicalType == "rounded_rect") cornerRadius.coerceAtLeast(10f) else cornerRadius,
                     label = label,
@@ -891,7 +1123,13 @@ object ImageCanvasEngine {
                     strokeWidth = strokeWidth,
                     brush = brush,
                     fill = fill,
-                    dashed = dashed
+                    dashed = dashed,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
                 )
             }
 
@@ -923,17 +1161,24 @@ object ImageCanvasEngine {
                 }
                 NormalizedCanvasShape(
                     type = canonicalType,
+                    id = resolveId(),
                     x1 = cx, y1 = cy, rx = rx, ry = ry,
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
                     brush = brush,
                     fill = fill,
-                    dashed = dashed
+                    dashed = dashed,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
                 )
             }
 
-            "textbox" -> {
+            "textbox", "callout" -> {
                 val txt = firstMultilineStr(obj, "text", "content", "label").take(1200)
                 val title = firstStr(obj, "title", "header", "heading").take(90)
                 if (txt.isBlank() && title.isBlank()) return null
@@ -965,15 +1210,21 @@ object ImageCanvasEngine {
                         b = if (hRaw != null && hRaw > 0.0) (t + normSize(hRaw)).coerceAtMost(1f) else 0f
                     }
                     else -> {
-                        val nw = wRaw?.let(::normSize) ?: 0.48f
+                        val nw = wRaw?.let(::normSize) ?: 0.44f
                         l = ((1f - nw) * 0.5f).coerceIn(0.04f, 0.90f)
                         r = (l + nw).coerceAtMost(0.96f)
                         t = 0.12f
                         b = 0f
                     }
                 }
+                val tailStyle = if (rawType == "thought_bubble" || firstStr(obj, "tail_style", "bubble_style").lowercase() == "thought") {
+                    "thought"
+                } else "speech"
+                val normTx = txRaw?.let(::norm) ?: if (canonicalType == "callout") ((l + r) * 0.5f) else Float.NaN
+                val normTy = tyRaw?.let(::norm) ?: if (canonicalType == "callout") ((if (b > t) b else t + 0.14f) + 0.08f).coerceAtMost(0.98f) else Float.NaN
                 NormalizedCanvasShape(
-                    type = "textbox",
+                    type = canonicalType,
+                    id = resolveId(txt = txt, ttl = title),
                     x1 = l, y1 = t, x2 = r, y2 = b,
                     cornerRadius = cornerRadius,
                     text = txt,
@@ -982,7 +1233,16 @@ object ImageCanvasEngine {
                     brush = brush,
                     boxStyle = boxStyle,
                     textAlign = align,
-                    fontSize = fontSize
+                    fontSize = fontSize,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow,
+                    tailX = normTx,
+                    tailY = normTy,
+                    tailStyle = tailStyle
                 )
             }
 
@@ -1005,12 +1265,16 @@ object ImageCanvasEngine {
                 }
                 NormalizedCanvasShape(
                     type = "text",
+                    id = resolveId(txt = txt),
                     x1 = tx, y1 = ty,
                     text = txt,
                     color = color,
                     brush = brush,
                     fontSize = fontSize,
-                    badge = badge
+                    badge = badge,
+                    opacity = opacity,
+                    rotation = rotation,
+                    shadow = shadow
                 )
             }
 
@@ -1018,13 +1282,20 @@ object ImageCanvasEngine {
                 if (explicitSvg.isBlank()) return null
                 NormalizedCanvasShape(
                     type = "svg_path",
+                    id = resolveId(),
                     svgPath = explicitSvg,
                     label = label,
                     color = color,
                     strokeWidth = strokeWidth,
                     brush = brush,
                     fill = fill,
-                    dashed = dashed
+                    dashed = dashed,
+                    opacity = opacity,
+                    rotation = rotation,
+                    fillGradientStart = gradStart,
+                    fillGradientEnd = gradEnd,
+                    gradientType = gradType,
+                    shadow = shadow
                 )
             }
 
@@ -1210,6 +1481,136 @@ object ImageCanvasEngine {
         }
     }
 
+    /**
+     * Phase 1 Calibration-Grid Vision Grounding (v6.0.0):
+     * Renders a crisp translucent 10x10 0..1000 coordinate calibration grid (hairline lines at 100..900
+     * plus edge tick numbers 100..900 along top & left borders) onto a TEMPORARY Vision copy ONLY.
+     * Never displayed to the user! Falls back cleanly to [jpegBytes] if decoding fails (e.g. JVM unit tests).
+     */
+    fun overlayCalibrationGridJpeg(
+        jpegBytes: ByteArray,
+        lightEdgeTicksOnly: Boolean = false
+    ): ByteArray {
+        if (jpegBytes.isEmpty()) return jpegBytes
+        val bmp = decodeWorkingBitmap(jpegBytes, MAX_VISION_DIMENSION) ?: return jpegBytes
+        return try {
+            val canvas = Canvas(bmp)
+            drawCalibrationGridOnCanvas(canvas, bmp.width, bmp.height, lightEdgeTicksOnly)
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 88, baos)
+            baos.toByteArray().takeIf { it.isNotEmpty() } ?: jpegBytes
+        } catch (_: Throwable) {
+            jpegBytes
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    /**
+     * Phase 1 Pass-2 Visual Self-Verification preview renderer (v6.0.0):
+     * Draws Pass-1 shapes onto an off-screen Bitmap copy of [baseJpeg] with light edge ticks (100..900)
+     * so Gemini Vision can inspect alignment, overlaps, clipping, and legibility before final render.
+     */
+    fun renderShapesPreviewForVerification(
+        baseJpeg: ByteArray,
+        shapes: List<NormalizedCanvasShape>,
+        themePrimaryArgb: Int = 0xFFF0B44C.toInt()
+    ): ByteArray? {
+        if (baseJpeg.isEmpty() || shapes.isEmpty()) return null
+        val bmp = decodeWorkingBitmap(baseJpeg, MAX_VISION_DIMENSION) ?: return null
+        return try {
+            applyDrawShapes(bmp, shapes, themePrimaryArgb)
+            val canvas = Canvas(bmp)
+            drawCalibrationGridOnCanvas(canvas, bmp.width, bmp.height, lightEdgeTicksOnly = true)
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 86, baos)
+            baos.toByteArray().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun drawCalibrationGridOnCanvas(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        lightEdgeTicksOnly: Boolean
+    ) {
+        val ticks = DrawingStudioHelper.computeCalibrationGridTicks(width, height)
+        if (ticks.isEmpty()) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val scale = (min(w, h) / 720f).coerceIn(0.65f, 1.8f)
+
+        val shadowLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.8f * scale).coerceIn(1.2f, 3.0f)
+            color = packArgb(52, 0, 0, 0)
+        }
+        val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.0f * scale).coerceIn(0.8f, 1.8f)
+            color = packArgb(84, 56, 189, 248) // crisp translucent cyan hairline
+        }
+        val midLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.35f * scale).coerceIn(1.0f, 2.2f)
+            color = packArgb(108, 240, 180, 76) // subtle amber highlight at 500 centerline
+        }
+        val tickBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = packArgb(if (lightEdgeTicksOnly) 150 else 188, 8, 12, 20)
+        }
+        val tickTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textSize = (11.5f * scale).coerceIn(9.5f, 20f)
+            color = packArgb(if (lightEdgeTicksOnly) 220 else 245, 224, 242, 254)
+        }
+        val fm = tickTextPaint.fontMetrics
+        val textH = fm.descent - fm.ascent
+        val padH = 3.5f * scale
+        val padV = 1.8f * scale
+        val tickLen = 10f * scale
+
+        for (t in ticks) {
+            val isMid = t.value == 500
+            val linePaint = if (isMid) midLinePaint else gridLinePaint
+            if (!lightEdgeTicksOnly) {
+                // Full vertical & horizontal 10x10 hairlines
+                canvas.drawLine(t.xPx, 0f, t.xPx, h, shadowLinePaint)
+                canvas.drawLine(t.xPx, 0f, t.xPx, h, linePaint)
+                canvas.drawLine(0f, t.yPx, w, t.yPx, shadowLinePaint)
+                canvas.drawLine(0f, t.yPx, w, t.yPx, linePaint)
+            } else {
+                // Light edge tick marks only along borders
+                canvas.drawLine(t.xPx, 0f, t.xPx, tickLen, linePaint)
+                canvas.drawLine(0f, t.yPx, tickLen, t.yPx, linePaint)
+            }
+
+            val label = t.value.toString()
+            val tw = tickTextPaint.measureText(label)
+            // Top border X tick label
+            val topBoxW = tw + padH * 2f
+            val topBoxH = textH + padV * 2f
+            val topL = (t.xPx - topBoxW * 0.5f).coerceIn(2f, (w - topBoxW - 2f).coerceAtLeast(2f))
+            val topRect = RectF(topL, 2f * scale, topL + topBoxW, 2f * scale + topBoxH)
+            canvas.drawRoundRect(topRect, 3f * scale, 3f * scale, tickBgPaint)
+            canvas.drawText(label, topRect.left + padH, topRect.centerY() - (fm.descent + fm.ascent) * 0.5f, tickTextPaint)
+
+            // Left border Y tick label
+            val leftRect = RectF(
+                2f * scale,
+                (t.yPx - topBoxH * 0.5f).coerceIn(topBoxH + 4f * scale, (h - topBoxH - 2f).coerceAtLeast(2f)),
+                2f * scale + topBoxW,
+                (t.yPx - topBoxH * 0.5f).coerceIn(topBoxH + 4f * scale, (h - topBoxH - 2f).coerceAtLeast(2f)) + topBoxH
+            )
+            canvas.drawRoundRect(leftRect, 3f * scale, 3f * scale, tickBgPaint)
+            canvas.drawText(label, leftRect.left + padH, leftRect.centerY() - (fm.descent + fm.ascent) * 0.5f, tickTextPaint)
+        }
+    }
+
     fun capBitmapDimension(src: Bitmap, maxDim: Int = MAX_WORKING_DIMENSION): Bitmap {
         val longest = max(src.width, src.height)
         if (longest <= maxDim) return src
@@ -1293,6 +1694,7 @@ object ImageCanvasEngine {
         is ImageEditOp.SpotlightRegion -> applySpotlightRegion(src, op, themePrimaryArgb)
         is ImageEditOp.Caption -> applyCaption(src, op, themePrimaryArgb)
         is ImageEditOp.Draw -> applyDrawShapes(src, op.shapes, themePrimaryArgb)
+        is ImageEditOp.AiPaint -> null // Handled asynchronously via GeminiLlmClient.editImageWithAi
     }
 
     // --- Geometry ---
@@ -1879,7 +2281,7 @@ object ImageCanvasEngine {
         return src
     }
 
-    // --- Vector Drawing & TextBoxes ---
+    // --- Vector Drawing & TextBoxes (v6.0.0 Studio Engine) ---
 
     private fun applyDrawShapes(
         src: Bitmap,
@@ -1895,17 +2297,30 @@ object ImageCanvasEngine {
             val primary = parseColorArgb(shape.color, themePrimaryArgb)
             val highlight = mixColor(primary, 255, 255, 255, 0.56f)
             val strokePx = (shape.strokeWidth * unitScale).coerceIn(2f, 96f)
+            val opacity = shape.opacity.coerceIn(0.05f, 1f)
             val dashEffect = if (shape.dashed) {
                 DashPathEffect(floatArrayOf(strokePx * 3.0f, strokePx * 2.0f), 0f)
             } else null
 
+            val bounds01 = DrawingStudioHelper.computeNormalizedShapeBounds01(shape)
+            val pivotX = ((bounds01[0] + bounds01[2]) * 0.5f) * w
+            val pivotY = ((bounds01[1] + bounds01[3]) * 0.5f) * h
+            val rotated = abs(shape.rotation) > 0.01f
+            if (rotated) {
+                canvas.save()
+                canvas.rotate(shape.rotation, pivotX, pivotY)
+            }
+
             when (shape.type) {
-                "freehand" -> {
+                "freehand", "polygon", "star" -> {
                     val pts = shape.points
-                    if (pts.size < 2) continue
+                    if (pts.size < 2) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
                     val path = Path()
                     path.moveTo(pts[0].first * w, pts[0].second * h)
-                    if (shape.smooth && pts.size >= 3) {
+                    if (shape.smooth && shape.type == "freehand" && pts.size >= 3) {
                         for (i in 1 until pts.size - 1) {
                             val cx = pts[i].first * w
                             val cy = pts[i].second * h
@@ -1919,19 +2334,25 @@ object ImageCanvasEngine {
                             path.lineTo(pts[i].first * w, pts[i].second * h)
                         }
                     }
-                    if (shape.closed) path.close()
-                    if (shape.fill) {
-                        val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            style = Paint.Style.FILL
-                            color = withAlpha(primary, if (shape.brush == DrawBrush.HIGHLIGHTER) 64 else 48)
-                        }
+                    val isClosed = shape.closed || shape.type == "polygon" || shape.type == "star"
+                    if (isClosed) path.close()
+
+                    val pathBounds = RectF()
+                    path.computeBounds(pathBounds, true)
+                    if (shape.fill || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        val fp = createStudioFillPaint(shape, pathBounds, primary, opacity, if (shape.brush == DrawBrush.HIGHLIGHTER) 72 else 88)
                         canvas.drawPath(path, fp)
                     }
-                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect)
+                    val useTaper = shape.type == "freehand" && !isClosed && pts.size >= 3 &&
+                        shape.brush in setOf(DrawBrush.MARKER, DrawBrush.PEN, DrawBrush.PENCIL, DrawBrush.CALLIGRAPHY) &&
+                        dashEffect == null
+                    if (useTaper) {
+                        strokeTaperedCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, opacity, shape.shadow)
+                    } else {
+                        strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect, opacity, shape.shadow)
+                    }
                     if (shape.label.isNotBlank()) {
-                        val bounds = RectF()
-                        path.computeBounds(bounds, true)
-                        drawLabelChip(canvas, w, h, bounds, shape.label, primary, highlight, unitScale)
+                        drawLabelChip(canvas, w, h, pathBounds, shape.label, primary, highlight, unitScale)
                     }
                 }
 
@@ -1939,7 +2360,7 @@ object ImageCanvasEngine {
                     val sx = shape.x1 * w; val sy = shape.y1 * h
                     val ex = shape.x2 * w; val ey = shape.y2 * h
                     val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
-                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect)
+                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect, opacity, shape.shadow)
                     if (shape.label.isNotBlank()) {
                         val mx = (sx + ex) * 0.5f; val my = (sy + ey) * 0.5f
                         drawLabelChip(canvas, w, h, RectF(mx - 4f, my - 4f, mx + 4f, my + 4f), shape.label, primary, highlight, unitScale)
@@ -1959,24 +2380,20 @@ object ImageCanvasEngine {
                         moveTo(sx, sy)
                         if (abs(shape.curve) > 0.001f) quadTo(ctrlX, ctrlY, ex, ey) else lineTo(ex, ey)
                     }
-                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect)
+                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect, opacity, shape.shadow)
 
-                    val tanX = if (abs(shape.curve) > 0.001f) ex - ctrlX else dx
-                    val tanY = if (abs(shape.curve) > 0.001f) ey - ctrlY else dy
-                    val angle = atan2(tanY.toDouble(), tanX.toDouble())
+                    val endTanX = if (abs(shape.curve) > 0.001f) ex - ctrlX else dx
+                    val endTanY = if (abs(shape.curve) > 0.001f) ey - ctrlY else dy
+                    val endAngle = atan2(endTanY.toDouble(), endTanX.toDouble())
                     val headLen = max(14f * unitScale, strokePx * 2.8f).coerceAtMost(48f * unitScale)
-                    val spread = 0.48
-                    val head = Path().apply {
-                        moveTo(ex, ey)
-                        lineTo(ex - headLen * cos(angle - spread).toFloat(), ey - headLen * sin(angle - spread).toFloat())
-                        lineTo(ex - headLen * cos(angle + spread).toFloat(), ey - headLen * sin(angle + spread).toFloat())
-                        close()
+                    drawCanvasArrowHead(canvas, ex, ey, endAngle, headLen, strokePx, shape.arrowHead, shape.brush, primary, opacity)
+
+                    if (shape.arrowHead == "double") {
+                        val startTanX = if (abs(shape.curve) > 0.001f) sx - ctrlX else -dx
+                        val startTanY = if (abs(shape.curve) > 0.001f) sy - ctrlY else -dy
+                        val startAngle = atan2(startTanY.toDouble(), startTanX.toDouble())
+                        drawCanvasArrowHead(canvas, sx, sy, startAngle, headLen, strokePx, "single", shape.brush, primary, opacity)
                     }
-                    val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        style = Paint.Style.FILL
-                        color = withAlpha(primary, if (shape.brush == DrawBrush.HIGHLIGHTER) 128 else 242)
-                    }
-                    canvas.drawPath(head, headPaint)
 
                     if (shape.label.isNotBlank()) {
                         val lx = if (abs(shape.curve) > 0.001f) (mx + ctrlX) * 0.5f else mx
@@ -1985,24 +2402,40 @@ object ImageCanvasEngine {
                     }
                 }
 
+                "bracket", "brace" -> {
+                    val sx = shape.x1 * w; val sy = shape.y1 * h
+                    val ex = shape.x2 * w; val ey = shape.y2 * h
+                    val path = buildBracketPath(sx, sy, ex, ey, shape.bracketStyle, shape.bracketSide, unitScale)
+                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect, opacity, shape.shadow)
+                    if (shape.label.isNotBlank()) {
+                        val bRect = RectF()
+                        path.computeBounds(bRect, true)
+                        drawLabelChip(canvas, w, h, bRect, shape.label, primary, highlight, unitScale)
+                    }
+                }
+
+                "badge_icon" -> {
+                    drawBadgeIconAnnotation(canvas, w, h, shape, primary, highlight, unitScale, opacity)
+                }
+
                 "rect", "rounded_rect" -> {
                     val left = min(shape.x1, shape.x2) * w
                     val right = max(shape.x1, shape.x2) * w
                     val top = min(shape.y1, shape.y2) * h
                     val bottom = max(shape.y1, shape.y2) * h
-                    if (right - left < 2f || bottom - top < 2f) continue
+                    if (right - left < 2f || bottom - top < 2f) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
                     val rect = RectF(left, top, right, bottom)
                     val cr = min(shape.cornerRadius * unitScale, min(rect.width(), rect.height()) * 0.45f)
                     val path = Path().apply { addRoundRect(rect, cr, cr, Path.Direction.CW) }
-                    if (shape.fill || shape.brush == DrawBrush.HIGHLIGHTER) {
-                        val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            style = Paint.Style.FILL
-                            color = withAlpha(primary, if (shape.brush == DrawBrush.HIGHLIGHTER) 96 else 48)
-                        }
+                    if (shape.fill || shape.brush == DrawBrush.HIGHLIGHTER || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        val fp = createStudioFillPaint(shape, rect, primary, opacity, if (shape.brush == DrawBrush.HIGHLIGHTER) 96 else 72)
                         canvas.drawRoundRect(rect, cr, cr, fp)
                     }
                     if (shape.brush != DrawBrush.HIGHLIGHTER || !shape.fill) {
-                        strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect)
+                        strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect, opacity, shape.shadow)
                     }
                     if (shape.label.isNotBlank()) {
                         drawLabelChip(canvas, w, h, rect, shape.label, primary, highlight, unitScale)
@@ -2024,42 +2457,498 @@ object ImageCanvasEngine {
                     }
                     val oval = RectF(cx - rxPx, cy - ryPx, cx + rxPx, cy + ryPx)
                     val path = Path().apply { addOval(oval, Path.Direction.CW) }
-                    if (shape.fill) {
-                        val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            style = Paint.Style.FILL
-                            color = withAlpha(primary, if (shape.brush == DrawBrush.HIGHLIGHTER) 72 else 44)
-                        }
+                    if (shape.fill || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        val fp = createStudioFillPaint(shape, oval, primary, opacity, if (shape.brush == DrawBrush.HIGHLIGHTER) 72 else 68)
                         canvas.drawOval(oval, fp)
                     }
-                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect)
+                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect, opacity, shape.shadow)
                     if (shape.label.isNotBlank()) {
                         drawLabelChip(canvas, w, h, oval, shape.label, primary, highlight, unitScale)
                     }
                 }
 
                 "svg_path" -> {
-                    if (shape.svgPath.isBlank()) continue
+                    if (shape.svgPath.isBlank()) {
+                        if (rotated) canvas.restore()
+                        continue
+                    }
                     val path = SvgPathHelper.buildAndroidPath(shape.svgPath, w, h)
-                    if (shape.fill) {
-                        val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                            style = Paint.Style.FILL
-                            color = withAlpha(primary, 52)
-                        }
+                    val bounds = RectF()
+                    path.computeBounds(bounds, true)
+                    if (shape.fill || (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank())) {
+                        val fp = createStudioFillPaint(shape, bounds, primary, opacity, 76)
                         canvas.drawPath(path, fp)
                     }
-                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect)
+                    strokeCanvasPath(canvas, path, shape.brush, strokePx, primary, highlight, unitScale, dashEffect, opacity, shape.shadow)
+                    if (shape.label.isNotBlank() && !bounds.isEmpty) {
+                        drawLabelChip(canvas, w, h, bounds, shape.label, primary, highlight, unitScale)
+                    }
                 }
 
                 "text" -> {
-                    drawTextAnnotation(canvas, w, h, shape, primary, highlight, unitScale)
+                    drawTextAnnotation(canvas, w, h, shape, primary, highlight, unitScale, opacity)
                 }
 
                 "textbox" -> {
-                    drawTextBoxAnnotation(canvas, w, h, shape, primary, highlight, unitScale)
+                    drawTextBoxAnnotation(canvas, w, h, shape, primary, highlight, unitScale, opacity)
                 }
+
+                "callout" -> {
+                    drawCalloutAnnotation(canvas, w, h, shape, primary, highlight, unitScale, opacity)
+                }
+            }
+
+            if (rotated) {
+                canvas.restore()
             }
         }
         return src
+    }
+
+    private fun createStudioFillPaint(
+        shape: NormalizedCanvasShape,
+        bounds: RectF,
+        primary: Int,
+        opacity: Float,
+        defaultAlpha: Int
+    ): Paint {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        if (shape.fillGradientStart.isNotBlank() && shape.fillGradientEnd.isNotBlank()) {
+            val cStart = withAlpha(parseColorArgb(shape.fillGradientStart, primary), (225 * opacity).roundToInt())
+            val cEnd = withAlpha(parseColorArgb(shape.fillGradientEnd, primary), (225 * opacity).roundToInt())
+            if (shape.gradientType == "radial") {
+                val r = max(bounds.width(), bounds.height()).coerceAtLeast(16f) * 0.65f
+                paint.shader = RadialGradient(bounds.centerX(), bounds.centerY(), r, cStart, cEnd, Shader.TileMode.CLAMP)
+            } else {
+                paint.shader = LinearGradient(bounds.left, bounds.top, bounds.right, bounds.bottom, cStart, cEnd, Shader.TileMode.CLAMP)
+            }
+        } else {
+            paint.color = withAlpha(primary, (defaultAlpha * opacity).roundToInt())
+        }
+        return paint
+    }
+
+    private fun drawCanvasArrowHead(
+        canvas: Canvas,
+        tipX: Float,
+        tipY: Float,
+        angle: Double,
+        headLen: Float,
+        strokePx: Float,
+        headStyle: String,
+        brush: DrawBrush,
+        primary: Int,
+        opacity: Float
+    ) {
+        val alpha = ((if (brush == DrawBrush.HIGHLIGHTER) 128 else 242) * opacity).roundToInt()
+        when (headStyle) {
+            "dot" -> {
+                val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    style = Paint.Style.FILL
+                    color = withAlpha(primary, alpha)
+                }
+                canvas.drawCircle(tipX, tipY, max(strokePx * 1.15f, headLen * 0.34f), p)
+            }
+            "hollow" -> {
+                val spread = 0.48
+                val head = Path().apply {
+                    moveTo(tipX, tipY)
+                    lineTo(tipX - headLen * cos(angle - spread).toFloat(), tipY - headLen * sin(angle - spread).toFloat())
+                    lineTo(tipX - headLen * cos(angle + spread).toFloat(), tipY - headLen * sin(angle + spread).toFloat())
+                    close()
+                }
+                val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    color = packArgb((180 * opacity).roundToInt(), 8, 12, 20)
+                }
+                val st = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = max(2f, strokePx * 0.72f)
+                    strokeJoin = Paint.Join.ROUND
+                    color = withAlpha(primary, alpha)
+                }
+                canvas.drawPath(head, bg)
+                canvas.drawPath(head, st)
+            }
+            else -> {
+                val spread = 0.48
+                val head = Path().apply {
+                    moveTo(tipX, tipY)
+                    lineTo(tipX - headLen * cos(angle - spread).toFloat(), tipY - headLen * sin(angle - spread).toFloat())
+                    lineTo(tipX - headLen * cos(angle + spread).toFloat(), tipY - headLen * sin(angle + spread).toFloat())
+                    close()
+                }
+                val headPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    style = Paint.Style.FILL
+                    color = withAlpha(primary, alpha)
+                }
+                canvas.drawPath(head, headPaint)
+            }
+        }
+    }
+
+    internal fun buildBracketPath(
+        sx: Float,
+        sy: Float,
+        ex: Float,
+        ey: Float,
+        style: String,
+        side: String,
+        unitScale: Float
+    ): Path {
+        val dx = ex - sx
+        val dy = ey - sy
+        val len = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(12f)
+        val ux = dx / len
+        val uy = dy / len
+        // Normal perpendicular vector pointing outward toward chosen side
+        var nx = -uy
+        var ny = ux
+        when (side.lowercase()) {
+            "left" -> if (nx > 0f) { nx = -nx; ny = -ny }
+            "right" -> if (nx < 0f) { nx = -nx; ny = -ny }
+            "top", "up" -> if (ny > 0f) { nx = -nx; ny = -ny }
+            "bottom", "down" -> if (ny < 0f) { nx = -nx; ny = -ny }
+        }
+        val depth = (len * 0.14f).coerceIn(10f * unitScale, 36f * unitScale)
+        val p = Path()
+        if (style == "square") {
+            p.moveTo(sx + nx * depth, sy + ny * depth)
+            p.lineTo(sx, sy)
+            p.lineTo(ex, ey)
+            p.lineTo(ex + nx * depth, ey + ny * depth)
+        } else {
+            // Elegant curly brace with central apex pointing outward along (-nx, -ny)
+            val mx = (sx + ex) * 0.5f
+            val my = (sy + ey) * 0.5f
+            val q1x = sx + dx * 0.25f; val q1y = sy + dy * 0.25f
+            val q3x = sx + dx * 0.75f; val q3y = sy + dy * 0.75f
+            val outX = -nx * depth; val outY = -ny * depth
+            val midOutX = outX * 0.55f; val midOutY = outY * 0.55f
+            p.moveTo(sx, sy)
+            p.cubicTo(
+                sx + midOutX, sy + midOutY,
+                q1x + midOutX, q1y + midOutY,
+                q1x + midOutX * 0.9f, q1y + midOutY * 0.9f
+            )
+            p.cubicTo(
+                mx - dx * 0.12f + midOutX, my - dy * 0.12f + midOutY,
+                mx + outX, my + outY,
+                mx + outX, my + outY
+            )
+            p.cubicTo(
+                mx + dx * 0.12f + midOutX, my + dy * 0.12f + midOutY,
+                q3x + midOutX * 0.9f, q3y + midOutY * 0.9f,
+                q3x + midOutX, q3y + midOutY
+            )
+            p.cubicTo(
+                ex + midOutX, ey + midOutY,
+                ex, ey,
+                ex, ey
+            )
+        }
+        return p
+    }
+
+    private fun drawBadgeIconAnnotation(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        shape: NormalizedCanvasShape,
+        primary: Int,
+        highlight: Int,
+        unitScale: Float,
+        opacity: Float
+    ) {
+        val cx = shape.x1 * w
+        val cy = shape.y1 * h
+        val rad = (shape.rx * min(w, h)).coerceIn(14f * unitScale, 72f * unitScale)
+        val rect = RectF(cx - rad, cy - rad, cx + rad, cy + rad)
+
+        if (shape.shadow) {
+            val sp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = packArgb((92 * opacity).roundToInt(), 0, 0, 0)
+            }
+            canvas.drawCircle(cx, cy + 2.5f * unitScale, rad * 1.04f, sp)
+        }
+
+        val bg = createStudioFillPaint(shape, rect, primary, opacity, 232)
+        val border = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = max(2f, rad * 0.12f)
+            color = withAlpha(highlight, (235 * opacity).roundToInt())
+        }
+        val fgColor = if (isDarkColor(primary)) 0xFFF8FAFC.toInt() else 0xFF0F172A.toInt()
+        val symPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = max(2.5f, rad * 0.22f)
+            color = withAlpha(fgColor, (248 * opacity).roundToInt())
+        }
+
+        when (shape.icon) {
+            "warning" -> {
+                val tri = Path().apply {
+                    moveTo(cx, cy - rad)
+                    lineTo(cx + rad * 0.96f, cy + rad * 0.82f)
+                    lineTo(cx - rad * 0.96f, cy + rad * 0.82f)
+                    close()
+                }
+                canvas.drawPath(tri, bg)
+                canvas.drawPath(tri, border)
+                canvas.drawLine(cx, cy - rad * 0.34f, cx, cy + rad * 0.22f, symPaint)
+                val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = symPaint.color }
+                canvas.drawCircle(cx, cy + rad * 0.50f, rad * 0.13f, dotP)
+            }
+            "pin" -> {
+                val pin = Path().apply {
+                    addCircle(cx, cy - rad * 0.22f, rad * 0.72f, Path.Direction.CW)
+                    moveTo(cx - rad * 0.52f, cy + rad * 0.18f)
+                    lineTo(cx, cy + rad * 1.10f)
+                    lineTo(cx + rad * 0.52f, cy + rad * 0.18f)
+                    close()
+                }
+                canvas.drawPath(pin, bg)
+                canvas.drawPath(pin, border)
+                val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = symPaint.color }
+                canvas.drawCircle(cx, cy - rad * 0.22f, rad * 0.26f, dotP)
+            }
+            else -> {
+                canvas.drawCircle(cx, cy, rad, bg)
+                canvas.drawCircle(cx, cy, rad, border)
+                when (shape.icon) {
+                    "check" -> {
+                        val p = Path().apply {
+                            moveTo(cx - rad * 0.44f, cy + rad * 0.02f)
+                            lineTo(cx - rad * 0.12f, cy + rad * 0.36f)
+                            lineTo(cx + rad * 0.48f, cy - rad * 0.34f)
+                        }
+                        canvas.drawPath(p, symPaint)
+                    }
+                    "cross" -> {
+                        val d = rad * 0.38f
+                        canvas.drawLine(cx - d, cy - d, cx + d, cy + d, symPaint)
+                        canvas.drawLine(cx + d, cy - d, cx - d, cy + d, symPaint)
+                    }
+                    "star" -> {
+                        val starPts = DrawingStudioHelper.computeRegularPolygonPoints(0.5f, 0.5f, 0.5f, 0.5f, 5, 0f, 0.44f)
+                        val sp = Path()
+                        starPts.forEachIndexed { idx, (px, py) ->
+                            val sx = cx + (px - 0.5f) * rad * 1.32f
+                            val sy = cy + (py - 0.5f) * rad * 1.32f
+                            if (idx == 0) sp.moveTo(sx, sy) else sp.lineTo(sx, sy)
+                        }
+                        sp.close()
+                        val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = symPaint.color }
+                        canvas.drawPath(sp, fp)
+                    }
+                    else -> {
+                        val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            textSize = rad * 1.15f
+                            color = symPaint.color
+                        }
+                        val labelTxt = shape.icon.uppercase().take(2)
+                        val tw = tp.measureText(labelTxt)
+                        val fm = tp.fontMetrics
+                        canvas.drawText(labelTxt, cx - tw * 0.5f, cy - (fm.descent + fm.ascent) * 0.5f, tp)
+                    }
+                }
+            }
+        }
+        if (shape.label.isNotBlank()) {
+            drawLabelChip(canvas, w, h, rect, shape.label, primary, highlight, unitScale)
+        }
+    }
+
+    private fun drawCalloutAnnotation(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        shape: NormalizedCanvasShape,
+        primary: Int,
+        highlight: Int,
+        unitScale: Float,
+        opacity: Float
+    ) {
+        val margin = 8f * unitScale
+        val maxBoxW = (w - margin * 2f).coerceAtLeast(80f)
+        val minBoxW = min(100f * unitScale, maxBoxW)
+        val widthFrac = if (shape.x2 > shape.x1) (shape.x2 - shape.x1) else 0.40f
+        val boxW = (widthFrac * w).coerceIn(minBoxW, maxBoxW)
+        val padH = 12f * unitScale
+        val padV = 9f * unitScale
+        val contentW = (boxW - padH * 2f).roundToInt().coerceAtLeast(48)
+
+        val alignment = when (shape.textAlign.lowercase()) {
+            "center" -> Layout.Alignment.ALIGN_CENTER
+            "right" -> Layout.Alignment.ALIGN_OPPOSITE
+            else -> Layout.Alignment.ALIGN_NORMAL
+        }
+        val bodySizePx = (shape.fontSize * unitScale * 0.72f).coerceIn(12f, 52f)
+        val headerSizePx = (bodySizePx * 0.88f).coerceIn(11f, 40f)
+        val darkAccent = isDarkColor(primary)
+        val isPaper = shape.boxStyle == TextBoxStyle.PAPER
+        val isSticky = shape.boxStyle == TextBoxStyle.STICKY
+        val bodyColor = when {
+            isPaper -> if (darkAccent) primary else 0xFF0F172A.toInt()
+            isSticky -> 0xFF1F2937.toInt()
+            else -> 0xFFF4F7FB.toInt()
+        }
+        val headerColor = when {
+            isPaper -> if (darkAccent) primary else 0xFF1E3A8A.toInt()
+            isSticky -> 0xFF92400E.toInt()
+            else -> highlight
+        }
+
+        val headerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            textSize = headerSizePx
+            color = withAlpha(headerColor, (250 * opacity).roundToInt())
+        }
+        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            textSize = bodySizePx
+            color = withAlpha(bodyColor, (250 * opacity).roundToInt())
+        }
+        val headerLayout = if (shape.title.isNotBlank()) {
+            StaticLayout.Builder.obtain(shape.title, 0, shape.title.length, headerPaint, contentW)
+                .setAlignment(alignment).setLineSpacing(1.5f * unitScale, 1.08f).setIncludePad(false).build()
+        } else null
+        val bodyLayout = if (shape.text.isNotBlank()) {
+            StaticLayout.Builder.obtain(shape.text, 0, shape.text.length, bodyPaint, contentW)
+                .setAlignment(alignment).setLineSpacing(2f * unitScale, 1.12f).setIncludePad(false).build()
+        } else null
+
+        val divGap = if (headerLayout != null && bodyLayout != null) 6f * unitScale else 0f
+        val contentH = padV * 2f + (headerLayout?.height?.toFloat() ?: 0f) + divGap + (bodyLayout?.height?.toFloat() ?: 0f)
+        val explicitH = if (shape.y2 > shape.y1) (shape.y2 - shape.y1) * h else 0f
+        val boxH = max(contentH, explicitH)
+        val left = (shape.x1 * w).coerceIn(margin, (w - boxW - margin).coerceAtLeast(margin))
+        val top = (shape.y1 * h).coerceIn(margin, (h - boxH - margin).coerceAtLeast(margin))
+        val rect = RectF(left, top, left + boxW, top + boxH)
+        val rad = min(shape.cornerRadius.coerceAtLeast(12f) * unitScale, min(boxW, boxH) * 0.42f)
+
+        val bgColor = when {
+            isPaper -> packArgb((244 * opacity).roundToInt(), 255, 255, 255)
+            isSticky -> packArgb((242 * opacity).roundToInt(), 0xFE, 0xF3, 0xC7)
+            else -> packArgb((228 * opacity).roundToInt(), 8, 12, 20)
+        }
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            style = Paint.Style.FILL
+            color = bgColor
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.6f * unitScale
+            color = withAlpha(primary, (225 * opacity).roundToInt())
+        }
+
+        // Draw speech tail or thought bubbles pointing toward (tailX, tailY)
+        if (!shape.tailX.isNaN() && !shape.tailY.isNaN()) {
+            val tx = shape.tailX * w
+            val ty = shape.tailY * h
+            val anchorX = tx.coerceIn(rect.left + rad + 8f * unitScale, (rect.right - rad - 8f * unitScale).coerceAtLeast(rect.left + rad))
+            val anchorY = ty.coerceIn(rect.top + rad, (rect.bottom - rad).coerceAtLeast(rect.top + rad))
+            val edgeX: Float
+            val edgeY: Float
+            when {
+                ty >= rect.bottom -> { edgeX = anchorX; edgeY = rect.bottom }
+                ty <= rect.top -> { edgeX = anchorX; edgeY = rect.top }
+                tx >= rect.right -> { edgeX = rect.right; edgeY = anchorY }
+                else -> { edgeX = rect.left; edgeY = anchorY }
+            }
+            if (shape.tailStyle == "thought") {
+                val r1 = 6.5f * unitScale
+                val r2 = 4.2f * unitScale
+                val d1x = edgeX + (tx - edgeX) * 0.36f; val d1y = edgeY + (ty - edgeY) * 0.36f
+                val d2x = edgeX + (tx - edgeX) * 0.74f; val d2y = edgeY + (ty - edgeY) * 0.74f
+                canvas.drawCircle(d1x, d1y, r1, bgPaint); canvas.drawCircle(d1x, d1y, r1, borderPaint)
+                canvas.drawCircle(d2x, d2y, r2, bgPaint); canvas.drawCircle(d2x, d2y, r2, borderPaint)
+            } else {
+                val baseHalf = 9f * unitScale
+                val tailPath = Path().apply {
+                    if (ty >= rect.bottom || ty <= rect.top) {
+                        moveTo((edgeX - baseHalf).coerceAtLeast(rect.left + rad * 0.5f), edgeY)
+                        lineTo(tx, ty)
+                        lineTo((edgeX + baseHalf).coerceAtMost(rect.right - rad * 0.5f), edgeY)
+                    } else {
+                        moveTo(edgeX, (edgeY - baseHalf).coerceAtLeast(rect.top + rad * 0.5f))
+                        lineTo(tx, ty)
+                        lineTo(edgeX, (edgeY + baseHalf).coerceAtMost(rect.bottom - rad * 0.5f))
+                    }
+                    close()
+                }
+                canvas.drawPath(tailPath, bgPaint)
+                canvas.drawPath(tailPath, borderPaint)
+            }
+        }
+
+        if (shape.shadow) {
+            val sp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = packArgb((88 * opacity).roundToInt(), 0, 0, 0)
+            }
+            canvas.drawRoundRect(RectF(rect.left - 1f, rect.top + 3f * unitScale, rect.right + 1f, rect.bottom + 5f * unitScale), rad, rad, sp)
+        }
+        canvas.drawRoundRect(rect, rad, rad, bgPaint)
+        canvas.drawRoundRect(rect, rad, rad, borderPaint)
+
+        val textLeft = rect.left + padH
+        var cursorY = rect.top + padV
+        if (headerLayout != null) {
+            canvas.save(); canvas.translate(textLeft, cursorY); headerLayout.draw(canvas); canvas.restore()
+            cursorY += headerLayout.height + divGap
+        }
+        if (bodyLayout != null) {
+            canvas.save(); canvas.translate(textLeft, cursorY); bodyLayout.draw(canvas); canvas.restore()
+        }
+    }
+
+    /**
+     * Natural Tapered Freehand Stroke renderer: gently tapers the first 12% and final 12%
+     * of freehand marker/pen/pencil/calligraphy curves for authentic studio brushwork.
+     */
+    private fun strokeTaperedCanvasPath(
+        canvas: Canvas,
+        path: Path,
+        brush: DrawBrush,
+        strokePx: Float,
+        primary: Int,
+        highlight: Int,
+        unitScale: Float,
+        opacity: Float,
+        dropShadow: Boolean
+    ) {
+        val pm = PathMeasure(path, false)
+        val totalLen = pm.length
+        if (totalLen < strokePx * 2.5f) {
+            strokeCanvasPath(canvas, path, brush, strokePx, primary, highlight, unitScale, null, opacity, dropShadow)
+            return
+        }
+        val taperLen = totalLen * 0.12f
+        val bodyPath = Path()
+        pm.getSegment(taperLen, totalLen - taperLen, bodyPath, true)
+        strokeCanvasPath(canvas, bodyPath, brush, strokePx, primary, highlight, unitScale, null, opacity, dropShadow)
+
+        val steps = 5
+        val segPath = Path()
+        for (i in 0 until steps) {
+            val f0 = i.toFloat() / steps
+            val f1 = (i + 1).toFloat() / steps
+            val widthFactor = 0.34f + 0.66f * ((f0 + f1) * 0.5f)
+            segPath.reset()
+            pm.getSegment(taperLen * f0, taperLen * f1, segPath, true)
+            strokeCanvasPath(canvas, segPath, brush, (strokePx * widthFactor).coerceAtLeast(1.4f), primary, highlight, unitScale, null, opacity, false)
+
+            segPath.reset()
+            pm.getSegment(totalLen - taperLen * f1, totalLen - taperLen * f0, segPath, true)
+            strokeCanvasPath(canvas, segPath, brush, (strokePx * widthFactor).coerceAtLeast(1.4f), primary, highlight, unitScale, null, opacity, false)
+        }
     }
 
     private fun strokeCanvasPath(
@@ -2070,19 +2959,33 @@ object ImageCanvasEngine {
         primary: Int,
         highlight: Int,
         unitScale: Float,
-        dashEffect: DashPathEffect?
+        dashEffect: DashPathEffect?,
+        opacity: Float = 1f,
+        dropShadow: Boolean = false
     ) {
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val op = opacity.coerceIn(0.05f, 1f)
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             pathEffect = dashEffect
         }
+        if (dropShadow && brush != DrawBrush.ERASER) {
+            val sp = Paint(strokePaint).apply {
+                strokeWidth = strokePx * 1.28f
+                color = packArgb((88 * op).roundToInt(), 0, 0, 0)
+                maskFilter = BlurMaskFilter((3.5f * unitScale).coerceIn(1.5f, 12f), BlurMaskFilter.Blur.NORMAL)
+            }
+            canvas.save()
+            canvas.translate(1.5f * unitScale, 3.0f * unitScale)
+            canvas.drawPath(path, sp)
+            canvas.restore()
+        }
         when (brush) {
             DrawBrush.MARKER -> {
                 val shadow = Paint(strokePaint).apply {
                     strokeWidth = strokePx * 1.24f
-                    color = packArgb(64, 4, 6, 10)
+                    color = packArgb((64 * op).roundToInt(), 4, 6, 10)
                 }
                 canvas.save()
                 canvas.translate(0f, 1.5f * unitScale)
@@ -2090,11 +2993,11 @@ object ImageCanvasEngine {
                 canvas.restore()
 
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(primary, 232)
+                strokePaint.color = withAlpha(primary, (232 * op).roundToInt())
                 canvas.drawPath(path, strokePaint)
                 if (strokePx >= 3.5f * unitScale) {
                     strokePaint.strokeWidth = strokePx * 0.32f
-                    strokePaint.color = withAlpha(highlight, 92)
+                    strokePaint.color = withAlpha(highlight, (92 * op).roundToInt())
                     canvas.drawPath(path, strokePaint)
                 }
             }
@@ -2103,22 +3006,22 @@ object ImageCanvasEngine {
                 strokePaint.strokeCap = Paint.Cap.SQUARE
                 strokePaint.strokeJoin = Paint.Join.MITER
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(primary, 98)
+                strokePaint.color = withAlpha(primary, (98 * op).roundToInt())
                 canvas.drawPath(path, strokePaint)
 
                 strokePaint.strokeWidth = strokePx * 0.52f
-                strokePaint.color = withAlpha(highlight, 42)
+                strokePaint.color = withAlpha(highlight, (42 * op).roundToInt())
                 canvas.drawPath(path, strokePaint)
             }
 
             DrawBrush.PEN -> {
                 val outline = Paint(strokePaint).apply {
                     strokeWidth = strokePx + 2f * unitScale
-                    color = packArgb(118, 6, 8, 12)
+                    color = packArgb((118 * op).roundToInt(), 6, 8, 12)
                 }
                 canvas.drawPath(path, outline)
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(primary, 248)
+                strokePaint.color = withAlpha(primary, (248 * op).roundToInt())
                 canvas.drawPath(path, strokePaint)
             }
 
@@ -2126,21 +3029,116 @@ object ImageCanvasEngine {
                 val glow = Paint(strokePaint).apply {
                     maskFilter = BlurMaskFilter((strokePx * 0.9f).coerceIn(2f, 24f), BlurMaskFilter.Blur.NORMAL)
                     strokeWidth = strokePx * 2.6f
-                    color = withAlpha(primary, 96)
+                    color = withAlpha(primary, (96 * op).roundToInt())
                 }
                 canvas.drawPath(path, glow)
 
                 strokePaint.strokeWidth = strokePx * 1.65f
-                strokePaint.color = withAlpha(primary, 128)
+                strokePaint.color = withAlpha(primary, (128 * op).roundToInt())
                 canvas.drawPath(path, strokePaint)
 
                 strokePaint.strokeWidth = strokePx
-                strokePaint.color = withAlpha(primary, 248)
+                strokePaint.color = withAlpha(primary, (248 * op).roundToInt())
                 canvas.drawPath(path, strokePaint)
 
                 strokePaint.strokeWidth = (strokePx * 0.4f).coerceAtLeast(1.5f)
-                strokePaint.color = withAlpha(highlight, 224)
+                strokePaint.color = withAlpha(highlight, (224 * op).roundToInt())
                 canvas.drawPath(path, strokePaint)
+            }
+
+            DrawBrush.PENCIL -> {
+                // Textured graphite pencil feel: matte base + fine broken grain pass + slight offset graphite tooth
+                val grainDash = DashPathEffect(floatArrayOf(max(2f, strokePx * 1.1f), max(1.2f, strokePx * 0.55f)), 0f)
+                strokePaint.strokeWidth = strokePx * 0.95f
+                strokePaint.color = withAlpha(primary, (175 * op).roundToInt())
+                canvas.drawPath(path, strokePaint)
+
+                val toothPaint = Paint(strokePaint).apply {
+                    pathEffect = dashEffect ?: grainDash
+                    strokeWidth = strokePx * 0.78f
+                    color = withAlpha(mixColor(primary, 30, 35, 42, 0.25f), (145 * op).roundToInt())
+                }
+                canvas.save()
+                canvas.translate(0.7f * unitScale, 0.5f * unitScale)
+                canvas.drawPath(path, toothPaint)
+                canvas.restore()
+
+                val lightGrain = Paint(strokePaint).apply {
+                    pathEffect = dashEffect ?: DashPathEffect(floatArrayOf(max(1.5f, strokePx * 0.7f), max(1.8f, strokePx * 0.9f)), 2f)
+                    strokeWidth = strokePx * 0.45f
+                    color = withAlpha(highlight, (85 * op).roundToInt())
+                }
+                canvas.drawPath(path, lightGrain)
+            }
+
+            DrawBrush.AIRBRUSH -> {
+                // Soft BlurMaskFilter feathered spray / shading
+                val outerBlur = (strokePx * 0.95f).coerceIn(4f, 36f)
+                val sprayOuter = Paint(strokePaint).apply {
+                    maskFilter = BlurMaskFilter(outerBlur, BlurMaskFilter.Blur.NORMAL)
+                    strokeWidth = strokePx * 1.45f
+                    color = withAlpha(primary, (86 * op).roundToInt())
+                }
+                canvas.drawPath(path, sprayOuter)
+
+                val sprayCore = Paint(strokePaint).apply {
+                    maskFilter = BlurMaskFilter((outerBlur * 0.48f).coerceAtLeast(2f), BlurMaskFilter.Blur.NORMAL)
+                    strokeWidth = strokePx * 0.75f
+                    color = withAlpha(primary, (142 * op).roundToInt())
+                }
+                canvas.drawPath(path, sprayCore)
+            }
+
+            DrawBrush.CALLIGRAPHY -> {
+                // Angled 45-degree chisel-nib ribbon stroke: broad downstrokes, crisp hairline cross-strokes
+                val pm = PathMeasure(path, false)
+                val nibHalf = strokePx * 0.58f
+                val nibDx = nibHalf * 0.7071f
+                val nibDy = -nibHalf * 0.7071f
+                val nibPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeCap = Paint.Cap.BUTT
+                    strokeWidth = max(2.2f, strokePx * 0.26f)
+                    color = withAlpha(primary, (238 * op).roundToInt())
+                }
+                val pos = FloatArray(2)
+                var hasContour = false
+                while (true) {
+                    val len = pm.length
+                    if (len > 0f) {
+                        hasContour = true
+                        val step = max(1.4f, strokePx * 0.16f)
+                        var d = 0f
+                        while (d <= len) {
+                            if (pm.getPosTan(d, pos, null)) {
+                                canvas.drawLine(pos[0] - nibDx, pos[1] - nibDy, pos[0] + nibDx, pos[1] + nibDy, nibPaint)
+                            }
+                            d += step
+                        }
+                        if (pm.getPosTan(len, pos, null)) {
+                            canvas.drawLine(pos[0] - nibDx, pos[1] - nibDy, pos[0] + nibDx, pos[1] + nibDy, nibPaint)
+                        }
+                    }
+                    if (!pm.nextContour()) break
+                }
+                if (!hasContour) {
+                    strokePaint.strokeCap = Paint.Cap.SQUARE
+                    strokePaint.strokeWidth = strokePx
+                    strokePaint.color = withAlpha(primary, (238 * op).roundToInt())
+                    canvas.drawPath(path, strokePaint)
+                }
+            }
+
+            DrawBrush.ERASER -> {
+                // Clear stroke (used when flattening eraser directly onto raster layer)
+                val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                    strokeWidth = strokePx
+                    xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+                }
+                canvas.drawPath(path, erasePaint)
             }
         }
     }
@@ -2152,10 +3150,12 @@ object ImageCanvasEngine {
         shape: NormalizedCanvasShape,
         primary: Int,
         highlight: Int,
-        unitScale: Float
+        unitScale: Float,
+        opacity: Float = 1f
     ) {
         val text = shape.text.trim()
         if (text.isEmpty()) return
+        val op = opacity.coerceIn(0.05f, 1f)
         val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             textSize = (shape.fontSize * unitScale * 0.72f).coerceIn(13f, 72f)
@@ -2180,17 +3180,17 @@ object ImageCanvasEngine {
 
             val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
-                color = packArgb(228, 8, 11, 16)
+                color = packArgb((228 * op).roundToInt(), 8, 11, 16)
             }
             val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 strokeWidth = 1.4f * unitScale
-                color = withAlpha(primary, 215)
+                color = withAlpha(primary, (215 * op).roundToInt())
             }
             canvas.drawRoundRect(rect, rad, rad, bg)
             canvas.drawRoundRect(rect, rad, rad, border)
 
-            tp.color = 0xFFF8FAFC.toInt()
+            tp.color = withAlpha(0xFFF8FAFC.toInt(), (250 * op).roundToInt())
             val baseline = rect.centerY() - (fm.descent + fm.ascent) * 0.5f
             canvas.drawText(ellip, rect.left + padH, baseline, tp)
         } else {
@@ -2201,10 +3201,10 @@ object ImageCanvasEngine {
                 style = Paint.Style.STROKE
                 strokeJoin = Paint.Join.ROUND
                 strokeWidth = 3.5f * unitScale
-                color = if (darkInk) packArgb(225, 255, 255, 255) else packArgb(215, 6, 8, 12)
+                color = if (darkInk) packArgb((225 * op).roundToInt(), 255, 255, 255) else packArgb((215 * op).roundToInt(), 6, 8, 12)
             }
             canvas.drawText(ellip, drawX, baseline, halo)
-            tp.color = if (darkInk) primary else highlight
+            tp.color = withAlpha(if (darkInk) primary else highlight, (250 * op).roundToInt())
             canvas.drawText(ellip, drawX, baseline, tp)
         }
     }
@@ -2216,8 +3216,10 @@ object ImageCanvasEngine {
         shape: NormalizedCanvasShape,
         primary: Int,
         highlight: Int,
-        unitScale: Float
+        unitScale: Float,
+        opacity: Float = 1f
     ) {
+        val op = opacity.coerceIn(0.05f, 1f)
         val boxStyle = shape.boxStyle
         val margin = 8f * unitScale
         val maxBoxW = (w - margin * 2f).coerceAtLeast(80f)
@@ -2241,32 +3243,32 @@ object ImageCanvasEngine {
         val bodyColor: Int
         val headerColor: Int
         var useHalo = false
-        var haloColor = packArgb(210, 6, 8, 12)
+        var haloColor = packArgb((210 * op).roundToInt(), 6, 8, 12)
 
         when (boxStyle) {
             TextBoxStyle.GLASS -> {
-                bodyColor = 0xFFF4F7FB.toInt()
-                headerColor = highlight
+                bodyColor = withAlpha(0xFFF4F7FB.toInt(), (250 * op).roundToInt())
+                headerColor = withAlpha(highlight, (250 * op).roundToInt())
             }
             TextBoxStyle.PAPER -> {
-                bodyColor = if (darkAccent) primary else 0xFF0F172A.toInt()
-                headerColor = if (darkAccent) primary else 0xFF1E3A8A.toInt()
+                bodyColor = withAlpha(if (darkAccent) primary else 0xFF0F172A.toInt(), (250 * op).roundToInt())
+                headerColor = withAlpha(if (darkAccent) primary else 0xFF1E3A8A.toInt(), (250 * op).roundToInt())
             }
             TextBoxStyle.STICKY -> {
-                bodyColor = 0xFF1F2937.toInt()
-                headerColor = if (darkAccent) primary else 0xFF92400E.toInt()
+                bodyColor = withAlpha(0xFF1F2937.toInt(), (250 * op).roundToInt())
+                headerColor = withAlpha(if (darkAccent) primary else 0xFF92400E.toInt(), (250 * op).roundToInt())
             }
             TextBoxStyle.TRANSPARENT -> {
                 useHalo = true
-                bodyColor = if (darkAccent) primary else highlight
+                bodyColor = withAlpha(if (darkAccent) primary else highlight, (250 * op).roundToInt())
                 headerColor = bodyColor
-                haloColor = if (darkAccent) packArgb(228, 255, 255, 255) else packArgb(215, 6, 8, 12)
+                haloColor = if (darkAccent) packArgb((228 * op).roundToInt(), 255, 255, 255) else packArgb((215 * op).roundToInt(), 6, 8, 12)
             }
             TextBoxStyle.OUTLINE -> {
                 useHalo = true
-                bodyColor = if (darkAccent) primary else 0xFFF4F7FB.toInt()
-                headerColor = if (darkAccent) primary else highlight
-                haloColor = if (darkAccent) packArgb(210, 255, 255, 255) else packArgb(180, 6, 8, 12)
+                bodyColor = withAlpha(if (darkAccent) primary else 0xFFF4F7FB.toInt(), (250 * op).roundToInt())
+                headerColor = withAlpha(if (darkAccent) primary else highlight, (250 * op).roundToInt())
+                haloColor = if (darkAccent) packArgb((210 * op).roundToInt(), 255, 255, 255) else packArgb((180 * op).roundToInt(), 6, 8, 12)
             }
         }
 
@@ -2311,32 +3313,32 @@ object ImageCanvasEngine {
 
         when (boxStyle) {
             TextBoxStyle.GLASS -> {
-                bgPaint.color = packArgb(226, 8, 12, 20)
+                bgPaint.color = packArgb((226 * op).roundToInt(), 8, 12, 20)
                 canvas.drawRoundRect(rect, rad, rad, bgPaint)
                 borderPaint.strokeWidth = 1.4f * unitScale
-                borderPaint.color = withAlpha(primary, 210)
+                borderPaint.color = withAlpha(primary, (210 * op).roundToInt())
                 canvas.drawRoundRect(rect, rad, rad, borderPaint)
             }
             TextBoxStyle.PAPER -> {
-                bgPaint.color = packArgb(244, 255, 255, 255)
+                bgPaint.color = packArgb((244 * op).roundToInt(), 255, 255, 255)
                 canvas.drawRoundRect(rect, rad, rad, bgPaint)
                 borderPaint.strokeWidth = 1.2f * unitScale
-                borderPaint.color = packArgb(230, 0xCB, 0xD5, 0xE1)
+                borderPaint.color = packArgb((230 * op).roundToInt(), 0xCB, 0xD5, 0xE1)
                 canvas.drawRoundRect(rect, rad, rad, borderPaint)
             }
             TextBoxStyle.STICKY -> {
-                bgPaint.color = packArgb(242, 0xFE, 0xF3, 0xC7)
+                bgPaint.color = packArgb((242 * op).roundToInt(), 0xFE, 0xF3, 0xC7)
                 canvas.drawRoundRect(rect, rad, rad, bgPaint)
                 borderPaint.strokeWidth = 1.3f * unitScale
-                borderPaint.color = packArgb(228, 0xF5, 0x9E, 0x0B)
+                borderPaint.color = packArgb((228 * op).roundToInt(), 0xF5, 0x9E, 0x0B)
                 canvas.drawRoundRect(rect, rad, rad, borderPaint)
             }
             TextBoxStyle.TRANSPARENT -> Unit
             TextBoxStyle.OUTLINE -> {
-                bgPaint.color = packArgb(38, 8, 12, 20)
+                bgPaint.color = packArgb((38 * op).roundToInt(), 8, 12, 20)
                 canvas.drawRoundRect(rect, rad, rad, bgPaint)
                 borderPaint.strokeWidth = 1.6f * unitScale
-                borderPaint.color = withAlpha(primary, 235)
+                borderPaint.color = withAlpha(primary, (235 * op).roundToInt())
                 canvas.drawRoundRect(rect, rad, rad, borderPaint)
             }
         }

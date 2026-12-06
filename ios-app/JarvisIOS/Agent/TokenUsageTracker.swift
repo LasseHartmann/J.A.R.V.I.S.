@@ -126,6 +126,9 @@ enum TokenUsageTracker {
         if bare.contains("tts") {
             return ModelTokenPricing(inputPerMillionUsd: 0.50, outputPerMillionUsd: 10.00, cachedInputPerMillionUsd: 0.05)
         }
+        if bare.contains("image-preview") || bare.contains("flash-image") || bare.contains("image-generation") {
+            return ModelTokenPricing(inputPerMillionUsd: 0.50, outputPerMillionUsd: 30.00, cachedInputPerMillionUsd: 0.05)
+        }
         if bare.contains("gemini-4-live") {
             return ModelTokenPricing(inputPerMillionUsd: 1.50, outputPerMillionUsd: 7.50, cachedInputPerMillionUsd: 0.15)
         }

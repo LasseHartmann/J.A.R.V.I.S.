@@ -1,7 +1,47 @@
 import SwiftUI
 import UIKit
 
-/// Movable, resizable, minimizable, and interactively drawable floating Stark glass image window
+/// Interactive Studio tools available inside the floating `ImageCanvasWindowView`.
+enum CanvasDrawTool: String, CaseIterable, Identifiable {
+    case freehand
+    case line
+    case arrow
+    case rect
+    case circle
+    case textbox
+    case eraser
+    case selectMove
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .freehand: return "Draw"
+        case .line: return "Line"
+        case .arrow: return "Arrow"
+        case .rect: return "Rect"
+        case .circle: return "Circle"
+        case .textbox: return "Text"
+        case .eraser: return "Erase"
+        case .selectMove: return "Select"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .freehand: return "scribble.variable"
+        case .line: return "line.diagonal"
+        case .arrow: return "arrow.up.right"
+        case .rect: return "rectangle"
+        case .circle: return "circle"
+        case .textbox: return "textbox"
+        case .eraser: return "eraser.fill"
+        case .selectMove: return "cursorarrow.and.square.on.square.dashed"
+        }
+    }
+}
+
+/// Movable, resizable, minimizable, zoomable, and interactively drawable floating Stark glass Studio image window
 /// rendered over `JarvisMainView` when an image canvas session is active.
 struct ImageCanvasWindowView: View {
     @ObservedObject var store: ImageCanvasStore
@@ -9,13 +49,36 @@ struct ImageCanvasWindowView: View {
     let onRetake: (_ source: String, _ cameraLens: String) -> Void
 
     @State private var isDrawMode: Bool = false
+    @State private var selectedTool: CanvasDrawTool = .freehand
     @State private var selectedColorName: String = "amber"
+    @State private var customPickerColor: Color = Color(red: 0.941, green: 0.706, blue: 0.298)
     @State private var selectedBrush: DrawBrush = .marker
-    @State private var activeStrokePoints: [CGPoint] = []
+    @State private var strokeWidth: Double = 5.0
+    @State private var strokeOpacity: Double = 1.0
 
+    // Live interactive drawing & shape drag previews
+    @State private var activeStrokePoints: [CGPoint] = []
+    @State private var dragShapeStart01: CGPoint? = nil
+    @State private var dragShapeCurrent01: CGPoint? = nil
+
+    // Direct vector layer selection & live dragging
+    @State private var selectedLayerId: String? = nil
+    @State private var lastSelectDragPt01: CGPoint? = nil
+
+    // Inline Text Box placement popover
+    @State private var pendingTextAnchor01: CGPoint? = nil
+    @State private var pendingTextInput: String = ""
+
+    // Zoom & Pan (1x..4x) + Before/After Original Compare
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var pinchZoomStart: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var panStartOffset: CGSize = .zero
+    @State private var isComparingOriginal: Bool = false
+
+    // Floating window frame drag & resize
     @State private var dragStartBounds: ImageCanvasBounds? = nil
     @State private var resizeStartBounds: ImageCanvasBounds? = nil
-    @State private var pinchStartBounds: ImageCanvasBounds? = nil
 
     private static let workspaceCoordSpace = "ImageCanvasWorkspaceSpace"
 
@@ -30,13 +93,18 @@ struct ImageCanvasWindowView: View {
         DrawSwatch(id: "red", color: Color(red: 0.973, green: 0.341, blue: 0.341)),
         DrawSwatch(id: "yellow", color: Color(red: 0.992, green: 0.878, blue: 0.278)),
         DrawSwatch(id: "emerald", color: Color(red: 0.204, green: 0.827, blue: 0.600)),
-        DrawSwatch(id: "white", color: Color.white)
+        DrawSwatch(id: "pink", color: Color(red: 0.957, green: 0.447, blue: 0.714)),
+        DrawSwatch(id: "white", color: Color.white),
+        DrawSwatch(id: "black", color: Color(red: 0.06, green: 0.09, blue: 0.16))
     ]
 
     private var accent: Color { theme.primaryColor }
 
     private var selectedSwiftColor: Color {
-        Self.drawSwatches.first(where: { $0.id == selectedColorName })?.color ?? accent
+        if let preset = Self.drawSwatches.first(where: { $0.id == selectedColorName }) {
+            return preset.color
+        }
+        return customPickerColor
     }
 
     var body: some View {
@@ -60,12 +128,28 @@ struct ImageCanvasWindowView: View {
             .onChange(of: geo.size) { _, newSize in
                 store.updateWorkspaceSize(newSize)
             }
+            .onChange(of: store.session?.windowId) { _, _ in
+                resetInteractiveState()
+            }
             .animation(.spring(response: 0.28, dampingFraction: 0.84), value: store.session?.isMinimized)
             .animation(.easeOut(duration: 0.18), value: store.session != nil)
         }
     }
 
-    // MARK: - Expanded Movable & Resizable Floating Window
+    private func resetInteractiveState() {
+        activeStrokePoints = []
+        dragShapeStart01 = nil
+        dragShapeCurrent01 = nil
+        selectedLayerId = nil
+        lastSelectDragPt01 = nil
+        pendingTextAnchor01 = nil
+        pendingTextInput = ""
+        zoomScale = 1.0
+        panOffset = .zero
+        isComparingOriginal = false
+    }
+
+    // MARK: - Expanded Movable & Resizable Floating Studio Window
 
     private func expandedWindow(session: ImageCanvasSessionState, workspaceSize: CGSize) -> some View {
         let b = session.bounds
@@ -79,7 +163,7 @@ struct ImageCanvasWindowView: View {
                 headerBar(session: session)
 
                 if isDrawMode {
-                    drawControlsBar
+                    studioDrawControlsBar(session: session)
                 }
 
                 imageCanvasBody(session: session)
@@ -88,7 +172,7 @@ struct ImageCanvasWindowView: View {
             }
             .frame(width: winWidth, height: winHeight)
             .background(
-                Color(red: 0.045, green: 0.055, blue: 0.085).opacity(0.95),
+                Color(red: 0.045, green: 0.055, blue: 0.085).opacity(0.96),
                 in: RoundedRectangle(cornerRadius: 16)
             )
             .overlay(
@@ -102,7 +186,6 @@ struct ImageCanvasWindowView: View {
             // Dedicated tactile bottom-right corner resize grip
             cornerResizeGrip(session: session)
         }
-        .simultaneousGesture(pinchResizeGesture(session: session))
         .offset(x: offsetX, y: offsetY)
     }
 
@@ -124,11 +207,20 @@ struct ImageCanvasWindowView: View {
                 .foregroundStyle(.white.opacity(0.50))
                 .lineLimit(1)
 
+            if session.vectorLayerCount > 0 {
+                Text("\(session.vectorLayerCount)L")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(accent.opacity(0.16), in: Capsule())
+            }
+
             Spacer(minLength: 4)
 
             Button {
                 isDrawMode = false
-                activeStrokePoints = []
+                resetInteractiveState()
                 store.toggleMinimized()
             } label: {
                 Image(systemName: "minus")
@@ -142,7 +234,7 @@ struct ImageCanvasWindowView: View {
 
             Button {
                 isDrawMode = false
-                activeStrokePoints = []
+                resetInteractiveState()
                 store.close()
             } label: {
                 Image(systemName: "xmark")
@@ -161,102 +253,307 @@ struct ImageCanvasWindowView: View {
         .gesture(moveWindowGesture(session: session))
     }
 
-    // MARK: - Interactive Draw Swatch & Brush Bar
+    // MARK: - Studio Interactive Draw Toolbar (8 Tools, 7 Brushes, Colors + ColorPicker, Width & Opacity)
 
-    private var drawControlsBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                ForEach(Self.drawSwatches) { swatch in
-                    let isSelected = (swatch.id == selectedColorName)
-                    Button {
-                        selectedColorName = swatch.id
-                    } label: {
-                        Circle()
-                            .fill(swatch.color)
-                            .frame(width: 17, height: 17)
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.white, lineWidth: isSelected ? 2.0 : 0.0)
-                                    .padding(-2)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Draw color \(swatch.id)")
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                cycleBrush()
-            } label: {
+    private func studioDrawControlsBar(session: ImageCanvasSessionState) -> some View {
+        VStack(spacing: 5) {
+            // Row 1: 8 Tool Selector Chips (Freehand, Line, Arrow, Rect, Circle, Text Box, Eraser, Select/Move)
+            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    Image(systemName: brushSymbolName(for: selectedBrush))
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(selectedBrush.rawValue.capitalized)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    ForEach(CanvasDrawTool.allCases) { tool in
+                        let isSelected = (selectedTool == tool)
+                        Button {
+                            selectedTool = tool
+                            activeStrokePoints = []
+                            dragShapeStart01 = nil
+                            dragShapeCurrent01 = nil
+                            pendingTextAnchor01 = nil
+                            if tool != .selectMove {
+                                selectedLayerId = nil
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: tool.symbolName)
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(tool.label)
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundStyle(isSelected ? Color.black : .white.opacity(0.85))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(isSelected ? accent : Color.white.opacity(0.09), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Tool \(tool.label)")
+                    }
                 }
-                .foregroundStyle(selectedSwiftColor)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(selectedSwiftColor.opacity(0.14), in: Capsule())
-                .overlay(Capsule().stroke(selectedSwiftColor.opacity(0.45), lineWidth: 0.8))
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Switch brush style")
+
+            // Row 2: Brush Selector (7 studio brushes) OR Selected Vector Layer Actions
+            if selectedTool == .selectMove {
+                HStack(spacing: 8) {
+                    if let selId = selectedLayerId {
+                        Text("Selected: \(selId)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(accent)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            if store.deleteVectorLayer(id: selId) {
+                                selectedLayerId = nil
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "trash.fill")
+                                    .font(.system(size: 9, weight: .bold))
+                                Text("Delete")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Color.red.opacity(0.72), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(session.vectorLayerCount > 0 ? "Tap a vector shape to select & drag" : "No editable vector layers yet")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.horizontal, 10)
+            } else {
+                // 7 Brush Styles Row
+                if selectedTool != .eraser && selectedTool != .textbox {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(DrawBrush.drawingBrushes, id: \.rawValue) { brush in
+                                let active = (selectedBrush == brush)
+                                Button {
+                                    selectedBrush = brush
+                                    strokeWidth = brush.defaultStrokeWidth
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: brushSymbolName(for: brush))
+                                            .font(.system(size: 9, weight: .semibold))
+                                        Text(brush.shortDisplayName)
+                                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    }
+                                    .foregroundStyle(active ? Color.black : selectedSwiftColor)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(active ? selectedSwiftColor : selectedSwiftColor.opacity(0.14), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                    }
+                }
+
+                // Row 3: Color Swatches + Native ColorPicker + Stroke Width & Opacity
+                HStack(spacing: 6) {
+                    if selectedTool != .eraser {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                ForEach(Self.drawSwatches) { swatch in
+                                    let isSelected = (swatch.id == selectedColorName)
+                                    Button {
+                                        selectedColorName = swatch.id
+                                        customPickerColor = swatch.color
+                                    } label: {
+                                        Circle()
+                                            .fill(swatch.color)
+                                            .frame(width: 15, height: 15)
+                                            .overlay(
+                                                Circle()
+                                                    .stroke(Color.white, lineWidth: isSelected ? 1.8 : 0.4)
+                                                    .padding(isSelected ? -2 : 0)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Color \(swatch.id)")
+                                }
+
+                                ColorPicker("", selection: $customPickerColor, supportsOpacity: false)
+                                    .labelsHidden()
+                                    .frame(width: 20, height: 20)
+                                    .onChange(of: customPickerColor) { _, newColor in
+                                        selectedColorName = hexString(from: newColor)
+                                    }
+                            }
+                        }
+                    }
+
+                    // Width & Opacity compact controls
+                    HStack(spacing: 6) {
+                        HStack(spacing: 2) {
+                            Image(systemName: "lineweight")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.white.opacity(0.65))
+                            Slider(value: $strokeWidth, in: 1.5...24.0)
+                                .tint(selectedSwiftColor)
+                                .frame(width: 48)
+                        }
+                        if selectedTool != .eraser {
+                            HStack(spacing: 2) {
+                                Image(systemName: "circle.lefthalf.filled")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.white.opacity(0.65))
+                                Slider(value: $strokeOpacity, in: 0.2...1.0)
+                                    .tint(selectedSwiftColor)
+                                    .frame(width: 44)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
         }
-        .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.45))
+        .background(Color.black.opacity(0.52))
     }
 
-    // MARK: - Image Surface & Live Finger / Apple Pencil Drawing Layer
+    // MARK: - Image Surface, Vector Selection, Zoom/Pan & Before/After Compare
 
     private func imageCanvasBody(session: ImageCanvasSessionState) -> some View {
         GeometryReader { imgGeo in
             let containerSize = imgGeo.size
-            let fitted = fittedImageRect(imageSize: session.currentImage.size, containerSize: containerSize)
+            let displayImage: UIImage = (isComparingOriginal ? store.originalComparisonImage() : nil) ?? session.currentImage
+            let baseFitted = fittedImageRect(imageSize: displayImage.size, containerSize: containerSize)
+            let transformedFitted = transformedImageRect(baseRect: baseFitted, containerSize: containerSize)
 
             ZStack(alignment: .topLeading) {
-                Color.black.opacity(0.75)
+                Color.black.opacity(0.78)
 
-                Image(uiImage: session.currentImage)
+                Image(uiImage: displayImage)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: fitted.width, height: fitted.height)
-                    .position(x: fitted.midX, y: fitted.midY)
-                    .id(session.imageRevision)
+                    .frame(width: baseFitted.width, height: baseFitted.height)
+                    .position(x: baseFitted.midX, y: baseFitted.midY)
+                    .scaleEffect(zoomScale, anchor: .center)
+                    .offset(panOffset)
+                    .id("\(session.imageRevision)_\(isComparingOriginal ? 1 : 0)")
 
-                if isDrawMode {
+                // Selected vector layer dashed bounding highlight
+                if isDrawMode,
+                   selectedTool == .selectMove,
+                   !isComparingOriginal,
+                   let selId = selectedLayerId,
+                   let bbox01 = store.boundingBoxNormalized01(forLayerId: selId) {
+                    let selRect = CGRect(
+                        x: transformedFitted.minX + bbox01.minX * transformedFitted.width,
+                        y: transformedFitted.minY + bbox01.minY * transformedFitted.height,
+                        width: max(18.0, bbox01.width * transformedFitted.width),
+                        height: max(18.0, bbox01.height * transformedFitted.height)
+                    )
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(accent, style: StrokeStyle(lineWidth: 1.6, dash: [5, 4]))
+                        .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                        .frame(width: selRect.width, height: selRect.height)
+                        .position(x: selRect.midX, y: selRect.midY)
+                        .allowsHitTesting(false)
+                }
+
+                // Interactive Gesture Surface
+                if isDrawMode && !isComparingOriginal {
                     Color.clear
                         .contentShape(Rectangle())
-                        .gesture(userDrawGesture(fittedRect: fitted))
+                        .gesture(canvasInteractiveGesture(fittedRect: transformedFitted))
+                } else if zoomScale > 1.01 {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(panZoomGesture())
                 } else {
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(moveWindowGesture(session: session))
                 }
 
-                if isDrawMode && activeStrokePoints.count >= 2 {
-                    liveStrokePreviewPath(points01: activeStrokePoints, in: fitted)
-                        .stroke(
-                            selectedSwiftColor.opacity(selectedBrush == .highlighter ? 0.42 : 0.94),
-                            style: StrokeStyle(
-                                lineWidth: previewStrokeWidth(for: selectedBrush),
-                                lineCap: selectedBrush == .highlighter ? .butt : .round,
-                                lineJoin: .round
-                            )
-                        )
-                        .shadow(
-                            color: selectedBrush == .neon ? selectedSwiftColor.opacity(0.85) : .clear,
-                            radius: selectedBrush == .neon ? 6.0 : 0.0
-                        )
+                // Live Preview Overlay for Freehand / Line / Arrow / Rect / Circle / Eraser
+                if isDrawMode && !isComparingOriginal {
+                    liveToolPreviewOverlay(in: transformedFitted)
                         .allowsHitTesting(false)
                 }
 
-                if !store.statusToast.isEmpty {
-                    VStack {
-                        Spacer()
+                // Top-left Before/After ORIGINAL indicator & Top-right Reset Zoom pill
+                VStack {
+                    HStack {
+                        if isComparingOriginal {
+                            Text("ORIGINAL")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(accent, in: Capsule())
+                        }
+                        Spacer(minLength: 0)
+                        if zoomScale > 1.01 {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    zoomScale = 1.0
+                                    panOffset = .zero
+                                }
+                            } label: {
+                                Text(String(format: "%.1f× · Reset", Double(zoomScale)))
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(Color.black.opacity(0.78), in: Capsule())
+                                    .overlay(Capsule().stroke(accent.opacity(0.60), lineWidth: 0.9))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Reset canvas zoom")
+                        }
+                    }
+                    .padding(7)
+
+                    Spacer(minLength: 0)
+
+                    // Inline Text Box entry bar when user tapped canvas with Text Box tool
+                    if let anchor = pendingTextAnchor01 {
+                        HStack(spacing: 6) {
+                            TextField("Type note text...", text: $pendingTextInput)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                                .submitLabel(.done)
+                                .onSubmit { commitPendingTextBox(at: anchor) }
+
+                            Button("Add") {
+                                commitPendingTextBox(at: anchor)
+                            }
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(accent, in: Capsule())
+                            .buttonStyle(.plain)
+
+                            Button {
+                                pendingTextAnchor01 = nil
+                                pendingTextInput = ""
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 22, height: 22)
+                                    .background(Color.white.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(7)
+                        .background(Color(red: 0.05, green: 0.06, blue: 0.10).opacity(0.95), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.55), lineWidth: 1))
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 6)
+                    } else if !store.statusToast.isEmpty {
                         HStack {
                             Spacer()
                             Text(store.statusToast)
@@ -270,14 +567,76 @@ struct ImageCanvasWindowView: View {
                             Spacer()
                         }
                         .padding(.bottom, 6)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
                     }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
                 }
             }
+            .clipped()
             .contentShape(Rectangle())
+            .simultaneousGesture(canvasPinchZoomGesture())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func liveToolPreviewOverlay(in fitted: CGRect) -> some View {
+        if (selectedTool == .freehand || selectedTool == .eraser) && activeStrokePoints.count >= 2 {
+            let previewColor = selectedTool == .eraser ? Color.white : selectedSwiftColor
+            let effectiveOpacity = selectedTool == .eraser
+                ? 0.55
+                : (selectedBrush == .highlighter ? 0.42 : strokeOpacity)
+            liveStrokePreviewPath(points01: activeStrokePoints, in: fitted)
+                .stroke(
+                    previewColor.opacity(effectiveOpacity),
+                    style: StrokeStyle(
+                        lineWidth: CGFloat(max(1.8, selectedTool == .eraser ? max(12.0, strokeWidth) : strokeWidth)),
+                        lineCap: selectedBrush == .highlighter ? .butt : .round,
+                        lineJoin: .round
+                    )
+                )
+                .shadow(
+                    color: (selectedTool == .freehand && selectedBrush == .neon) ? selectedSwiftColor.opacity(0.85) : .clear,
+                    radius: (selectedTool == .freehand && selectedBrush == .neon) ? 6.0 : 0.0
+                )
+        } else if let p1n = dragShapeStart01, let p2n = dragShapeCurrent01 {
+            let p1 = CGPoint(x: fitted.minX + p1n.x * fitted.width, y: fitted.minY + p1n.y * fitted.height)
+            let p2 = CGPoint(x: fitted.minX + p2n.x * fitted.width, y: fitted.minY + p2n.y * fitted.height)
+            let rect = CGRect(
+                x: min(p1.x, p2.x),
+                y: min(p1.y, p2.y),
+                width: max(2.0, abs(p2.x - p1.x)),
+                height: max(2.0, abs(p2.y - p1.y))
+            )
+            let stroke = StrokeStyle(lineWidth: CGFloat(max(2.0, strokeWidth * 0.85)), lineCap: .round, lineJoin: .round)
+
+            switch selectedTool {
+            case .line, .arrow:
+                Path { p in
+                    p.move(to: p1)
+                    p.addLine(to: p2)
+                    if selectedTool == .arrow {
+                        let ang = atan2(p2.y - p1.y, p2.x - p1.x)
+                        let len = CGFloat(max(12.0, strokeWidth * 2.8))
+                        p.move(to: CGPoint(x: p2.x - len * cos(ang - 0.45), y: p2.y - len * sin(ang - 0.45)))
+                        p.addLine(to: p2)
+                        p.addLine(to: CGPoint(x: p2.x - len * cos(ang + 0.45), y: p2.y - len * sin(ang + 0.45)))
+                    }
+                }
+                .stroke(selectedSwiftColor.opacity(strokeOpacity), style: stroke)
+
+            case .rect:
+                Path(roundedRect: rect, cornerRadius: 6)
+                    .stroke(selectedSwiftColor.opacity(strokeOpacity), style: stroke)
+
+            case .circle:
+                Path(ellipseIn: rect)
+                    .stroke(selectedSwiftColor.opacity(strokeOpacity), style: stroke)
+
+            default:
+                EmptyView()
+            }
+        }
     }
 
     // MARK: - Compact Bottom Action Toolbar
@@ -285,15 +644,19 @@ struct ImageCanvasWindowView: View {
     private func bottomToolbar(session: ImageCanvasSessionState) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                // Draw Mode Toggle
+                // Draw Studio Toggle
                 Button {
                     isDrawMode.toggle()
+                    isComparingOriginal = false
                     activeStrokePoints = []
+                    dragShapeStart01 = nil
+                    dragShapeCurrent01 = nil
+                    pendingTextAnchor01 = nil
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: isDrawMode ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("Draw")
+                        Text("Studio")
                             .font(.system(size: 10, weight: .semibold))
                     }
                     .foregroundStyle(isDrawMode ? Color.black : .white.opacity(0.88))
@@ -305,7 +668,45 @@ struct ImageCanvasWindowView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Toggle draw mode")
+                .accessibilityLabel("Toggle studio draw toolbar")
+
+                // Before / After Original Compare
+                Button {
+                    isComparingOriginal.toggle()
+                } label: {
+                    toolbarIconChip(
+                        systemName: isComparingOriginal ? "eye.fill" : "eye",
+                        disabled: !session.hasOriginalComparison && !session.canUndo,
+                        tint: isComparingOriginal ? accent : nil
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.hasOriginalComparison && !session.canUndo)
+                .accessibilityLabel("Compare before and after")
+
+                // Zoom Out / Zoom In
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        zoomScale = max(1.0, zoomScale - 0.5)
+                        if zoomScale <= 1.01 { panOffset = .zero }
+                    }
+                } label: {
+                    toolbarIconChip(systemName: "minus.magnifyingglass", disabled: zoomScale <= 1.01)
+                }
+                .buttonStyle(.plain)
+                .disabled(zoomScale <= 1.01)
+                .accessibilityLabel("Zoom out")
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        zoomScale = min(4.0, zoomScale + 0.5)
+                    }
+                } label: {
+                    toolbarIconChip(systemName: "plus.magnifyingglass", disabled: zoomScale >= 3.99)
+                }
+                .buttonStyle(.plain)
+                .disabled(zoomScale >= 3.99)
+                .accessibilityLabel("Zoom in")
 
                 // Quick Filters Menu
                 Menu {
@@ -373,6 +774,7 @@ struct ImageCanvasWindowView: View {
 
                 // Undo
                 Button {
+                    isComparingOriginal = false
                     _ = store.undo()
                 } label: {
                     toolbarIconChip(systemName: "arrow.uturn.backward", disabled: !session.canUndo)
@@ -383,6 +785,7 @@ struct ImageCanvasWindowView: View {
 
                 // Redo
                 Button {
+                    isComparingOriginal = false
                     _ = store.redo()
                 } label: {
                     toolbarIconChip(systemName: "arrow.uturn.forward", disabled: !session.canRedo)
@@ -393,15 +796,17 @@ struct ImageCanvasWindowView: View {
 
                 // Reset to Original
                 Button {
+                    isComparingOriginal = false
+                    selectedLayerId = nil
                     _ = store.reset()
                 } label: {
                     toolbarIconChip(
                         systemName: "arrow.counterclockwise",
-                        disabled: !session.canUndo && !session.canRedo
+                        disabled: !session.canUndo && !session.canRedo && !session.hasOriginalComparison
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(!session.canUndo && !session.canRedo)
+                .disabled(!session.canUndo && !session.canRedo && !session.hasOriginalComparison)
                 .accessibilityLabel("Reset to original")
 
                 // Retake Menu
@@ -567,64 +972,176 @@ struct ImageCanvasWindowView: View {
             }
     }
 
-    private func pinchResizeGesture(session: ImageCanvasSessionState) -> some Gesture {
+    private func canvasPinchZoomGesture() -> some Gesture {
         MagnificationGesture()
             .onChanged { scale in
-                let base = pinchStartBounds ?? session.bounds
-                if pinchStartBounds == nil {
-                    pinchStartBounds = base
+                let next = max(1.0, min(4.0, pinchZoomStart * scale))
+                zoomScale = next
+                if next <= 1.01 {
+                    panOffset = .zero
                 }
-                let factor = ImageCanvasEngine.clampDouble(Double(scale), min: 0.5, max: 2.2)
-                let newW = base.width * factor
-                let newH = base.height * factor
-                let centerX = base.x + base.width * 0.5
-                let centerY = base.y + base.height * 0.5
-                let proposed = ImageCanvasBounds(
-                    x: centerX - newW * 0.5,
-                    y: centerY - newH * 0.5,
-                    width: newW,
-                    height: newH
-                )
-                store.setWindowBounds(proposed)
             }
             .onEnded { _ in
-                pinchStartBounds = nil
+                pinchZoomStart = zoomScale
             }
     }
 
-    private func userDrawGesture(fittedRect: CGRect) -> some Gesture {
-        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+    private func panZoomGesture() -> some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .local)
             .onChanged { value in
-                guard fittedRect.width >= 4.0, fittedRect.height >= 4.0 else { return }
-                let normX = ImageCanvasEngine.clampDouble(
-                    Double((value.location.x - fittedRect.minX) / fittedRect.width),
-                    min: 0.0,
-                    max: 1.0
+                panOffset = CGSize(
+                    width: panStartOffset.width + value.translation.width,
+                    height: panStartOffset.height + value.translation.height
                 )
-                let normY = ImageCanvasEngine.clampDouble(
-                    Double((value.location.y - fittedRect.minY) / fittedRect.height),
-                    min: 0.0,
-                    max: 1.0
-                )
-                let pt = CGPoint(x: CGFloat(normX), y: CGFloat(normY))
-                if let last = activeStrokePoints.last {
-                    let dist = hypot(pt.x - last.x, pt.y - last.y)
-                    if dist < 0.004 { return }
-                }
-                activeStrokePoints.append(pt)
             }
             .onEnded { _ in
-                let finished = activeStrokePoints
-                activeStrokePoints = []
-                if finished.count >= 2 {
-                    store.commitUserStroke(
-                        pointsNormalized01: finished,
-                        colorName: selectedColorName,
-                        brush: selectedBrush,
-                        strokeWidth: selectedBrush.defaultStrokeWidth
-                    )
+                panStartOffset = panOffset
+            }
+    }
+
+    private func normalizedPoint01(from loc: CGPoint, in fittedRect: CGRect) -> CGPoint {
+        guard fittedRect.width >= 4.0, fittedRect.height >= 4.0 else { return CGPoint(x: 0.5, y: 0.5) }
+        let nx = ImageCanvasEngine.clampDouble(Double((loc.x - fittedRect.minX) / fittedRect.width), min: 0.0, max: 1.0)
+        let ny = ImageCanvasEngine.clampDouble(Double((loc.y - fittedRect.minY) / fittedRect.height), min: 0.0, max: 1.0)
+        return CGPoint(x: CGFloat(nx), y: CGFloat(ny))
+    }
+
+    private func canvasInteractiveGesture(fittedRect: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { value in
+                let pt = normalizedPoint01(from: value.location, in: fittedRect)
+                switch selectedTool {
+                case .freehand, .eraser:
+                    if let last = activeStrokePoints.last {
+                        if hypot(pt.x - last.x, pt.y - last.y) < 0.004 { return }
+                    }
+                    activeStrokePoints.append(pt)
+
+                case .line, .arrow, .rect, .circle:
+                    if dragShapeStart01 == nil {
+                        dragShapeStart01 = pt
+                    }
+                    dragShapeCurrent01 = pt
+
+                case .textbox:
+                    break
+
+                case .selectMove:
+                    if lastSelectDragPt01 == nil {
+                        let startPt = normalizedPoint01(from: value.startLocation, in: fittedRect)
+                        if let hitId = store.hitTestVectorLayer(atNormalized01: startPt) {
+                            selectedLayerId = hitId
+                            store.beginInteractiveLayerDrag()
+                            lastSelectDragPt01 = startPt
+                        } else {
+                            selectedLayerId = nil
+                            return
+                        }
+                    }
+                    if let selId = selectedLayerId, let prev = lastSelectDragPt01 {
+                        let dx = Double(pt.x - prev.x)
+                        let dy = Double(pt.y - prev.y)
+                        if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                            store.updateDraggedLayer(id: selId, dx01: dx, dy01: dy)
+                            lastSelectDragPt01 = pt
+                        }
+                    }
                 }
             }
+            .onEnded { value in
+                let endPt = normalizedPoint01(from: value.location, in: fittedRect)
+                switch selectedTool {
+                case .freehand:
+                    let finished = activeStrokePoints
+                    activeStrokePoints = []
+                    if finished.count >= 2 {
+                        store.commitUserStroke(
+                            pointsNormalized01: finished,
+                            colorName: selectedColorName,
+                            brush: selectedBrush,
+                            strokeWidth: strokeWidth,
+                            opacity: strokeOpacity
+                        )
+                    }
+
+                case .eraser:
+                    let finished = activeStrokePoints
+                    activeStrokePoints = []
+                    if finished.count >= 2 {
+                        store.commitUserStroke(
+                            pointsNormalized01: finished,
+                            colorName: "white",
+                            brush: .eraser,
+                            strokeWidth: max(12.0, strokeWidth),
+                            opacity: 1.0
+                        )
+                    }
+
+                case .line, .arrow, .rect, .circle:
+                    let start = dragShapeStart01 ?? endPt
+                    dragShapeStart01 = nil
+                    dragShapeCurrent01 = nil
+                    guard hypot(endPt.x - start.x, endPt.y - start.y) >= 0.015 else { return }
+                    let x1 = Double(start.x) * 1000.0
+                    let y1 = Double(start.y) * 1000.0
+                    let x2 = Double(endPt.x) * 1000.0
+                    let y2 = Double(endPt.y) * 1000.0
+                    var shapeDict: [String: Any] = [
+                        "op": "draw",
+                        "color": selectedColorName,
+                        "brush": selectedBrush.rawValue,
+                        "stroke_width": strokeWidth,
+                        "opacity": strokeOpacity
+                    ]
+                    if selectedTool == .line {
+                        shapeDict["shape"] = "line"
+                        shapeDict["x1"] = x1; shapeDict["y1"] = y1
+                        shapeDict["x2"] = x2; shapeDict["y2"] = y2
+                    } else if selectedTool == .arrow {
+                        shapeDict["shape"] = "arrow"
+                        shapeDict["x1"] = x1; shapeDict["y1"] = y1
+                        shapeDict["x2"] = x2; shapeDict["y2"] = y2
+                    } else if selectedTool == .rect {
+                        shapeDict["shape"] = "rounded_rect"
+                        shapeDict["box"] = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+                    } else {
+                        shapeDict["shape"] = "ellipse"
+                        shapeDict["box"] = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+                    }
+                    _ = store.commitUserShape(shapeDict, summaryOverride: "Added \(selectedTool.label.lowercased())")
+
+                case .textbox:
+                    pendingTextAnchor01 = endPt
+                    pendingTextInput = ""
+
+                case .selectMove:
+                    if lastSelectDragPt01 != nil {
+                        store.commitInteractiveLayerDrag()
+                        lastSelectDragPt01 = nil
+                    } else {
+                        selectedLayerId = store.hitTestVectorLayer(atNormalized01: endPt)
+                    }
+                }
+            }
+    }
+
+    private func commitPendingTextBox(at anchor01: CGPoint) {
+        let clean = pendingTextInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingTextAnchor01 = nil
+        pendingTextInput = ""
+        guard !clean.isEmpty else { return }
+        let shapeDict: [String: Any] = [
+            "op": "draw",
+            "shape": "textbox",
+            "x": Double(anchor01.x) * 1000.0,
+            "y": Double(anchor01.y) * 1000.0,
+            "width": 340.0,
+            "text": clean,
+            "box_style": "glass",
+            "color": selectedColorName,
+            "opacity": strokeOpacity
+        ]
+        _ = store.commitUserShape(shapeDict, summaryOverride: "Added text box")
     }
 
     private func fittedImageRect(imageSize: CGSize, containerSize: CGSize) -> CGRect {
@@ -640,6 +1157,21 @@ struct ImageCanvasWindowView: View {
             y: (ch - h) * 0.5,
             width: w,
             height: h
+        )
+    }
+
+    private func transformedImageRect(baseRect: CGRect, containerSize: CGSize) -> CGRect {
+        let cx = containerSize.width * 0.5
+        let cy = containerSize.height * 0.5
+        let newW = baseRect.width * zoomScale
+        let newH = baseRect.height * zoomScale
+        let newMidX = cx + (baseRect.midX - cx) * zoomScale + panOffset.width
+        let newMidY = cy + (baseRect.midY - cy) * zoomScale + panOffset.height
+        return CGRect(
+            x: newMidX - newW * 0.5,
+            y: newMidY - newH * 0.5,
+            width: newW,
+            height: newH
         )
     }
 
@@ -667,26 +1199,22 @@ struct ImageCanvasWindowView: View {
         return path
     }
 
-    private func previewStrokeWidth(for brush: DrawBrush) -> CGFloat {
-        switch brush {
-        case .highlighter: return 14.0
-        case .pen: return 2.2
-        case .neon: return 4.0
-        case .marker: return 4.5
-        }
+    private func hexString(from swiftColor: Color) -> String {
+        let ui = UIColor(swiftColor)
+        var r: CGFloat = 0.0
+        var g: CGFloat = 0.0
+        var b: CGFloat = 0.0
+        var a: CGFloat = 0.0
+        guard ui.getRed(&r, green: &g, blue: &b, alpha: &a) else { return "amber" }
+        let ri = Int(max(0, min(255, (Double(r) * 255.0).rounded())))
+        let gi = Int(max(0, min(255, (Double(g) * 255.0).rounded())))
+        let bi = Int(max(0, min(255, (Double(b) * 255.0).rounded())))
+        return String(format: "#%02X%02X%02X", ri, gi, bi)
     }
 
     private func applyQuickOp(_ op: [String: Any], label: String) {
+        isComparingOriginal = false
         _ = store.applyOperations([op], summaryOverride: label)
-    }
-
-    private func cycleBrush() {
-        let all = DrawBrush.allCases
-        guard let idx = all.firstIndex(of: selectedBrush) else {
-            selectedBrush = .marker
-            return
-        }
-        selectedBrush = all[(idx + 1) % all.count]
     }
 
     private func brushSymbolName(for brush: DrawBrush) -> String {
@@ -695,6 +1223,10 @@ struct ImageCanvasWindowView: View {
         case .highlighter: return "highlighter"
         case .pen: return "pencil.tip"
         case .neon: return "sparkles"
+        case .pencil: return "pencil"
+        case .airbrush: return "wind"
+        case .calligraphy: return "scribble"
+        case .eraser: return "eraser.fill"
         }
     }
 

@@ -68,7 +68,12 @@ from .tools.telemetry import (
     is_screen_unlocked,
     telemetry_summary_line,
 )
-from .tools.visual_overlay import VisualOverlayManager, visual_overlay_tools
+from .tools.visual_overlay import (
+    ModifyDrawingTool,
+    VisualOverlayManager,
+    promote_screen_drawing_to_window,
+    visual_overlay_tools,
+)
 from .tools.windows_apps import app_window_tools
 from .tools.windows_camera import camera_tools
 from .tools.windows_core import _show_windows_toast_sync, core_windows_tools
@@ -191,6 +196,42 @@ class ImageCanvasStrokeRequest(BaseModel):
     color: str = "amber"
     stroke_width: float = 7.0
     brush: str = "marker"
+    opacity: float = 1.0
+
+
+class ImageCanvasModifyShapeRequest(BaseModel):
+    action: str = "move"  # "move" | "restyle" | "delete" | "erase"
+    shape_id: str | None = None
+    dx: float | None = None
+    dy: float | None = None
+    x: float | None = None
+    y: float | None = None
+    radius: float | None = None
+    color: str | None = None
+    brush: str | None = None
+    stroke_width: float | None = None
+    opacity: float | None = None
+    rotation: float | None = None
+    fill: Any = None
+    text: str | None = None
+
+
+class VisualOverlayPinRequest(BaseModel):
+    pinned: bool | None = None
+
+
+class VisualOverlayStrokeRequest(BaseModel):
+    points: list[Any]
+    color: str = "amber"
+    stroke_width: float = 7.0
+    brush: str = "marker"
+    opacity: float = 1.0
+    monitor_index: int = 0
+    overlay_id: str | None = None
+
+
+class VisualOverlayPromoteRequest(BaseModel):
+    overlay_id: str | None = None
 
 
 class ImageCanvasRetakeRequest(BaseModel):
@@ -241,6 +282,7 @@ class JarvisRuntime:
         self.registry.register_many(phone_relay_tools())
         self.registry.register_many(visual_overlay_tools(self.visual_manager))
         self.registry.register_many(image_canvas_tools(self.image_canvas_manager))
+        self.registry.register(ModifyDrawingTool(self.visual_manager, self.image_canvas_manager))
 
         self.phone_hub = PhoneLinkHub(
             settings_store=self.settings_store,
@@ -920,6 +962,8 @@ def create_app(
                     "telemetry": await asyncio.to_thread(collect_telemetry),
                     "wake_word_running": runtime.wake_service.is_running,
                     "visual_overlays": runtime.visual_manager.active_items(),
+                    "visual_can_undo": runtime.visual_manager.can_undo,
+                    "visual_can_redo": runtime.visual_manager.can_redo,
                     "image_canvases": runtime.image_canvas_manager.list_sessions(),
                     "token_usage": runtime.db.get_mesh_token_summary(cur_init.mesh_id, cur_init.cost_currency),
                 },
@@ -1187,7 +1231,12 @@ def create_app(
     @app.get("/ui/visuals")
     async def ui_get_visuals(request: Request) -> dict[str, Any]:
         _require_localhost(request)
-        return {"ok": True, "items": runtime.visual_manager.active_items()}
+        return {
+            "ok": True,
+            "items": runtime.visual_manager.active_items(),
+            "can_undo": runtime.visual_manager.can_undo,
+            "can_redo": runtime.visual_manager.can_redo,
+        }
 
     @app.post("/ui/visuals/dismiss")
     async def ui_dismiss_visuals(
@@ -1198,7 +1247,79 @@ def create_app(
         removed, remaining = await runtime.visual_manager.dismiss(oid)
         return {"ok": True, "removed": removed, "items": remaining}
 
-    # --- Floating Movable & Resizable Image Canvas Endpoints (v5.9.0) ---
+    @app.post("/visual-overlay/{overlay_id}/pin")
+    async def visual_overlay_pin(
+        overlay_id: str,
+        request: Request,
+        body: VisualOverlayPinRequest | None = None,
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        entry, items, err = await runtime.visual_manager.set_pinned(
+            overlay_id,
+            pinned=body.pinned if body is not None else None,
+        )
+        if err or entry is None:
+            raise HTTPException(status_code=404, detail=err or "Overlay not found.")
+        return {"ok": True, "overlay": entry, "items": items}
+
+    @app.post("/visual-overlay/undo")
+    async def visual_overlay_undo(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, items, msg = await runtime.visual_manager.undo()
+        return {
+            "ok": ok,
+            "items": items,
+            "message": msg,
+            "can_undo": runtime.visual_manager.can_undo,
+            "can_redo": runtime.visual_manager.can_redo,
+        }
+
+    @app.post("/visual-overlay/redo")
+    async def visual_overlay_redo(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        ok, items, msg = await runtime.visual_manager.redo()
+        return {
+            "ok": ok,
+            "items": items,
+            "message": msg,
+            "can_undo": runtime.visual_manager.can_undo,
+            "can_redo": runtime.visual_manager.can_redo,
+        }
+
+    @app.post("/visual-overlay/stroke")
+    async def visual_overlay_stroke(
+        body: VisualOverlayStrokeRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        entry, err = await runtime.visual_manager.add_user_stroke(
+            body.points,
+            color=body.color,
+            stroke_width=body.stroke_width,
+            brush=body.brush,
+            opacity=body.opacity,
+            monitor_index=body.monitor_index,
+            overlay_id=body.overlay_id,
+        )
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        return {"ok": True, "overlay": entry, "items": runtime.visual_manager.active_items()}
+
+    @app.post("/visual-overlay/promote-to-window")
+    async def visual_overlay_promote(
+        request: Request, body: VisualOverlayPromoteRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        meta, err = await promote_screen_drawing_to_window(
+            runtime.visual_manager,
+            runtime.image_canvas_manager,
+            overlay_id=body.overlay_id if body else None,
+        )
+        if err or meta is None:
+            status_code = 404 if "No active screen drawing" in (err or "") else 400
+            raise HTTPException(status_code=status_code, detail=err or "Could not promote screen drawing.")
+        return {"ok": True, "canvas": meta}
+
+    # --- Floating Movable & Resizable Image Canvas Endpoints (v6.0.0) ---
 
     @app.get("/image-canvas")
     async def image_canvas_list(request: Request) -> dict[str, Any]:
@@ -1209,6 +1330,18 @@ def create_app(
     async def image_canvas_png(window_id: str, request: Request) -> Response:
         _require_localhost(request)
         png = runtime.image_canvas_manager.get_image_png(window_id)
+        if png is None:
+            raise HTTPException(status_code=404, detail=f"Image canvas '{window_id}' not found.")
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/image-canvas/{window_id}/original.png")
+    async def image_canvas_original_png(window_id: str, request: Request) -> Response:
+        _require_localhost(request)
+        png = runtime.image_canvas_manager.get_original_png(window_id)
         if png is None:
             raise HTTPException(status_code=404, detail=f"Image canvas '{window_id}' not found.")
         return Response(
@@ -1249,11 +1382,54 @@ def create_app(
             color=body.color,
             stroke_width=body.stroke_width,
             brush=body.brush,
+            opacity=body.opacity,
         )
         if err or meta is None:
             status = 404 if runtime.image_canvas_manager.get_session(window_id) is None else 400
             raise HTTPException(status_code=status, detail=err or "Stroke failed.")
         return {"ok": True, "canvas": meta}
+
+    @app.post("/image-canvas/{window_id}/shape")
+    async def image_canvas_add_shape(window_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Expected JSON shape payload.")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object.")
+        shape_obj = body.get("shape") if isinstance(body.get("shape"), dict) else body
+        default_brush = str(shape_obj.get("brush") or body.get("brush") or "marker")
+        meta, err = await runtime.image_canvas_manager.add_shape(
+            window_id, shape_obj, default_brush=default_brush
+        )
+        if err or meta is None:
+            status = 404 if runtime.image_canvas_manager.get_session(window_id) is None else 400
+            raise HTTPException(status_code=status, detail=err or "Could not add shape.")
+        return {"ok": True, "canvas": meta}
+
+    @app.post("/image-canvas/{window_id}/modify-shape")
+    async def image_canvas_modify_shape(
+        window_id: str, body: ImageCanvasModifyShapeRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        act = str(body.action or "").strip().lower()
+        if act == "erase":
+            if body.x is None or body.y is None:
+                raise HTTPException(status_code=400, detail="Erase action requires x and y coordinates.")
+            meta, applied, err = await runtime.image_canvas_manager.erase_at_point(
+                window_id,
+                body.x,
+                body.y,
+                radius=body.radius if body.radius is not None else 28.0,
+            )
+        else:
+            patch = body.model_dump(exclude_none=True)
+            meta, applied, err = await runtime.image_canvas_manager.modify_shapes(window_id, [patch])
+        if err or meta is None:
+            status = 404 if runtime.image_canvas_manager.get_session(window_id) is None else 400
+            raise HTTPException(status_code=status, detail=err or "Could not modify shape.")
+        return {"ok": True, "canvas": meta, "applied": applied}
 
     @app.post("/image-canvas/{window_id}/undo")
     async def image_canvas_undo(window_id: str, request: Request) -> dict[str, Any]:

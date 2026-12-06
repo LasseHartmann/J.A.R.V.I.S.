@@ -238,6 +238,8 @@ object TokenUsageTracker {
             m.contains("gemini-4-live") -> TokenRatesPerMillion(1.50, 7.50, 0.15)
             m.contains("3.8-live") || m.contains("native-audio") -> TokenRatesPerMillion(0.75, 3.75, 0.075)
             m.contains("tts") -> TokenRatesPerMillion(0.50, 10.00, 0.05)
+            m.contains("image-preview") || m.contains("flash-image") || m.contains("image-generation") ->
+                TokenRatesPerMillion(0.50, 30.00, 0.05)
             m.contains("flash-lite") -> TokenRatesPerMillion(0.30, 2.50, 0.03)
             m.contains("flash") -> TokenRatesPerMillion(0.75, 3.75, 0.075)
             m.contains("-pro") -> TokenRatesPerMillion(2.00, 12.00, 0.20)
