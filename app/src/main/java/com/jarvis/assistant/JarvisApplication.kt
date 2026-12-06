@@ -22,12 +22,15 @@ import com.jarvis.assistant.data.SecureSettingsStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.device.InstalledAppsRepository
 import com.jarvis.assistant.link.JarvisPcLinkClient
+import com.jarvis.assistant.services.JarvisTileService
+import com.jarvis.assistant.services.JarvisWakeWordService
 import com.jarvis.assistant.services.ReminderScheduler
 import com.jarvis.assistant.tools.ToolRegistry
 import com.jarvis.assistant.voice.GeminiLiveClient
 import com.jarvis.assistant.voice.JarvisVoiceEngine
 import com.jarvis.assistant.voice.StarkCue
 import com.jarvis.assistant.voice.StarkSoundEffects
+import com.jarvis.assistant.widget.JarvisHudWidgetProvider
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -206,27 +209,29 @@ class JarvisAppContainer(context: Context) {
         }
         pcLinkClient.onInboundIntercom = { senderName, message, language ->
             val s = settingsStore.current()
-            soundEffects.play(StarkCue.WAKE)
-            if (s.ttsEnabled) {
-                val lang = if (language.equals("de", ignoreCase = true) || s.languageMode == com.jarvis.assistant.agent.JarvisLanguageMode.GERMAN_ONLY) {
-                    com.jarvis.assistant.agent.SpokenLanguage.GERMAN
-                } else {
-                    com.jarvis.assistant.agent.JarvisLanguageDetector.detect(message, mode = s.languageMode)
+            if (s.jarvisEnabled) {
+                soundEffects.play(StarkCue.WAKE)
+                if (s.ttsEnabled) {
+                    val lang = if (language.equals("de", ignoreCase = true) || s.languageMode == com.jarvis.assistant.agent.JarvisLanguageMode.GERMAN_ONLY) {
+                        com.jarvis.assistant.agent.SpokenLanguage.GERMAN
+                    } else {
+                        com.jarvis.assistant.agent.JarvisLanguageDetector.detect(message, mode = s.languageMode)
+                    }
+                    val spoken = if (lang == com.jarvis.assistant.agent.SpokenLanguage.GERMAN) {
+                        "Durchsage von $senderName: $message"
+                    } else {
+                        "Intercom from $senderName: $message"
+                    }
+                    voiceEngine.speak(
+                        text = spoken,
+                        options = taskCoordinator.buildSpeechOptions(s, language = lang)
+                    )
                 }
-                val spoken = if (lang == com.jarvis.assistant.agent.SpokenLanguage.GERMAN) {
-                    "Durchsage von $senderName: $message"
-                } else {
-                    "Intercom from $senderName: $message"
-                }
-                voiceEngine.speak(
-                    text = spoken,
-                    options = taskCoordinator.buildSpeechOptions(s, language = lang)
-                )
             }
         }
         pcLinkClient.onSettingsRemotelyApplied = {
-            com.jarvis.assistant.services.JarvisWakeWordService.syncWithSettings(appContext, settingsStore.current())
-            com.jarvis.assistant.widget.JarvisHudWidgetProvider.requestUpdate(appContext)
+            JarvisWakeWordService.syncWithSettings(appContext, settingsStore.current())
+            JarvisHudWidgetProvider.requestUpdate(appContext)
         }
         repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
         repository.onNotesRemotelyUpdated = { updatedNotes -> notesManager.onRemoteNotesSynced(updatedNotes) }
@@ -304,6 +309,31 @@ class JarvisAppContainer(context: Context) {
         }
     }
 
+    /**
+     * Device-local Master Power switch (v6.2.1).
+     * Persists [enabled] locally and immediately shuts down or restores all active hooks and overlays.
+     */
+    fun setJarvisEnabled(enabled: Boolean) {
+        settingsStore.update { it.copy(jarvisEnabled = enabled) }
+        applyPowerState(enabled)
+    }
+
+    internal fun applyPowerState(enabled: Boolean) {
+        if (!enabled) {
+            JarvisWakeWordService.stop(appContext)
+            taskCoordinator.cancelAllForPowerOff()
+            visualOverlayManager.dismissAll()
+            imageCanvasManager.close()
+            webAppWindowManager.close()
+            notesManager.closeWindow()
+            ambientIndicator.setPreviewOverride(null)
+        } else {
+            JarvisWakeWordService.syncWithSettings(appContext, settingsStore.current())
+        }
+        JarvisHudWidgetProvider.requestUpdate(appContext)
+        JarvisTileService.requestListeningStateUpdate(appContext)
+    }
+
     companion object {
         private const val TOKEN_SYNC_THROTTLE_MS = 15_000L
     }
@@ -341,6 +371,12 @@ class JarvisApplication : Application() {
         container.pcLinkClient.start()
         runCatching {
             ReminderScheduler.rescheduleAllActive(this, container.repository)
+        }
+    }
+
+    fun setJarvisEnabled(enabled: Boolean) {
+        if (::container.isInitialized) {
+            container.setJarvisEnabled(enabled)
         }
     }
 

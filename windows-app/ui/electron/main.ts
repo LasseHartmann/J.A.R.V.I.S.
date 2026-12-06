@@ -10,7 +10,7 @@ import {
   shell,
   Tray,
 } from "electron";
-import { ChildProcess, spawn } from "child_process";
+import { ChildProcess, spawn, spawnSync } from "child_process";
 import fs from "fs";
 import http from "http";
 import path from "path";
@@ -22,9 +22,13 @@ const START_MINIMIZED = process.argv.includes("--minimized");
 
 let hudWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
+let overlayWantedVisible = false;
+let overlayWantedClickThrough = false;
+let overlayDestroyTimer: ReturnType<typeof setTimeout> | null = null;
 let visualOverlayWindow: BrowserWindow | null = null;
 let lastVisualVisible = false;
 let lastVisualMonitorIndex = 0;
+let lastVisualInteractive = false;
 const imageCanvasWindows = new Map<string, BrowserWindow>();
 const imageCanvasBoundsSeq = new Map<string, number>();
 const imageCanvasTempHidden = new Set<string>();
@@ -37,6 +41,7 @@ let isNotesWindowTempHidden = false;
 let wasNotesWindowVisibleBeforeTempHide = false;
 let tray: Tray | null = null;
 let backendProc: ChildProcess | null = null;
+let jarvisPowerEnabled = true;
 let currentHotkey = "Alt+Space";
 let hotkeyEnabled = false;
 let refreshTrayMenu: (() => void) | null = null;
@@ -215,6 +220,10 @@ function viewUrl(
   return `file://${indexHtml.replace(/\\/g, "/")}?${qs}`;
 }
 
+function reportHudVisibility(visible: boolean): void {
+  void httpPostJson(`${BASE_URL}/ui/hud-visible`, { visible: Boolean(visible) });
+}
+
 function createHudWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1020,
@@ -235,7 +244,24 @@ function createHudWindow(): BrowserWindow {
 
   win.loadURL(viewUrl("hud"));
 
+  win.on("show", () => {
+    reportHudVisibility(true);
+  });
+
+  win.on("restore", () => {
+    reportHudVisibility(true);
+  });
+
+  win.on("hide", () => {
+    reportHudVisibility(false);
+  });
+
+  win.on("minimize", () => {
+    reportHudVisibility(false);
+  });
+
   win.on("close", (e) => {
+    reportHudVisibility(false);
     if (!isQuitting) {
       e.preventDefault();
       win.hide();
@@ -262,6 +288,19 @@ function positionOverlayBottomCenter(win: BrowserWindow): void {
   win.setBounds({ x, y, width: w, height: h });
 }
 
+function destroyOverlayWindow(): void {
+  overlayWantedVisible = false;
+  if (overlayDestroyTimer) {
+    clearTimeout(overlayDestroyTimer);
+    overlayDestroyTimer = null;
+  }
+  const win = overlayWindow;
+  overlayWindow = null;
+  if (win && !win.isDestroyed()) {
+    win.destroy();
+  }
+}
+
 function createOverlayWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 400,
@@ -286,11 +325,40 @@ function createOverlayWindow(): BrowserWindow {
     },
   });
 
-  win.setAlwaysOnTop(true, "screen-saver");
-  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.setAlwaysOnTop(true, "pop-up-menu");
   positionOverlayBottomCenter(win);
+  win.once("ready-to-show", () => {
+    if (win.isDestroyed() || !jarvisPowerEnabled || !overlayWantedVisible) return;
+    positionOverlayBottomCenter(win);
+    win.setIgnoreMouseEvents(overlayWantedClickThrough, { forward: true });
+    win.showInactive();
+  });
+  win.on("closed", () => {
+    if (overlayWindow === win) {
+      overlayWindow = null;
+    }
+  });
   win.loadURL(viewUrl("overlay"));
   return win;
+}
+
+function showOverlayWindow(clickThrough: boolean): void {
+  if (!jarvisPowerEnabled) return;
+  if (overlayDestroyTimer) {
+    clearTimeout(overlayDestroyTimer);
+    overlayDestroyTimer = null;
+  }
+  overlayWantedVisible = true;
+  overlayWantedClickThrough = Boolean(clickThrough);
+  if (!overlayWindow || overlayWindow.isDestroyed()) {
+    overlayWindow = createOverlayWindow();
+    return;
+  }
+  positionOverlayBottomCenter(overlayWindow);
+  overlayWindow.setIgnoreMouseEvents(overlayWantedClickThrough, { forward: true });
+  if (!overlayWindow.isVisible()) {
+    overlayWindow.showInactive();
+  }
 }
 
 function resolveTargetDisplay(monitorIndex?: number): Electron.Display {
@@ -329,8 +397,18 @@ function positionVisualOverlayWindow(win: BrowserWindow, monitorIndex?: number):
   }
 }
 
-function createVisualOverlayWindow(): BrowserWindow {
-  const display = resolveTargetDisplay(0);
+function destroyVisualOverlayWindow(): void {
+  lastVisualVisible = false;
+  lastVisualInteractive = false;
+  const win = visualOverlayWindow;
+  visualOverlayWindow = null;
+  if (win && !win.isDestroyed()) {
+    win.destroy();
+  }
+}
+
+function createVisualOverlayWindow(monitorIndex = 0): BrowserWindow {
+  const display = resolveTargetDisplay(monitorIndex);
   const b = display.bounds;
   const win = new BrowserWindow({
     x: Math.round(b.x),
@@ -357,9 +435,20 @@ function createVisualOverlayWindow(): BrowserWindow {
     },
   });
 
-  win.setAlwaysOnTop(true, "screen-saver");
-  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.setAlwaysOnTop(true, "pop-up-menu");
   win.setIgnoreMouseEvents(true, { forward: true });
+  win.once("ready-to-show", () => {
+    if (win.isDestroyed() || !jarvisPowerEnabled || !lastVisualVisible) return;
+    positionVisualOverlayWindow(win, lastVisualMonitorIndex);
+    win.setFocusable(lastVisualInteractive);
+    win.setIgnoreMouseEvents(!lastVisualInteractive, { forward: true });
+    win.showInactive();
+  });
+  win.on("closed", () => {
+    if (visualOverlayWindow === win) {
+      visualOverlayWindow = null;
+    }
+  });
   win.loadURL(viewUrl("visual"));
   return win;
 }
@@ -960,16 +1049,13 @@ function registerHotkey(accel: string, enabled: boolean): boolean {
     const cleaned = (accel || "Alt+Space").trim() || "Alt+Space";
     currentHotkey = cleaned;
     hotkeyEnabled = Boolean(enabled);
-    if (!hotkeyEnabled) {
+    if (!hotkeyEnabled || !jarvisPowerEnabled) {
       refreshTrayMenu?.();
       return true;
     }
     const ok = globalShortcut.register(cleaned, () => {
-      if (overlayWindow && !overlayWindow.isDestroyed()) {
-        positionOverlayBottomCenter(overlayWindow);
-        overlayWindow.setIgnoreMouseEvents(false);
-        overlayWindow.showInactive();
-      }
+      if (!jarvisPowerEnabled) return;
+      showOverlayWindow(false);
       void httpPostEmpty(`${BASE_URL}/ui/wake`);
     });
     if (!ok) {
@@ -984,9 +1070,57 @@ function registerHotkey(accel: string, enabled: boolean): boolean {
   }
 }
 
+function applyPowerStateInElectron(enabled: boolean): boolean {
+  jarvisPowerEnabled = Boolean(enabled);
+  if (!jarvisPowerEnabled) {
+    destroyOverlayWindow();
+    destroyVisualOverlayWindow();
+    closeImageCanvasWindow();
+    closeWebAppWindow();
+    closeNotesWindow();
+    globalShortcut.unregisterAll();
+    tray?.setToolTip("J.A.R.V.I.S. for Windows — OFF (Gaming / Anti-Cheat Safe)");
+    refreshTrayMenu?.();
+    return false;
+  }
+  if (hotkeyEnabled) {
+    registerHotkey(currentHotkey, true);
+  } else {
+    globalShortcut.unregisterAll();
+  }
+  tray?.setToolTip("J.A.R.V.I.S. for Windows — Standing By");
+  refreshTrayMenu?.();
+  return true;
+}
+
+function terminateBackendProcessTree(): void {
+  const proc = backendProc;
+  backendProc = null;
+  if (!proc) return;
+  const pid = proc.pid;
+  if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
+    try {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+    } catch {
+      // fall through to proc.kill()
+    }
+  }
+  if (!proc.killed) {
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function setupTray(): void {
   tray = new Tray(createTrayIcon());
-  tray.setToolTip("J.A.R.V.I.S. for Windows — Standing By");
+  tray.setToolTip(
+    jarvisPowerEnabled
+      ? "J.A.R.V.I.S. for Windows — Standing By"
+      : "J.A.R.V.I.S. for Windows — OFF (Gaming / Anti-Cheat Safe)"
+  );
 
   const rebuildMenu = () => {
     const login = app.getLoginItemSettings();
@@ -995,13 +1129,22 @@ function setupTray(): void {
       : "Summon J.A.R.V.I.S.";
     const menu = Menu.buildFromTemplate([
       {
-        label: summonLabel,
+        label: jarvisPowerEnabled
+          ? "Turn J.A.R.V.I.S. OFF (Anti-Cheat Safe)"
+          : "Turn J.A.R.V.I.S. ON",
         click: () => {
-          if (overlayWindow && !overlayWindow.isDestroyed()) {
-            positionOverlayBottomCenter(overlayWindow);
-            overlayWindow.setIgnoreMouseEvents(false);
-            overlayWindow.showInactive();
-          }
+          const nextEnabled = !jarvisPowerEnabled;
+          applyPowerStateInElectron(nextEnabled);
+          void httpPostJson(`${BASE_URL}/ui/power`, { enabled: nextEnabled });
+        },
+      },
+      { type: "separator" },
+      {
+        label: summonLabel,
+        enabled: jarvisPowerEnabled,
+        click: () => {
+          if (!jarvisPowerEnabled) return;
+          showOverlayWindow(false);
           void httpPostEmpty(`${BASE_URL}/ui/wake`);
         },
       },
@@ -1031,7 +1174,7 @@ function setupTray(): void {
       },
       { type: "separator" },
       {
-        label: "Quit J.A.R.V.I.S.",
+        label: "Quit J.A.R.V.I.S. Completely",
         click: () => {
           isQuitting = true;
           app.quit();
@@ -1047,28 +1190,39 @@ function setupTray(): void {
 }
 
 ipcMain.handle("window:control", (_e, action: string) => {
+  if (action === "quit") {
+    isQuitting = true;
+    app.quit();
+    return;
+  }
   if (!hudWindow || hudWindow.isDestroyed()) return;
   if (action === "minimize") hudWindow.minimize();
   else if (action === "maximize") {
     if (hudWindow.isMaximized()) hudWindow.unmaximize();
     else hudWindow.maximize();
   } else if (action === "hide") hudWindow.hide();
-  else if (action === "quit") {
-    isQuitting = true;
-    app.quit();
-  }
+});
+
+ipcMain.handle("desktop:setPowerEnabled", (_e, enabled: boolean) => {
+  return applyPowerStateInElectron(Boolean(enabled));
 });
 
 ipcMain.handle("overlay:visibility", (_e, opts: { visible: boolean; clickThrough: boolean }) => {
-  if (!overlayWindow || overlayWindow.isDestroyed()) return;
-  if (opts.visible) {
-    positionOverlayBottomCenter(overlayWindow);
-    overlayWindow.setIgnoreMouseEvents(Boolean(opts.clickThrough), { forward: true });
-    if (!overlayWindow.isVisible()) {
-      overlayWindow.showInactive();
-    }
+  if (opts?.visible) {
+    if (!jarvisPowerEnabled) return;
+    showOverlayWindow(Boolean(opts.clickThrough));
   } else {
-    overlayWindow.hide();
+    overlayWantedVisible = false;
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.hide();
+      if (overlayDestroyTimer) clearTimeout(overlayDestroyTimer);
+      overlayDestroyTimer = setTimeout(() => {
+        overlayDestroyTimer = null;
+        if (!overlayWantedVisible) {
+          destroyOverlayWindow();
+        }
+      }, 1200);
+    }
   }
 });
 
@@ -1078,29 +1232,32 @@ ipcMain.handle(
     _e,
     opts: { visible: boolean; monitorIndex?: number; interactive?: boolean }
   ) => {
-    if (!visualOverlayWindow || visualOverlayWindow.isDestroyed()) return;
     const visible = Boolean(opts?.visible);
+    if (!visible) {
+      destroyVisualOverlayWindow();
+      return;
+    }
+    if (!jarvisPowerEnabled) return;
+
     const monitorIndex = typeof opts?.monitorIndex === "number" ? opts.monitorIndex : 0;
     const interactive = Boolean(opts?.interactive);
     const monitorChanged = monitorIndex !== lastVisualMonitorIndex;
-    lastVisualVisible = visible;
+    lastVisualVisible = true;
     lastVisualMonitorIndex = monitorIndex;
+    lastVisualInteractive = interactive;
 
-    if (visible) {
-      if (!visualOverlayWindow.isVisible() || monitorChanged) {
-        positionVisualOverlayWindow(visualOverlayWindow, monitorIndex);
-      }
-      visualOverlayWindow.setFocusable(interactive);
-      visualOverlayWindow.setIgnoreMouseEvents(!interactive, { forward: true });
-      if (!visualOverlayWindow.isVisible()) {
-        visualOverlayWindow.showInactive();
-      }
-    } else {
-      visualOverlayWindow.setFocusable(false);
-      visualOverlayWindow.setIgnoreMouseEvents(true, { forward: true });
-      if (visualOverlayWindow.isVisible()) {
-        visualOverlayWindow.hide();
-      }
+    if (!visualOverlayWindow || visualOverlayWindow.isDestroyed()) {
+      visualOverlayWindow = createVisualOverlayWindow(monitorIndex);
+      return;
+    }
+
+    if (!visualOverlayWindow.isVisible() || monitorChanged) {
+      positionVisualOverlayWindow(visualOverlayWindow, monitorIndex);
+    }
+    visualOverlayWindow.setFocusable(interactive);
+    visualOverlayWindow.setIgnoreMouseEvents(!interactive, { forward: true });
+    if (!visualOverlayWindow.isVisible()) {
+      visualOverlayWindow.showInactive();
     }
   }
 );
@@ -1294,17 +1451,19 @@ ipcMain.handle("notesWindow:setTemporaryHidden", (_e, hidden: boolean) => {
 
 app.whenReady().then(async () => {
   await ensureBackendRunning();
-  overlayWindow = createOverlayWindow();
-  visualOverlayWindow = createVisualOverlayWindow();
+  // Anti-cheat safe lazy overlays: NEVER pre-create transparent topmost overlay windows at startup.
   hudWindow = createHudWindow();
   setupTray();
 
-  // Pull saved hotkey preference from backend (off by default)
+  // Hydrate saved master power state & hotkey preference from backend
   try {
     const boot = await httpGetJson(`${BASE_URL}/ui/bootstrap`);
+    const savedPower = boot?.jarvis_enabled ?? boot?.settings?.jarvis_enabled;
     const savedHotkey = boot?.settings?.hotkey || "Alt+Space";
-    const savedEnabled = Boolean(boot?.settings?.hotkey_enabled);
-    registerHotkey(savedHotkey, savedEnabled);
+    const savedHotkeyEnabled = Boolean(boot?.settings?.hotkey_enabled);
+    currentHotkey = (savedHotkey || "Alt+Space").trim() || "Alt+Space";
+    hotkeyEnabled = savedHotkeyEnabled;
+    applyPowerStateInElectron(savedPower !== false);
   } catch {
     registerHotkey("Alt+Space", false);
   }
@@ -1325,16 +1484,16 @@ app.whenReady().then(async () => {
 app.on("before-quit", () => {
   isQuitting = true;
   globalShortcut.unregisterAll();
+  destroyOverlayWindow();
+  destroyVisualOverlayWindow();
   closeImageCanvasWindow();
   closeWebAppWindow();
   closeNotesWindow();
-  if (backendProc && !backendProc.killed) {
-    try {
-      backendProc.kill();
-    } catch {
-      // ignore
-    }
-  }
+  terminateBackendProcessTree();
+});
+
+app.on("will-quit", () => {
+  terminateBackendProcessTree();
 });
 
 app.on("window-all-closed", () => {

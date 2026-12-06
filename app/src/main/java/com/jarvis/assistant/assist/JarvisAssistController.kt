@@ -186,13 +186,19 @@ class JarvisAssistController(
     private var isFollowUpTurn = false
 
     fun startSession(initialCommand: String? = null, languageHint: String? = null) {
+        val settings = container.settingsStore.current()
+        if (!settings.jarvisEnabled) {
+            visible = false
+            onDismissImmediate()
+            return
+        }
+
         visible = true
         awaitingVoiceConfirm = false
         isFollowUpTurn = false
 
         container.taskCoordinator.attachOverlay(this)
 
-        val settings = container.settingsStore.current()
         overlayView.configureTheme(settings.hudColorTheme)
         overlayView.setShowCaptions(settings.showOverlayCaptions)
         overlayView.onCoreTap = ::handleCoreTap

@@ -203,10 +203,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         JarvisWakeWordService.syncWithSettings(getApplication(), container.settingsStore.current())
     }
 
+    fun setJarvisEnabled(enabled: Boolean) {
+        (getApplication<Application>() as JarvisApplication).setJarvisEnabled(enabled)
+    }
+
     fun updateSettings(transform: (JarvisSettings) -> JarvisSettings) {
         val prev = container.settingsStore.current()
         container.settingsStore.update(transform)
         val next = container.settingsStore.current()
+        if (prev.jarvisEnabled != next.jarvisEnabled) {
+            container.applyPowerState(next.jarvisEnabled)
+        }
         if (prev.pcBridgeUrl != next.pcBridgeUrl || prev.pcBridgeToken != next.pcBridgeToken) {
             container.pcLinkClient.reconnectNow()
         }

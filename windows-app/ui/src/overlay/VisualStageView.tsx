@@ -838,6 +838,7 @@ function resolveTextBoxAlign(raw: string | undefined): TextBoxAlign {
 
 export const VisualStageView: React.FC = () => {
   const [items, setItems] = useState<VisualOverlayEntry[]>([]);
+  const [wsInitialized, setWsInitialized] = useState<boolean>(false);
   const [canUndo, setCanUndo] = useState<boolean>(false);
   const [canRedo, setCanRedo] = useState<boolean>(false);
   const [dismissedBoxKeys, setDismissedBoxKeys] = useState<Set<string>>(() => new Set());
@@ -913,6 +914,7 @@ export const VisualStageView: React.FC = () => {
               ? (msg.visual_overlays as VisualOverlayEntry[])
               : [];
             setItems(initVisuals);
+            setWsInitialized(true);
             setCanUndo(Boolean(msg.visual_can_undo || initVisuals[0]?.can_undo));
             setCanRedo(Boolean(msg.visual_can_redo || initVisuals[0]?.can_redo));
           } else if (msg.type === "visual_overlay") {
@@ -920,10 +922,16 @@ export const VisualStageView: React.FC = () => {
               ? (msg.items as VisualOverlayEntry[])
               : [];
             setItems(nextVisuals);
+            setWsInitialized(true);
             if (typeof msg.can_undo === "boolean") setCanUndo(msg.can_undo);
             else if (nextVisuals[0]?.can_undo !== undefined) setCanUndo(Boolean(nextVisuals[0].can_undo));
             if (typeof msg.can_redo === "boolean") setCanRedo(msg.can_redo);
             else if (nextVisuals[0]?.can_redo !== undefined) setCanRedo(Boolean(nextVisuals[0].can_redo));
+          } else if (msg.type === "power_state" && msg.enabled === false) {
+            setWhiteboardMode(false);
+            setHoveredInteractive(false);
+            setItems([]);
+            setWsInitialized(true);
           }
         } catch {
           // ignore malformed frames
@@ -988,12 +996,13 @@ export const VisualStageView: React.FC = () => {
   const stageVisible = items.length > 0 || whiteboardMode;
 
   useEffect(() => {
+    if (!wsInitialized) return;
     void window.jarvisDesktop?.setVisualOverlayState({
       visible: stageVisible,
       monitorIndex: targetMonitorIndex,
       interactive: stageVisible && (hoveredInteractive || whiteboardMode),
     });
-  }, [stageVisible, targetMonitorIndex, hoveredInteractive, whiteboardMode]);
+  }, [wsInitialized, stageVisible, targetMonitorIndex, hoveredInteractive, whiteboardMode]);
 
   const dismissOverlay = useCallback((overlayId?: string) => {
     setHoveredInteractive(false);

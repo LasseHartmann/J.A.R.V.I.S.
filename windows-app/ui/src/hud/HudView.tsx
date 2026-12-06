@@ -25,6 +25,8 @@ import {
   Pin,
   PinOff,
   Plus,
+  Power,
+  PowerOff,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -68,7 +70,23 @@ import {
   SmartNote,
   TelemetryData,
   UpdateCheckResult,
+  VisualOverlayEntry,
 } from "../types";
+
+function pickVisualOverlayMonitorIndex(items: VisualOverlayEntry[]): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    const idx = it?.monitor_index ?? 0;
+    if ((it?.kind === "draw" || it?.mode === "fullscreen") && idx >= 1) {
+      return idx;
+    }
+  }
+  for (let i = items.length - 1; i >= 0; i--) {
+    const idx = items[i]?.monitor_index ?? 0;
+    if (idx >= 1) return idx;
+  }
+  return 0;
+}
 
 const CURRENCY_OPTIONS: { code: CostCurrency; symbol: string; rate: number; label: string }[] = [
   { code: "EUR", symbol: "€", rate: 0.92, label: "EUR €" },
@@ -161,6 +179,8 @@ export const HudView: React.FC = () => {
   const [meshDevices, setMeshDevices] = useState<MeshDevice[]>([]);
   const [wakeRunning, setWakeRunning] = useState(false);
   const [wakeError, setWakeError] = useState("");
+  const [powerEnabled, setPowerEnabled] = useState(true);
+  const [powerBusy, setPowerBusy] = useState(false);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [protocols, setProtocols] = useState<ProtocolItem[]>([]);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
@@ -196,7 +216,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("6.2.0");
+  const [appVersion, setAppVersion] = useState("6.2.1");
   const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
   const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
   const [resettingTokens, setResettingTokens] = useState(false);
@@ -248,6 +268,14 @@ export const HudView: React.FC = () => {
       const data = await api("/ui/bootstrap");
       if (data.version) setAppVersion(String(data.version));
       setSettings(data.settings);
+      const bootPower =
+        typeof data.jarvis_enabled === "boolean"
+          ? data.jarvis_enabled
+          : typeof data.settings?.jarvis_enabled === "boolean"
+            ? data.settings.jarvis_enabled
+            : true;
+      setPowerEnabled(bootPower);
+      void window.jarvisDesktop?.setPowerEnabled(bootPower);
       setTelemetry(data.telemetry);
       setPhone(data.phone);
       if (Array.isArray(data.mesh_devices)) {
@@ -417,6 +445,14 @@ export const HudView: React.FC = () => {
           if (msg.type === "init") {
             setState(msg.state || "IDLE");
             setPendingConfirm(msg.pendingConfirmation || null);
+            const initPower =
+              typeof msg.jarvis_enabled === "boolean"
+                ? msg.jarvis_enabled
+                : typeof msg.settings?.jarvis_enabled === "boolean"
+                  ? msg.settings.jarvis_enabled
+                  : true;
+            setPowerEnabled(initPower);
+            void window.jarvisDesktop?.setPowerEnabled(initPower);
             if (msg.settings) {
               setSettings(msg.settings);
               setSelfNameDraft(msg.settings.device_name || "");
@@ -437,6 +473,13 @@ export const HudView: React.FC = () => {
             }
             if (msg.telemetry) setTelemetry(msg.telemetry);
             setWakeRunning(Boolean(msg.wake_word_running));
+            if (initPower && Array.isArray(msg.visual_overlays) && msg.visual_overlays.length > 0) {
+              void window.jarvisDesktop?.setVisualOverlayState({
+                visible: true,
+                monitorIndex: pickVisualOverlayMonitorIndex(msg.visual_overlays as VisualOverlayEntry[]),
+                interactive: false,
+              });
+            }
             if (Array.isArray(msg.image_canvases) && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
               for (const c of msg.image_canvases) {
                 void window.jarvisDesktop.imageCanvasOpenOrUpdate(c);
@@ -502,12 +545,42 @@ export const HudView: React.FC = () => {
                 msg.window_id ? String(msg.window_id) : undefined
               );
             }
+          } else if (msg.type === "power_state") {
+            const nextPower = Boolean(msg.enabled);
+            setPowerEnabled(nextPower);
+            setWakeRunning(Boolean(msg.wake_word_running));
+            setSettings((prev) => (prev ? { ...prev, jarvis_enabled: nextPower } : prev));
+            if (!nextPower) {
+              setState("IDLE");
+              setCaption("");
+              setRelayProgress(null);
+              setPendingConfirm(null);
+            }
+            void window.jarvisDesktop?.setPowerEnabled(nextPower);
+          } else if (msg.type === "visual_overlay") {
+            const nextVisuals = Array.isArray(msg.items)
+              ? (msg.items as VisualOverlayEntry[])
+              : [];
+            if (nextVisuals.length > 0) {
+              void window.jarvisDesktop?.setVisualOverlayState({
+                visible: true,
+                monitorIndex: pickVisualOverlayMonitorIndex(nextVisuals),
+                interactive: false,
+              });
+            } else {
+              void window.jarvisDesktop?.setVisualOverlayState({ visible: false });
+            }
           } else if (msg.type === "state") {
             const nextState = (msg.state || "IDLE") as JarvisState;
             setState(nextState);
             setCaption(String(msg.caption || ""));
             if (nextState === "IDLE") setRelayProgress(null);
             setPendingConfirm(msg.pendingConfirmation || null);
+            if (msg.overlayVisible === true) {
+              void window.jarvisDesktop?.setOverlayVisible(true, nextState === "EXECUTING");
+            } else if (msg.overlayVisible === false || nextState === "IDLE") {
+              void window.jarvisDesktop?.setOverlayVisible(false, false);
+            }
           } else if (msg.type === "remote_session") {
             setRemoteSession({
               active: Boolean(msg.active),
@@ -545,8 +618,12 @@ export const HudView: React.FC = () => {
             if (msg.message) showToast(String(msg.message));
           } else if (msg.type === "reminders_updated") {
             void refreshBootstrap();
-          } else if (msg.type === "settings") {
+          } else if (msg.type === "settings" || msg.type === "settings_updated") {
             setSettings(msg.settings);
+            if (typeof msg.settings?.jarvis_enabled === "boolean") {
+              setPowerEnabled(msg.settings.jarvis_enabled);
+              void window.jarvisDesktop?.setPowerEnabled(msg.settings.jarvis_enabled);
+            }
             if (msg.settings?.notes_mirror_dir !== undefined) {
               setNotesMirrorDirDraft(msg.settings.notes_mirror_dir || "");
             }
@@ -634,6 +711,10 @@ export const HudView: React.FC = () => {
 
   const handleDirectiveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!powerEnabled) {
+      showToast("J.A.R.V.I.S. is OFF — switch ON to send directives.");
+      return;
+    }
     const txt = directiveText.trim();
     if (!txt || sendingDirective) return;
     setSendingDirective(true);
@@ -682,7 +763,55 @@ export const HudView: React.FC = () => {
     }
   };
 
+  const handleTogglePower = useCallback(
+    async (nextEnabled: boolean) => {
+      if (powerBusy) return;
+      setPowerBusy(true);
+      setPowerEnabled(nextEnabled);
+      try {
+        await window.jarvisDesktop?.setPowerEnabled(nextEnabled);
+        const res = await api<{ ok?: boolean; enabled?: boolean; wake_word_running?: boolean }>(
+          "/ui/power",
+          {
+            method: "POST",
+            body: JSON.stringify({ enabled: nextEnabled }),
+          }
+        );
+        const resolved = typeof res.enabled === "boolean" ? res.enabled : nextEnabled;
+        setPowerEnabled(resolved);
+        if (typeof res.wake_word_running === "boolean") {
+          setWakeRunning(res.wake_word_running);
+        }
+        setSettings((prev) => (prev ? { ...prev, jarvis_enabled: resolved } : prev));
+        if (!resolved) {
+          setState("IDLE");
+          setCaption("");
+          setRelayProgress(null);
+          setPendingConfirm(null);
+        }
+        showToast(
+          resolved
+            ? "J.A.R.V.I.S. switched ON — Standing by."
+            : "J.A.R.V.I.S. OFF — Anti-Cheat / Gaming Safe Standby."
+        );
+      } catch {
+        showToast("Could not update J.A.R.V.I.S. power state.");
+      } finally {
+        setPowerBusy(false);
+      }
+    },
+    [powerBusy, showToast]
+  );
+
+  const handleQuitCompletely = () => {
+    void window.jarvisDesktop?.windowControl("quit");
+  };
+
   const triggerWake = async () => {
+    if (!powerEnabled) {
+      showToast("J.A.R.V.I.S. is OFF — switch ON to listen.");
+      return;
+    }
     if (state === "IDLE") {
       await api("/ui/wake", { method: "POST" });
     } else {
@@ -857,7 +986,7 @@ export const HudView: React.FC = () => {
     <>
       <div className="titlebar">
         <div className="titlebar-left">
-          <span className="titlebar-dot" />
+          <span className={`titlebar-dot ${powerEnabled ? "" : "off"}`} />
           <span>J.A.R.V.I.S.</span>
           <span style={{ fontSize: 11, letterSpacing: "0.04em", color: "var(--text-secondary)", fontWeight: 400 }}>
             Windows Edition v{appVersion}
@@ -867,6 +996,20 @@ export const HudView: React.FC = () => {
           {toastMsg && (
             <span style={{ fontSize: 12, color: "var(--accent)", marginRight: 6 }}>{toastMsg}</span>
           )}
+          <button
+            type="button"
+            className={`power-pill ${powerEnabled ? "on" : "off"}`}
+            disabled={powerBusy}
+            onClick={() => void handleTogglePower(!powerEnabled)}
+            title={
+              powerEnabled
+                ? "Turn J.A.R.V.I.S. OFF (Anti-Cheat / Gaming Safe Standby)"
+                : "Turn J.A.R.V.I.S. ON"
+            }
+          >
+            <Power size={12} />
+            <span>{powerEnabled ? "ON" : "OFF"}</span>
+          </button>
           <span
             className={`badge ${onlineMeshPeers.length > 0 ? "badge-ok" : "badge-off"}`}
             style={{ fontSize: 10.5, padding: "2px 8px" }}
@@ -977,6 +1120,13 @@ export const HudView: React.FC = () => {
           >
             <X size={15} />
           </button>
+          <button
+            className="win-btn win-btn-quit"
+            title="Shut down J.A.R.V.I.S. completely (stops all background processes)"
+            onClick={handleQuitCompletely}
+          >
+            <PowerOff size={14} />
+          </button>
         </div>
       </div>
 
@@ -1055,6 +1205,37 @@ export const HudView: React.FC = () => {
         <main className="main-scroll">
           {tab === "overview" && (
             <>
+              {!powerEnabled && (
+                <section className="power-off-banner" role="status">
+                  <div className="power-off-banner-copy">
+                    <div className="power-off-banner-title">
+                      <PowerOff size={16} /> J.A.R.V.I.S. is OFF — Anti-Cheat / Gaming Safe Standby
+                    </div>
+                    <div className="power-off-banner-desc">
+                      J.A.R.V.I.S. is OFF — All overlays destroyed, microphone released, and background hooks stopped
+                      (Anti-Cheat / Gaming Safe).
+                    </div>
+                  </div>
+                  <div className="power-off-banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={powerBusy}
+                      onClick={() => void handleTogglePower(true)}
+                    >
+                      <Power size={14} /> Turn J.A.R.V.I.S. ON
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={handleQuitCompletely}
+                    >
+                      <PowerOff size={14} /> Quit Completely
+                    </button>
+                  </div>
+                </section>
+              )}
+
               <section className="hero-card">
                 <FibonacciOrb
                   size={156}
@@ -1063,14 +1244,16 @@ export const HudView: React.FC = () => {
                   themeKey={themeKey}
                   onClick={() => void triggerWake()}
                 />
-                <div className="hero-status">
-                  {state === "IDLE"
-                    ? remoteSession.active
-                      ? `Controlling ${remoteSession.target_device_name} • Say "switch back" to return to This PC`
-                      : settings?.hotkey_enabled
-                        ? `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or press ${settings?.hotkey || "Alt+Space"}`
-                        : `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or click the orb`
-                    : state}
+                <div className={`hero-status ${powerEnabled ? "" : "power-off"}`}>
+                  {!powerEnabled
+                    ? "POWERED OFF • Anti-Cheat / Gaming Safe Standby"
+                    : state === "IDLE"
+                      ? remoteSession.active
+                        ? `Controlling ${remoteSession.target_device_name} • Say "switch back" to return to This PC`
+                        : settings?.hotkey_enabled
+                          ? `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or press ${settings?.hotkey || "Alt+Space"}`
+                          : `Standby • Say "${settings?.wake_word_model?.replace("_", " ") || "Hey Jarvis"}" or click the orb`
+                      : state}
                 </div>
 
                 {(relayProgress || (state !== "IDLE" && caption)) && (
@@ -1100,10 +1283,13 @@ export const HudView: React.FC = () => {
                 <form className="directive-bar" onSubmit={(e) => void handleDirectiveSubmit(e)}>
                   <input
                     className="input"
+                    disabled={!powerEnabled}
                     placeholder={
-                      remoteSession.active
-                        ? `Controlling ${remoteSession.target_device_name} — type a directive (or "switch back")...`
-                        : "Type a directive for PC or Phone (EN / DE)..."
+                      !powerEnabled
+                        ? "J.A.R.V.I.S. is switched OFF — turn ON above to send directives..."
+                        : remoteSession.active
+                          ? `Controlling ${remoteSession.target_device_name} — type a directive (or "switch back")...`
+                          : "Type a directive for PC or Phone (EN / DE)..."
                     }
                     value={directiveText}
                     onChange={(e) => setDirectiveText(e.target.value)}
@@ -1111,17 +1297,54 @@ export const HudView: React.FC = () => {
                   <button
                     type="button"
                     className="btn"
+                    disabled={!powerEnabled}
                     onClick={() => void triggerWake()}
                     title="Voice input"
                   >
                     <Mic size={15} />
                   </button>
-                  <button type="submit" className="btn btn-primary" disabled={sendingDirective}>
+                  <button type="submit" className="btn btn-primary" disabled={!powerEnabled || sendingDirective}>
                     <Send size={14} /> Send
                   </button>
                 </form>
 
                 {lastReply && <div className="reply-bubble">{lastReply}</div>}
+              </section>
+
+              {/* Master Power & Anti-Cheat Safe Standby Control */}
+              <section className={`card master-power-card ${powerEnabled ? "is-on" : "is-off"}`}>
+                <div className="card-header" style={{ flexWrap: "wrap" }}>
+                  <div className="card-title">
+                    <Power size={17} color={powerEnabled ? "var(--success)" : "var(--danger)"} />
+                    Master Power &amp; Gaming / Anti-Cheat Safe Standby
+                    <span className={`badge ${powerEnabled ? "badge-ok" : "badge-danger"}`}>
+                      {powerEnabled ? "ON · ACTIVE" : "OFF · ANTI-CHEAT SAFE"}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <button
+                      type="button"
+                      className={`toggle ${powerEnabled ? "on" : ""}`}
+                      disabled={powerBusy}
+                      aria-label="Toggle J.A.R.V.I.S. Master Power"
+                      onClick={() => void handleTogglePower(!powerEnabled)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      style={{ padding: "6px 11px", fontSize: 12 }}
+                      title="Shut down J.A.R.V.I.S. completely (stops all background processes)"
+                      onClick={handleQuitCompletely}
+                    >
+                      <PowerOff size={13} /> Quit Completely
+                    </button>
+                  </div>
+                </div>
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  Device-local switch for this Windows PC only (never turns off other mesh devices). Turning OFF
+                  immediately destroys all overlay windows, releases the microphone, unregisters global hotkeys, and
+                  halts background Win32 polling.
+                </div>
               </section>
 
               {/* Unified N-Device Mesh Manager */}
@@ -1619,8 +1842,8 @@ export const HudView: React.FC = () => {
                       <Cpu size={17} color="var(--accent)" />
                       System Telemetry
                     </div>
-                    <span className={`badge ${wakeRunning ? "badge-ok" : "badge-warn"}`}>
-                      {wakeRunning ? "WAKE LISTENING" : wakeError ? "MIC ERROR" : "WAKE PAUSED"}
+                    <span className={`badge ${!powerEnabled ? "badge-off" : wakeRunning ? "badge-ok" : "badge-warn"}`}>
+                      {!powerEnabled ? "POWERED OFF" : wakeRunning ? "WAKE LISTENING" : wakeError ? "MIC ERROR" : "WAKE PAUSED"}
                     </span>
                   </div>
 
@@ -2966,7 +3189,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 41}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 42}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">
@@ -3122,7 +3345,7 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Version &amp; Build</div>
                     <div className="stat-value">
-                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 39})
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 42})
                     </div>
                   </div>
                   <div className="stat-tile">

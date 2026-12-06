@@ -67,7 +67,11 @@ class JarvisHudWidgetProvider : AppWidgetProvider() {
             val telemetry = app?.container?.telemetryMonitor?.refresh() ?: DeviceTelemetry()
             val nextReminder = app?.container?.repository?.getRemindersSnapshot()?.firstOrNull()
 
-            val accentArgb = settings.hudColorTheme.primaryArgb
+            val accentArgb = if (settings.jarvisEnabled) {
+                settings.hudColorTheme.primaryArgb
+            } else {
+                0xFFEF4444.toInt()
+            }
             val views = RemoteViews(context.packageName, R.layout.widget_jarvis_hud)
 
             views.setTextViewText(R.id.widget_status_badge, formatStatusBadge(settings, telemetry))
@@ -76,12 +80,18 @@ class JarvisHudWidgetProvider : AppWidgetProvider() {
             views.setTextViewText(R.id.widget_wake_line, formatWakeLine(settings))
             views.setTextViewText(R.id.widget_reminder_line, formatReminderOrTelemetryLine(nextReminder, telemetry))
 
-            // Tint orb icon to match chosen Amber / Frost / Mono finish
+            // Tint orb icon to match chosen Amber / Frost / Mono finish (or muted red when OFF)
             views.setInt(R.id.widget_orb_icon, "setColorFilter", accentArgb)
 
-            // Tap Orb -> launch Jarvis wake overlay straight into voice listening
-            val wakeIntent = Intent(context, JarvisAssistActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            // Tap Orb -> launch Jarvis wake overlay (or open settings when powered OFF)
+            val wakeIntent = if (settings.jarvisEnabled) {
+                Intent(context, JarvisAssistActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                }
+            } else {
+                Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
             }
             val wakePending = PendingIntent.getActivity(
                 context,
@@ -107,6 +117,7 @@ class JarvisHudWidgetProvider : AppWidgetProvider() {
         }
 
         internal fun formatStatusBadge(settings: JarvisSettings, telemetry: DeviceTelemetry): String {
+            if (!settings.jarvisEnabled) return "OFF · Standby"
             val bat = if (telemetry.isCharging) "${telemetry.batteryPercent}% ⚡" else "${telemetry.batteryPercent}%"
             val extras = buildList {
                 if (settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()) add("PC")
@@ -121,6 +132,7 @@ class JarvisHudWidgetProvider : AppWidgetProvider() {
         }
 
         internal fun formatWakeLine(settings: JarvisSettings): String {
+            if (!settings.jarvisEnabled) return "Powered off · Tap to open settings"
             val wakePart = if (settings.wakeWordEnabled) {
                 "Say \"${settings.wakeWordModel.displayName}\""
             } else {

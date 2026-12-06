@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
                         updateCheckUi = updateCheckUi,
                         meshTokenUsage = meshTokenUsage,
                         onUpdateSettings = viewModel::updateSettings,
+                        onSetJarvisEnabled = viewModel::setJarvisEnabled,
                         onChangeCurrency = viewModel::setCostCurrency,
                         onResetTokenUsage = viewModel::resetMeshTokenUsage,
                         onTestVoice = viewModel::testVoiceSample,

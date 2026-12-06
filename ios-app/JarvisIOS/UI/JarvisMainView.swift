@@ -15,6 +15,9 @@ struct JarvisMainView: View {
 
     private var theme: HudTheme { orchestrator.settings.hudTheme }
     private var accent: Color { theme.primaryColor }
+    private var isJarvisEnabled: Bool { orchestrator.settings.jarvisEnabled }
+    private var powerOnColor: Color { Color(red: 0.20, green: 0.83, blue: 0.60) }
+    private var powerOffColor: Color { Color(red: 0.94, green: 0.36, blue: 0.36) }
 
     var body: some View {
         ZStack {
@@ -135,16 +138,19 @@ struct JarvisMainView: View {
         HStack(spacing: 12) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(accent)
+                    .fill(isJarvisEnabled ? accent : powerOffColor)
                     .frame(width: 8, height: 8)
                 Text("J.A.R.V.I.S.")
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .tracking(2.0)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(isJarvisEnabled ? Color.white : Color.white.opacity(0.45))
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    // Prominent 1-tap Master Power pill (device-local ON / OFF)
+                    masterPowerPill
+
                     // Unified Mesh / PC / Standalone status pill
                     Button {
                         showSettings = true
@@ -168,7 +174,7 @@ struct JarvisMainView: View {
                     targetDevicePickerPill
 
                     // Live Wake Mic status pill
-                    if orchestrator.settings.foregroundWakeEnabled || !orchestrator.wakeStatusText.isEmpty {
+                    if isJarvisEnabled && (orchestrator.settings.foregroundWakeEnabled || !orchestrator.wakeStatusText.isEmpty) {
                         Button {
                             handleWakeStatusTap()
                         } label: {
@@ -228,6 +234,29 @@ struct JarvisMainView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
+    }
+
+    private var masterPowerPill: some View {
+        let pillColor = isJarvisEnabled ? powerOnColor : powerOffColor
+        return Button {
+            orchestrator.setJarvisEnabled(!isJarvisEnabled)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "power")
+                    .font(.system(size: 10, weight: .bold))
+                Text(isJarvisEnabled ? "ON" : "OFF")
+                    .font(.caption2.weight(.bold))
+                    .tracking(0.5)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(pillColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(pillColor.opacity(isJarvisEnabled ? 0.14 : 0.18), in: Capsule())
+            .overlay(Capsule().stroke(pillColor.opacity(isJarvisEnabled ? 0.45 : 0.55), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isJarvisEnabled ? "Turn J.A.R.V.I.S. off" : "Turn J.A.R.V.I.S. on")
     }
 
     private var onlineRemotePeers: [MeshDeviceRecord] {
@@ -319,75 +348,114 @@ struct JarvisMainView: View {
             Spacer()
 
             FibonacciOrbView(
-                state: orchestrator.state,
-                rms: orchestrator.rmsLevel,
+                state: isJarvisEnabled ? orchestrator.state : .idle,
+                rms: isJarvisEnabled ? orchestrator.rmsLevel : 0,
                 theme: theme,
                 size: orbSize
             )
+            .opacity(isJarvisEnabled ? 1.0 : 0.24)
+            .saturation(isJarvisEnabled ? 1.0 : 0.18)
+            .animation(.easeInOut(duration: 0.25), value: isJarvisEnabled)
             .onTapGesture {
                 orchestrator.triggerVoiceSession()
             }
 
-            VStack(spacing: 6) {
-                Text(statusLine)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.78))
-                    .multilineTextAlignment(.center)
-
-                if orchestrator.state == .idle && isWakePermissionBlocked {
-                    Button {
-                        handleWakeStatusTap()
-                    } label: {
-                        Label(orchestrator.wakeStatusText, systemImage: "mic.badge.plus")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
+            if !isJarvisEnabled {
+                VStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "power")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("J.A.R.V.I.S. IS OFF")
+                            .font(.caption.weight(.bold))
+                            .tracking(1.6)
                     }
+                    .foregroundStyle(powerOffColor)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(powerOffColor.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().stroke(powerOffColor.opacity(0.45), lineWidth: 1))
+
+                    Text("Microphone, wake phrase, and floating windows are off on this device.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.52))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+
+                    Button {
+                        orchestrator.setJarvisEnabled(true)
+                    } label: {
+                        Label("Turn J.A.R.V.I.S. ON", systemImage: "power")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(powerOnColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                     .padding(.top, 2)
                 }
+            } else {
+                VStack(spacing: 6) {
+                    Text(statusLine)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .multilineTextAlignment(.center)
 
-                if orchestrator.state != .idle {
-                    Button {
-                        orchestrator.instantVoiceCancel(propagateToPc: true)
-                    } label: {
-                        Label("Cancel", systemImage: "xmark.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.42))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(Color.red.opacity(0.14), in: Capsule())
+                    if orchestrator.state == .idle && isWakePermissionBlocked {
+                        Button {
+                            handleWakeStatusTap()
+                        } label: {
+                            Label(orchestrator.wakeStatusText, systemImage: "mic.badge.plus")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
+                        .padding(.top, 2)
                     }
-                    .padding(.top, 4)
-                }
 
-                if !orchestrator.remoteProgressBanner.isEmpty {
-                    HStack(spacing: 7) {
-                        ProgressView()
-                            .scaleEffect(0.7)
-                            .tint(accent)
-                        Text(orchestrator.remoteProgressBanner)
-                            .font(.caption.weight(.medium))
+                    if orchestrator.state != .idle {
+                        Button {
+                            orchestrator.instantVoiceCancel(propagateToPc: true)
+                        } label: {
+                            Label("Cancel", systemImage: "xmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.42))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Color.red.opacity(0.14), in: Capsule())
+                        }
+                        .padding(.top, 4)
+                    }
+
+                    if !orchestrator.remoteProgressBanner.isEmpty {
+                        HStack(spacing: 7) {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                                .tint(accent)
+                            Text(orchestrator.remoteProgressBanner)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(accent.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(accent.opacity(0.42), lineWidth: 1))
+                        .padding(.horizontal, 20)
+                        .padding(.top, 4)
+                    }
+
+                    if orchestrator.settings.showOverlayCaptions && !orchestrator.caption.isEmpty && orchestrator.state != .idle {
+                        Text(orchestrator.caption)
+                            .font(.callout)
                             .foregroundStyle(.white.opacity(0.92))
                             .multilineTextAlignment(.center)
-                            .lineLimit(2)
+                            .padding(.horizontal, 24)
+                            .padding(.top, 6)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(accent.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().stroke(accent.opacity(0.42), lineWidth: 1))
-                    .padding(.horizontal, 20)
-                    .padding(.top, 4)
-                }
-
-                if orchestrator.settings.showOverlayCaptions && !orchestrator.caption.isEmpty && orchestrator.state != .idle {
-                    Text(orchestrator.caption)
-                        .font(.callout)
-                        .foregroundStyle(.white.opacity(0.92))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .padding(.top, 6)
                 }
             }
 
@@ -511,6 +579,9 @@ struct JarvisMainView: View {
     }
 
     private var statusLine: String {
+        if !isJarvisEnabled {
+            return "J.A.R.V.I.S. IS OFF"
+        }
         if orchestrator.state == .idle {
             if !orchestrator.keychain.hasActiveApiKey(for: orchestrator.settings) {
                 return "Open Settings to add a Gemini API key (or scan Windows PC QR)"
@@ -632,13 +703,15 @@ struct JarvisMainView: View {
     private var bottomDirectiveBar: some View {
         HStack(spacing: 10) {
             TextField(
-                orchestrator.activeRemoteTargetId != nil
-                    ? "Send directive to \(orchestrator.activeRemoteTargetName)..."
-                    : "Type a directive (EN / DE)...",
+                !isJarvisEnabled
+                    ? "J.A.R.V.I.S. is OFF — tap Power ON to resume..."
+                    : (orchestrator.activeRemoteTargetId != nil
+                        ? "Send directive to \(orchestrator.activeRemoteTargetName)..."
+                        : "Type a directive (EN / DE)..."),
                 text: $directiveInput
             )
                 .textFieldStyle(.plain)
-                .foregroundStyle(.white)
+                .foregroundStyle(isJarvisEnabled ? Color.white : Color.white.opacity(0.45))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
                 .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 14))
@@ -649,11 +722,20 @@ struct JarvisMainView: View {
             Button {
                 orchestrator.triggerVoiceSession()
             } label: {
-                Image(systemName: orchestrator.state == .listening ? "stop.fill" : "mic.fill")
+                Image(systemName: orchestrator.state == .listening ? "stop.fill" : (isJarvisEnabled ? "mic.fill" : "mic.slash.fill"))
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(orchestrator.state == .listening ? .white : .black)
+                    .foregroundStyle(
+                        !isJarvisEnabled
+                            ? Color.white.opacity(0.38)
+                            : (orchestrator.state == .listening ? Color.white : Color.black)
+                    )
                     .frame(width: 42, height: 42)
-                    .background(orchestrator.state == .listening ? Color.red : accent, in: Circle())
+                    .background(
+                        !isJarvisEnabled
+                            ? Color.white.opacity(0.10)
+                            : (orchestrator.state == .listening ? Color.red : accent),
+                        in: Circle()
+                    )
             }
 
             if !directiveInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -662,9 +744,9 @@ struct JarvisMainView: View {
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(isJarvisEnabled ? Color.black : Color.white.opacity(0.45))
                         .frame(width: 42, height: 42)
-                        .background(accent, in: Circle())
+                        .background(isJarvisEnabled ? accent : Color.white.opacity(0.12), in: Circle())
                 }
             }
         }
@@ -676,6 +758,10 @@ struct JarvisMainView: View {
     private func sendTypedDirective() {
         let txt = directiveInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !txt.isEmpty else { return }
+        guard orchestrator.settings.jarvisEnabled else {
+            orchestrator.showToast(JarvisOrchestrator.masterOffMessage)
+            return
+        }
         directiveInput = ""
         Task { _ = await orchestrator.runTextDirective(txt, speak: orchestrator.settings.ttsEnabled) }
     }

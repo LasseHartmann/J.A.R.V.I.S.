@@ -105,6 +105,7 @@ fun JarvisSettingsScreen(
     updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
     meshTokenUsage: MeshTokenUsageSummary = MeshTokenUsageSummary(),
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onSetJarvisEnabled: (Boolean) -> Unit = { enabled -> onUpdateSettings { it.copy(jarvisEnabled = enabled) } },
     onChangeCurrency: (CostCurrency) -> Unit = { c -> onUpdateSettings { it.copy(costCurrency = c) } },
     onResetTokenUsage: () -> Unit = {},
     onTestVoice: (SpokenLanguage?) -> Unit,
@@ -195,11 +196,13 @@ fun JarvisSettingsScreen(
     ).count { it }
 
     val launchWakeOverlay = {
-        context.startActivity(
-            Intent(context, JarvisAssistActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
+        if (settings.jarvisEnabled) {
+            context.startActivity(
+                Intent(context, JarvisAssistActivity::class.java).addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
+                )
             )
-        )
+        }
     }
 
     val remotePeersTop = meshDevices.filter { !it.revoked && !it.isSelf && it.deviceId != settings.deviceId }
@@ -327,12 +330,21 @@ fun JarvisSettingsScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
+        // MASTER POWER SWITCH (DEVICE-LOCAL)
+        item {
+            MasterPowerCard(
+                enabled = settings.jarvisEnabled,
+                accent = accent,
+                onTogglePower = onSetJarvisEnabled
+            )
+        }
+
         // SERENE PURE-BLACK FLOATING HERO
         item {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 12.dp, bottom = 4.dp),
+                    .padding(top = 6.dp, bottom = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 MiniJarvisOrb(
@@ -353,27 +365,37 @@ fun JarvisSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
-                    val ready = telemetry.isDefaultAssistant && (settings.hasActiveCloudKey() || settings.provider == AiProvider.LOCAL_ONLY)
+                    val ready = settings.jarvisEnabled &&
+                        telemetry.isDefaultAssistant &&
+                        (settings.hasActiveCloudKey() || settings.provider == AiProvider.LOCAL_ONLY)
                     Box(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(if (ready) JarvisPalette.Success else accent)
+                            .background(
+                                when {
+                                    !settings.jarvisEnabled -> JarvisPalette.Danger
+                                    ready -> JarvisPalette.Success
+                                    else -> accent
+                                }
+                            )
                     )
                     Spacer(Modifier.width(7.dp))
                     Text(
-                        text = if (settings.hasActiveCloudKey() || settings.provider == AiProvider.LOCAL_ONLY) {
-                            val wakeHint = if (settings.wakeWordEnabled && telemetry.micGranted) {
-                                "Say \"${settings.wakeWordModel.displayName}\" or hold power"
-                            } else {
-                                "Hold power to wake"
+                        text = when {
+                            !settings.jarvisEnabled -> "Standby · Mic & overlays stopped"
+                            settings.hasActiveCloudKey() || settings.provider == AiProvider.LOCAL_ONLY -> {
+                                val wakeHint = if (settings.wakeWordEnabled && telemetry.micGranted) {
+                                    "Say \"${settings.wakeWordModel.displayName}\" or hold power"
+                                } else {
+                                    "Hold power to wake"
+                                }
+                                "$activeModelLabel  ·  $wakeHint"
                             }
-                            "$activeModelLabel  ·  $wakeHint"
-                        } else {
-                            "Add an API key to connect"
+                            else -> "Add an API key to connect"
                         },
                         fontSize = 13.sp,
-                        color = JarvisPalette.TextSecondary
+                        color = if (settings.jarvisEnabled) JarvisPalette.TextSecondary else JarvisPalette.Danger.copy(alpha = 0.85f)
                     )
                 }
 
@@ -385,7 +407,8 @@ fun JarvisSettingsScreen(
                     HeroActionPill(
                         label = "Preview wake",
                         icon = JarvisIcons.Wave,
-                        accent = accent,
+                        accent = if (settings.jarvisEnabled) accent else JarvisPalette.TextTertiary,
+                        enabled = settings.jarvisEnabled,
                         onClick = launchWakeOverlay
                     )
                     HeroActionPill(
@@ -797,17 +820,108 @@ fun JarvisSettingsScreen(
 }
 
 @Composable
+private fun MasterPowerCard(
+    enabled: Boolean,
+    accent: Color,
+    onTogglePower: (Boolean) -> Unit
+) {
+    val statusColor = if (enabled) JarvisPalette.Success else JarvisPalette.Danger
+    val cardSurface = if (enabled) JarvisPalette.Graphite else Color(0xFF1A0F12)
+    val borderColor = if (enabled) {
+        JarvisPalette.Success.copy(alpha = 0.36f)
+    } else {
+        JarvisPalette.Danger.copy(alpha = 0.44f)
+    }
+
+    Surface(
+        color = cardSurface,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(0.9.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onTogglePower(!enabled) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(statusColor.copy(alpha = 0.14f))
+                    .border(0.8.dp, statusColor.copy(alpha = 0.42f), CircleShape)
+            ) {
+                Icon(
+                    imageVector = JarvisIcons.Power,
+                    contentDescription = "J.A.R.V.I.S. Power",
+                    tint = statusColor,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "J.A.R.V.I.S. Power",
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = JarvisPalette.TextPrimary
+                )
+                Spacer(Modifier.height(3.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (enabled) {
+                            "ON — Active"
+                        } else {
+                            "OFF — Standby (Mic & Overlays Stopped)"
+                        },
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (enabled) JarvisPalette.Success else JarvisPalette.Danger.copy(alpha = 0.92f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = enabled,
+                onCheckedChange = onTogglePower,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color(0xFF0A0A0C),
+                    checkedTrackColor = JarvisPalette.Success,
+                    uncheckedThumbColor = JarvisPalette.Danger.copy(alpha = 0.92f),
+                    uncheckedTrackColor = JarvisPalette.Danger.copy(alpha = 0.22f),
+                    uncheckedBorderColor = JarvisPalette.Danger.copy(alpha = 0.55f)
+                )
+            )
+        }
+    }
+}
+
+@Composable
 private fun HeroActionPill(
     label: String,
     icon: ImageVector,
     accent: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Surface(
         color = JarvisPalette.PillSurface,
         shape = RoundedCornerShape(24.dp),
         border = BorderStroke(0.6.dp, JarvisPalette.HairlineStrong),
-        modifier = Modifier.clickable(onClick = onClick)
+        modifier = Modifier.clickable(enabled = enabled, onClick = onClick)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -815,7 +929,12 @@ private fun HeroActionPill(
         ) {
             Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(7.dp))
-            Text(label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextPrimary)
+            Text(
+                text = label,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) JarvisPalette.TextPrimary else JarvisPalette.TextTertiary
+            )
         }
     }
 }

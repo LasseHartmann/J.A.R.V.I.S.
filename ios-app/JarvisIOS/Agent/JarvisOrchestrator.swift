@@ -386,6 +386,8 @@ final class JarvisOrchestrator: ObservableObject {
         let createdAt: Date
     }
 
+    static let masterOffMessage = "J.A.R.V.I.S. is OFF — tap the Power switch to re-enable."
+
     private static let remoteSessionTtlSec: TimeInterval = 300.0
     private static let remoteSessionMaxMessages: Int = 12
     private static let parkedConfirmTtlSec: TimeInterval = 60.0
@@ -741,6 +743,10 @@ final class JarvisOrchestrator: ObservableObject {
     /// Promotes the active live screen drawing into the editable floating image canvas window
     /// with live non-destructive `vectorLayers`, then dismisses the static screen overlay.
     func promoteScreenDrawingToWindow() {
+        guard settings.jarvisEnabled else {
+            showToast(Self.masterOffMessage)
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard let drawOverlay = self.visualOverlayStore.latestDrawOverlay() else {
@@ -789,6 +795,10 @@ final class JarvisOrchestrator: ObservableObject {
 
     /// Retakes or imports an image directly into the floating movable & resizable image canvas window.
     func retakeImageCanvas(source: String, cameraLens: String = "back") {
+        guard settings.jarvisEnabled else {
+            showToast(Self.masterOffMessage)
+            return
+        }
         let lowerSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lens = (cameraLens.lowercased() == "front" || cameraLens.lowercased() == "selfie") ? "front" : "back"
         Task { @MainActor [weak self] in
@@ -832,6 +842,10 @@ final class JarvisOrchestrator: ObservableObject {
 
     /// Quick UI capture action triggered from the floating Note Studio window (`+ Screen`, `+ Cam`, `+ Clipboard`).
     func captureToActiveNote(source: String, cameraLens: String = "back") {
+        guard settings.jarvisEnabled else {
+            showToast(Self.masterOffMessage)
+            return
+        }
         let lowerSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lens = (cameraLens.lowercased() == "front" || cameraLens.lowercased() == "selfie") ? "front" : "back"
         Task { @MainActor [weak self] in
@@ -935,6 +949,47 @@ final class JarvisOrchestrator: ObservableObject {
         pcLink.publishLocalGlobalConfig(settings: settings)
     }
 
+    /// Device-local Master Power Switch (v6.2.1).
+    /// Persists `settings.jarvisEnabled` locally ONLY (never synced over global mesh config).
+    func setJarvisEnabled(_ enabled: Bool) {
+        let changed = settings.jarvisEnabled != enabled
+        if changed {
+            var next = settings
+            next.jarvisEnabled = enabled
+            settings = next
+            keychain.saveSettings(next)
+        }
+        if !enabled {
+            performMasterPowerOffShutdown()
+            if changed {
+                showToast("J.A.R.V.I.S. is OFF on this device.")
+            }
+        } else {
+            if changed {
+                showToast("J.A.R.V.I.S. is ON.")
+            }
+            if settings.foregroundWakeEnabled
+                && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+                && (!VoiceCaptureEngine.isMicrophonePermissionGranted() || !VoiceCaptureEngine.isSpeechPermissionGranted()) {
+                requestBasePermissions()
+            } else {
+                refreshForegroundWakeMonitor()
+            }
+        }
+    }
+
+    private func performMasterPowerOffShutdown() {
+        voiceCapture.stopMonitor()
+        voiceCapture.cancelActiveCapture()
+        isWakeMonitorActive = false
+        wakeStatusText = ""
+        cancelCurrentTurn()
+        visualOverlayStore.dismissAll()
+        imageCanvasStore.close()
+        webAppStore.close()
+        notesWindowStore.closeWindow()
+    }
+
     func updateSettings(_ mutate: (inout JarvisSettings) -> Void) {
         let prev = settings
         let wasWakeEnabled = prev.foregroundWakeEnabled
@@ -994,7 +1049,9 @@ final class JarvisOrchestrator: ObservableObject {
             }
         }
 
-        if next.foregroundWakeEnabled && !wasWakeEnabled
+        if !next.jarvisEnabled && prev.jarvisEnabled {
+            performMasterPowerOffShutdown()
+        } else if next.jarvisEnabled && next.foregroundWakeEnabled && !wasWakeEnabled
             && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
             && (!VoiceCaptureEngine.isMicrophonePermissionGranted() || !VoiceCaptureEngine.isSpeechPermissionGranted()) {
             requestBasePermissions()
@@ -1004,11 +1061,16 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     func requestBasePermissions() {
+        guard settings.jarvisEnabled else { return }
         Task { @MainActor [weak self] in
             let micGranted = await VoiceCaptureEngine.requestMicrophonePermission()
             let speechGranted = await VoiceCaptureEngine.requestSpeechPermission()
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
             guard let self else { return }
+            guard self.settings.jarvisEnabled else {
+                self.refreshForegroundWakeMonitor()
+                return
+            }
             if !micGranted {
                 self.isWakeMonitorActive = false
                 self.wakeStatusText = "Microphone permission required"
@@ -1030,6 +1092,7 @@ final class JarvisOrchestrator: ObservableObject {
 
     func handleAppBecameActive() {
         refreshForegroundWakeMonitor()
+        guard settings.jarvisEnabled else { return }
         let linkRef = pcLink!
         Task {
             await linkRef.handleForegroundClipboardAutoSync()
@@ -1037,6 +1100,7 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     private func handleInboundIntercom(sender: String, message: String, language: String, speak: Bool) async {
+        guard settings.jarvisEnabled else { return }
         let banner = "Intercom from \(sender): \(message)"
         showToast(banner)
         messages.append(ChatMessage(isUser: false, text: banner))
@@ -1089,7 +1153,7 @@ final class JarvisOrchestrator: ObservableObject {
 
     func refreshForegroundWakeMonitor() {
         guard state == .idle else { return }
-        guard settings.foregroundWakeEnabled else {
+        guard settings.jarvisEnabled, settings.foregroundWakeEnabled else {
             voiceCapture.stopMonitor()
             isWakeMonitorActive = false
             wakeStatusText = ""
@@ -1097,7 +1161,7 @@ final class JarvisOrchestrator: ObservableObject {
         }
         voiceCapture.startMonitor(mode: .wakePhrase(settings.wakePhrase), languageMode: settings.languageMode) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.state == .idle else { return }
+                guard let self, self.settings.jarvisEnabled, self.state == .idle else { return }
                 if self.pcLink.isConnected {
                     let activeRecently = Date().timeIntervalSince(self.lastTurnDate) <= 30.0
                     let won = await self.pcLink.arbitrateWake(
@@ -1105,7 +1169,7 @@ final class JarvisOrchestrator: ObservableObject {
                         screenUnlocked: true,
                         userActiveLast30s: activeRecently
                     )
-                    guard won, self.state == .idle else { return }
+                    guard won, self.settings.jarvisEnabled, self.state == .idle else { return }
                 }
                 self.triggerVoiceSession()
             }
@@ -1126,6 +1190,10 @@ final class JarvisOrchestrator: ObservableObject {
 
     func handleDeepLink(_ url: URL) {
         guard url.scheme?.lowercased() == "jarvis" else { return }
+        guard settings.jarvisEnabled else {
+            showToast(Self.masterOffMessage)
+            return
+        }
         let host = (url.host ?? "").lowercased()
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let q = comps?.queryItems?.first(where: { $0.name == "q" || $0.name == "text" })?.value ?? ""
@@ -1147,6 +1215,10 @@ final class JarvisOrchestrator: ObservableObject {
     }
 
     // MARK: - Instant Cancel & Confirmation Resolution
+
+    func cancelCurrentTurn() {
+        instantVoiceCancel(propagateToPc: false)
+    }
 
     func instantVoiceCancel(propagateToPc: Bool = true) {
         cancelRequested = true
@@ -1380,6 +1452,9 @@ final class JarvisOrchestrator: ObservableObject {
         originDeviceId: String,
         liveCaller: Bool
     ) async -> (Bool, String, [String: Any]?) {
+        guard settings.jarvisEnabled else {
+            return (false, Self.masterOffMessage, nil)
+        }
         let cleanName = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let tool = registry.tool(named: cleanName) else {
             return (false, "Unknown tool '\(cleanName)' on this Apple device. Call mesh_list_remote_tools to inspect available tools.", nil)
@@ -1476,7 +1551,15 @@ final class JarvisOrchestrator: ObservableObject {
 
     // MARK: - Voice & Text Turns
 
+    func startListening() {
+        triggerVoiceSession()
+    }
+
     func triggerVoiceSession() {
+        guard settings.jarvisEnabled else {
+            showToast(Self.masterOffMessage)
+            return
+        }
         if state != .idle {
             instantVoiceCancel(propagateToPc: false)
             return
@@ -1919,6 +2002,12 @@ final class JarvisOrchestrator: ObservableObject {
         resetRemoteSession: Bool = false,
         remoteLiveCaller: Bool = false
     ) async -> String {
+        guard settings.jarvisEnabled else {
+            if !fromPcRelay {
+                showToast(Self.masterOffMessage)
+            }
+            return Self.masterOffMessage
+        }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return "" }
 

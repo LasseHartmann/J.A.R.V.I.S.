@@ -161,6 +161,21 @@ class DirectiveRequest(BaseModel):
     show_overlay: bool = False
 
 
+class CommandRequest(BaseModel):
+    text: str = ""
+    command: str | None = None
+    speak: bool = True
+    show_overlay: bool = False
+
+
+class PowerRequest(BaseModel):
+    enabled: bool
+
+
+class HudVisibleRequest(BaseModel):
+    visible: bool
+
+
 class ConfirmRequest(BaseModel):
     confirm_id: str | None = None
     approved: bool
@@ -341,6 +356,8 @@ class JarvisRuntime:
         self.db = db or JarvisDatabase()
         self.ui_clients: set[WebSocket] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
+        self.hud_visible: bool = False
+        self._hardware_enabled: bool = False
 
         self.sound_fx = StarkSoundEffects(lambda: self.settings_store.current.sound_effects_enabled)
         self.tts_client = GeminiTtsClient()
@@ -532,6 +549,8 @@ class JarvisRuntime:
 
     async def _handle_wake_with_arbitration(self, score: float, peak_rms: float) -> None:
         cur = self.settings_store.current
+        if not cur.jarvis_enabled:
+            return
         claim = WakeClaim(
             device=cur.device_type or "laptop",
             peak_rms=peak_rms,
@@ -591,6 +610,8 @@ class JarvisRuntime:
         from_mesh: bool = False,
         sender_name: str = "",
     ) -> tuple[bool, str, dict[str, Any] | None]:
+        if not self.settings_store.current.jarvis_enabled:
+            return False, "J.A.R.V.I.S. is currently switched OFF.", None
         if from_mesh and tool_name in ("pc_analyze_screen_vision", "pc_list_cameras", "pc_look_with_camera"):
             sender = sender_name or "Mesh Device"
             banner = f"Camera/Screen inspected via Mesh by {sender}"
@@ -620,6 +641,8 @@ class JarvisRuntime:
         live_caller: bool = False,
         return_preview: bool = False,
     ) -> str:
+        if not self.settings_store.current.jarvis_enabled:
+            return "J.A.R.V.I.S. is currently switched OFF."
         if not directive:
             return "Empty directive."
         # Keep the J.A.R.V.I.S. HUD overlay hidden during remote mesh directives so it never
@@ -648,6 +671,8 @@ class JarvisRuntime:
         await self.broadcast_ui({"type": "phone_notification", "app": app_name, "title": title, "text": text})
 
     async def _handle_intercom(self, sender_name: str, message: str, speak: bool = True) -> None:
+        if not self.settings_store.current.jarvis_enabled:
+            return
         clean = (message or "").strip()
         if not clean:
             return
@@ -668,6 +693,8 @@ class JarvisRuntime:
 
     async def execute_quick_action(self, action: str, payload: dict[str, Any]) -> tuple[bool, str]:
         """Handles backward-compatible pc-bridge /action and direct phone relay tool shortcuts."""
+        if not self.settings_store.current.jarvis_enabled:
+            return False, "J.A.R.V.I.S. is currently switched OFF."
         from .tools.base import ToolContext
 
         ctx = ToolContext(
@@ -855,14 +882,59 @@ class JarvisRuntime:
             return True, reply
         return False, f"Unknown PC action '{act}'."
 
+    async def set_power_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Toggles device-local Master Power (ON <-> OFF / Anti-Cheat Safe Standby)."""
+        next_enabled = bool(enabled)
+        updated = self.settings_store.update({"jarvis_enabled": next_enabled})
+
+        if not next_enabled:
+            self.orchestrator.cancel_active_turn()
+            if self.orchestrator.state != "IDLE":
+                await self.orchestrator._set_state("IDLE", "", overlay_visible=False)
+            await asyncio.to_thread(self.wake_service.stop)
+            await asyncio.to_thread(self.cancel_monitor.stop)
+            await self.visual_manager.dismiss(None)
+            await self.image_canvas_manager.close(None)
+            await self.web_app_manager.close(None)
+            await self.notes_manager.close_window()
+            await self.broadcast_ui(
+                {
+                    "type": "power_state",
+                    "enabled": False,
+                    "wake_word_running": False,
+                }
+            )
+            await self.broadcast_ui({"type": "settings", "settings": updated.public_dict()})
+            return {"ok": True, "enabled": False, "wake_word_running": False}
+
+        if self._hardware_enabled:
+            self.cancel_monitor.start()
+            if updated.wake_word_enabled:
+                self.wake_service.resume()
+                self.wake_service.start()
+
+        wake_running = self.wake_service.is_running
+        await self.broadcast_ui(
+            {
+                "type": "power_state",
+                "enabled": True,
+                "wake_word_running": wake_running,
+            }
+        )
+        await self.broadcast_ui({"type": "settings", "settings": updated.public_dict()})
+        return {"ok": True, "enabled": True, "wake_word_running": wake_running}
+
     async def start(self, enable_hardware: bool = True) -> None:
         self.loop = asyncio.get_running_loop()
+        self._hardware_enabled = bool(enable_hardware)
         register_token_usage_sink(self._on_token_usage_event)
         self.phone_hub.publish_self_device(bump_updated_at=False)
         self.orchestrator.start_background_tasks()
         if enable_hardware:
-            self.cancel_monitor.start()
-            self.wake_service.start()
+            if self.settings_store.current.jarvis_enabled:
+                self.cancel_monitor.start()
+                if self.settings_store.current.wake_word_enabled:
+                    self.wake_service.start()
             self.phone_hub.start_mdns(self.settings_store.current.server_port)
             self.phone_hub.connect_known_mesh_hosts()
             self._telemetry_task = asyncio.create_task(self._telemetry_broadcast_loop())
@@ -886,23 +958,35 @@ class JarvisRuntime:
         self.phone_hub.stop_mdns()
         self.db.close()
 
+    async def _maybe_broadcast_telemetry(self) -> bool:
+        """Polls & broadcasts telemetry ONLY when J.A.R.V.I.S. is ON, HUD is visible, and UI clients are connected."""
+        if (
+            not self.settings_store.current.jarvis_enabled
+            or not self.hud_visible
+            or not self.ui_clients
+        ):
+            return False
+        t = await asyncio.to_thread(collect_telemetry)
+        await self.broadcast_ui(
+            {
+                "type": "telemetry",
+                "telemetry": t,
+                "wake_word_running": self.wake_service.is_running,
+            }
+        )
+        return True
+
     async def _telemetry_broadcast_loop(self) -> None:
         tick = 0
         while True:
             try:
                 await asyncio.sleep(5.0)
                 tick += 1
+                if not self.settings_store.current.jarvis_enabled:
+                    continue
                 if tick % 12 == 0:
                     await self.phone_hub.refresh_self_endpoints_if_changed()
-                if self.ui_clients:
-                    t = await asyncio.to_thread(collect_telemetry)
-                    await self.broadcast_ui(
-                        {
-                            "type": "telemetry",
-                            "telemetry": t,
-                            "wake_word_running": self.wake_service.is_running,
-                        }
-                    )
+                await self._maybe_broadcast_telemetry()
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -913,6 +997,8 @@ class JarvisRuntime:
         while True:
             try:
                 await asyncio.sleep(1.2)
+                if not self.settings_store.current.jarvis_enabled:
+                    continue
                 if not self.settings_store.current.live_clipboard_auto_sync:
                     continue
                 if not self.phone_hub.is_phone_connected:
@@ -1000,7 +1086,12 @@ def create_app(
             "phone_connected": runtime.phone_hub.is_phone_connected,
             "mesh_devices_count": len(runtime.phone_hub.list_mesh_devices_with_status()),
             "tools": len(runtime.registry.names()),
-            "desktop_interactive": await asyncio.to_thread(_windows_vision.is_desktop_interactive),
+            "jarvis_enabled": bool(cur.jarvis_enabled),
+            "desktop_interactive": (
+                await asyncio.to_thread(_windows_vision.is_desktop_interactive)
+                if cur.jarvis_enabled
+                else False
+            ),
         }
 
     @app.get("/status")
@@ -1058,12 +1149,17 @@ def create_app(
                 {
                     "type": "init",
                     "state": runtime.orchestrator.state,
+                    "jarvis_enabled": bool(cur_init.jarvis_enabled),
                     "pendingConfirmation": runtime.orchestrator.pending_confirmation_payload,
                     "settings": cur_init.public_dict(),
                     "phone": runtime.phone_hub.phone_status,
                     "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
                     "remote_session": runtime.orchestrator.get_remote_session_state(),
-                    "telemetry": await asyncio.to_thread(collect_telemetry),
+                    "telemetry": (
+                        await asyncio.to_thread(collect_telemetry)
+                        if cur_init.jarvis_enabled
+                        else None
+                    ),
                     "wake_word_running": runtime.wake_service.is_running,
                     "visual_overlays": runtime.visual_manager.active_items(),
                     "visual_can_undo": runtime.visual_manager.can_undo,
@@ -1085,7 +1181,8 @@ def create_app(
                 msg = json.loads(raw)
                 t = msg.get("type")
                 if t == "wake":
-                    await runtime.orchestrator.trigger_voice_session(source=str(msg.get("source") or "ui"))
+                    if runtime.settings_store.current.jarvis_enabled:
+                        await runtime.orchestrator.trigger_voice_session(source=str(msg.get("source") or "ui"))
                 elif t == "cancel":
                     await runtime.orchestrator.instant_voice_cancel("ui_cancel", propagate_remote=True)
                 elif t == "confirm":
@@ -1093,8 +1190,10 @@ def create_app(
                     approved = bool(msg.get("approved"))
                     if not runtime.orchestrator.resolve_confirmation(cid, approved) and cid:
                         asyncio.create_task(runtime.orchestrator.resolve_parked_confirm(str(cid), approved))
-                elif t == "directive":
-                    text = str(msg.get("text") or "").strip()
+                elif t in ("directive", "command"):
+                    if not runtime.settings_store.current.jarvis_enabled:
+                        continue
+                    text = str(msg.get("text") or msg.get("command") or "").strip()
                     if text:
                         asyncio.create_task(
                             runtime.orchestrator.run_text_directive(
@@ -1118,8 +1217,13 @@ def create_app(
             "hostname": socket.gethostname(),
             "lan_ip": detect_lan_ipv4(),
             "state": runtime.orchestrator.state,
+            "jarvis_enabled": bool(cur.jarvis_enabled),
             "settings": cur.public_dict(),
-            "telemetry": await asyncio.to_thread(collect_telemetry),
+            "telemetry": (
+                await asyncio.to_thread(collect_telemetry)
+                if cur.jarvis_enabled
+                else None
+            ),
             "phone": runtime.phone_hub.phone_status,
             "mesh_devices": runtime.phone_hub.list_mesh_devices_with_status(),
             "remote_session": runtime.orchestrator.get_remote_session_state(),
@@ -1295,7 +1399,18 @@ def create_app(
         if not isinstance(patch, dict):
             raise HTTPException(status_code=400, detail="Expected JSON object.")
         # Never overwrite secrets with empty mask unless explicitly cleared via dedicated key
-        updated = runtime.settings_store.update(patch)
+        power_patch_present = "jarvis_enabled" in patch and patch["jarvis_enabled"] is not None
+        power_target = bool(patch.pop("jarvis_enabled")) if power_patch_present else None
+        updated = runtime.settings_store.update(patch) if patch else runtime.settings_store.current
+        if power_patch_present and power_target is not None:
+            await runtime.set_power_enabled(power_target)
+            updated = runtime.settings_store.current
+        elif "wake_word_enabled" in patch and runtime._hardware_enabled and updated.jarvis_enabled:
+            if updated.wake_word_enabled:
+                runtime.wake_service.resume()
+                runtime.wake_service.start()
+            else:
+                await asyncio.to_thread(runtime.wake_service.stop)
         identity_or_local_keys = set(PER_DEVICE_SETTING_KEYS) | {"device_name", "device_type"}
         global_changed = any(k in GLOBAL_CONFIG_KEYS for k in patch.keys())
         local_dev_changed = any(k in identity_or_local_keys for k in patch.keys())
@@ -1321,9 +1436,43 @@ def create_app(
             resp_body["token_usage"] = summary
         return resp_body
 
+    @app.post("/ui/power")
+    async def ui_power(body: PowerRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return await runtime.set_power_enabled(bool(body.enabled))
+
+    @app.post("/ui/hud-visible")
+    async def ui_hud_visible(body: HudVisibleRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        was_visible = runtime.hud_visible
+        runtime.hud_visible = bool(body.visible)
+        telemetry_pushed = False
+        if runtime.hud_visible and not was_visible and runtime.settings_store.current.jarvis_enabled:
+            if runtime.ui_clients:
+                t = await asyncio.to_thread(collect_telemetry)
+                await runtime.broadcast_ui(
+                    {
+                        "type": "telemetry",
+                        "telemetry": t,
+                        "wake_word_running": runtime.wake_service.is_running,
+                    }
+                )
+                telemetry_pushed = True
+        return {
+            "ok": True,
+            "visible": runtime.hud_visible,
+            "telemetry_pushed": telemetry_pushed,
+        }
+
     @app.post("/ui/wake")
     async def ui_wake(request: Request) -> dict[str, Any]:
         _require_localhost(request)
+        if not runtime.settings_store.current.jarvis_enabled:
+            return {
+                "ok": False,
+                "enabled": False,
+                "message": "J.A.R.V.I.S. is currently switched OFF.",
+            }
         await runtime.orchestrator.trigger_voice_session(source="hotkey")
         return {"ok": True}
 
@@ -1910,8 +2059,25 @@ def create_app(
     @app.post("/ui/directive")
     async def ui_directive(body: DirectiveRequest, request: Request) -> dict[str, Any]:
         _require_localhost(request)
+        if not runtime.settings_store.current.jarvis_enabled:
+            msg = "J.A.R.V.I.S. is currently switched OFF."
+            return {"ok": False, "enabled": False, "reply": msg, "message": msg}
         reply = await runtime.orchestrator.run_text_directive(
             body.text, speak=body.speak, show_overlay=body.show_overlay
+        )
+        return {"ok": True, "reply": reply}
+
+    @app.post("/ui/command")
+    async def ui_command(body: CommandRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        if not runtime.settings_store.current.jarvis_enabled:
+            msg = "J.A.R.V.I.S. is currently switched OFF."
+            return {"ok": False, "enabled": False, "reply": msg, "message": msg}
+        cmd_text = (body.text or body.command or "").strip()
+        if not cmd_text:
+            return {"ok": False, "reply": "", "message": "Empty command."}
+        reply = await runtime.orchestrator.run_text_directive(
+            cmd_text, speak=body.speak, show_overlay=body.show_overlay
         )
         return {"ok": True, "reply": reply}
 

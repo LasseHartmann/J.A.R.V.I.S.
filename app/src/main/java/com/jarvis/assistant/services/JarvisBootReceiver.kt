@@ -15,7 +15,7 @@ class JarvisBootReceiver : BroadcastReceiver() {
         ) return
         val app = context.applicationContext as? JarvisApplication ?: return
         val settings = app.container.settingsStore.current()
-        if (settings.wakeWordEnabled) {
+        if (settings.jarvisEnabled && settings.wakeWordEnabled) {
             JarvisWakeWordService.syncWithSettings(context, settings)
         }
         ReminderScheduler.rescheduleAllActive(context, app.container.repository)

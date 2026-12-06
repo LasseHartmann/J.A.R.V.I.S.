@@ -53,6 +53,7 @@ class JarvisNotificationListenerService : NotificationListenerService() {
 
         val app = applicationContext as? JarvisApplication ?: return
         val container = app.container
+        if (!container.settingsStore.current().jarvisEnabled) return
         val extras = sbn.notification?.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()

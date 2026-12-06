@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "6.2.0"
-    assert is_newer_version("6.3.0", "6.2.0") is True
-    assert is_newer_version("7.0.0", "6.2.0") is True
-    assert is_newer_version("6.2.0", "6.2.0") is False
-    assert is_newer_version("6.1.0", "6.2.0") is False
+    assert __version__ == "6.2.1"
+    assert is_newer_version("6.3.0", "6.2.1") is True
+    assert is_newer_version("7.0.0", "6.2.1") is True
+    assert is_newer_version("6.2.1", "6.2.1") is False
+    assert is_newer_version("6.2.0", "6.2.1") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "6.2.0"
-        assert body["build"] == 41
+        assert body["version"] == "6.2.1"
+        assert body["build"] == 42
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -5725,7 +5725,7 @@ async def test_v590_image_canvas_manager_tools_vision_and_rest(
         image_canvas_tools,
     )
 
-    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
+    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
 
     def _make_jpeg(rgb: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
         buf = io.BytesIO()
@@ -6641,7 +6641,7 @@ async def test_v600_phase5_rest_endpoints_persona_and_version(
     from jarvis_win.tools import image_canvas as ic_mod
     from jarvis_win.tools import visual_overlay as vo_mod
 
-    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
+    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
 
     store = SettingsStore(tmp_path / "v600_p5_settings.json")
     store.update({"tts_enabled": False, "sound_effects_enabled": False})
@@ -7003,7 +7003,7 @@ async def test_v610_web_app_presets_sanitization_tools_and_rest(tmp_path: Path) 
         wrap_sandboxed_web_app_html,
     )
 
-    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
+    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
 
     # 1) All 10 built-in presets + aliases + config injection + CSP
     assert len(WEB_APP_PRESET_CATALOG) == 10
@@ -7228,7 +7228,7 @@ async def test_v620_smart_notes_db_crdt_mirror_and_undo(tmp_path: Path) -> None:
     from jarvis_win.config import GLOBAL_CONFIG_KEYS
     from jarvis_win.tools.notes import MAX_NOTE_UNDO_STEPS, NotesManager
 
-    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
+    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
     assert MAX_NOTE_UNDO_STEPS == 20
     assert "notes_auto_show_window" in GLOBAL_CONFIG_KEYS
     assert "notes_mirror_dir" not in GLOBAL_CONFIG_KEYS
@@ -7417,7 +7417,7 @@ async def test_v620_smart_notes_tools_capture_adapt_rest_and_live(
     from jarvis_win.tools.base import ToolContext
     from jarvis_win.tools.notes import NotesManager, notes_tools
 
-    assert __version__ == "6.2.0" and APP_BUILD == 41 and BUILD_NUMBER == 41
+    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
 
     store = SettingsStore(tmp_path / "v620_tools_settings.json")
     store.update({"gemini_api_key": "test-key-v620", "tts_enabled": False, "sound_effects_enabled": False})
@@ -7692,5 +7692,277 @@ async def test_v620_smart_notes_tools_capture_adapt_rest_and_live(
 
         dl = client.delete(f"/notes/{rnid}")
         assert dl.status_code == 200 and dl.json()["ok"] is True
+
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v621_master_power_zero_idle_polling_and_electron_anti_cheat_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.2.1: Device-local Master Power Switch, full overlay/window teardown on OFF, guarded wake/command
+    entrypoints, zero idle Win32 telemetry polling when HUD hidden or OFF, and Electron anti-cheat static checks."""
+    import io
+    import re
+    from PIL import Image
+    from jarvis_win import APP_BUILD, BUILD_NUMBER, __version__
+    from jarvis_win.config import GLOBAL_CONFIG_KEYS
+    from jarvis_win import main as main_mod
+
+    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
+    assert "jarvis_enabled" not in GLOBAL_CONFIG_KEYS
+
+    pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
+    pkg_json = json.loads(pkg_path.read_text(encoding="utf-8"))
+    assert pkg_json["version"] == "6.2.1"
+
+    cfg_path = tmp_path / "v621_power_settings.json"
+    store = SettingsStore(cfg_path)
+    assert store.current.jarvis_enabled is True
+    store.update({"tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v621_power.db")
+
+    # Monkeypatch collect_telemetry to count exact Win32 telemetry invocations
+    telemetry_calls = 0
+    fake_telemetry = {
+        "cpu_pct": 11.0,
+        "cpu_cores": 8,
+        "ram_used_gb": 8.0,
+        "ram_total_gb": 32.0,
+        "ram_pct": 25.0,
+        "disk_free_gb": 200.0,
+        "disk_pct": 40.0,
+        "battery_pct": None,
+        "battery_charging": None,
+        "gpu": None,
+        "active_window": "Test Window",
+        "desktop_interactive": True,
+    }
+
+    def _counting_telemetry() -> dict:
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return dict(fake_telemetry)
+
+    monkeypatch.setattr(main_mod, "collect_telemetry", _counting_telemetry)
+
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        assert rt.hud_visible is False
+        assert rt._hardware_enabled is False
+
+        # 1) Verify /health, /ui/bootstrap, and /ws/ui init expose jarvis_enabled=True
+        h0 = client.get("/health").json()
+        assert h0["jarvis_enabled"] is True
+        b0 = client.get("/ui/bootstrap").json()
+        assert b0["jarvis_enabled"] is True
+        assert b0["settings"]["jarvis_enabled"] is True
+
+        # 2) Seed active visual overlay, floating image canvas, floating web app, and floating notes window
+        await rt.visual_manager.show(
+            {
+                "kind": "draw",
+                "title": "Test Drawing",
+                "shapes": [{"type": "circle", "x": 500, "y": 500, "radius": 80}],
+                "pinned": True,
+            }
+        )
+        assert len(rt.visual_manager.active_items()) == 1
+
+        await rt.image_canvas_manager.create_from_image(
+            Image.new("RGB", (64, 64), (30, 40, 50)),
+            title="Test Canvas",
+            source="screen",
+            source_detail="Primary",
+        )
+        assert len(rt.image_canvas_manager.list_sessions()) == 1
+
+        await rt.web_app_manager.open_preset("timer", config={"minutes": 5})
+        assert len(rt.web_app_manager.list_sessions()) == 1
+
+        await rt.notes_manager.create_note(
+            title="Gaming Checklist", content_md="- Test", open_window=True
+        )
+        assert rt.notes_manager.window_open is True
+
+        # Track whether wake/orchestrator ever gets called while OFF
+        voice_calls: list[str] = []
+        directive_calls: list[str] = []
+
+        async def _fake_trigger_voice(source: str = "hotkey") -> None:
+            voice_calls.append(source)
+
+        async def _fake_run_directive(text: str, **kw) -> str:
+            directive_calls.append(text)
+            return f"ran:{text}"
+
+        monkeypatch.setattr(rt.orchestrator, "trigger_voice_session", _fake_trigger_voice)
+        monkeypatch.setattr(rt.orchestrator, "run_text_directive", _fake_run_directive)
+
+        with client.websocket_connect("/ws/ui") as ui_ws:
+            init_frame = json.loads(ui_ws.receive_text())
+            assert init_frame["type"] == "init"
+            assert init_frame["jarvis_enabled"] is True
+
+            # Reset telemetry count after initial init/bootstrap calls
+            telemetry_calls = 0
+
+            # 3) Zero Idle Win32 Polling: HUD hidden (default False) -> _maybe_broadcast_telemetry skips!
+            assert rt.hud_visible is False
+            ran_hidden = await rt._maybe_broadcast_telemetry()
+            assert ran_hidden is False
+            assert telemetry_calls == 0
+
+            # POST /ui/hud-visible {"visible": true} -> sets hud_visible=True & pushes 1 fresh snapshot!
+            hv_on = client.post("/ui/hud-visible", json={"visible": True})
+            assert hv_on.status_code == 200
+            assert hv_on.json()["visible"] is True
+            assert hv_on.json()["telemetry_pushed"] is True
+            assert rt.hud_visible is True
+            assert telemetry_calls == 1
+            tel_ev = json.loads(ui_ws.receive_text())
+            assert tel_ev["type"] == "telemetry"
+
+            # Visible & enabled -> loop tick polls telemetry normally
+            ran_vis = await rt._maybe_broadcast_telemetry()
+            assert ran_vis is True
+            assert telemetry_calls == 2
+            tel_ev2 = json.loads(ui_ws.receive_text())
+            assert tel_ev2["type"] == "telemetry"
+
+            # Hide HUD to tray -> zero Win32 telemetry polling!
+            hv_off = client.post("/ui/hud-visible", json={"visible": False})
+            assert hv_off.status_code == 200 and hv_off.json()["visible"] is False
+            assert rt.hud_visible is False
+            ran_after_hide = await rt._maybe_broadcast_telemetry()
+            assert ran_after_hide is False
+            assert telemetry_calls == 2
+
+            # Verify _telemetry_broadcast_loop itself makes ZERO collect_telemetry calls when hidden
+            sleep_ticks = 0
+
+            async def _fast_sleep(_sec: float) -> None:
+                nonlocal sleep_ticks
+                sleep_ticks += 1
+                if sleep_ticks > 2:
+                    raise asyncio.CancelledError()
+
+            monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+            await rt._telemetry_broadcast_loop()
+            assert telemetry_calls == 2
+
+            # 4) Master Power OFF via POST /ui/power {"enabled": false}
+            p_off = client.post("/ui/power", json={"enabled": False})
+            assert p_off.status_code == 200
+            p_off_body = p_off.json()
+            assert p_off_body["ok"] is True
+            assert p_off_body["enabled"] is False
+            assert p_off_body["wake_word_running"] is False
+
+            # Persisted on disk & device-local
+            assert store.current.jarvis_enabled is False
+            reloaded = SettingsStore(cfg_path)
+            assert reloaded.current.jarvis_enabled is False
+
+            # All visual overlays, floating canvases, web apps, and notes window closed!
+            assert rt.visual_manager.active_items() == []
+            assert rt.image_canvas_manager.list_sessions() == []
+            assert rt.web_app_manager.list_sessions() == []
+            assert rt.notes_manager.window_open is False
+
+            # Drain WS events until power_state {enabled: False} arrives
+            saw_power_off = False
+            for _ in range(12):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "power_state" and ev.get("enabled") is False:
+                    assert ev.get("wake_word_running") is False
+                    saw_power_off = True
+                    break
+            assert saw_power_off is True
+
+            # Even if HUD becomes visible while OFF, ZERO Win32 telemetry polling executes!
+            hv_while_off = client.post("/ui/hud-visible", json={"visible": True})
+            assert hv_while_off.status_code == 200
+            assert hv_while_off.json()["telemetry_pushed"] is False
+            assert await rt._maybe_broadcast_telemetry() is False
+            assert telemetry_calls == 2
+
+            # /health and /ui/bootstrap report jarvis_enabled=False without running Win32 telemetry
+            assert client.get("/health").json()["jarvis_enabled"] is False
+            boot_off = client.get("/ui/bootstrap").json()
+            assert boot_off["jarvis_enabled"] is False
+            assert boot_off["telemetry"] is None
+            assert telemetry_calls == 2
+
+            # All wake/command/remote entrypoints cleanly blocked while OFF
+            r_wake = client.post("/ui/wake")
+            assert r_wake.status_code == 200
+            assert r_wake.json()["ok"] is False
+            assert "switched OFF" in r_wake.json()["message"]
+
+            r_cmd = client.post("/ui/command", json={"text": "open chrome"})
+            assert r_cmd.status_code == 200
+            assert r_cmd.json()["ok"] is False
+            assert "switched OFF" in r_cmd.json()["reply"]
+
+            r_dir = client.post("/ui/directive", json={"text": "open notepad"})
+            assert r_dir.status_code == 200
+            assert r_dir.json()["ok"] is False
+            assert "switched OFF" in r_dir.json()["reply"]
+
+            await rt._handle_wake_with_arbitration(0.95, 0.25)
+            remote_reply = await rt._handle_remote_directive("open browser")
+            assert "switched OFF" in remote_reply
+            assert voice_calls == []
+            assert directive_calls == []
+
+            # 5) Re-enable cleanly on POST /ui/power {"enabled": true}
+            p_on = client.post("/ui/power", json={"enabled": True})
+            assert p_on.status_code == 200
+            assert p_on.json()["ok"] is True
+            assert p_on.json()["enabled"] is True
+            assert store.current.jarvis_enabled is True
+            assert SettingsStore(cfg_path).current.jarvis_enabled is True
+
+            saw_power_on = False
+            for _ in range(8):
+                ev = json.loads(ui_ws.receive_text())
+                if ev.get("type") == "power_state" and ev.get("enabled") is True:
+                    saw_power_on = True
+                    break
+            assert saw_power_on is True
+
+            # Wake & command work again once switched back ON
+            r_wake_on = client.post("/ui/wake")
+            assert r_wake_on.status_code == 200 and r_wake_on.json()["ok"] is True
+            assert voice_calls == ["hotkey"]
+
+            r_cmd_on = client.post("/ui/command", json={"text": "hello"})
+            assert r_cmd_on.status_code == 200 and r_cmd_on.json()["ok"] is True
+            assert r_cmd_on.json()["reply"] == "ran:hello"
+
+    # 6) Static Anti-Cheat & Process-Tree Teardown assertions on ui/electron/main.ts
+    electron_main_path = Path(__file__).resolve().parents[2] / "ui" / "electron" / "main.ts"
+    electron_src = electron_main_path.read_text(encoding="utf-8")
+
+    when_ready_match = re.search(
+        r"app\.whenReady\(\)\.then\(async \(\) => \{(.*?)\n\}\);", electron_src, re.DOTALL
+    )
+    assert when_ready_match is not None, "Could not locate app.whenReady() block in electron/main.ts"
+    when_ready_body = when_ready_match.group(1)
+    assert "createOverlayWindow(" not in when_ready_body, "overlayWindow must NOT be pre-created at startup!"
+    assert "createVisualOverlayWindow(" not in when_ready_body, "visualOverlayWindow must NOT be pre-created at startup!"
+
+    assert '"screen-saver"' not in electron_src, "Must not use screen-saver alwaysOnTop level!"
+    assert "visibleOnFullScreen" not in electron_src, "Must not set visibleOnFullScreen: true!"
+    assert "function destroyOverlayWindow(" in electron_src
+    assert "function destroyVisualOverlayWindow(" in electron_src
+    assert "win.destroy()" in electron_src
+    assert 'ipcMain.handle("desktop:setPowerEnabled"' in electron_src
+    assert "/ui/hud-visible" in electron_src
+    assert "/ui/power" in electron_src
+    assert "spawnSync" in electron_src
+    assert '"taskkill"' in electron_src and '"/T"' in electron_src and '"/F"' in electron_src
 
     db.close()

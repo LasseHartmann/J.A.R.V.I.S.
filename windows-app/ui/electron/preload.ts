@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld("jarvisDesktop", {
   }) => ipcRenderer.invoke("visualOverlay:state", opts),
   setHotkey: (accelerator: string, enabled: boolean = true) =>
     ipcRenderer.invoke("desktop:setHotkey", { accelerator, enabled }),
+  setPowerEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke("desktop:setPowerEnabled", Boolean(enabled)),
   setAutostart: (enabled: boolean) => ipcRenderer.invoke("desktop:setAutostart", enabled),
   getAutostart: () => ipcRenderer.invoke("desktop:getAutostart"),
   openExternal: (url: string) => ipcRenderer.invoke("desktop:openExternal", url),

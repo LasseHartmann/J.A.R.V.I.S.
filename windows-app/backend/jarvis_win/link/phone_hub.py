@@ -2501,20 +2501,51 @@ class PhoneLinkHub:
                 await self._send_ws(ws, {"type": "heartbeat_ack", "ts_ms": now_ms})
 
         elif mtype == "wake_claim":
-            claim = WakeClaim(
-                device=str(msg.get("device") or "phone"),
-                peak_rms=float(msg.get("peak_rms") or 0.0),
-                screen_unlocked=bool(msg.get("screen_unlocked", False)),
-                user_active_last_30s=bool(msg.get("user_active_last_30s", False)),
-                ts_ms=int(msg.get("ts_ms") or now_ms),
-                device_id=str(msg.get("device_id") or msg.get("from_device_id") or ""),
-            )
-            self._arbitrator.on_peer_claim(claim)
+            if self._settings_store.current.jarvis_enabled:
+                claim = WakeClaim(
+                    device=str(msg.get("device") or "phone"),
+                    peak_rms=float(msg.get("peak_rms") or 0.0),
+                    screen_unlocked=bool(msg.get("screen_unlocked", False)),
+                    user_active_last_30s=bool(msg.get("user_active_last_30s", False)),
+                    ts_ms=int(msg.get("ts_ms") or now_ms),
+                    device_id=str(msg.get("device_id") or msg.get("from_device_id") or ""),
+                )
+                self._arbitrator.on_peer_claim(claim)
             if len(self._companions) > 1 and ttl > 1:
                 fwd = dict(msg)
                 if "ttl" in fwd:
                     fwd["ttl"] = ttl - 1
                 await self._broadcast_companions(fwd, exclude=ws)
+
+        elif mtype in ("wake", "remote_command"):
+            if not self._settings_store.current.jarvis_enabled:
+                rid = str(msg.get("request_id") or "")
+                if rid:
+                    reply_to = str(msg.get("from_device_id") or "")
+                    res_msg: dict[str, Any] = {
+                        "type": "relay_result",
+                        "request_id": rid,
+                        "success": False,
+                        "output": "J.A.R.V.I.S. is currently switched OFF.",
+                    }
+                    if reply_to:
+                        res_msg = self._wrap_envelope(res_msg, to_device_id=reply_to, ttl=3)
+                    await self._send_ws(ws, res_msg)
+                return
+            if mtype == "remote_command":
+                cmd_text = str(msg.get("directive") or msg.get("command") or msg.get("text") or "").strip()
+                rid = str(msg.get("request_id") or "")
+                reply_to = str(msg.get("from_device_id") or "")
+                if cmd_text:
+                    asyncio.create_task(
+                        self._execute_inbound_phone_relay(
+                            ws,
+                            rid,
+                            "run_directive",
+                            {"directive": cmd_text, "_from_mesh": True},
+                            reply_to=reply_to,
+                        )
+                    )
 
         elif mtype == "intercom":
             intercom_msg = str(msg.get("message") or "").strip()
@@ -2537,8 +2568,8 @@ class PhoneLinkHub:
                 fwd = dict(msg)
                 fwd["ttl"] = ttl - 1
                 await self._broadcast_companions(fwd, exclude=ws)
-            # Strictly respect opt-in live_clipboard_auto_sync (OFF by default!)
-            if self._settings_store.current.live_clipboard_auto_sync:
+            # Strictly respect master power switch & opt-in live_clipboard_auto_sync (OFF by default!)
+            if self._settings_store.current.jarvis_enabled and self._settings_store.current.live_clipboard_auto_sync:
                 clip_txt = str(msg.get("text") or "")[:8000]
                 if clip_txt:
                     digest = str(msg.get("sha256") or compute_clipboard_sha256(clip_txt))

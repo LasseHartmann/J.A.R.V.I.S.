@@ -179,6 +179,7 @@ export interface JarvisSettings {
   show_overlay_captions: boolean;
   continuous_conversation: boolean;
   language_mode: string;
+  jarvis_enabled?: boolean;
   wake_word_enabled: boolean;
   wake_word_model: string;
   voiceprint_lock_enabled: boolean;
@@ -592,6 +593,7 @@ declare global {
         interactive?: boolean;
       }) => Promise<void>;
       setHotkey: (accelerator: string, enabled?: boolean) => Promise<boolean>;
+      setPowerEnabled: (enabled: boolean) => Promise<boolean>;
       setAutostart: (enabled: boolean) => Promise<boolean>;
       getAutostart: () => Promise<boolean>;
       openExternal: (url: string) => Promise<void>;

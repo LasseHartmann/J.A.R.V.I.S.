@@ -109,6 +109,12 @@ class JarvisWakeWordService : Service() {
 
         val currentSettings = (applicationContext as? JarvisApplication)?.container?.settingsStore?.current()
             ?: JarvisSettings()
+        if (!currentSettings.jarvisEnabled || !currentSettings.wakeWordEnabled) {
+            Log.i(TAG, "J.A.R.V.I.S. powered off or wake-word disabled — stopping JarvisWakeWordService")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val startedFg = promoteToForeground(currentSettings)
         if (!startedFg) {
             stopSelf()
@@ -185,7 +191,7 @@ class JarvisWakeWordService : Service() {
             ) { settings, jarvisBusy, isScreenOn ->
                 Triple(settings, jarvisBusy, isScreenOn)
             }.collectLatest { (settings, jarvisBusy, isScreenOn) ->
-                if (!settings.wakeWordEnabled) {
+                if (!settings.jarvisEnabled || !settings.wakeWordEnabled) {
                     stopAudioLoop()
                     stopSelf()
                     return@collectLatest
@@ -324,6 +330,11 @@ class JarvisWakeWordService : Service() {
                             if (now - lastTriggerMs >= TRIGGER_COOLDOWN_MS) {
                                 // Optional on-device biometric Voiceprint Lock check
                                 val latestSettings = settingsStore?.current()
+                                if (latestSettings != null && !latestSettings.jarvisEnabled) {
+                                    releaseRecorderQuietly(recorder)
+                                    stopSelf()
+                                    return@launch
+                                }
                                 val voiceprintPassed = verifyVoiceprintIfEnabled(
                                     settings = latestSettings,
                                     ringBuffer = ringBuffer,
@@ -556,9 +567,16 @@ class JarvisWakeWordService : Service() {
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
 
+        fun stop(context: Context) {
+            val appCtx = context.applicationContext
+            runCatching {
+                appCtx.stopService(Intent(appCtx, JarvisWakeWordService::class.java))
+            }
+        }
+
         fun syncWithSettings(context: Context, settings: JarvisSettings) {
             val appCtx = context.applicationContext
-            if (settings.wakeWordEnabled && hasMicrophonePermission(appCtx)) {
+            if (settings.jarvisEnabled && settings.wakeWordEnabled && hasMicrophonePermission(appCtx)) {
                 runCatching {
                     val intent = Intent(appCtx, JarvisWakeWordService::class.java)
                     ContextCompat.startForegroundService(appCtx, intent)
@@ -566,9 +584,7 @@ class JarvisWakeWordService : Service() {
                     Log.w(TAG, "Unable to start JarvisWakeWordService right now: ${err.message}")
                 }
             } else {
-                runCatching {
-                    appCtx.stopService(Intent(appCtx, JarvisWakeWordService::class.java))
-                }
+                stop(appCtx)
             }
         }
     }

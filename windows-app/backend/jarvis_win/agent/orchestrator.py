@@ -583,6 +583,8 @@ class JarvisOrchestrator:
 
     async def trigger_voice_session(self, source: str = "hotkey") -> None:
         """Wakes the 3D orb, listens with VAD, and processes a spoken request."""
+        if not self._settings_store.current.jarvis_enabled:
+            return
         if self._active_task and not self._active_task.done():
             # Barge-in: cancel ongoing speech/turn and start listening fresh
             self.cancel_active_turn()
@@ -627,6 +629,8 @@ class JarvisOrchestrator:
         return_preview: bool = False,
     ) -> str:
         """Processes a typed directive from the HUD, phone relay, or protocol."""
+        if not self._settings_store.current.jarvis_enabled:
+            return "J.A.R.V.I.S. is currently switched OFF."
         clean = text.strip()
         if not clean:
             return ""
@@ -1738,6 +1742,8 @@ class JarvisOrchestrator:
         while True:
             try:
                 await asyncio.sleep(15.0)
+                if not self._settings_store.current.jarvis_enabled:
+                    continue
                 now_ms = int(time.time() * 1000)
                 for rem in self._db.list_reminders(active_only=True):
                     if int(rem.get("dismissed_at_ms") or 0) > 0:

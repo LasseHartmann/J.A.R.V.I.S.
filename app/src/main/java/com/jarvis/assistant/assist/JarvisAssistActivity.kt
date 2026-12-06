@@ -22,6 +22,14 @@ class JarvisAssistActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val container = (application as JarvisApplication).container
+        if (!container.settingsStore.current().jarvisEnabled) {
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+            return
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         window.statusBarColor = Color.TRANSPARENT
@@ -52,6 +60,13 @@ class JarvisAssistActivity : ComponentActivity() {
 
     private fun startNewSession(view: StarkAssistOverlayView) {
         val container = (application as JarvisApplication).container
+        if (!container.settingsStore.current().jarvisEnabled) {
+            applyFrostedBlur(enabled = false)
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+            return
+        }
         val ctrl = JarvisAssistController(
             context = this,
             container = container,

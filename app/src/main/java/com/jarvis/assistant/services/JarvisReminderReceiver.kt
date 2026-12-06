@@ -131,6 +131,7 @@ class JarvisReminderReceiver : BroadcastReceiver() {
         }
 
         val settings = container.settingsStore.current()
+        if (!settings.jarvisEnabled) return
         if (isBriefing) {
             // Execute a real live Morning Briefing (weather + calendar + notifications + battery)
             container.taskCoordinator.submitSpokenDirective(

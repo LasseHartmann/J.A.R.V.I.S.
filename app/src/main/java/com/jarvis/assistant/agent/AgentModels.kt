@@ -492,6 +492,7 @@ data class JarvisNote(
 }
 
 data class JarvisSettings(
+    val jarvisEnabled: Boolean = true,
     val provider: AiProvider = AiProvider.GEMINI,
     val geminiApiKey: String = "",
     val geminiModel: String = AiProvider.GEMINI.defaultModel,

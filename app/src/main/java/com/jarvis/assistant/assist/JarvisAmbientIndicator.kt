@@ -222,15 +222,19 @@ class JarvisAmbientIndicator(
                 settingsStore.settings,
                 previewOverride
             ) { core, (anyTaskRunning, remoteProg), speakingNow, settings, override ->
-                val resolved = override ?: AmbientPillStateResolver.resolve(
-                    overlayVisible = core.overlayVisible,
-                    orchestratorState = core.state,
-                    statusDetail = core.detail,
-                    isListening = core.isListening,
-                    isSpeakingHeadless = core.isSpeakingHeadless && speakingNow,
-                    isAnyTaskRunning = anyTaskRunning,
-                    remoteProgressLabel = remoteProg
-                )
+                val resolved = if (!settings.jarvisEnabled) {
+                    AmbientPillSnapshot(visible = false)
+                } else {
+                    override ?: AmbientPillStateResolver.resolve(
+                        overlayVisible = core.overlayVisible,
+                        orchestratorState = core.state,
+                        statusDetail = core.detail,
+                        isListening = core.isListening,
+                        isSpeakingHeadless = core.isSpeakingHeadless && speakingNow,
+                        isAnyTaskRunning = anyTaskRunning,
+                        remoteProgressLabel = remoteProg
+                    )
+                }
                 resolved to settings.hudColorTheme
             }.collectLatest { (snapshot, theme) ->
                 applySnapshot(snapshot, theme)

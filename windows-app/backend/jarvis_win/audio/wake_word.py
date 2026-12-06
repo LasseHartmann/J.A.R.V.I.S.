@@ -453,7 +453,11 @@ class WakeWordService:
             return
         while not self._stop_event.is_set():
             settings = self._get_settings()
-            if not getattr(settings, "wake_word_enabled", True) or self._paused.is_set():
+            if (
+                not getattr(settings, "jarvis_enabled", True)
+                or not getattr(settings, "wake_word_enabled", True)
+                or self._paused.is_set()
+            ):
                 self._running = False
                 time.sleep(0.15)
                 continue
@@ -469,7 +473,11 @@ class WakeWordService:
                     self._running = True
                     while not self._stop_event.is_set():
                         settings = self._get_settings()
-                        if not getattr(settings, "wake_word_enabled", True) or self._paused.is_set():
+                        if (
+                            not getattr(settings, "jarvis_enabled", True)
+                            or not getattr(settings, "wake_word_enabled", True)
+                            or self._paused.is_set()
+                        ):
                             break
                         wanted_model = getattr(settings, "wake_word_model", "HEY_JARVIS")
                         if wanted_model != self._active_model_key:

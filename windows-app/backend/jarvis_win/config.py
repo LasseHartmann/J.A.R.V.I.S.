@@ -304,6 +304,7 @@ class JarvisWinSettings:
     continuous_conversation: bool = True
     auto_dismiss_after_reply: bool = True
     language_mode: str = "BILINGUAL_EN_DE"
+    jarvis_enabled: bool = True  # Device-local master power switch (Anti-Cheat / Gaming Safe OFF standby)
     wake_word_enabled: bool = True
     wake_word_model: str = "HEY_JARVIS"
     voiceprint_lock_enabled: bool = False
@@ -447,7 +448,7 @@ class SettingsStore:
                 if k == "thinking_level":
                     norm = str(v).strip().upper()
                     v = norm if norm in THINKING_LEVELS else "MINIMAL"
-                elif k in ("auto_escalate_strong_model", "live_voice_mode_enabled", "notes_auto_show_window"):
+                elif k in ("jarvis_enabled", "auto_escalate_strong_model", "live_voice_mode_enabled", "notes_auto_show_window"):
                     v = bool(v)
                 elif k == "notes_mirror_dir":
                     v = str(v).strip()

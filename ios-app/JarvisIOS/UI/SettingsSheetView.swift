@@ -27,6 +27,30 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             List {
+                // 0. Device-Local Master Power Switch (v6.2.1)
+                Section {
+                    Toggle(isOn: masterPowerBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("J.A.R.V.I.S. Master Power")
+                                .font(.body.weight(.semibold))
+                            Text(
+                                orchestrator.settings.jarvisEnabled
+                                    ? "Active on this device"
+                                    : "Off — mic, wake phrase & floating windows stopped"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(
+                                orchestrator.settings.jarvisEnabled
+                                    ? Color(red: 0.20, green: 0.83, blue: 0.60)
+                                    : Color(red: 0.94, green: 0.36, blue: 0.36)
+                            )
+                        }
+                    }
+                    .tint(Color(red: 0.20, green: 0.83, blue: 0.60))
+                } footer: {
+                    Text("Device-local only — turning J.A.R.V.I.S. off here never turns off other devices in your mesh.")
+                }
+
                 // 1. Unified N-Device Mesh Manager
                 Section {
                     // Pinned "This Device" card
@@ -151,7 +175,7 @@ struct SettingsSheetView: View {
 
                                     Text(dev.online ? "Online" : "Offline")
                                         .font(.caption2.weight(.medium))
-                                        .foregroundStyle(dev.online ? .green : .secondary)
+                                        .foregroundStyle(dev.online ? Color.green : Color.secondary)
 
                                     Image(systemName: "chevron.right")
                                         .font(.caption2)
@@ -428,7 +452,11 @@ struct SettingsSheetView: View {
                             Spacer()
                             Text(wakeMicStatusLabel)
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(orchestrator.isWakeMonitorActive ? .green : .orange)
+                                .foregroundStyle(
+                                    orchestrator.isWakeMonitorActive
+                                        ? Color.green
+                                        : (orchestrator.settings.jarvisEnabled ? Color.orange : Color.secondary)
+                                )
                                 .multilineTextAlignment(.trailing)
                         }
                         if !orchestrator.isWakeMonitorActive {
@@ -624,7 +652,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.2.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.2.1"
     }
 
     private var activeVoiceEngineLabel: String {
@@ -666,12 +694,24 @@ struct SettingsSheetView: View {
     }
 
     private var wakeMicStatusLabel: String {
+        if !orchestrator.settings.jarvisEnabled {
+            return "Off (Master Power Off)"
+        }
         if !orchestrator.wakeStatusText.isEmpty {
             return orchestrator.wakeStatusText
         }
         return orchestrator.isWakeMonitorActive
             ? "Listening for \"\(orchestrator.settings.wakePhrase.displayName)\""
             : "Standby"
+    }
+
+    private var masterPowerBinding: Binding<Bool> {
+        Binding(
+            get: { orchestrator.settings.jarvisEnabled },
+            set: { (newVal: Bool) in
+                orchestrator.setJarvisEnabled(newVal)
+            }
+        )
     }
 
     private var englishVoiceBinding: Binding<VoiceProfile> {
@@ -781,7 +821,7 @@ private struct MeshDeviceEditorSheet: View {
                             .frame(width: 9, height: 9)
                         Text(device.online ? "Online" : "Offline (changes sync automatically on reconnect)")
                             .font(.caption)
-                            .foregroundStyle(device.online ? .green : .secondary)
+                            .foregroundStyle(device.online ? Color.green : Color.secondary)
                     }
                     HStack {
                         Text("Platform")
@@ -1162,11 +1202,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.2.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.2.1"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "41"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "42"
     }
 
     private var costCurrencyBinding: Binding<CostCurrency> {

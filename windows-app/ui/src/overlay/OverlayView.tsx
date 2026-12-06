@@ -57,6 +57,13 @@ export const OverlayView: React.FC = () => {
             } else {
               void window.jarvisDesktop?.setOverlayVisible(true, st === "EXECUTING");
             }
+          } else if (msg.type === "power_state") {
+            if (msg.enabled === false) {
+              setState("IDLE");
+              setCaption("");
+              setPendingConfirm(null);
+              void window.jarvisDesktop?.setOverlayVisible(false, false);
+            }
           } else if (msg.type === "rms") {
             setRms(Number(msg.level || 0));
           }

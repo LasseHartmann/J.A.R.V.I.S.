@@ -150,6 +150,7 @@ class SecureSettingsStore(context: Context) {
         }
 
         return JarvisSettings(
+            jarvisEnabled = prefs.getBoolean(KEY_JARVIS_ENABLED, true),
             provider = provider,
             geminiApiKey = decryptSecret(prefs.getString(KEY_GEMINI_API_KEY, "") ?: ""),
             geminiModel = GeminiModel.fromApiId(prefs.getString(KEY_GEMINI_MODEL, GeminiModel.HYDROGEN.apiId)).apiId,
@@ -217,6 +218,7 @@ class SecureSettingsStore(context: Context) {
         val safeMeshSecret = s.meshSecret.trim().ifBlank { MeshCrypto.generateMeshSecret() }
 
         prefs.edit()
+            .putBoolean(KEY_JARVIS_ENABLED, s.jarvisEnabled)
             .putString(KEY_PROVIDER, s.provider.name)
             .putString(KEY_GEMINI_API_KEY, encryptSecret(s.geminiApiKey.trim()))
             .putString(KEY_GEMINI_MODEL, s.geminiModel.trim().ifBlank { AiProvider.GEMINI.defaultModel })
@@ -339,6 +341,7 @@ class SecureSettingsStore(context: Context) {
         private const val ENC_PREFIX = "enc_v1:"
         private const val PLAIN_PREFIX = "b64_v1:"
 
+        const val KEY_JARVIS_ENABLED = "jarvis_enabled"
         private const val KEY_PROVIDER = "provider"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_GEMINI_MODEL = "gemini_model"

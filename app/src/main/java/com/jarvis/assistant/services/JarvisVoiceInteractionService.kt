@@ -52,6 +52,11 @@ class JarvisVoiceInteractionService : VoiceInteractionService() {
             initialCommand: String? = null,
             languageHint: String? = null
         ) {
+            val app = context.applicationContext as? JarvisApplication
+            if (app != null && !app.container.settingsStore.current().jarvisEnabled) {
+                Log.i(TAG, "Ignoring triggerAssistantPopup because J.A.R.V.I.S. is powered off")
+                return
+            }
             mainHandler.post {
                 val svc = activeInstance
                 if (svc != null) {

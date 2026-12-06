@@ -289,7 +289,7 @@ class JarvisTaskCoordinator(
 
     fun speakRemoteReply(reply: String, language: SpokenLanguage) {
         val s = settingsStore.current()
-        if (!s.ttsEnabled || reply.isBlank()) return
+        if (!s.jarvisEnabled || !s.ttsEnabled || reply.isBlank()) return
         appScope.launch {
             _headlessSpeechActive.value = true
             voiceEngine.speak(
@@ -846,6 +846,32 @@ class JarvisTaskCoordinator(
         orchestrator.abortCurrentTask()
         activeTaskJob?.cancel()
         activeTaskJob = null
+    }
+
+    /**
+     * Immediately halts all active voice sessions, TTS playback, STT listening,
+     * pending confirmation prompts, and any visible assist overlay when Master Power is switched OFF.
+     */
+    fun cancelAllForPowerOff() {
+        geminiLiveClient.stop()
+        voiceEngine.stopCancelMonitor()
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        twoPhaseBannerExpiryJob?.cancel()
+        twoPhaseBannerExpiryJob = null
+        _remoteConfirmBanner.value = null
+        pendingRemoteConfirmDeferred?.let { deferred ->
+            if (!deferred.isCompleted) deferred.complete(false)
+        }
+        pendingRemoteConfirmDeferred = null
+        abortActiveTask()
+        orchestrator.resetToIdle()
+        val ov = activeOverlay
+        if (ov != null) {
+            appScope.launch {
+                runCatching { ov.onDirectiveAborted() }
+            }
+        }
     }
 
     fun triggerInstantVoiceCancel(fromRemote: Boolean = false) {

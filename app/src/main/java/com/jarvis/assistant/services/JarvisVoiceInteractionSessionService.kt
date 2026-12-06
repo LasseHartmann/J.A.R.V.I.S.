@@ -38,10 +38,15 @@ class JarvisVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        val app = context.applicationContext as? JarvisApplication ?: return
+        if (!app.container.settingsStore.current().jarvisEnabled) {
+            applyFrostedBlur(enabled = false)
+            hide()
+            return
+        }
         configureFullBleedWindow()
 
         val view = overlayView ?: return
-        val app = context.applicationContext as? JarvisApplication ?: return
 
         controller?.detachOverlayOnly()
         controller = JarvisAssistController(

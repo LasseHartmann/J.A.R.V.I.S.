@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.2.0")
+        XCTAssertEqual(devRec.appVersion, "6.2.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.2.0")
+        XCTAssertEqual(devRec.appVersion, "6.2.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5207,8 +5207,139 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.2.0")
+        XCTAssertEqual(devRec.appVersion, "6.2.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
+    }
+
+    // MARK: - v6.2.1 (Build 42) Master Power Off Switch Tests
+
+    func testV621MasterPowerOffSwitchDeviceLocalAndSemver() async throws {
+        // 1. Default jarvisEnabled == true & backward-compatible Codable decode
+        let defaultSettings = JarvisSettings()
+        XCTAssertTrue(defaultSettings.jarvisEnabled)
+
+        let legacyJson = Data("{\"userTitle\":\"Chief\",\"foregroundWakeEnabled\":true}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertEqual(decodedLegacy.userTitle, "Chief")
+        XCTAssertTrue(decodedLegacy.jarvisEnabled)
+
+        var offSettings = JarvisSettings()
+        offSettings.jarvisEnabled = false
+        offSettings.foregroundWakeEnabled = false
+        let encodedOff = try JSONEncoder().encode(offSettings)
+        let decodedOff = try JSONDecoder().decode(JarvisSettings.self, from: encodedOff)
+        XCTAssertFalse(decodedOff.jarvisEnabled)
+
+        // 2. Strictly device-local: excluded from CryptoBootstrap global mesh config export & preserved across remote global config sync
+        let suite = "com.jarvis.tests.v621power.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let keychain = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v621powersvc.\(UUID().uuidString)")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v621_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = JarvisStore(fileURL: tmpDir.appendingPathComponent("store.json"))
+
+        let globalPlaintext = CryptoBootstrap.buildGlobalConfigPlaintext(settings: offSettings, keychain: keychain)
+        XCTAssertNil(globalPlaintext["jarvis_enabled"])
+        XCTAssertNil(globalPlaintext["jarvisEnabled"])
+
+        let meshSecret = CryptoBootstrap.generateEphemeralKeyBase64Url()
+        keychain.setSecret(.meshSecret, value: meshSecret)
+        keychain.saveSettings(offSettings)
+
+        var remoteGlobalSettings = JarvisSettings()
+        remoteGlobalSettings.jarvisEnabled = true
+        remoteGlobalSettings.userTitle = "Commander"
+        let encryptedRemoteGlobal = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: meshSecret,
+            settings: remoteGlobalSettings,
+            keychain: keychain,
+            updatedAtMs: 5_000
+        )
+        let link = PcLinkClient(keychain: keychain, store: store, soundFX: StarkSoundEffects { false })
+        link.applyRemoteGlobalConfig(encryptedRemoteGlobal)
+        let afterGlobalSync = keychain.loadSettings()
+        XCTAssertEqual(afterGlobalSync.userTitle, "Commander")
+        XCTAssertFalse(afterGlobalSync.jarvisEnabled)
+
+        // 3. Orchestrator setJarvisEnabled(false) stops captures, closes all floating windows, and guards summons/directives
+        defer { TokenUsageTracker.registerSink(nil) }
+        keychain.saveSettings(JarvisSettings())
+        let orchestrator = await JarvisOrchestrator(keychain: keychain, store: store)
+        await MainActor.run {
+            orchestrator.updateSettings { cfg in
+                cfg.foregroundWakeEnabled = false
+                cfg.jarvisEnabled = true
+            }
+            orchestrator.visualOverlayStore.show(
+                VisualOverlayItem(kind: .projection, title: "Demo Overlay", html: "<p>Hi</p>")
+            )
+            _ = orchestrator.imageCanvasStore.openImage(
+                ImageCanvasEngine.makeBlankCanvasImage(width: 64, height: 64),
+                title: "Canvas",
+                source: "screen"
+            )
+            _ = orchestrator.webAppStore.openPreset(preset: "pomodoro")
+            _ = orchestrator.notesWindowStore.createNote(
+                title: "Session Note",
+                contentMd: "- [ ] Item",
+                notebook: "Inbox",
+                tags: [],
+                showWindow: true
+            )
+        }
+
+        let overlayCountBefore = await MainActor.run { orchestrator.visualOverlayStore.activeOverlays.count }
+        let canvasOpenBefore = await MainActor.run { orchestrator.imageCanvasStore.session != nil }
+        let webAppOpenBefore = await MainActor.run { orchestrator.webAppStore.session != nil }
+        let notesOpenBefore = await MainActor.run { orchestrator.notesWindowStore.isWindowOpen }
+        XCTAssertEqual(overlayCountBefore, 1)
+        XCTAssertTrue(canvasOpenBefore)
+        XCTAssertTrue(webAppOpenBefore)
+        XCTAssertTrue(notesOpenBefore)
+
+        await MainActor.run {
+            orchestrator.setJarvisEnabled(false)
+        }
+
+        let enabledAfterOff = await MainActor.run { orchestrator.settings.jarvisEnabled }
+        let overlayCountAfter = await MainActor.run { orchestrator.visualOverlayStore.activeOverlays.count }
+        let canvasOpenAfter = await MainActor.run { orchestrator.imageCanvasStore.session != nil }
+        let webAppOpenAfter = await MainActor.run { orchestrator.webAppStore.session != nil }
+        let notesOpenAfter = await MainActor.run { orchestrator.notesWindowStore.isWindowOpen }
+        let wakeActiveAfter = await MainActor.run { orchestrator.isWakeMonitorActive }
+        XCTAssertFalse(enabledAfterOff)
+        XCTAssertFalse(keychain.loadSettings().jarvisEnabled)
+        XCTAssertEqual(overlayCountAfter, 0)
+        XCTAssertFalse(canvasOpenAfter)
+        XCTAssertFalse(webAppOpenAfter)
+        XCTAssertFalse(notesOpenAfter)
+        XCTAssertFalse(wakeActiveAfter)
+
+        await MainActor.run {
+            orchestrator.startListening()
+        }
+        let stateWhileOff = await MainActor.run { orchestrator.state }
+        let toastWhileOff = await MainActor.run { orchestrator.toastMessage }
+        XCTAssertEqual(stateWhileOff, .idle)
+        XCTAssertEqual(toastWhileOff, JarvisOrchestrator.masterOffMessage)
+
+        let directiveReplyWhileOff = await orchestrator.runTextDirective("What time is it?", speak: false)
+        XCTAssertEqual(directiveReplyWhileOff, JarvisOrchestrator.masterOffMessage)
+
+        await MainActor.run {
+            orchestrator.setJarvisEnabled(true)
+        }
+        let enabledAfterOn = await MainActor.run { orchestrator.settings.jarvisEnabled }
+        XCTAssertTrue(enabledAfterOn)
+        XCTAssertTrue(keychain.loadSettings().jarvisEnabled)
+
+        // 4. Semver & MeshDeviceRecord default appVersion 6.2.1
+        let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.2.1")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
 }

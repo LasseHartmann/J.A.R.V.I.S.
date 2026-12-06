@@ -2300,6 +2300,8 @@ class JarvisVisualOverlayManager(
         }
     }
 
+    fun dismissAll(): Int = clearAll()
+
     fun clearAll(): Int {
         synchronized(lock) {
             val before = _activeOverlays.value

@@ -3826,6 +3826,10 @@ final class VisualOverlayStore: ObservableObject {
         activeOverlays.removeAll()
     }
 
+    func dismissAll() {
+        clearAll()
+    }
+
     private func archiveLatestDraw(from items: [VisualOverlayItem]) {
         if let latest = items.last(where: { $0.kind == .draw && !$0.shapes.isEmpty }) {
             lastArchivedDrawOverlay = latest
