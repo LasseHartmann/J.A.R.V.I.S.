@@ -843,7 +843,7 @@ struct StarkStreamingStatusBadge: View {
 
     @State private var isPulsing: Bool = false
 
-    static func displayLabel(for status: String) -> String {
+    nonisolated static func displayLabel(for status: String) -> String {
         switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "scanning": return "Scanning…"
         case "drawing": return "Drawing…"
@@ -1281,14 +1281,9 @@ private struct DrawAnnotationOverlay: View {
         ZStack(alignment: .topLeading) {
             if canvasSize.width > 1.0 && canvasSize.height > 1.0 {
                 ForEach(indexed) { (row: IndexedDrawShape) in
-                    let delaySec: Double
-                    if row.shape.delayMs > 0 {
-                        delaySec = Double(row.shape.delayMs) / 1000.0
-                    } else if !item.streamingStatus.isEmpty {
-                        delaySec = 0.0
-                    } else {
-                        delaySec = min(1.2, Double(row.index) * 0.09)
-                    }
+                    let delaySec: Double = row.shape.delayMs > 0
+                        ? (Double(row.shape.delayMs) / 1000.0)
+                        : (!item.streamingStatus.isEmpty ? 0.0 : min(1.2, Double(row.index) * 0.09))
                     let linearT = max(0.0, min(1.0, (ageSec - delaySec) / 0.50))
                     let inv = 1.0 - linearT
                     let reveal = 1.0 - (inv * inv * inv)
