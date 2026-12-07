@@ -1700,28 +1700,40 @@ class ImageCanvasManager(
         return created
     }
 
+    private var hyperIslandPrimaryFlow: StateFlow<Boolean> = MutableStateFlow(false)
+
+    fun bindHyperIslandPrimary(flow: StateFlow<Boolean>) {
+        hyperIslandPrimaryFlow = flow
+    }
+
     private fun startObserving(scope: CoroutineScope) {
         renderJob?.cancel()
         val themeFlow = settingsStore?.settings
         renderJob = scope.launch {
             if (themeFlow != null) {
-                combine(activeCanvas, themeFlow) { snap, settings ->
-                    snap to settings.hudColorTheme
-                }.collectLatest { (snap, theme) ->
-                    renderWindow(snap, theme)
+                combine(activeCanvas, themeFlow, hyperIslandPrimaryFlow) { snap, settings, islandPrimary ->
+                    Triple(snap, settings.hudColorTheme, islandPrimary)
+                }.collectLatest { (snap, theme, islandPrimary) ->
+                    renderWindow(snap, theme, hyperIslandPrimary = islandPrimary)
                 }
             } else {
-                activeCanvas.collectLatest { snap ->
-                    renderWindow(snap, HudColorTheme.JARVIS_AMBER)
+                combine(activeCanvas, hyperIslandPrimaryFlow) { snap, islandPrimary ->
+                    snap to islandPrimary
+                }.collectLatest { (snap, islandPrimary) ->
+                    renderWindow(snap, HudColorTheme.JARVIS_AMBER, hyperIslandPrimary = islandPrimary)
                 }
             }
         }
     }
 
-    private fun renderWindow(snap: ImageCanvasSnapshot?, theme: HudColorTheme) {
+    private fun renderWindow(
+        snap: ImageCanvasSnapshot?,
+        theme: HudColorTheme,
+        hyperIslandPrimary: Boolean = false
+    ) {
         val ctx = hostContext ?: return
         val wm = hostWindowManager ?: return
-        if (snap == null || !snap.visible) {
+        if (snap == null || !snap.visible || (snap.minimized && hyperIslandPrimary)) {
             detachWindowView()
             return
         }
@@ -1743,7 +1755,7 @@ class ImageCanvasManager(
             view.alpha = 1f
             view.visibility = View.VISIBLE
         }
-        view.renderSnapshot(snap, theme)
+        view.renderSnapshot(snap, theme, suppressStreamingBadge = hyperIslandPrimary)
     }
 
     private fun ensureWindowAttached(
@@ -2376,7 +2388,11 @@ class JarvisImageCanvasWindowView(
         } else base
     }
 
-    fun renderSnapshot(snap: ImageCanvasSnapshot, theme: HudColorTheme) {
+    fun renderSnapshot(
+        snap: ImageCanvasSnapshot,
+        theme: HudColorTheme,
+        suppressStreamingBadge: Boolean = false
+    ) {
         currentSnapshot = snap
         currentTheme = theme
 
@@ -2401,7 +2417,7 @@ class JarvisImageCanvasWindowView(
             "refining" -> "Refining…"
             else -> ""
         }
-        if (streamLabel.isNotEmpty()) {
+        if (streamLabel.isNotEmpty() && !suppressStreamingBadge) {
             streamingBadgeBg.setColor(ImageCanvasEngine.withAlpha(accent, 68))
             streamingBadgeBg.setStroke((0.9f * density).roundToInt().coerceAtLeast(1), ImageCanvasEngine.withAlpha(accent, 215))
             streamingBadgeView.setTextColor(highlight)

@@ -44,6 +44,18 @@ class JarvisVoiceInteractionSession(context: Context) : VoiceInteractionSession(
             hide()
             return
         }
+        val initialCommand = args?.getString(JarvisVoiceInteractionService.EXTRA_INITIAL_COMMAND)
+        val langHint = args?.getString(JarvisVoiceInteractionService.EXTRA_LANGUAGE_HINT)
+        if (!app.container.hyperIslandController.shouldShowJarvisBall(context)) {
+            applyFrostedBlur(enabled = false)
+            hide()
+            app.container.taskCoordinator.startHeadlessVoiceSession(
+                context = context,
+                initialCommand = initialCommand,
+                languageHint = langHint
+            )
+            return
+        }
         configureFullBleedWindow()
 
         val view = overlayView ?: return
@@ -62,8 +74,6 @@ class JarvisVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                 hide()
             }
         )
-        val initialCommand = args?.getString(JarvisVoiceInteractionService.EXTRA_INITIAL_COMMAND)
-        val langHint = args?.getString(JarvisVoiceInteractionService.EXTRA_LANGUAGE_HINT)
         controller?.startSession(initialCommand = initialCommand, languageHint = langHint)
     }
 

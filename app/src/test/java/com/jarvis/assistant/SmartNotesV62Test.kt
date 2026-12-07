@@ -545,8 +545,8 @@ class SmartNotesV62Test {
         assertTrue(regSrc.contains("ManageNotesTool("))
         assertTrue(sheetsSrc.contains("private fun NotesSheetContent("))
         assertTrue(sheetsSrc.contains("Pop Out Floating Window"))
-        assertTrue(gradleSrc.contains("\"6.4.0\""))
-        assertTrue(gradleSrc.contains("?: 44"))
+        assertTrue(gradleSrc.contains("\"6.5.0\""))
+        assertTrue(gradleSrc.contains("?: 45"))
     }
 
     // -------------------------------------------------------------------------

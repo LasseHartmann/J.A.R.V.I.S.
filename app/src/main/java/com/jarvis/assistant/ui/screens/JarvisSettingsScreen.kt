@@ -78,6 +78,7 @@ import com.jarvis.assistant.device.DeviceSetupHelper
 import com.jarvis.assistant.link.HostQrSession
 import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.link.QrScannerActivity
+import com.jarvis.assistant.services.JarvisVoiceInteractionService
 import com.jarvis.assistant.ui.components.JarvisIcons
 import com.jarvis.assistant.ui.components.MiniJarvisOrb
 import com.jarvis.assistant.ui.theme.JarvisPalette
@@ -104,6 +105,7 @@ fun JarvisSettingsScreen(
     registeredToolsCount: Int = 0,
     updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
     meshTokenUsage: MeshTokenUsageSummary = MeshTokenUsageSummary(),
+    isHyperIslandPrimary: Boolean = false,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
     onSetJarvisEnabled: (Boolean) -> Unit = { enabled -> onUpdateSettings { it.copy(jarvisEnabled = enabled) } },
     onChangeCurrency: (CostCurrency) -> Unit = { c -> onUpdateSettings { it.copy(costCurrency = c) } },
@@ -198,11 +200,7 @@ fun JarvisSettingsScreen(
 
     val launchWakeOverlay = {
         if (settings.jarvisEnabled) {
-            context.startActivity(
-                Intent(context, JarvisAssistActivity::class.java).addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
-                )
-            )
+            JarvisVoiceInteractionService.triggerAssistantPopup(context)
         }
     }
 
@@ -268,31 +266,33 @@ fun JarvisSettingsScreen(
             )
         }
 
-        // 1-TAP REMOTE / LOCAL CONFIRMATION BANNER
-        if (remoteConfirmBanner != null) {
-            ConfirmationActionBanner(
-                headerTitle = "Authorize · ${remoteConfirmBanner.fromDeviceName}",
-                toolName = remoteConfirmBanner.toolName,
-                summary = remoteConfirmBanner.summary,
-                accent = accent,
-                onApprove = { onResolveRemoteConfirm(true) },
-                onDeny = { onResolveRemoteConfirm(false) },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-        } else if (pendingConfirmation != null) {
-            ConfirmationActionBanner(
-                headerTitle = pendingConfirmation.title,
-                toolName = pendingConfirmation.toolCall.name,
-                summary = pendingConfirmation.detail.ifBlank { pendingConfirmation.reason },
-                accent = accent,
-                onApprove = { onResolveLocalConfirm(true) },
-                onDeny = { onResolveLocalConfirm(false) },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
+        // 1-TAP REMOTE / LOCAL CONFIRMATION BANNER (moved to HyperIsland when primary)
+        if (!isHyperIslandPrimary) {
+            if (remoteConfirmBanner != null) {
+                ConfirmationActionBanner(
+                    headerTitle = "Authorize · ${remoteConfirmBanner.fromDeviceName}",
+                    toolName = remoteConfirmBanner.toolName,
+                    summary = remoteConfirmBanner.summary,
+                    accent = accent,
+                    onApprove = { onResolveRemoteConfirm(true) },
+                    onDeny = { onResolveRemoteConfirm(false) },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            } else if (pendingConfirmation != null) {
+                ConfirmationActionBanner(
+                    headerTitle = pendingConfirmation.title,
+                    toolName = pendingConfirmation.toolCall.name,
+                    summary = pendingConfirmation.detail.ifBlank { pendingConfirmation.reason },
+                    accent = accent,
+                    onApprove = { onResolveLocalConfirm(true) },
+                    onDeny = { onResolveLocalConfirm(false) },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            }
         }
 
-        // LIVE REMOTE PROGRESS STRIP
-        if (activeRemoteProgress.isNotBlank()) {
+        // LIVE REMOTE PROGRESS STRIP (moved to HyperIsland when primary)
+        if (!isHyperIslandPrimary && activeRemoteProgress.isNotBlank()) {
             Surface(
                 color = accent.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(14.dp),
@@ -406,7 +406,7 @@ fun JarvisSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     HeroActionPill(
-                        label = "Preview wake",
+                        label = if (isHyperIslandPrimary && settings.jarvisBallHomeScreenOnly) "Wake Jarvis" else "Preview wake",
                         icon = JarvisIcons.Wave,
                         accent = if (settings.jarvisEnabled) accent else JarvisPalette.TextTertiary,
                         enabled = settings.jarvisEnabled,

@@ -208,6 +208,8 @@ class SecureSettingsStore(context: Context) {
             notesAutoShowWindow = prefs.getBoolean(KEY_NOTES_AUTO_SHOW_WINDOW, true),
             hyperIslandEnabled = prefs.getBoolean(KEY_HYPER_ISLAND_ENABLED, true),
             hyperIslandSuppressFloatingPill = prefs.getBoolean(KEY_HYPER_ISLAND_SUPPRESS_PILL, true),
+            hyperIslandReplaceOverlays = prefs.getBoolean(KEY_HYPER_ISLAND_REPLACE_OVERLAYS, true),
+            jarvisBallHomeScreenOnly = prefs.getBoolean(KEY_JARVIS_BALL_HOME_ONLY, true),
             meshGlobalConfigUpdatedAtMs = prefs.getLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, 0L)
         )
     }
@@ -277,6 +279,8 @@ class SecureSettingsStore(context: Context) {
             .putBoolean(KEY_NOTES_AUTO_SHOW_WINDOW, s.notesAutoShowWindow)
             .putBoolean(KEY_HYPER_ISLAND_ENABLED, s.hyperIslandEnabled)
             .putBoolean(KEY_HYPER_ISLAND_SUPPRESS_PILL, s.hyperIslandSuppressFloatingPill)
+            .putBoolean(KEY_HYPER_ISLAND_REPLACE_OVERLAYS, s.hyperIslandReplaceOverlays)
+            .putBoolean(KEY_JARVIS_BALL_HOME_ONLY, s.jarvisBallHomeScreenOnly)
             .putLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, s.meshGlobalConfigUpdatedAtMs)
             .apply()
     }
@@ -402,6 +406,8 @@ class SecureSettingsStore(context: Context) {
         private const val KEY_NOTES_AUTO_SHOW_WINDOW = "notes_auto_show_window"
         const val KEY_HYPER_ISLAND_ENABLED = "hyper_island_enabled"
         const val KEY_HYPER_ISLAND_SUPPRESS_PILL = "hyper_island_suppress_floating_pill"
+        const val KEY_HYPER_ISLAND_REPLACE_OVERLAYS = "hyper_island_replace_overlays"
+        const val KEY_JARVIS_BALL_HOME_ONLY = "jarvis_ball_home_screen_only"
         private const val KEY_MESH_GLOBAL_CONFIG_UPDATED_AT = "mesh_global_config_updated_at_ms"
     }
 }

@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
             val pendingConfirmation by viewModel.pendingConfirmation.collectAsState()
             val updateCheckUi by viewModel.updateCheckUi.collectAsState()
             val meshTokenUsage by viewModel.meshTokenUsage.collectAsState()
+            val isHyperIslandPrimary by viewModel.isHyperIslandPrimary.collectAsState()
 
             StarkTheme(finish = settings.hudColorTheme) {
                 Scaffold(
@@ -76,6 +77,7 @@ class MainActivity : ComponentActivity() {
                         registeredToolsCount = viewModel.registeredToolsCount(),
                         updateCheckUi = updateCheckUi,
                         meshTokenUsage = meshTokenUsage,
+                        isHyperIslandPrimary = isHyperIslandPrimary,
                         onUpdateSettings = viewModel::updateSettings,
                         onSetJarvisEnabled = viewModel::setJarvisEnabled,
                         onChangeCurrency = viewModel::setCostCurrency,

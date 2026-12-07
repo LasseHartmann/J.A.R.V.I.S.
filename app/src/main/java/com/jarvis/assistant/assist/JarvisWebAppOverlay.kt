@@ -778,28 +778,40 @@ class WebAppWindowManager(
         return created
     }
 
+    private var hyperIslandPrimaryFlow: StateFlow<Boolean> = MutableStateFlow(false)
+
+    fun bindHyperIslandPrimary(flow: StateFlow<Boolean>) {
+        hyperIslandPrimaryFlow = flow
+    }
+
     private fun startObserving(scope: CoroutineScope) {
         renderJob?.cancel()
         val themeFlow = settingsStore?.settings
         renderJob = scope.launch {
             if (themeFlow != null) {
-                combine(activeWindow, themeFlow) { snap, settings ->
-                    snap to settings.hudColorTheme
-                }.collectLatest { (snap, theme) ->
-                    renderWindow(snap, theme)
+                combine(activeWindow, themeFlow, hyperIslandPrimaryFlow) { snap, settings, islandPrimary ->
+                    Triple(snap, settings.hudColorTheme, islandPrimary)
+                }.collectLatest { (snap, theme, islandPrimary) ->
+                    renderWindow(snap, theme, hyperIslandPrimary = islandPrimary)
                 }
             } else {
-                activeWindow.collectLatest { snap ->
-                    renderWindow(snap, HudColorTheme.JARVIS_AMBER)
+                combine(activeWindow, hyperIslandPrimaryFlow) { snap, islandPrimary ->
+                    snap to islandPrimary
+                }.collectLatest { (snap, islandPrimary) ->
+                    renderWindow(snap, HudColorTheme.JARVIS_AMBER, hyperIslandPrimary = islandPrimary)
                 }
             }
         }
     }
 
-    private fun renderWindow(snap: WebAppWindowSnapshot?, theme: HudColorTheme) {
+    private fun renderWindow(
+        snap: WebAppWindowSnapshot?,
+        theme: HudColorTheme,
+        hyperIslandPrimary: Boolean = false
+    ) {
         val ctx = hostContext ?: return
         val wm = hostWindowManager ?: return
-        if (snap == null || !snap.visible) {
+        if (snap == null || !snap.visible || (snap.minimized && hyperIslandPrimary)) {
             detachWindowView()
             return
         }

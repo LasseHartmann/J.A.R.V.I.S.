@@ -72,6 +72,28 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Resolves the live foreground application package from active Accessibility windows
+     * (ignoring J.A.R.V.I.S. overlays), falling back to [currentForegroundPackage].
+     */
+    fun resolveLiveForegroundPackage(): String {
+        val fromTarget = runCatching {
+            findTargetApplicationRoot()?.packageName?.toString().orEmpty()
+        }.getOrDefault("")
+        if (fromTarget.isNotBlank() && fromTarget != packageName) {
+            currentForegroundPackage = fromTarget
+            return fromTarget
+        }
+        val fromActive = runCatching {
+            rootInActiveWindow?.packageName?.toString().orEmpty()
+        }.getOrDefault("")
+        if (fromActive.isNotBlank() && fromActive != packageName) {
+            currentForegroundPackage = fromActive
+            return fromActive
+        }
+        return currentForegroundPackage
+    }
+
+    /**
      * Looks past J.A.R.V.I.S.'s own translucent voice overlay window to target the real
      * underlying application window (e.g. Spotify, WhatsApp, Chrome, Settings, Launcher).
      */

@@ -100,6 +100,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val activeRemoteProgress: StateFlow<String> = container.pcLinkClient.activeRemoteProgress
     val remoteConfirmBanner: StateFlow<RemoteConfirmationBanner?> = container.taskCoordinator.remoteConfirmBanner
     val pendingConfirmation: StateFlow<PendingConfirmation?> = container.orchestrator.pendingConfirmation
+    val isHyperIslandPrimary: StateFlow<Boolean> = container.hyperIslandController.isHyperIslandPrimary
 
     private val _meshStatusMessage = MutableStateFlow("")
     val meshStatusMessage: StateFlow<String> = _meshStatusMessage.asStateFlow()

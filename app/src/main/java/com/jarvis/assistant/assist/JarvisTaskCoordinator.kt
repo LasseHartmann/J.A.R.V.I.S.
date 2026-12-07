@@ -1,6 +1,14 @@
 package com.jarvis.assistant.assist
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.ChatMessage
 import com.jarvis.assistant.agent.JarvisLanguageDetector
@@ -136,6 +144,25 @@ class JarvisTaskCoordinator(
 
     private val _headlessSpeechActive = MutableStateFlow(false)
     val headlessSpeechActive: StateFlow<Boolean> = _headlessSpeechActive.asStateFlow()
+
+    private val _liveVoiceState = MutableStateFlow(JarvisState.IDLE)
+    val liveVoiceState: StateFlow<JarvisState> = _liveVoiceState.asStateFlow()
+
+    private val _liveVoiceDetail = MutableStateFlow("")
+    val liveVoiceDetail: StateFlow<String> = _liveVoiceDetail.asStateFlow()
+
+    private val _liveUserTranscript = MutableStateFlow("")
+    val liveUserTranscript: StateFlow<String> = _liveUserTranscript.asStateFlow()
+
+    private val _liveReplyPreview = MutableStateFlow("")
+    val liveReplyPreview: StateFlow<String> = _liveReplyPreview.asStateFlow()
+
+    @Volatile
+    private var headlessSessionActive = false
+    @Volatile
+    private var headlessSessionContext: Context? = null
+    @Volatile
+    private var headlessPartialJob: Job? = null
 
     private val _activeRemoteTarget = MutableStateFlow<ActiveRemoteTarget?>(null)
     val activeRemoteTarget: StateFlow<ActiveRemoteTarget?> = _activeRemoteTarget.asStateFlow()
@@ -302,6 +329,161 @@ class JarvisTaskCoordinator(
         }
     }
 
+    /**
+     * Runs a complete 100% headless voice turn directly on Xiaomi HyperIsland / Android 17 Live Updates
+     * with ZERO frosted blur and ZERO J.A.R.V.I.S. ball overlay (used whenever the user is inside an app
+     * or on the lock screen with HyperIsland active).
+     */
+    fun startHeadlessVoiceSession(
+        context: Context,
+        initialCommand: String? = null,
+        languageHint: String? = null
+    ) {
+        val appCtx = context.applicationContext
+        val settings = settingsStore.current()
+        if (!settings.jarvisEnabled) return
+
+        activeOverlay?.takeIf { it.isOverlayVisible() }?.dismissForScreenPilot()
+        activeOverlay = null
+        _overlayVisible.value = false
+
+        headlessSessionContext = appCtx
+        headlessSessionActive = true
+        _liveUserTranscript.value = ""
+        _liveReplyPreview.value = ""
+        _liveVoiceDetail.value = ""
+
+        triggerHeadlessWakeHaptic(appCtx)
+        soundEffects.play(StarkCue.WAKE)
+
+        if (!initialCommand.isNullOrBlank()) {
+            _liveUserTranscript.value = initialCommand.trim()
+            submitSpokenDirective(initialCommand, languageHint)
+            return
+        }
+
+        if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            headlessSessionActive = false
+            val msg = "Microphone access is required, ${settings.userTitle}. Open Jarvis settings to enable it."
+            _liveReplyPreview.value = msg
+            if (settings.ttsEnabled) {
+                _headlessSpeechActive.value = true
+                voiceEngine.speak(
+                    text = msg,
+                    options = buildSpeechOptions(settings, language = SpokenLanguage.ENGLISH),
+                    onFinished = {
+                        _headlessSpeechActive.value = false
+                        _liveReplyPreview.value = ""
+                    }
+                )
+            }
+            return
+        }
+
+        beginHeadlessVoiceListening(appCtx, isFollowUp = false)
+    }
+
+    private fun beginHeadlessVoiceListening(context: Context, isFollowUp: Boolean) {
+        val settings = settingsStore.current()
+        if (!settings.jarvisEnabled) {
+            headlessSessionActive = false
+            return
+        }
+        headlessSessionContext = context.applicationContext
+        headlessSessionActive = true
+        _liveUserTranscript.value = ""
+        _liveReplyPreview.value = ""
+
+        if (isLiveVoiceEligible(settings)) {
+            startLiveVoiceSession(
+                onFallbackToStt = {
+                    if (headlessSessionActive && activeOverlay?.isOverlayVisible() != true) {
+                        beginHeadlessStandardStt(context, isFollowUp = isFollowUp)
+                    }
+                }
+            )
+            return
+        }
+
+        beginHeadlessStandardStt(context, isFollowUp = isFollowUp)
+    }
+
+    private fun beginHeadlessStandardStt(context: Context, isFollowUp: Boolean) {
+        val settings = settingsStore.current()
+        headlessPartialJob?.cancel()
+        headlessPartialJob = appScope.launch {
+            voiceEngine.partialTranscript.collectLatest { partial ->
+                if (!headlessSessionActive || activeOverlay?.isOverlayVisible() == true) return@collectLatest
+                if (partial.isNotBlank() && voiceEngine.isListening.value) {
+                    if (VoiceCommandClassifier.isQuickCancelPhrase(partial)) {
+                        headlessSessionActive = false
+                        voiceEngine.stopListening()
+                        triggerInstantVoiceCancel()
+                        return@collectLatest
+                    }
+                    _liveUserTranscript.value = partial.trim()
+                }
+            }
+        }
+
+        voiceEngine.startListening(
+            languageMode = settings.languageMode,
+            onFinalResult = { spoken ->
+                headlessPartialJob?.cancel()
+                headlessPartialJob = null
+                if (!headlessSessionActive || activeOverlay?.isOverlayVisible() == true) return@startListening
+                if (VoiceCommandClassifier.isDismissCommand(spoken)) {
+                    headlessSessionActive = false
+                    _liveUserTranscript.value = ""
+                    soundEffects.play(StarkCue.ABORT)
+                } else {
+                    _liveUserTranscript.value = spoken.trim()
+                    submitSpokenDirective(
+                        spoken = spoken,
+                        detectedLanguageHint = voiceEngine.lastDetectedLanguageTag
+                    )
+                }
+            },
+            onError = {
+                headlessPartialJob?.cancel()
+                headlessPartialJob = null
+                headlessSessionActive = false
+                _liveUserTranscript.value = ""
+            }
+        )
+    }
+
+    private fun maybeContinueHeadlessFollowUp(shouldEndSession: Boolean) {
+        if (!headlessSessionActive || activeOverlay?.isOverlayVisible() == true) return
+        val settings = settingsStore.current()
+        val ctx = headlessSessionContext
+        if (!shouldEndSession && settings.jarvisEnabled && settings.continuousConversation && ctx != null) {
+            appScope.launch {
+                delay(280L)
+                if (headlessSessionActive && activeOverlay?.isOverlayVisible() != true && !isTaskActive()) {
+                    beginHeadlessVoiceListening(ctx, isFollowUp = true)
+                }
+            }
+        } else {
+            headlessSessionActive = false
+            _liveUserTranscript.value = ""
+            _liveReplyPreview.value = ""
+        }
+    }
+
+    private fun triggerHeadlessWakeHaptic(context: Context) {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            vibrator?.vibrate(VibrationEffect.createOneShot(24L, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
+    }
+
     fun isLiveVoiceEligible(settings: JarvisSettings = settingsStore.current()): Boolean =
         settings.provider == AiProvider.GEMINI &&
             settings.liveVoiceModeEnabled &&
@@ -353,6 +535,8 @@ class JarvisTaskCoordinator(
                     config = liveConfig,
                     onStateChanged = { st, detail ->
                         appScope.launch {
+                            _liveVoiceState.value = st
+                            _liveVoiceDetail.value = detail
                             val tag = when (st) {
                                 JarvisState.LISTENING -> "Listening"
                                 JarvisState.SPEAKING -> "Jarvis"
@@ -369,12 +553,18 @@ class JarvisTaskCoordinator(
                     },
                     onInputTranscript = { transcript ->
                         appScope.launch {
+                            if (transcript.isNotBlank()) {
+                                _liveUserTranscript.value = transcript.trim()
+                            }
                             activeOverlay?.takeIf { it.isOverlayVisible() }
                                 ?.onLiveStateUpdate(JarvisState.LISTENING, "Listening", transcript, "")
                         }
                     },
                     onOutputTranscript = { replyText ->
                         appScope.launch {
+                            if (replyText.isNotBlank()) {
+                                _liveReplyPreview.value = replyText.trim()
+                            }
                             activeOverlay?.takeIf { it.isOverlayVisible() }
                                 ?.onDirectiveStreamingCaption(replyText, audioStarted = true)
                         }
@@ -385,6 +575,7 @@ class JarvisTaskCoordinator(
                 )
 
                 if (result.aborted) {
+                    headlessSessionActive = false
                     soundEffects.play(StarkCue.ABORT)
                     activeOverlay?.onDirectiveAborted()
                     return@launch
@@ -415,6 +606,8 @@ class JarvisTaskCoordinator(
                     val ov = activeOverlay
                     if (ov != null && ov.isOverlayVisible()) {
                         ov.onStreamingSpeechComplete(assistantText, shouldEndSession)
+                    } else {
+                        maybeContinueHeadlessFollowUp(shouldEndSession)
                     }
                     return@launch
                 }
@@ -435,6 +628,8 @@ class JarvisTaskCoordinator(
             } finally {
                 _taskActive.value = false
                 _headlessSpeechActive.value = false
+                _liveVoiceState.value = JarvisState.IDLE
+                _liveVoiceDetail.value = ""
                 orchestrator.resetToIdle()
             }
         }
@@ -468,6 +663,9 @@ class JarvisTaskCoordinator(
                     onStreamingText = { accumulated, delta, streamLang ->
                         val started = synchronized(streamLock) { streamAudioStarted }
                         appScope.launch {
+                            if (accumulated.isNotBlank()) {
+                                _liveReplyPreview.value = accumulated.trim()
+                            }
                             activeOverlay?.takeIf { it.isOverlayVisible() }
                                 ?.onDirectiveStreamingCaption(accumulated, started)
                         }
@@ -715,6 +913,9 @@ class JarvisTaskCoordinator(
                     onStreamingText = { accumulated, delta, streamLang ->
                         val started = synchronized(streamLock) { streamAudioStarted }
                         appScope.launch {
+                            if (accumulated.isNotBlank()) {
+                                _liveReplyPreview.value = accumulated.trim()
+                            }
                             activeOverlay?.takeIf { it.isOverlayVisible() }
                                 ?.onDirectiveStreamingCaption(accumulated, started)
                         }
@@ -743,6 +944,7 @@ class JarvisTaskCoordinator(
                                     },
                                     onAllFinished = {
                                         _headlessSpeechActive.value = false
+                                        _liveReplyPreview.value = ""
                                         voiceEngine.stopCancelMonitor()
                                         val (replySnap, exitSnap) = synchronized(streamLock) {
                                             streamFinalReply to streamExitImmediately
@@ -750,6 +952,8 @@ class JarvisTaskCoordinator(
                                         val ov = activeOverlay
                                         if (ov != null && ov.isOverlayVisible()) {
                                             ov.onStreamingSpeechComplete(replySnap, exitSnap)
+                                        } else {
+                                            maybeContinueHeadlessFollowUp(exitSnap)
                                         }
                                     }
                                 ).also { streamSession = it }
@@ -808,8 +1012,9 @@ class JarvisTaskCoordinator(
                         replyLanguage = outcome.replyLanguage
                     )
                 } else {
-                    // Overlay already hid for screen piloting — stream final J.A.R.V.I.S. reply over the target app!
+                    // Overlay already hid for screen piloting or headless HyperIsland turn — speak final reply!
                     val settings = settingsStore.current()
+                    _liveReplyPreview.value = outcome.reply.trim()
                     if (settings.ttsEnabled) {
                         _headlessSpeechActive.value = true
                         voiceEngine.speak(
@@ -817,11 +1022,14 @@ class JarvisTaskCoordinator(
                             options = buildSpeechOptions(settings, language = outcome.replyLanguage),
                             onFinished = {
                                 _headlessSpeechActive.value = false
+                                _liveReplyPreview.value = ""
                                 voiceEngine.stopCancelMonitor()
+                                maybeContinueHeadlessFollowUp(shouldEndSession)
                             }
                         )
                     } else {
                         voiceEngine.stopCancelMonitor()
+                        maybeContinueHeadlessFollowUp(shouldEndSession)
                     }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -839,10 +1047,17 @@ class JarvisTaskCoordinator(
     }
 
     fun abortActiveTask() {
+        headlessPartialJob?.cancel()
+        headlessPartialJob = null
+        headlessSessionActive = false
         geminiLiveClient.stop()
         voiceEngine.stopCancelMonitor()
         _taskActive.value = false
         _headlessSpeechActive.value = false
+        _liveVoiceState.value = JarvisState.IDLE
+        _liveVoiceDetail.value = ""
+        _liveUserTranscript.value = ""
+        _liveReplyPreview.value = ""
         orchestrator.abortCurrentTask()
         activeTaskJob?.cancel()
         activeTaskJob = null

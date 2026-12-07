@@ -151,8 +151,8 @@ class MasterPowerV621Test {
         assertTrue(screenSrc.contains("OFF — Standby (Mic & Overlays Stopped)"))
         assertTrue(mainActSrc.contains("onSetJarvisEnabled = viewModel::setJarvisEnabled"))
 
-        // 5. Version 6.4.0 / build 44
-        assertTrue(gradleSrc.contains("\"6.4.0\""))
-        assertTrue(gradleSrc.contains("?: 44"))
+        // 5. Version 6.5.0 / build 45
+        assertTrue(gradleSrc.contains("\"6.5.0\""))
+        assertTrue(gradleSrc.contains("?: 45"))
     }
 }

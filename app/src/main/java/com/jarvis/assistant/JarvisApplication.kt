@@ -170,15 +170,21 @@ class JarvisAppContainer(context: Context) {
             taskCoordinator = taskCoordinator,
             visualOverlayManager = visualOverlayManager,
             imageCanvasManager = imageCanvasManager,
+            webAppWindowManager = webAppWindowManager,
+            notesManager = notesManager,
             remoteProgressFlow = pcLinkClient.activeRemoteProgress
         )
+        visualOverlayManager.bindHyperIslandPrimary(hyperIslandController.isHyperIslandPrimary)
+        imageCanvasManager.bindHyperIslandPrimary(hyperIslandController.isHyperIslandPrimary)
+        webAppWindowManager.bindHyperIslandPrimary(hyperIslandController.isHyperIslandPrimary)
+        notesManager.bindHyperIslandPrimary(hyperIslandController.isHyperIslandPrimary)
         ambientIndicator = JarvisAmbientIndicator(
             orchestrator = orchestrator,
             voiceEngine = voiceEngine,
             settingsStore = settingsStore,
             taskCoordinator = taskCoordinator,
             remoteProgressFlow = pcLinkClient.activeRemoteProgress,
-            islandActiveFlow = hyperIslandController.isIslandVisiblyActive
+            islandActiveFlow = hyperIslandController.isHyperIslandPrimary
         )
         taskCoordinator.pcLinkClientProvider = { pcLinkClient }
         taskCoordinator.onCancelPropagateToPc = { pcLinkClient.sendCancelRelay() }

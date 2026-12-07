@@ -1,6 +1,7 @@
 package com.jarvis.assistant.device
 
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
@@ -348,6 +349,72 @@ object DeviceSetupHelper {
         if (!launchSafe(context, notifIntent, fallbackToAppInfo = false)) {
             openAppDetailsSettings(context)
         }
+    }
+
+    /**
+     * Resolves installed Home launcher packages dynamically (excluding Android's internal
+     * `com.android.settings` FallbackHome so Settings is never mistaken for the Home screen).
+     */
+    fun getHomeLauncherPackages(context: Context): Set<String> = runCatching {
+        val pm = context.packageManager
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val found = LinkedHashSet<String>()
+        pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            ?.activityInfo
+            ?.packageName
+            ?.takeIf { it.isNotBlank() && it != "android" && it != "com.android.settings" }
+            ?.let { found.add(it) }
+        val resolvedList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(
+                homeIntent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+        for (ri in resolvedList) {
+            val pkg = ri.activityInfo?.packageName.orEmpty()
+            if (pkg.isNotBlank() && pkg != "android" && pkg != "com.android.settings") {
+                found.add(pkg)
+            }
+        }
+        found
+    }.getOrDefault(emptySet())
+
+    /**
+     * Pure JVM home-screen classifier. Returns true only when the screen is unlocked and
+     * [foregroundPackage] matches one of the device's real Home launcher packages.
+     */
+    fun isHomeScreenPackage(
+        foregroundPackage: String,
+        homeLauncherPackages: Set<String>,
+        isKeyguardLocked: Boolean = false
+    ): Boolean {
+        if (isKeyguardLocked) return false
+        val pkg = foregroundPackage.trim()
+        if (pkg.isEmpty() || pkg == "com.android.settings") return false
+        return pkg in homeLauncherPackages
+    }
+
+    /**
+     * Live check for whether the user is currently on their Home screen (launcher in foreground,
+     * device unlocked). Used to ensure the 3D J.A.R.V.I.S. Ball only appears on the Home screen
+     * while HyperIsland handles all in-app summons cleanly.
+     */
+    fun isOnHomeScreen(context: Context): Boolean {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true) return false
+        val homePackages = getHomeLauncherPackages(context)
+        if (homePackages.isEmpty()) return false
+        val livePkg = JarvisAccessibilityService.instance?.resolveLiveForegroundPackage()
+            ?.takeIf { it.isNotBlank() }
+            ?: JarvisAccessibilityService.currentForegroundPackage
+        return isHomeScreenPackage(
+            foregroundPackage = livePkg,
+            homeLauncherPackages = homePackages,
+            isKeyguardLocked = false
+        )
     }
 
     private fun launchSafe(

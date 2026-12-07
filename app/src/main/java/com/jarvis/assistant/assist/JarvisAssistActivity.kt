@@ -29,6 +29,19 @@ class JarvisAssistActivity : ComponentActivity() {
             overridePendingTransition(0, 0)
             return
         }
+        if (!container.hyperIslandController.shouldShowJarvisBall(this)) {
+            val initialCommand = intent?.getStringExtra(JarvisVoiceInteractionService.EXTRA_INITIAL_COMMAND)
+            val langHint = intent?.getStringExtra(JarvisVoiceInteractionService.EXTRA_LANGUAGE_HINT)
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+            container.taskCoordinator.startHeadlessVoiceSession(
+                context = applicationContext,
+                initialCommand = initialCommand,
+                languageHint = langHint
+            )
+            return
+        }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
@@ -51,6 +64,22 @@ class JarvisAssistActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val container = (application as JarvisApplication).container
+        if (!container.hyperIslandController.shouldShowJarvisBall(this)) {
+            val initialCommand = intent.getStringExtra(JarvisVoiceInteractionService.EXTRA_INITIAL_COMMAND)
+            val langHint = intent.getStringExtra(JarvisVoiceInteractionService.EXTRA_LANGUAGE_HINT)
+            controller?.detachOverlayOnly()
+            applyFrostedBlur(enabled = false)
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+            container.taskCoordinator.startHeadlessVoiceSession(
+                context = applicationContext,
+                initialCommand = initialCommand,
+                languageHint = langHint
+            )
+            return
+        }
         overlayView?.let { view ->
             controller?.detachOverlayOnly()
             applyFrostedBlur(enabled = true)

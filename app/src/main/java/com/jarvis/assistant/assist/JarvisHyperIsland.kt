@@ -56,7 +56,16 @@ enum class HyperIslandPhase {
     DRAWING_REFINING,
     SPEAKING,
     AWAITING_AUTH,
+    OVERLAY_ACTIVE,
+    MINIMIZED_WINDOW,
     PREVIEW
+}
+
+enum class MinimizedWindowKind(val shortChip: String, val displayLabel: String) {
+    NONE("", ""),
+    IMAGE_CANVAS("Image", "Image Canvas"),
+    WEB_APP("App", "Web App"),
+    NOTE("Note", "Smart Note")
 }
 
 /**
@@ -76,6 +85,10 @@ data class HyperIslandSnapshot(
     val accentArgb: Int = 0xFFF0B44C.toInt(),
     val showStopAction: Boolean = false,
     val showConfirmActions: Boolean = false,
+    val showOverlayActions: Boolean = false,
+    val canUndoOverlay: Boolean = false,
+    val showWindowActions: Boolean = false,
+    val minimizedWindowKind: MinimizedWindowKind = MinimizedWindowKind.NONE,
     val shouldFloatInitially: Boolean = false
 ) {
     companion object {
@@ -85,11 +98,28 @@ data class HyperIslandSnapshot(
 
 /**
  * Pure JVM state-machine resolving live J.A.R.V.I.S. orchestrator, voice, streaming drawing,
- * confirmation, and power signals into a normalized [HyperIslandSnapshot].
+ * active screen overlays, minimized floating windows, confirmations, and power signals into
+ * a normalized [HyperIslandSnapshot].
  */
 object HyperIslandStateResolver {
 
     const val MAX_SHORT_CRITICAL_CHARS = 7
+
+    /**
+     * Policy deciding whether the 3D J.A.R.V.I.S. Ball overlay should open.
+     * When [jarvisBallHomeScreenOnly] is enabled and HyperIsland is active/ready,
+     * the ball ONLY appears on the Home screen; inside any app or lock screen, J.A.R.V.I.S.
+     * runs headlessly on the HyperIsland with zero screen blur and zero floating ball.
+     */
+    fun shouldShowJarvisBall(
+        jarvisBallHomeScreenOnly: Boolean,
+        isHyperIslandPrimary: Boolean,
+        isOnHomeScreen: Boolean
+    ): Boolean {
+        if (!jarvisBallHomeScreenOnly) return true
+        if (!isHyperIslandPrimary) return true
+        return isOnHomeScreen
+    }
 
     fun resolve(
         jarvisEnabled: Boolean,
@@ -107,7 +137,19 @@ object HyperIslandStateResolver {
         maxAgentSteps: Int = 10,
         pendingConfirmation: PendingConfirmation? = null,
         remoteConfirmBanner: RemoteConfirmationBanner? = null,
-        previewOverride: HyperIslandSnapshot? = null
+        previewOverride: HyperIslandSnapshot? = null,
+        liveVoiceState: JarvisState = JarvisState.IDLE,
+        liveVoiceDetail: String = "",
+        liveUserTranscript: String = "",
+        liveReplyPreview: String = "",
+        hyperIslandReplaceOverlays: Boolean = true,
+        activeOverlayCount: Int = 0,
+        activeOverlayTitle: String = "",
+        activeOverlayMode: String = "",
+        canUndoOverlay: Boolean = false,
+        minimizedWindowKind: MinimizedWindowKind = MinimizedWindowKind.NONE,
+        minimizedWindowTitle: String = "",
+        suppressInitialFloat: Boolean = false
     ): HyperIslandSnapshot {
         if (!jarvisEnabled || !hyperIslandEnabled) {
             return HyperIslandSnapshot.INACTIVE
@@ -121,6 +163,9 @@ object HyperIslandStateResolver {
 
         val themeArgb = theme.primaryArgb
         val themeHex = argbToHex(themeArgb)
+        val allowFloat = !suppressInitialFloat
+        val cleanTranscript = liveUserTranscript.trim()
+        val cleanReply = liveReplyPreview.trim()
 
         // 1. Highest priority: Safety Confirmation (local or cross-device mesh)
         if (remoteConfirmBanner != null) {
@@ -143,7 +188,10 @@ object HyperIslandStateResolver {
             )
         }
 
-        if (orchestratorState == JarvisState.AWAITING_AUTH || pendingConfirmation != null) {
+        if (orchestratorState == JarvisState.AWAITING_AUTH ||
+            liveVoiceState == JarvisState.AWAITING_AUTH ||
+            pendingConfirmation != null
+        ) {
             val detail = pendingConfirmation?.detail?.trim().orEmpty()
                 .ifBlank { pendingConfirmation?.title?.trim().orEmpty() }
                 .ifBlank { "Awaiting confirmation" }
@@ -179,8 +227,7 @@ object HyperIslandStateResolver {
                     accentHex = SCAN_HEX,
                     accentArgb = SCAN_ARGB,
                     showStopAction = true,
-                    showConfirmActions = false,
-                    shouldFloatInitially = true
+                    shouldFloatInitially = allowFloat
                 )
 
                 "drawing" -> HyperIslandSnapshot(
@@ -194,7 +241,6 @@ object HyperIslandStateResolver {
                     accentHex = themeHex,
                     accentArgb = themeArgb,
                     showStopAction = true,
-                    showConfirmActions = false,
                     shouldFloatInitially = false
                 )
 
@@ -209,7 +255,6 @@ object HyperIslandStateResolver {
                     accentHex = REFINE_HEX,
                     accentArgb = REFINE_ARGB,
                     showStopAction = true,
-                    showConfirmActions = false,
                     shouldFloatInitially = false
                 )
 
@@ -224,27 +269,25 @@ object HyperIslandStateResolver {
                     accentHex = themeHex,
                     accentArgb = themeArgb,
                     showStopAction = true,
-                    showConfirmActions = false,
                     shouldFloatInitially = false
                 )
             }
         }
 
-        // 3. Active Voice Listening
-        if (isListening) {
+        // 3. Active Voice Listening (Standard STT or Gemini 4 Live)
+        if (isListening || liveVoiceState == JarvisState.LISTENING) {
             return HyperIslandSnapshot(
                 active = true,
                 phase = HyperIslandPhase.LISTENING,
                 title = "J.A.R.V.I.S.",
-                subtitle = "Listening for directive",
+                subtitle = if (cleanTranscript.isNotEmpty()) cleanTranscript.take(64) else "Listening for directive",
                 shortChipText = clampShortChip("Listen"),
                 progressPercent = null,
                 indeterminate = true,
                 accentHex = themeHex,
                 accentArgb = themeArgb,
                 showStopAction = true,
-                showConfirmActions = false,
-                shouldFloatInitially = true
+                shouldFloatInitially = allowFloat
             )
         }
 
@@ -262,14 +305,20 @@ object HyperIslandStateResolver {
                 accentHex = themeHex,
                 accentArgb = themeArgb,
                 showStopAction = true,
-                showConfirmActions = false,
-                shouldFloatInitially = true
+                shouldFloatInitially = allowFloat
             )
         }
 
-        // 5. Tool Execution / Multi-Step Agent Piloting
-        if (orchestratorState == JarvisState.EXECUTING && isAnyTaskRunning) {
-            val actionLabel = AmbientPillStateResolver.humanizeActionLabel(statusDetail)
+        // 5. Tool Execution / Multi-Step Agent Piloting (Orchestrator or Live Voice tool execution)
+        val effectiveExec = (orchestratorState == JarvisState.EXECUTING && isAnyTaskRunning) ||
+            liveVoiceState == JarvisState.EXECUTING
+        if (effectiveExec) {
+            val rawDetail = if (liveVoiceState == JarvisState.EXECUTING && liveVoiceDetail.isNotBlank()) {
+                liveVoiceDetail
+            } else {
+                statusDetail
+            }
+            val actionLabel = AmbientPillStateResolver.humanizeActionLabel(rawDetail)
             val safeMax = maxAgentSteps.coerceIn(2, 50)
             val stepNum = (completedStepCount + 1).coerceAtLeast(1)
             val progressPct = if (completedStepCount > 0) {
@@ -291,43 +340,88 @@ object HyperIslandStateResolver {
                 accentHex = themeHex,
                 accentArgb = themeArgb,
                 showStopAction = true,
-                showConfirmActions = false,
-                shouldFloatInitially = true
+                shouldFloatInitially = allowFloat
             )
         }
 
-        // 6. Neural Thinking
-        if (orchestratorState == JarvisState.THINKING && isAnyTaskRunning) {
+        // 6. Neural Thinking (Orchestrator or Gemini Live)
+        if ((orchestratorState == JarvisState.THINKING && isAnyTaskRunning) ||
+            liveVoiceState == JarvisState.THINKING
+        ) {
             return HyperIslandSnapshot(
                 active = true,
                 phase = HyperIslandPhase.THINKING,
                 title = "J.A.R.V.I.S.",
-                subtitle = "Analyzing directive",
+                subtitle = if (cleanTranscript.isNotEmpty()) cleanTranscript.take(64) else "Analyzing directive",
                 shortChipText = clampShortChip("Think"),
                 progressPercent = null,
                 indeterminate = true,
                 accentHex = themeHex,
                 accentArgb = themeArgb,
                 showStopAction = true,
-                showConfirmActions = false,
                 shouldFloatInitially = false
             )
         }
 
-        // 7. Headless / Live Speaking
-        if (isSpeakingHeadless) {
+        // 7. Speaking (Headless TTS or Gemini Live Audio)
+        if (isSpeakingHeadless || liveVoiceState == JarvisState.SPEAKING) {
             return HyperIslandSnapshot(
                 active = true,
                 phase = HyperIslandPhase.SPEAKING,
                 title = "J.A.R.V.I.S.",
-                subtitle = "Speaking reply",
+                subtitle = if (cleanReply.isNotEmpty()) cleanReply.take(64) else "Speaking reply",
                 shortChipText = clampShortChip("Speak"),
                 progressPercent = null,
                 indeterminate = false,
                 accentHex = themeHex,
                 accentArgb = themeArgb,
                 showStopAction = true,
-                showConfirmActions = false,
+                shouldFloatInitially = false
+            )
+        }
+
+        // 8. Active Screen Overlay Controls (replaces floating JarvisDrawClearChipView on screen!)
+        if (hyperIslandReplaceOverlays && activeOverlayCount > 0) {
+            val modeLabel = activeOverlayMode.trim().ifBlank { "Marker" }
+            val overlayTitle = activeOverlayTitle.trim().ifBlank {
+                if (activeOverlayCount == 1) "$modeLabel on screen" else "$activeOverlayCount overlays active"
+            }
+            val chip = when {
+                modeLabel.equals("Text Box", ignoreCase = true) -> "Notes"
+                modeLabel.equals("Projection", ignoreCase = true) -> "HUD"
+                else -> "Marker"
+            }
+            return HyperIslandSnapshot(
+                active = true,
+                phase = HyperIslandPhase.OVERLAY_ACTIVE,
+                title = "J.A.R.V.I.S. $modeLabel",
+                subtitle = overlayTitle.take(64),
+                shortChipText = clampShortChip(chip),
+                progressPercent = null,
+                indeterminate = false,
+                accentHex = themeHex,
+                accentArgb = themeArgb,
+                showOverlayActions = true,
+                canUndoOverlay = canUndoOverlay,
+                shouldFloatInitially = false
+            )
+        }
+
+        // 9. Minimized Floating Window Pill (replaces floating minimized Canvas/WebApp/Note bubble!)
+        if (hyperIslandReplaceOverlays && minimizedWindowKind != MinimizedWindowKind.NONE) {
+            val winTitle = minimizedWindowTitle.trim().ifBlank { minimizedWindowKind.displayLabel }
+            return HyperIslandSnapshot(
+                active = true,
+                phase = HyperIslandPhase.MINIMIZED_WINDOW,
+                title = minimizedWindowKind.displayLabel,
+                subtitle = "$winTitle · Tap to restore".take(64),
+                shortChipText = clampShortChip(minimizedWindowKind.shortChip),
+                progressPercent = null,
+                indeterminate = false,
+                accentHex = themeHex,
+                accentArgb = themeArgb,
+                showWindowActions = true,
+                minimizedWindowKind = minimizedWindowKind,
                 shouldFloatInitially = false
             )
         }
@@ -387,17 +481,14 @@ object HyperIslandPayloadBuilder {
     const val ACTION_KEY_OPEN = "miui.focus.action_open"
     const val ACTION_KEY_APPROVE = "miui.focus.action_approve"
     const val ACTION_KEY_DENY = "miui.focus.action_deny"
+    const val ACTION_KEY_UNDO = "miui.focus.action_undo"
+    const val ACTION_KEY_CLEAR = "miui.focus.action_clear"
+    const val ACTION_KEY_RESTORE = "miui.focus.action_restore"
+    const val ACTION_KEY_CLOSE = "miui.focus.action_close"
 
     const val BUSINESS_ID = "jarvis_assistant"
     const val FOCUS_PROTOCOL_VERSION = 3
 
-    /**
-     * Builds the root `miui.focus.param` JSON string for a given [HyperIslandSnapshot].
-     *
-     * @param floatIsland True on initial activation / high-priority confirmation / preview so
-     *                    HyperIsland expands smoothly around the camera cutout; false on in-place
-     *                    live progress updates so the capsule morphs silently without re-floating.
-     */
     fun buildFocusParamJson(
         snapshot: HyperIslandSnapshot,
         floatIsland: Boolean = false
@@ -409,7 +500,6 @@ object HyperIslandPayloadBuilder {
         val ticker = "${snapshot.title} · $chipText"
         val progress = snapshot.progressPercent?.coerceIn(0, 100)
 
-        // Small Island (collapsed punch-hole pill): circular progress ring + orb when determinate, else orb icon
         val orbPicInfo = JSONObject()
             .put("type", 1)
             .put("pic", PIC_KEY_ORB)
@@ -434,7 +524,6 @@ object HyperIslandPayloadBuilder {
             }
         }
 
-        // Big Island (expanded punch-hole capsule): left Orb + Title/Status, right Progress Ring or Highlight Chip
         val bigIslandArea = JSONObject().apply {
             put(
                 "imageTextInfoLeft",
@@ -503,27 +592,73 @@ object HyperIslandPayloadBuilder {
             .put("colorSubTitleDark", accent)
 
         val textButtons = JSONArray().apply {
-            if (snapshot.showConfirmActions) {
-                put(
-                    buildTextButton(
-                        title = "Approve",
-                        actionKey = ACTION_KEY_APPROVE,
-                        actionIntentType = 2,
-                        bgColor = "#1F34D399",
-                        titleColor = "#34D399"
+            when {
+                snapshot.showConfirmActions -> {
+                    put(
+                        buildTextButton(
+                            title = "Approve",
+                            actionKey = ACTION_KEY_APPROVE,
+                            actionIntentType = 2,
+                            bgColor = "#1F34D399",
+                            titleColor = "#34D399"
+                        )
                     )
-                )
-                put(
-                    buildTextButton(
-                        title = "Deny",
-                        actionKey = ACTION_KEY_DENY,
-                        actionIntentType = 2,
-                        bgColor = "#24EF4444",
-                        titleColor = "#F87171"
+                    put(
+                        buildTextButton(
+                            title = "Deny",
+                            actionKey = ACTION_KEY_DENY,
+                            actionIntentType = 2,
+                            bgColor = "#24EF4444",
+                            titleColor = "#F87171"
+                        )
                     )
-                )
-            } else {
-                if (snapshot.showStopAction) {
+                }
+
+                snapshot.showOverlayActions -> {
+                    if (snapshot.canUndoOverlay) {
+                        put(
+                            buildTextButton(
+                                title = "Undo",
+                                actionKey = ACTION_KEY_UNDO,
+                                actionIntentType = 2,
+                                bgColor = "#22FFFFFF",
+                                titleColor = accent
+                            )
+                        )
+                    }
+                    put(
+                        buildTextButton(
+                            title = "Clear",
+                            actionKey = ACTION_KEY_CLEAR,
+                            actionIntentType = 2,
+                            bgColor = "#24EF4444",
+                            titleColor = "#F87171"
+                        )
+                    )
+                }
+
+                snapshot.showWindowActions -> {
+                    put(
+                        buildTextButton(
+                            title = "Restore",
+                            actionKey = ACTION_KEY_RESTORE,
+                            actionIntentType = 2,
+                            bgColor = "#22FFFFFF",
+                            titleColor = accent
+                        )
+                    )
+                    put(
+                        buildTextButton(
+                            title = "Close",
+                            actionKey = ACTION_KEY_CLOSE,
+                            actionIntentType = 2,
+                            bgColor = "#24EF4444",
+                            titleColor = "#F87171"
+                        )
+                    )
+                }
+
+                snapshot.showStopAction -> {
                     put(
                         buildTextButton(
                             title = "Stop",
@@ -534,15 +669,6 @@ object HyperIslandPayloadBuilder {
                         )
                     )
                 }
-                put(
-                    buildTextButton(
-                        title = "HUD",
-                        actionKey = ACTION_KEY_OPEN,
-                        actionIntentType = 2,
-                        bgColor = "#22FFFFFF",
-                        titleColor = accent
-                    )
-                )
             }
         }
 
@@ -557,7 +683,10 @@ object HyperIslandPayloadBuilder {
             .put("showSmallIcon", true)
             .put("baseInfo", baseInfo)
             .put("param_island", paramIsland)
-            .put("textButton", textButtons)
+
+        if (textButtons.length() > 0) {
+            paramV2.put("textButton", textButtons)
+        }
 
         if (progress != null) {
             paramV2.put(
@@ -598,7 +727,9 @@ object HyperIslandPayloadBuilder {
  * - Xiaomi HyperIsland (HyperOS 3+ Focus Protocol v3)
  * - Native Android 16/17 Live Updates (Promoted Ongoing Notifications + ProgressStyle)
  *
- * Works completely independently of Accessibility Service and cleanly cancels on idle / Master Power OFF.
+ * Acts as the primary status & control UI whenever enabled and granted, removing duplicate
+ * on-screen status pills, marker control chips, streaming badges, and minimized window pills,
+ * while restricting the 3D J.A.R.V.I.S. Ball strictly to the Home Screen.
  */
 class JarvisHyperIslandController(
     private val context: Context,
@@ -608,6 +739,8 @@ class JarvisHyperIslandController(
     private val taskCoordinator: JarvisTaskCoordinator,
     private val visualOverlayManager: JarvisVisualOverlayManager,
     private val imageCanvasManager: ImageCanvasManager,
+    private val webAppWindowManager: WebAppWindowManager? = null,
+    private val notesManager: NotesManager? = null,
     private val remoteProgressFlow: StateFlow<String> = MutableStateFlow("")
 ) {
     private val appContext: Context = context.applicationContext
@@ -615,6 +748,14 @@ class JarvisHyperIslandController(
 
     private val _isIslandVisiblyActive = MutableStateFlow(false)
     val isIslandVisiblyActive: StateFlow<Boolean> = _isIslandVisiblyActive.asStateFlow()
+
+    /**
+     * True whenever HyperIsland / Android 17 Live Updates is enabled, granted, and ready to
+     * replace redundant on-screen status UI (floating pill, drawing chip, canvas badge,
+     * minimized window bubbles, and in-app banners).
+     */
+    private val _isHyperIslandPrimary = MutableStateFlow(false)
+    val isHyperIslandPrimary: StateFlow<Boolean> = _isHyperIslandPrimary.asStateFlow()
 
     private val previewOverride = MutableStateFlow<HyperIslandSnapshot?>(null)
     private var previewJob: Job? = null
@@ -633,7 +774,16 @@ class JarvisHyperIslandController(
 
     private val orbIconCache = LinkedHashMap<Int, Icon>()
 
-    private data class DrawStreamSignal(val status: String, val title: String)
+    private data class OverlayAndWindowSignal(
+        val streamingDrawStatus: String,
+        val streamingDrawTitle: String,
+        val activeOverlayCount: Int,
+        val activeOverlayTitle: String,
+        val activeOverlayMode: String,
+        val canUndoOverlay: Boolean,
+        val minimizedKind: MinimizedWindowKind,
+        val minimizedTitle: String
+    )
 
     private data class CoreAgentSignal(
         val state: JarvisState,
@@ -643,10 +793,29 @@ class JarvisHyperIslandController(
         val pendingConfirm: PendingConfirmation?
     )
 
+    private data class LiveTextPack(
+        val userTranscript: String,
+        val replyPreview: String,
+        val liveVoiceState: JarvisState,
+        val liveVoiceDetail: String
+    )
+
+    private data class TaskActivityPack(
+        val isTaskRunning: Boolean,
+        val overlayVisible: Boolean,
+        val remoteConfirm: RemoteConfirmationBanner?,
+        val remoteProgress: String
+    )
+
     private data class VoiceTaskSignal(
         val isListening: Boolean,
         val isSpeakingHeadless: Boolean,
         val isTaskRunning: Boolean,
+        val overlayVisible: Boolean,
+        val liveVoiceState: JarvisState,
+        val liveVoiceDetail: String,
+        val userTranscript: String,
+        val replyPreview: String,
         val remoteConfirm: RemoteConfirmationBanner?,
         val remoteProgress: String
     )
@@ -672,6 +841,21 @@ class JarvisHyperIslandController(
             )
         }
 
+        val liveTextFlow = combine(
+            voiceEngine.partialTranscript,
+            taskCoordinator.liveUserTranscript,
+            taskCoordinator.liveReplyPreview,
+            taskCoordinator.liveVoiceState,
+            taskCoordinator.liveVoiceDetail
+        ) { partial, liveUser, liveReply, liveSt, liveDet ->
+            LiveTextPack(
+                userTranscript = liveUser.ifBlank { partial },
+                replyPreview = liveReply,
+                liveVoiceState = liveSt,
+                liveVoiceDetail = liveDet
+            )
+        }
+
         val voiceTaskFlow = combine(
             voiceEngine.isListening,
             voiceEngine.isSpeaking,
@@ -679,49 +863,118 @@ class JarvisHyperIslandController(
             combine(
                 taskCoordinator.taskActive,
                 taskCoordinator.isLiveVoiceActive,
+                taskCoordinator.overlayVisible,
                 taskCoordinator.remoteConfirmBanner,
                 remoteProgressFlow
-            ) { tActive, liveActive, remConfirm, remProg ->
-                Triple(tActive || liveActive, remConfirm, remProg)
-            }
-        ) { listening, speakingNow, headlessSpeak, (taskOrLive, remConfirm, remProg) ->
+            ) { tActive, liveActive, ovVis, remConfirm, remProg ->
+                TaskActivityPack(
+                    isTaskRunning = tActive || liveActive,
+                    overlayVisible = ovVis,
+                    remoteConfirm = remConfirm,
+                    remoteProgress = remProg
+                )
+            },
+            liveTextFlow
+        ) { listening, speakingNow, headlessSpeak, taskPack, livePack ->
             VoiceTaskSignal(
                 isListening = listening,
                 isSpeakingHeadless = headlessSpeak && speakingNow,
-                isTaskRunning = taskOrLive,
-                remoteConfirm = remConfirm,
-                remoteProgress = remProg
+                isTaskRunning = taskPack.isTaskRunning,
+                overlayVisible = taskPack.overlayVisible,
+                liveVoiceState = livePack.liveVoiceState,
+                liveVoiceDetail = livePack.liveVoiceDetail,
+                userTranscript = livePack.userTranscript,
+                replyPreview = livePack.replyPreview,
+                remoteConfirm = taskPack.remoteConfirm,
+                remoteProgress = taskPack.remoteProgress
             )
         }
 
-        val drawStreamFlow = combine(
+        val webAppFlow: StateFlow<WebAppWindowSnapshot?> = webAppWindowManager?.activeWindow ?: MutableStateFlow(null)
+        val noteFlow: StateFlow<NoteWindowSnapshot?> = notesManager?.activeWindow ?: MutableStateFlow(null)
+
+        val overlayAndWindowFlow = combine(
             visualOverlayManager.activeOverlays,
-            imageCanvasManager.activeCanvas
-        ) { overlays, canvas ->
-            val activeOverlay = overlays.lastOrNull { it.streamingStatus.isNotBlank() }
+            visualOverlayManager.whiteboardMode,
+            imageCanvasManager.activeCanvas,
+            webAppFlow,
+            noteFlow
+        ) { overlays, isWhiteboard, canvas, webApp, noteWin ->
+            val streamingOverlay = overlays.lastOrNull { it.streamingStatus.isNotBlank() }
+            val streamStatus: String
+            val streamTitle: String
             when {
-                activeOverlay != null -> DrawStreamSignal(
-                    status = activeOverlay.streamingStatus,
-                    title = activeOverlay.title.ifBlank { "Screen overlay" }
-                )
+                streamingOverlay != null -> {
+                    streamStatus = streamingOverlay.streamingStatus
+                    streamTitle = streamingOverlay.title.ifBlank { "Screen overlay" }
+                }
 
-                canvas != null && canvas.streamingStatus.isNotBlank() -> DrawStreamSignal(
-                    status = canvas.streamingStatus,
-                    title = canvas.title.ifBlank { "Image canvas" }
-                )
+                canvas != null && canvas.streamingStatus.isNotBlank() -> {
+                    streamStatus = canvas.streamingStatus
+                    streamTitle = canvas.title.ifBlank { "Image canvas" }
+                }
 
-                else -> DrawStreamSignal("", "")
+                else -> {
+                    streamStatus = ""
+                    streamTitle = ""
+                }
             }
+
+            // Screen overlays whose floating marker chip moves to HyperIsland (when not finger-drawing in whiteboard mode)
+            val passThroughOverlays = if (isWhiteboard) emptyList() else overlays.filter { item ->
+                (item.kind == VisualOverlayKind.DRAW && item.shapes.isNotEmpty()) ||
+                    (item.kind == VisualOverlayKind.PROJECT && item.projectionMode == ProjectionMode.FULLSCREEN && item.html.isNotBlank())
+            }
+            val latestOverlay = passThroughOverlays.lastOrNull()
+            val overlayMode = when {
+                latestOverlay == null -> ""
+                latestOverlay.kind == VisualOverlayKind.PROJECT -> "Projection"
+                passThroughOverlays.all { o -> o.shapes.all { it.type == "textbox" } } -> "Text Box"
+                else -> "Marker"
+            }
+            val totalShapes = passThroughOverlays.sumOf { it.shapes.size }
+            val overlayTitle = when {
+                latestOverlay == null -> ""
+                latestOverlay.title.isNotBlank() -> latestOverlay.title
+                totalShapes > 0 -> "$totalShapes shape${if (totalShapes == 1) "" else "s"} on screen"
+                else -> "$overlayMode active"
+            }
+
+            val (minKind, minTitle) = when {
+                canvas != null && canvas.minimized -> MinimizedWindowKind.IMAGE_CANVAS to canvas.title
+                webApp != null && webApp.minimized -> MinimizedWindowKind.WEB_APP to webApp.title
+                noteWin != null && noteWin.minimized -> MinimizedWindowKind.NOTE to noteWin.title
+                else -> MinimizedWindowKind.NONE to ""
+            }
+
+            OverlayAndWindowSignal(
+                streamingDrawStatus = streamStatus,
+                streamingDrawTitle = streamTitle,
+                activeOverlayCount = passThroughOverlays.size,
+                activeOverlayTitle = overlayTitle,
+                activeOverlayMode = overlayMode,
+                canUndoOverlay = passThroughOverlays.any { it.kind == VisualOverlayKind.DRAW },
+                minimizedKind = minKind,
+                minimizedTitle = minTitle
+            )
         }
 
         observeJob = scope.launch {
             combine(
                 coreAgentFlow,
                 voiceTaskFlow,
-                drawStreamFlow,
+                overlayAndWindowFlow,
                 settingsStore.settings,
                 previewOverride
-            ) { core, vt, draw, settings, preview ->
+            ) { core, vt, ovWin, settings, preview ->
+                val caps = refreshCapabilities(force = false)
+                val primaryReady = settings.jarvisEnabled &&
+                    settings.hyperIslandEnabled &&
+                    settings.hyperIslandReplaceOverlays &&
+                    hasPostNotificationsPermission() &&
+                    caps.isAnyLiveIslandReady
+                _isHyperIslandPrimary.value = primaryReady
+
                 val anyRunning = vt.isTaskRunning || core.isBusy
                 HyperIslandStateResolver.resolve(
                     jarvisEnabled = settings.jarvisEnabled,
@@ -733,13 +986,25 @@ class JarvisHyperIslandController(
                     isSpeakingHeadless = vt.isSpeakingHeadless,
                     isAnyTaskRunning = anyRunning,
                     remoteProgressLabel = vt.remoteProgress,
-                    streamingDrawStatus = draw.status,
-                    streamingDrawTitle = draw.title,
+                    streamingDrawStatus = ovWin.streamingDrawStatus,
+                    streamingDrawTitle = ovWin.streamingDrawTitle,
                     completedStepCount = core.stepCount,
                     maxAgentSteps = settings.maxAgentSteps,
                     pendingConfirmation = core.pendingConfirm,
                     remoteConfirmBanner = vt.remoteConfirm,
-                    previewOverride = preview
+                    previewOverride = preview,
+                    liveVoiceState = vt.liveVoiceState,
+                    liveVoiceDetail = vt.liveVoiceDetail,
+                    liveUserTranscript = vt.userTranscript,
+                    liveReplyPreview = vt.replyPreview,
+                    hyperIslandReplaceOverlays = settings.hyperIslandReplaceOverlays && primaryReady,
+                    activeOverlayCount = ovWin.activeOverlayCount,
+                    activeOverlayTitle = ovWin.activeOverlayTitle,
+                    activeOverlayMode = ovWin.activeOverlayMode,
+                    canUndoOverlay = ovWin.canUndoOverlay,
+                    minimizedWindowKind = ovWin.minimizedKind,
+                    minimizedWindowTitle = ovWin.minimizedTitle,
+                    suppressInitialFloat = vt.overlayVisible
                 )
             }.collectLatest { snapshot ->
                 applySnapshot(snapshot)
@@ -752,15 +1017,32 @@ class JarvisHyperIslandController(
         if (force || (now - lastCapsRefreshMs) > 4_000L) {
             cachedCapabilities = DeviceSetupHelper.detectHyperIslandCapabilities(appContext)
             lastCapsRefreshMs = now
+            val settings = settingsStore.current()
+            _isHyperIslandPrimary.value = settings.jarvisEnabled &&
+                settings.hyperIslandEnabled &&
+                settings.hyperIslandReplaceOverlays &&
+                hasPostNotificationsPermission() &&
+                cachedCapabilities.isAnyLiveIslandReady
         }
         return cachedCapabilities
     }
 
     /**
-     * Launches a 9-second live animated showcase around the punch-hole camera cutout
-     * (Scanning 25% -> Drawing 65% -> Refining 90% -> auto-dismiss) so the user can verify
-     * HyperIsland / Android 17 Live Updates instantly from Settings.
+     * Live gate for whether to display the 3D J.A.R.V.I.S. Ball overlay or run headlessly
+     * on the HyperIsland. Re-evaluates capabilities and Home-screen state dynamically.
      */
+    fun shouldShowJarvisBall(context: Context = appContext): Boolean {
+        val settings = settingsStore.current()
+        if (!settings.jarvisBallHomeScreenOnly) return true
+        val caps = refreshCapabilities(force = true)
+        val islandReady = settings.jarvisEnabled &&
+            settings.hyperIslandEnabled &&
+            hasPostNotificationsPermission() &&
+            caps.isAnyLiveIslandReady
+        if (!islandReady) return true
+        return DeviceSetupHelper.isOnHomeScreen(context)
+    }
+
     fun runDemoPreview() {
         previewJob?.cancel()
         refreshCapabilities(force = true)
@@ -847,7 +1129,7 @@ class JarvisHyperIslandController(
             return
         }
 
-        val dedupKey = "${snapshot.phase}|${snapshot.title}|${snapshot.subtitle}|${snapshot.shortChipText}|${snapshot.progressPercent}|${snapshot.indeterminate}|${snapshot.accentHex}|${snapshot.showConfirmActions}|${snapshot.showStopAction}"
+        val dedupKey = "${snapshot.phase}|${snapshot.title}|${snapshot.subtitle}|${snapshot.shortChipText}|${snapshot.progressPercent}|${snapshot.indeterminate}|${snapshot.accentHex}|${snapshot.showConfirmActions}|${snapshot.showStopAction}|${snapshot.showOverlayActions}|${snapshot.canUndoOverlay}|${snapshot.showWindowActions}|${snapshot.minimizedWindowKind}"
         if (currentlyPosted && dedupKey == lastPostedKey) {
             return
         }
@@ -856,7 +1138,7 @@ class JarvisHyperIslandController(
         if (isInitialPost) {
             activeSessionStartedMs = System.currentTimeMillis()
         }
-        val shouldFloat = isInitialPost && snapshot.shouldFloatInitially ||
+        val shouldFloat = (isInitialPost && snapshot.shouldFloatInitially) ||
             (snapshot.phase == HyperIslandPhase.AWAITING_AUTH && lastPostedKey.startsWith("AWAITING_AUTH").not())
 
         ensureNotificationChannel()
@@ -918,28 +1200,46 @@ class JarvisHyperIslandController(
         caps: HyperIslandCapabilities,
         floatIsland: Boolean
     ): Notification {
-        val contentIntent = PendingIntent.getActivity(
-            appContext,
-            REQ_OPEN_APP,
-            Intent(appContext, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val stopPi = buildActionBroadcastPendingIntent(JarvisIslandActionReceiver.ACTION_STOP, REQ_STOP)
-        val openHudPi = buildActionBroadcastPendingIntent(JarvisIslandActionReceiver.ACTION_OPEN_HUD, REQ_OPEN_HUD)
         val approvePi = buildActionBroadcastPendingIntent(JarvisIslandActionReceiver.ACTION_APPROVE, REQ_APPROVE)
         val denyPi = buildActionBroadcastPendingIntent(JarvisIslandActionReceiver.ACTION_DENY, REQ_DENY)
+        val undoPi = buildActionBroadcastPendingIntent(JarvisIslandActionReceiver.ACTION_UNDO_OVERLAY, REQ_UNDO)
+        val clearPi = buildActionBroadcastPendingIntent(JarvisIslandActionReceiver.ACTION_CLEAR_OVERLAY, REQ_CLEAR)
+        val restorePi = buildWindowActionPendingIntent(
+            JarvisIslandActionReceiver.ACTION_RESTORE_WINDOW,
+            snapshot.minimizedWindowKind,
+            REQ_RESTORE
+        )
+        val closeWinPi = buildWindowActionPendingIntent(
+            JarvisIslandActionReceiver.ACTION_CLOSE_WINDOW,
+            snapshot.minimizedWindowKind,
+            REQ_CLOSE_WIN
+        )
+
+        val contentIntent = if (snapshot.showWindowActions && snapshot.minimizedWindowKind != MinimizedWindowKind.NONE) {
+            restorePi
+        } else {
+            PendingIntent.getActivity(
+                appContext,
+                REQ_OPEN_APP,
+                Intent(appContext, MainActivity::class.java).addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                ),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
 
         val xiaomiExtras = if (caps.supportsXiaomiHyperIsland) {
             buildXiaomiFocusExtras(
                 snapshot = snapshot,
                 floatIsland = floatIsland,
                 stopPi = stopPi,
-                openHudPi = openHudPi,
                 approvePi = approvePi,
-                denyPi = denyPi
+                denyPi = denyPi,
+                undoPi = undoPi,
+                clearPi = clearPi,
+                restorePi = restorePi,
+                closeWinPi = closeWinPi
             )
         } else {
             null
@@ -986,38 +1286,28 @@ class JarvisHyperIslandController(
                 )
             }
 
-            if (snapshot.showConfirmActions) {
-                builder.addAction(
-                    Notification.Action.Builder(
-                        Icon.createWithResource(appContext, R.drawable.ic_jarvis_tile),
-                        "Approve",
-                        approvePi
-                    ).build()
-                )
-                builder.addAction(
-                    Notification.Action.Builder(
-                        Icon.createWithResource(appContext, R.drawable.ic_jarvis_tile),
-                        "Deny",
-                        denyPi
-                    ).build()
-                )
-            } else {
-                if (snapshot.showStopAction) {
-                    builder.addAction(
-                        Notification.Action.Builder(
-                            Icon.createWithResource(appContext, R.drawable.ic_jarvis_tile),
-                            "Stop",
-                            stopPi
-                        ).build()
-                    )
+            val actionIcon = Icon.createWithResource(appContext, R.drawable.ic_jarvis_tile)
+            when {
+                snapshot.showConfirmActions -> {
+                    builder.addAction(Notification.Action.Builder(actionIcon, "Approve", approvePi).build())
+                    builder.addAction(Notification.Action.Builder(actionIcon, "Deny", denyPi).build())
                 }
-                builder.addAction(
-                    Notification.Action.Builder(
-                        Icon.createWithResource(appContext, R.drawable.ic_jarvis_tile),
-                        "Open HUD",
-                        openHudPi
-                    ).build()
-                )
+
+                snapshot.showOverlayActions -> {
+                    if (snapshot.canUndoOverlay) {
+                        builder.addAction(Notification.Action.Builder(actionIcon, "Undo", undoPi).build())
+                    }
+                    builder.addAction(Notification.Action.Builder(actionIcon, "Clear", clearPi).build())
+                }
+
+                snapshot.showWindowActions -> {
+                    builder.addAction(Notification.Action.Builder(actionIcon, "Restore", restorePi).build())
+                    builder.addAction(Notification.Action.Builder(actionIcon, "Close", closeWinPi).build())
+                }
+
+                snapshot.showStopAction -> {
+                    builder.addAction(Notification.Action.Builder(actionIcon, "Stop", stopPi).build())
+                }
             }
 
             if (xiaomiExtras != null) {
@@ -1026,7 +1316,7 @@ class JarvisHyperIslandController(
             return builder.build()
         }
 
-        // API 31–35 fallback (still delivers full Xiaomi HyperOS Focus v3 extras on HyperOS 2/3 Android 15 devices)
+        // API 31–35 fallback
         val compat = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_jarvis_tile)
             .setContentTitle(snapshot.title)
@@ -1045,14 +1335,27 @@ class JarvisHyperIslandController(
             compat.setProgress(0, 0, true)
         }
 
-        if (snapshot.showConfirmActions) {
-            compat.addAction(R.drawable.ic_jarvis_tile, "Approve", approvePi)
-            compat.addAction(R.drawable.ic_jarvis_tile, "Deny", denyPi)
-        } else {
-            if (snapshot.showStopAction) {
+        when {
+            snapshot.showConfirmActions -> {
+                compat.addAction(R.drawable.ic_jarvis_tile, "Approve", approvePi)
+                compat.addAction(R.drawable.ic_jarvis_tile, "Deny", denyPi)
+            }
+
+            snapshot.showOverlayActions -> {
+                if (snapshot.canUndoOverlay) {
+                    compat.addAction(R.drawable.ic_jarvis_tile, "Undo", undoPi)
+                }
+                compat.addAction(R.drawable.ic_jarvis_tile, "Clear", clearPi)
+            }
+
+            snapshot.showWindowActions -> {
+                compat.addAction(R.drawable.ic_jarvis_tile, "Restore", restorePi)
+                compat.addAction(R.drawable.ic_jarvis_tile, "Close", closeWinPi)
+            }
+
+            snapshot.showStopAction -> {
                 compat.addAction(R.drawable.ic_jarvis_tile, "Stop", stopPi)
             }
-            compat.addAction(R.drawable.ic_jarvis_tile, "Open HUD", openHudPi)
         }
 
         if (xiaomiExtras != null) {
@@ -1065,9 +1368,12 @@ class JarvisHyperIslandController(
         snapshot: HyperIslandSnapshot,
         floatIsland: Boolean,
         stopPi: PendingIntent,
-        openHudPi: PendingIntent,
         approvePi: PendingIntent,
-        denyPi: PendingIntent
+        denyPi: PendingIntent,
+        undoPi: PendingIntent,
+        clearPi: PendingIntent,
+        restorePi: PendingIntent,
+        closeWinPi: PendingIntent
     ): Bundle {
         val json = HyperIslandPayloadBuilder.buildFocusParamJson(snapshot, floatIsland = floatIsland)
         val orbIcon = getOrCreateStarkOrbIcon(snapshot.accentArgb)
@@ -1081,26 +1387,48 @@ class JarvisHyperIslandController(
         }
 
         val actionsBundle = Bundle().apply {
-            if (snapshot.showConfirmActions) {
-                putParcelable(
-                    HyperIslandPayloadBuilder.ACTION_KEY_APPROVE,
-                    Notification.Action.Builder(transparentIcon, "Approve", approvePi).build()
-                )
-                putParcelable(
-                    HyperIslandPayloadBuilder.ACTION_KEY_DENY,
-                    Notification.Action.Builder(transparentIcon, "Deny", denyPi).build()
-                )
-            } else {
-                if (snapshot.showStopAction) {
+            when {
+                snapshot.showConfirmActions -> {
+                    putParcelable(
+                        HyperIslandPayloadBuilder.ACTION_KEY_APPROVE,
+                        Notification.Action.Builder(transparentIcon, "Approve", approvePi).build()
+                    )
+                    putParcelable(
+                        HyperIslandPayloadBuilder.ACTION_KEY_DENY,
+                        Notification.Action.Builder(transparentIcon, "Deny", denyPi).build()
+                    )
+                }
+
+                snapshot.showOverlayActions -> {
+                    if (snapshot.canUndoOverlay) {
+                        putParcelable(
+                            HyperIslandPayloadBuilder.ACTION_KEY_UNDO,
+                            Notification.Action.Builder(transparentIcon, "Undo", undoPi).build()
+                        )
+                    }
+                    putParcelable(
+                        HyperIslandPayloadBuilder.ACTION_KEY_CLEAR,
+                        Notification.Action.Builder(transparentIcon, "Clear", clearPi).build()
+                    )
+                }
+
+                snapshot.showWindowActions -> {
+                    putParcelable(
+                        HyperIslandPayloadBuilder.ACTION_KEY_RESTORE,
+                        Notification.Action.Builder(transparentIcon, "Restore", restorePi).build()
+                    )
+                    putParcelable(
+                        HyperIslandPayloadBuilder.ACTION_KEY_CLOSE,
+                        Notification.Action.Builder(transparentIcon, "Close", closeWinPi).build()
+                    )
+                }
+
+                snapshot.showStopAction -> {
                     putParcelable(
                         HyperIslandPayloadBuilder.ACTION_KEY_STOP,
                         Notification.Action.Builder(transparentIcon, "Stop", stopPi).build()
                     )
                 }
-                putParcelable(
-                    HyperIslandPayloadBuilder.ACTION_KEY_OPEN,
-                    Notification.Action.Builder(transparentIcon, "HUD", openHudPi).build()
-                )
             }
         }
 
@@ -1127,10 +1455,23 @@ class JarvisHyperIslandController(
         )
     }
 
-    /**
-     * Renders a crisp 96x96 Stark Arc Reactor Orb icon tinted to [accentArgb] for Xiaomi HyperIsland
-     * small capsule and expanded card slots.
-     */
+    private fun buildWindowActionPendingIntent(
+        action: String,
+        kind: MinimizedWindowKind,
+        requestCode: Int
+    ): PendingIntent {
+        val intent = Intent(appContext, JarvisIslandActionReceiver::class.java).apply {
+            this.action = action
+            putExtra(JarvisIslandActionReceiver.EXTRA_WINDOW_KIND, kind.name)
+        }
+        return PendingIntent.getBroadcast(
+            appContext,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun getOrCreateStarkOrbIcon(accentArgb: Int): Icon {
         orbIconCache[accentArgb]?.let { return it }
         val size = 96
@@ -1200,8 +1541,11 @@ class JarvisHyperIslandController(
 
         private const val REQ_OPEN_APP = 42900
         private const val REQ_STOP = 42901
-        private const val REQ_OPEN_HUD = 42902
         private const val REQ_APPROVE = 42903
         private const val REQ_DENY = 42904
+        private const val REQ_UNDO = 42905
+        private const val REQ_CLEAR = 42906
+        private const val REQ_RESTORE = 42907
+        private const val REQ_CLOSE_WIN = 42908
     }
 }

@@ -2525,7 +2525,7 @@ private fun HyperIslandSheetContent(
     SheetGroupBox {
         SheetToggleRow(
             title = if (telemetry.supportsXiaomiHyperIsland) "Enable HyperIsland" else "Enable Live Updates",
-            subtitle = "Show listening, thinking, piloting, drawing & confirmation cards",
+            subtitle = "Show listening, thinking, piloting, drawing, overlays & confirmation cards",
             checked = settings.hyperIslandEnabled,
             accent = accent
         ) { enabled ->
@@ -2533,12 +2533,21 @@ private fun HyperIslandSheetContent(
         }
         SheetDivider()
         SheetToggleRow(
-            title = "Replace floating status pill",
-            subtitle = "Hide the Accessibility overlay pill when HyperIsland is active to avoid duplicates",
-            checked = settings.hyperIslandSuppressFloatingPill,
+            title = "Jarvis ball on Home screen only",
+            subtitle = "Show the 3D Jarvis ball only on your Home screen; in-app wakes run headlessly on HyperIsland",
+            checked = settings.jarvisBallHomeScreenOnly,
             accent = accent
-        ) { suppress ->
-            onUpdateSettings { it.copy(hyperIslandSuppressFloatingPill = suppress) }
+        ) { homeOnly ->
+            onUpdateSettings { it.copy(jarvisBallHomeScreenOnly = homeOnly) }
+        }
+        SheetDivider()
+        SheetToggleRow(
+            title = "Move overlays & pills to HyperIsland",
+            subtitle = "Replace floating status pills, drawing chips, streaming badges & minimized window bubbles",
+            checked = settings.hyperIslandReplaceOverlays,
+            accent = accent
+        ) { replace ->
+            onUpdateSettings { it.copy(hyperIslandReplaceOverlays = replace, hyperIslandSuppressFloatingPill = replace) }
         }
     }
 

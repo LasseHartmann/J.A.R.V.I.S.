@@ -234,10 +234,9 @@ class HyperIslandV64Test {
             big.getJSONObject("progressTextInfo").getJSONObject("textInfo").getString("title")
         )
         val buttons = v2.getJSONArray("textButton")
-        assertEquals(2, buttons.length())
+        assertEquals(1, buttons.length())
         assertEquals("Stop", buttons.getJSONObject(0).getString("actionTitle"))
         assertEquals(HyperIslandPayloadBuilder.ACTION_KEY_STOP, buttons.getJSONObject(0).getString("action"))
-        assertEquals("HUD", buttons.getJSONObject(1).getString("actionTitle"))
 
         // 2. Non-progress confirmation -> picInfo smallIsland + imageTextInfoRight + Approve/Deny + float=true
         val confirmSnap = HyperIslandSnapshot(
@@ -324,7 +323,7 @@ class HyperIslandV64Test {
         assertTrue(sheetsSrc.contains("openLiveUpdatesSettings"))
 
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.4.0\""))
-        assertTrue(gradleSrc.contains("?: 44"))
+        assertTrue(gradleSrc.contains("\"6.5.0\""))
+        assertTrue(gradleSrc.contains("?: 45"))
     }
 }

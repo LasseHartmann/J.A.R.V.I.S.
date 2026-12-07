@@ -5,11 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.jarvis.assistant.JarvisApplication
-import com.jarvis.assistant.assist.JarvisAssistActivity
+import com.jarvis.assistant.assist.MinimizedWindowKind
 
 /**
  * Handles interactive quick actions tapped on the expanded Xiaomi HyperIsland card
- * or Android 16/17 Live Update notification (Stop, Open HUD, Approve, Deny).
+ * or Android 16/17 Live Update notification (Stop, Approve/Deny, Undo/Clear overlay,
+ * Restore/Close minimized window).
  */
 class JarvisIslandActionReceiver : BroadcastReceiver() {
 
@@ -30,15 +31,7 @@ class JarvisIslandActionReceiver : BroadcastReceiver() {
 
             ACTION_OPEN_HUD -> {
                 if (container.settingsStore.current().jarvisEnabled) {
-                    runCatching {
-                        context.startActivity(
-                            Intent(context, JarvisAssistActivity::class.java).addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
-                            )
-                        )
-                    }.onFailure { err ->
-                        Log.w(TAG, "Unable to launch HUD from island: ${err.message}")
-                    }
+                    JarvisVoiceInteractionService.triggerAssistantPopup(context)
                 }
             }
 
@@ -57,6 +50,52 @@ class JarvisIslandActionReceiver : BroadcastReceiver() {
                     container.orchestrator.resolveConfirmation(false)
                 }
             }
+
+            ACTION_UNDO_OVERLAY -> {
+                container.visualOverlayManager.undo()
+            }
+
+            ACTION_CLEAR_OVERLAY -> {
+                container.visualOverlayManager.dismissAll()
+            }
+
+            ACTION_RESTORE_WINDOW -> {
+                val kindName = intent.getStringExtra(EXTRA_WINDOW_KIND).orEmpty()
+                val targetKind = runCatching { MinimizedWindowKind.valueOf(kindName) }.getOrNull()
+                when (targetKind) {
+                    MinimizedWindowKind.IMAGE_CANVAS -> container.imageCanvasManager.setMinimized(false)
+                    MinimizedWindowKind.WEB_APP -> container.webAppWindowManager.setMinimized(false)
+                    MinimizedWindowKind.NOTE -> container.notesManager.setMinimized(false)
+                    else -> {
+                        if (container.imageCanvasManager.activeCanvas.value?.minimized == true) {
+                            container.imageCanvasManager.setMinimized(false)
+                        } else if (container.webAppWindowManager.activeWindow.value?.minimized == true) {
+                            container.webAppWindowManager.setMinimized(false)
+                        } else if (container.notesManager.activeWindow.value?.minimized == true) {
+                            container.notesManager.setMinimized(false)
+                        }
+                    }
+                }
+            }
+
+            ACTION_CLOSE_WINDOW -> {
+                val kindName = intent.getStringExtra(EXTRA_WINDOW_KIND).orEmpty()
+                val targetKind = runCatching { MinimizedWindowKind.valueOf(kindName) }.getOrNull()
+                when (targetKind) {
+                    MinimizedWindowKind.IMAGE_CANVAS -> container.imageCanvasManager.close()
+                    MinimizedWindowKind.WEB_APP -> container.webAppWindowManager.close()
+                    MinimizedWindowKind.NOTE -> container.notesManager.closeWindow()
+                    else -> {
+                        if (container.imageCanvasManager.activeCanvas.value?.minimized == true) {
+                            container.imageCanvasManager.close()
+                        } else if (container.webAppWindowManager.activeWindow.value?.minimized == true) {
+                            container.webAppWindowManager.close()
+                        } else if (container.notesManager.activeWindow.value?.minimized == true) {
+                            container.notesManager.closeWindow()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -67,5 +106,11 @@ class JarvisIslandActionReceiver : BroadcastReceiver() {
         const val ACTION_OPEN_HUD = "com.jarvis.assistant.ACTION_ISLAND_OPEN_HUD"
         const val ACTION_APPROVE = "com.jarvis.assistant.ACTION_ISLAND_APPROVE"
         const val ACTION_DENY = "com.jarvis.assistant.ACTION_ISLAND_DENY"
+        const val ACTION_UNDO_OVERLAY = "com.jarvis.assistant.ACTION_ISLAND_UNDO_OVERLAY"
+        const val ACTION_CLEAR_OVERLAY = "com.jarvis.assistant.ACTION_ISLAND_CLEAR_OVERLAY"
+        const val ACTION_RESTORE_WINDOW = "com.jarvis.assistant.ACTION_ISLAND_RESTORE_WINDOW"
+        const val ACTION_CLOSE_WINDOW = "com.jarvis.assistant.ACTION_ISLAND_CLOSE_WINDOW"
+
+        const val EXTRA_WINDOW_KIND = "extra_window_kind"
     }
 }

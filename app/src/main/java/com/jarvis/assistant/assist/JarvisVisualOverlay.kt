@@ -1803,6 +1803,11 @@ class JarvisVisualOverlayManager(
     private var drawClearChipView: JarvisDrawClearChipView? = null
     private var drawClearChipAttached = false
     private var lastClearChipPosition: String = ""
+    private var hyperIslandPrimaryFlow: StateFlow<Boolean> = MutableStateFlow(false)
+
+    fun bindHyperIslandPrimary(flow: StateFlow<Boolean>) {
+        hyperIslandPrimaryFlow = flow
+    }
 
     fun isHostAttached(): Boolean = hostContext != null
 
@@ -2726,22 +2731,33 @@ class JarvisVisualOverlayManager(
         val themeFlow = settingsStore?.settings
         renderJob = scope.launch {
             if (themeFlow != null) {
-                combine(activeOverlays, whiteboardMode, themeFlow) { items, wb, settings ->
-                    Triple(items, wb, settings.hudColorTheme)
-                }.collectLatest { (items, wb, theme) ->
-                    renderWindows(items, wb, theme)
+                combine(activeOverlays, whiteboardMode, themeFlow, hyperIslandPrimaryFlow) { items, wb, settings, islandPrimary ->
+                    arrayOf(items, wb, settings.hudColorTheme, islandPrimary)
+                }.collectLatest { pack ->
+                    @Suppress("UNCHECKED_CAST")
+                    renderWindows(
+                        items = pack[0] as List<VisualOverlayItem>,
+                        isWhiteboard = pack[1] as Boolean,
+                        theme = pack[2] as HudColorTheme,
+                        hyperIslandPrimary = pack[3] as Boolean
+                    )
                 }
             } else {
-                combine(activeOverlays, whiteboardMode) { items, wb ->
-                    items to wb
-                }.collectLatest { (items, wb) ->
-                    renderWindows(items, wb, HudColorTheme.JARVIS_AMBER)
+                combine(activeOverlays, whiteboardMode, hyperIslandPrimaryFlow) { items, wb, islandPrimary ->
+                    Triple(items, wb, islandPrimary)
+                }.collectLatest { (items, wb, islandPrimary) ->
+                    renderWindows(items, wb, HudColorTheme.JARVIS_AMBER, hyperIslandPrimary = islandPrimary)
                 }
             }
         }
     }
 
-    private fun renderWindows(items: List<VisualOverlayItem>, isWhiteboard: Boolean, theme: HudColorTheme) {
+    private fun renderWindows(
+        items: List<VisualOverlayItem>,
+        isWhiteboard: Boolean,
+        theme: HudColorTheme,
+        hyperIslandPrimary: Boolean = false
+    ) {
         val ctx = hostContext ?: return
         val wm = windowManager ?: return
 
@@ -2825,9 +2841,11 @@ class JarvisVisualOverlayManager(
             detachCustomCardWindow()
         }
 
-        // 4. Upgraded compact Stark Marker Control Pill (Pin, Undo, Draw whiteboard, Window promote, Clear ×)
-        // Shows immediately at t=0 during "scanning" even when shapes.isEmpty()!
-        if (drawItems.isNotEmpty() || streamingDrawItems.isNotEmpty() || topFullscreen != null || isWhiteboard) {
+        // 4. Compact Stark Marker Control Pill — hidden when HyperIsland is primary (except during
+        // interactive Whiteboard finger-drawing mode where the ink-color selector lives on canvas).
+        val showFloatingControlChip = (drawItems.isNotEmpty() || streamingDrawItems.isNotEmpty() || topFullscreen != null || isWhiteboard) &&
+            (isWhiteboard || !hyperIslandPrimary)
+        if (showFloatingControlChip) {
             val chipPos = if (topCard != null && topCard.position == "top_right") "top_left" else "top_right"
             val chip = ensureDrawClearChipAttached(ctx, wm, chipPos)
             if (chip != null) {

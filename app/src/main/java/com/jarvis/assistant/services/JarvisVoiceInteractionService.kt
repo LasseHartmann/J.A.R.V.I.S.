@@ -58,6 +58,15 @@ class JarvisVoiceInteractionService : VoiceInteractionService() {
                 return
             }
             mainHandler.post {
+                if (app != null && !app.container.hyperIslandController.shouldShowJarvisBall(context)) {
+                    Log.i(TAG, "Starting headless HyperIsland voice session (not on Home screen)")
+                    app.container.taskCoordinator.startHeadlessVoiceSession(
+                        context = context,
+                        initialCommand = initialCommand,
+                        languageHint = languageHint
+                    )
+                    return@post
+                }
                 val svc = activeInstance
                 if (svc != null) {
                     val args = Bundle().apply {
