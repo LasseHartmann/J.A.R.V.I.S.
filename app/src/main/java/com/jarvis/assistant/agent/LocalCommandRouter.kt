@@ -334,6 +334,137 @@ object LocalCommandRouter {
             }
         }
 
+        // 9b. Instant Visual Overlays, Floating Windows, Web App Presets & Smart Notes (v6.6.0, <50ms, 0 cloud calls)
+        if (lower in setOf(
+                "clear screen", "clear the screen", "clear drawing", "clear the drawing", "clear markings",
+                "clear overlay", "clear overlays", "erase drawing", "erase the drawing",
+                "dismiss overlay", "dismiss drawing", "remove drawing", "remove overlay",
+                "bildschirm löschen", "bildschirm loeschen", "zeichnung löschen", "zeichnung loeschen",
+                "zeichnung entfernen", "overlay schließen", "overlay schliessen",
+                "overlay löschen", "overlay loeschen", "markierungen löschen", "markierungen loeschen"
+            )
+        ) {
+            return single("dismiss_visual_overlay", JSONObject()) { res, title ->
+                if (res.success) {
+                    if (de) "Bildschirm-Overlay gelöscht, $title." else "Screen overlay cleared, $title."
+                } else res.output
+            }
+        }
+        if (lower in setOf(
+                "undo drawing", "undo last drawing", "undo stroke", "undo last stroke",
+                "zeichnung rückgängig", "zeichnung rueckgaengig",
+                "letzte zeichnung rückgängig", "letzte zeichnung rueckgaengig"
+            )
+        ) {
+            return single("modify_drawing", JSONObject().put("action", "undo")) { res, title ->
+                if (res.success) {
+                    if (de) "Letzte Änderung rückgängig gemacht, $title." else "Undid last drawing step, $title."
+                } else res.output
+            }
+        }
+        if (lower in setOf(
+                "restore drawing", "restore the drawing", "bring back the drawing",
+                "bring back my drawing", "reopen drawing",
+                "zeichnung wiederherstellen", "hol die zeichnung zurück", "hol die zeichnung zurueck",
+                "zeichnung zurückholen", "zeichnung zurueckholen"
+            )
+        ) {
+            return single("modify_drawing", JSONObject().put("action", "restore")) { res, title ->
+                if (res.success) {
+                    if (de) "Zeichnung wiederhergestellt, $title." else "Drawing restored, $title."
+                } else res.output
+            }
+        }
+        if (lower in setOf(
+                "close image window", "close canvas", "close the canvas", "close photo window",
+                "bildfenster schließen", "bildfenster schliessen", "leinwand schließen", "leinwand schliessen"
+            )
+        ) {
+            return single("control_image_window", JSONObject().put("action", "close")) { res, title ->
+                if (res.success) {
+                    if (de) "Bildfenster geschlossen, $title." else "Image canvas closed, $title."
+                } else res.output
+            }
+        }
+        if (lower in setOf(
+                "close web app", "close mini app", "close floating app", "close the web app",
+                "web app schließen", "web app schliessen", "mini app schließen", "mini app schliessen"
+            )
+        ) {
+            return single("control_web_app_window", JSONObject().put("action", "close")) { res, title ->
+                if (res.success) {
+                    if (de) "Web-App-Fenster geschlossen, $title." else "Web app window closed, $title."
+                } else res.output
+            }
+        }
+        if (lower in setOf(
+                "close note", "close notes", "close note window", "close notes window",
+                "notiz schließen", "notiz schliessen", "notizen schließen", "notizen schliessen",
+                "notizfenster schließen", "notizfenster schliessen"
+            )
+        ) {
+            return single("manage_notes", JSONObject().put("action", "close_window")) { res, title ->
+                if (res.success) {
+                    if (de) "Notizfenster geschlossen, $title." else "Notes window closed, $title."
+                } else res.output
+            }
+        }
+        if (lower in setOf(
+                "show my notes", "open my notes", "open notes", "open smart notes", "show notes",
+                "zeig meine notizen", "zeige meine notizen", "meine notizen",
+                "meine notizen öffnen", "meine notizen oeffnen",
+                "öffne meine notizen", "oeffne meine notizen",
+                "notizen öffnen", "notizen oeffnen"
+            )
+        ) {
+            return single("manage_notes", JSONObject().put("action", "open")) { res, title ->
+                if (res.success) {
+                    if (de) "Notizen geöffnet, $title." else "Smart Notes open, $title."
+                } else res.output
+            }
+        }
+        val webAppPreset = when (lower) {
+            "open dice", "roll dice", "roll a dice", "roll a die", "dice roller",
+            "würfel", "wuerfel", "öffne würfel", "oeffne wuerfel", "würfel öffnen", "wuerfel oeffnen",
+            "würfeln", "wuerfeln" -> "dice"
+
+            "flip a coin", "coin flip", "toss a coin", "decision wheel", "spin wheel", "spin the wheel",
+            "wirf eine münze", "wirf eine muenze", "münze werfen", "muenze werfen",
+            "münzwurf", "muenzwurf" -> "coin_flip"
+
+            "open stopwatch", "start stopwatch", "stopwatch",
+            "stoppuhr", "öffne stoppuhr", "oeffne stoppuhr", "stoppuhr öffnen", "stoppuhr oeffnen",
+            "stoppuhr starten" -> "stopwatch"
+
+            "open pomodoro", "pomodoro", "pomodoro timer", "start pomodoro",
+            "öffne pomodoro", "oeffne pomodoro", "pomodoro starten" -> "pomodoro"
+
+            "open metronome", "metronome",
+            "metronom", "öffne metronom", "oeffne metronom", "metronom öffnen", "metronom oeffnen" -> "metronome"
+
+            "open unit converter", "unit converter",
+            "einheitenumrechner", "öffne einheitenumrechner", "oeffne einheitenumrechner" -> "unit_converter"
+
+            "open counter", "tally counter", "scoreboard",
+            "zähler öffnen", "zaehler oeffnen", "öffne zähler", "oeffne zaehler" -> "counter"
+
+            "open notepad", "open scratchpad", "scratchpad",
+            "notizblock öffnen", "notizblock oeffnen", "öffne notizblock", "oeffne notizblock" -> "notepad"
+
+            "floating calculator", "jarvis calculator", "schwebender taschenrechner" -> "calculator"
+
+            else -> null
+        }
+        if (webAppPreset != null) {
+            return single("open_web_app_window", JSONObject().put("preset", webAppPreset)) { res, title ->
+                if (res.success) {
+                    val label = webAppPreset.replace('_', ' ')
+                    if (de) "Öffne ${label.replaceFirstChar { it.uppercase() }}, $title."
+                    else "Opened $label, $title."
+                } else res.output
+            }
+        }
+
         // 10. Open App (EN + DE: "open spotify", "öffne whatsapp", "starte kamera")
         // Never hijack URLs/domains (youtube.com), prepositional phrases ("open X on Y"), or multi-word requests.
         val openMatch = Regex("^(?:open|launch|start|öffne|oeffne|starte) ([a-z0-9äöüß _+&-]{2,32})$").find(lower)

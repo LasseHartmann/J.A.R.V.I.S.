@@ -351,36 +351,58 @@ object DeviceSetupHelper {
         }
     }
 
+    private const val HOME_LAUNCHER_CACHE_TTL_MS = 300_000L
+
+    @Volatile
+    private var cachedHomeLauncherPackages: Set<String> = emptySet()
+
+    @Volatile
+    private var cachedHomeLauncherUpdatedAtMs: Long = 0L
+
     /**
      * Resolves installed Home launcher packages dynamically (excluding Android's internal
      * `com.android.settings` FallbackHome so Settings is never mistaken for the Home screen).
+     * Cached in memory for 5 minutes so wake-time `isOnHomeScreen()` checks avoid synchronous
+     * `PackageManager` IPC on the main thread (v6.6.0).
      */
-    fun getHomeLauncherPackages(context: Context): Set<String> = runCatching {
-        val pm = context.packageManager
-        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val found = LinkedHashSet<String>()
-        pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-            ?.activityInfo
-            ?.packageName
-            ?.takeIf { it.isNotBlank() && it != "android" && it != "com.android.settings" }
-            ?.let { found.add(it) }
-        val resolvedList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(
-                homeIntent,
-                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+    fun getHomeLauncherPackages(context: Context, forceRefresh: Boolean = false): Set<String> {
+        val now = System.currentTimeMillis()
+        val cached = cachedHomeLauncherPackages
+        if (!forceRefresh && cached.isNotEmpty() && (now - cachedHomeLauncherUpdatedAtMs) < HOME_LAUNCHER_CACHE_TTL_MS) {
+            return cached
         }
-        for (ri in resolvedList) {
-            val pkg = ri.activityInfo?.packageName.orEmpty()
-            if (pkg.isNotBlank() && pkg != "android" && pkg != "com.android.settings") {
-                found.add(pkg)
+        val resolved = runCatching {
+            val pm = context.packageManager
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val found = LinkedHashSet<String>()
+            pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo
+                ?.packageName
+                ?.takeIf { it.isNotBlank() && it != "android" && it != "com.android.settings" }
+                ?.let { found.add(it) }
+            val resolvedList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    homeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
             }
+            for (ri in resolvedList) {
+                val pkg = ri.activityInfo?.packageName.orEmpty()
+                if (pkg.isNotBlank() && pkg != "android" && pkg != "com.android.settings") {
+                    found.add(pkg)
+                }
+            }
+            found.toSet()
+        }.getOrDefault(emptySet())
+        if (resolved.isNotEmpty()) {
+            cachedHomeLauncherPackages = resolved
+            cachedHomeLauncherUpdatedAtMs = now
         }
-        found
-    }.getOrDefault(emptySet())
+        return resolved.ifEmpty { cached }
+    }
 
     /**
      * Pure JVM home-screen classifier. Returns true only when the screen is unlocked and

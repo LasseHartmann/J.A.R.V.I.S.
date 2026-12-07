@@ -771,6 +771,7 @@ class JarvisHyperIslandController(
     private var cachedCapabilities: HyperIslandCapabilities = HyperIslandCapabilities()
     @Volatile
     private var lastCapsRefreshMs: Long = 0L
+    private val capsRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val orbIconCache = LinkedHashMap<Int, Icon>()
 
@@ -823,7 +824,7 @@ class JarvisHyperIslandController(
     fun start() {
         if (observeJob?.isActive == true) return
         ensureNotificationChannel()
-        refreshCapabilities(force = true)
+        refreshCapabilitiesAsync(force = true)
 
         val coreAgentFlow = combine(
             orchestrator.state,
@@ -967,7 +968,7 @@ class JarvisHyperIslandController(
                 settingsStore.settings,
                 previewOverride
             ) { core, vt, ovWin, settings, preview ->
-                val caps = refreshCapabilities(force = false)
+                val caps = getCachedCapabilitiesAndRefreshAsync()
                 val primaryReady = settings.jarvisEnabled &&
                     settings.hyperIslandEnabled &&
                     settings.hyperIslandReplaceOverlays &&
@@ -1014,27 +1015,61 @@ class JarvisHyperIslandController(
 
     fun refreshCapabilities(force: Boolean = false): HyperIslandCapabilities {
         val now = System.currentTimeMillis()
-        if (force || (now - lastCapsRefreshMs) > 4_000L) {
+        if (force || (now - lastCapsRefreshMs) > CAPS_REFRESH_TTL_MS) {
             cachedCapabilities = DeviceSetupHelper.detectHyperIslandCapabilities(appContext)
             lastCapsRefreshMs = now
-            val settings = settingsStore.current()
-            _isHyperIslandPrimary.value = settings.jarvisEnabled &&
-                settings.hyperIslandEnabled &&
-                settings.hyperIslandReplaceOverlays &&
-                hasPostNotificationsPermission() &&
-                cachedCapabilities.isAnyLiveIslandReady
+            publishPrimaryFlag(cachedCapabilities)
         }
         return cachedCapabilities
     }
 
     /**
+     * Non-blocking capability probe executed on Dispatchers.IO so wake and flow emissions
+     * never stall the main thread on Xiaomi `canShowFocus` Binder IPC or NotificationManager calls.
+     */
+    fun refreshCapabilitiesAsync(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastCapsRefreshMs) <= CAPS_REFRESH_TTL_MS) return
+        if (!capsRefreshInFlight.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val detected = DeviceSetupHelper.detectHyperIslandCapabilities(appContext)
+                cachedCapabilities = detected
+                lastCapsRefreshMs = System.currentTimeMillis()
+                publishPrimaryFlag(detected)
+            } finally {
+                capsRefreshInFlight.set(false)
+            }
+        }
+    }
+
+    private fun getCachedCapabilitiesAndRefreshAsync(): HyperIslandCapabilities {
+        refreshCapabilitiesAsync(force = false)
+        return cachedCapabilities
+    }
+
+    private fun publishPrimaryFlag(caps: HyperIslandCapabilities) {
+        val settings = settingsStore.current()
+        _isHyperIslandPrimary.value = settings.jarvisEnabled &&
+            settings.hyperIslandEnabled &&
+            settings.hyperIslandReplaceOverlays &&
+            hasPostNotificationsPermission() &&
+            caps.isAnyLiveIslandReady
+    }
+
+    /**
      * Live gate for whether to display the 3D J.A.R.V.I.S. Ball overlay or run headlessly
-     * on the HyperIsland. Re-evaluates capabilities and Home-screen state dynamically.
+     * on the HyperIsland. Uses cached capabilities immediately (zero wake-time Binder IPC)
+     * and schedules an async refresh when stale (v6.6.0).
      */
     fun shouldShowJarvisBall(context: Context = appContext): Boolean {
         val settings = settingsStore.current()
         if (!settings.jarvisBallHomeScreenOnly) return true
-        val caps = refreshCapabilities(force = true)
+        val caps = if (lastCapsRefreshMs == 0L) {
+            refreshCapabilities(force = true)
+        } else {
+            getCachedCapabilitiesAndRefreshAsync()
+        }
         val islandReady = settings.jarvisEnabled &&
             settings.hyperIslandEnabled &&
             hasPostNotificationsPermission() &&
@@ -1538,6 +1573,7 @@ class JarvisHyperIslandController(
         private const val TAG = "JarvisHyperIsland"
         const val CHANNEL_ID = "jarvis_live_island_v1"
         const val NOTIFICATION_ID = 4291
+        const val CAPS_REFRESH_TTL_MS = 15_000L
 
         private const val REQ_OPEN_APP = 42900
         private const val REQ_STOP = 42901

@@ -148,6 +148,56 @@ data class MeshRelayOutcome(
 )
 
 /**
+ * Per-endpoint exponential backoff tracker for offline LAN/VPN mesh peers (v6.6.0).
+ * Backs off `10s -> 20s -> 40s -> 60s` capped after consecutive socket failures so
+ * offline desktop peers do not churn socket connects every 10 seconds, while resetting
+ * immediately on mDNS discovery, network roaming, successful connect, or manual reconnect.
+ */
+class MeshEndpointBackoff(
+    private val initialDelayMs: Long = 10_000L,
+    private val maxDelayMs: Long = 60_000L
+) {
+    private data class Entry(val failures: Int, val nextAllowedMs: Long)
+
+    private val entries = ConcurrentHashMap<String, Entry>()
+
+    fun shouldAttempt(endpoint: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val key = endpoint.trim().trimEnd('/').lowercase()
+        val e = entries[key] ?: return true
+        return nowMs >= e.nextAllowedMs
+    }
+
+    fun recordFailure(endpoint: String, nowMs: Long = System.currentTimeMillis()): Long {
+        val key = endpoint.trim().trimEnd('/').lowercase()
+        val prevFailures = entries[key]?.failures ?: 0
+        val nextFailures = prevFailures + 1
+        val shift = (nextFailures - 1).coerceIn(0, 6)
+        val delayMs = (initialDelayMs shl shift).coerceAtMost(maxDelayMs)
+        entries[key] = Entry(failures = nextFailures, nextAllowedMs = nowMs + delayMs)
+        return delayMs
+    }
+
+    fun recordSuccess(endpoint: String) {
+        val key = endpoint.trim().trimEnd('/').lowercase()
+        entries.remove(key)
+    }
+
+    fun resetEndpoint(endpoint: String) {
+        val key = endpoint.trim().trimEnd('/').lowercase()
+        entries.remove(key)
+    }
+
+    fun resetAll() {
+        entries.clear()
+    }
+
+    fun failureCount(endpoint: String): Int {
+        val key = endpoint.trim().trimEnd('/').lowercase()
+        return entries[key]?.failures ?: 0
+    }
+}
+
+/**
  * J.A.R.V.I.S. Unified N-Device Mesh Engine (v5.0.0) for Android.
  *
  * Preserves 100% backward compatibility with `JarvisPcLinkClient` public APIs and `jarvis-pair://v1`
@@ -209,7 +259,7 @@ class JarvisPcLinkClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(OUTBOUND_WS_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // Required for long-lived WebSocket
         .writeTimeout(10, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
@@ -231,6 +281,7 @@ class JarvisPcLinkClient(
     val activeRemoteProgress: StateFlow<String> = _activeRemoteProgress.asStateFlow()
 
     private val deduplicator = MeshMsgDeduplicator()
+    private val endpointBackoff = MeshEndpointBackoff()
     private val outboundLinks = ConcurrentHashMap<String, OutboundWsLink>() // keyed by normalized endpoint URL
     private val inboundLinks = ConcurrentHashMap<String, InboundWsLink>()   // keyed by sessionId
     private val discoveredEndpoints = ConcurrentHashMap<String, Long>()     // baseUrl -> discoveredAtMs
@@ -431,7 +482,7 @@ class JarvisPcLinkClient(
                         ensureSelfDeviceRegistered(triggerSync = false)
                         connectMissingMeshPeers()
                     }
-                    backoffMs = if (allActiveLinks().isNotEmpty()) 5_000L else (backoffMs * 2).coerceAtMost(15_000L)
+                    backoffMs = if (allActiveLinks().isNotEmpty()) 5_000L else (backoffMs * 2).coerceAtMost(20_000L)
                     delay(backoffMs)
                 }
             }
@@ -451,6 +502,7 @@ class JarvisPcLinkClient(
     }
 
     fun reconnectNow() {
+        endpointBackoff.resetAll()
         val existingOut = outboundLinks.values.toList()
         outboundLinks.clear()
         existingOut.forEach { it.close("reconnecting") }
@@ -1642,10 +1694,12 @@ class JarvisPcLinkClient(
         baseUrl: String,
         token: String,
         expectedPeerId: String?,
-        useLegacyPath: Boolean
+        useLegacyPath: Boolean,
+        bypassBackoff: Boolean = false
     ) {
         val normalized = baseUrl.trim().trimEnd('/')
         if (normalized.isBlank() || isSelfEndpoint(normalized)) return
+        if (!bypassBackoff && !endpointBackoff.shouldAttempt(normalized)) return
 
         val wsBase = normalized
             .replaceFirst("https://", "wss://", ignoreCase = true)
@@ -1672,6 +1726,7 @@ class JarvisPcLinkClient(
             override fun onOpen(ws: WebSocket, response: Response) {
                 link.socket = ws
                 link.open = true
+                endpointBackoff.recordSuccess(normalized)
                 Log.i(TAG, "Connected to J.A.R.V.I.S. mesh peer at $normalized ($path)")
                 sendHelloAndSync(link)
                 refreshPcLinkState()
@@ -1700,12 +1755,13 @@ class JarvisPcLinkClient(
                 // Automatic backward-compatible fallback to legacy /ws/phone on 404
                 if (!useLegacyPath && (respCode == 404 || respCode == 405)) {
                     Log.i(TAG, "Peer $normalized returned HTTP $respCode on /ws/mesh, falling back to /ws/phone")
-                    connectOutboundWebSocket(normalized, token, expectedPeerId, useLegacyPath = true)
+                    connectOutboundWebSocket(normalized, token, expectedPeerId, useLegacyPath = true, bypassBackoff = true)
                     return
                 }
+                val nextRetryMs = endpointBackoff.recordFailure(normalized)
                 refreshPcLinkState()
                 publishLiveMeshDevices()
-                Log.d(TAG, "Mesh peer socket offline ($normalized): ${t.message}")
+                Log.d(TAG, "Mesh peer socket offline ($normalized): ${t.message} (next retry in ${nextRetryMs / 1000}s)")
             }
         })
         link.socket = ws
@@ -2766,6 +2822,7 @@ class JarvisPcLinkClient(
             if (connectivityCallback != null) return
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    endpointBackoff.resetAll()
                     scope.launch {
                         delay(800L)
                         refreshSelfTelemetryInRepo()
@@ -2960,6 +3017,7 @@ class JarvisPcLinkClient(
                             val resolved = "http://$host:$port"
                             if (isSelfEndpoint(resolved)) return
                             Log.i(TAG, "mDNS discovered Jarvis peer ($keyword) at $resolved")
+                            endpointBackoff.resetEndpoint(resolved)
                             discoveredEndpoints[resolved] = System.currentTimeMillis()
                             discoveredBaseUrl = resolved
                             val s = settingsStore.current()
@@ -3204,6 +3262,8 @@ class JarvisPcLinkClient(
                 isMeshV2 = isMeshV2
             )
         }
+
+        const val OUTBOUND_WS_CONNECT_TIMEOUT_MS = 2_500L
 
         fun encryptBootstrapBundle(ekUrlSafeB64: String, payload: JSONObject): Pair<String, String> =
             MeshCrypto.encryptAesGcm(ekUrlSafeB64, payload)

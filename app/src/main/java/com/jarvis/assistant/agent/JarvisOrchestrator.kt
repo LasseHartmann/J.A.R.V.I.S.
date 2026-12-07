@@ -43,6 +43,7 @@ class JarvisOrchestrator(
     private val selfCapabilitiesProvider: () -> List<String> = { emptyList() },
     private val recentCrossDeviceTurnsProvider: () -> List<ConversationTurn> = { emptyList() },
     private val activeRemoteTargetProvider: () -> Pair<String, String>? = { null },
+    private val activeUiDomainsProvider: () -> ActiveUiDomains = { ActiveUiDomains() },
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
 
@@ -152,7 +153,8 @@ class JarvisOrchestrator(
             meshDevices = meshDevicesProvider(),
             recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
             forLiveAudio = true,
-            activeRemoteTarget = activeRemoteTargetProvider()
+            activeRemoteTarget = activeRemoteTargetProvider(),
+            compactForLive = true
         )
     }
 
@@ -324,14 +326,15 @@ class JarvisOrchestrator(
                 return OrchestratorOutcome(reply = msg, traces = traces, replyLanguage = lockedLang)
             }
 
-            val toolSpecs = toolExecutor.allSpecs()
+            val rawToolSpecs = toolExecutor.allSpecs()
+            val toolSpecs = rawToolSpecs.map { ToolContextRouter.compactToolSpec(it) }
             val systemPrompt = JarvisPersona.buildSystemPrompt(
                 settings = settings,
                 telemetryContext = telemetrySummaryProvider(),
                 memories = store.getMemoriesSnapshot(),
                 replyLanguage = lockedLang,
-                hasIrBlaster = toolSpecs.any { it.name == "control_ir_device" },
-                pcLinked = toolSpecs.any { it.name == "pc_bridge_action" },
+                hasIrBlaster = rawToolSpecs.any { it.name == "control_ir_device" },
+                pcLinked = rawToolSpecs.any { it.name == "pc_bridge_action" },
                 selfCapabilities = selfCapabilitiesProvider(),
                 meshDevices = meshDevicesProvider(),
                 recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
@@ -605,18 +608,32 @@ class JarvisOrchestrator(
                 )
             }
 
-            val toolSpecs = toolExecutor.allSpecs()
+            val allToolSpecs = toolExecutor.allSpecs()
+            val activeRemote = if (isRemoteDirective) null else activeRemoteTargetProvider()
+            val uiDomains = activeUiDomainsProvider().copy(
+                hasRemoteTarget = activeRemote != null,
+                isRemoteDirective = isRemoteDirective
+            )
+            val toolRouting = ToolContextRouter.selectToolsForTurn(
+                userInput = effectiveInput,
+                allSpecs = allToolSpecs,
+                recentHistory = recentHistory,
+                uiState = uiDomains,
+                compactDescriptions = true
+            )
+            val toolSpecs = toolRouting.selectedTools
             val systemPrompt = JarvisPersona.buildSystemPrompt(
                 settings = settings,
                 telemetryContext = telemetrySummaryProvider(),
                 memories = store.getMemoriesSnapshot(),
                 replyLanguage = userLang,
-                hasIrBlaster = toolSpecs.any { it.name == "control_ir_device" },
-                pcLinked = toolSpecs.any { it.name == "pc_bridge_action" },
+                hasIrBlaster = allToolSpecs.any { it.name == "control_ir_device" },
+                pcLinked = allToolSpecs.any { it.name == "pc_bridge_action" },
                 selfCapabilities = selfCapabilitiesProvider(),
                 meshDevices = meshDevicesProvider(),
                 recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
-                activeRemoteTarget = if (isRemoteDirective) null else activeRemoteTargetProvider()
+                activeRemoteTarget = activeRemote,
+                activeDomains = toolRouting.activeDomains
             )
             val messages = mutableListOf<LlmMessage>()
             if (isRemoteDirective) {
@@ -659,8 +676,18 @@ class JarvisOrchestrator(
                 if (isRemoteDirective && step > 1) {
                     onRemoteStepProgress?.invoke(step, maxSteps, "thinking", "Thinking ($step/$maxSteps)")
                 }
+                val stepToolSpecs = if (step >= 2 && ToolDomain.SCREEN_PILOT !in toolRouting.activeDomains) {
+                    val pilotNames = ToolContextRouter.DOMAIN_TOOLS[ToolDomain.SCREEN_PILOT].orEmpty()
+                    val existingNames = toolSpecs.mapTo(HashSet()) { it.name }
+                    val extraPilot = allToolSpecs
+                        .filter { it.name in pilotNames && it.name !in existingNames }
+                        .map { ToolContextRouter.compactToolSpec(it) }
+                    if (extraPilot.isEmpty()) toolSpecs else toolSpecs + extraPilot
+                } else {
+                    toolSpecs
+                }
                 val tagFilter = StreamingLanguageTagFilter()
-                val response = llmClient.completeStreaming(systemPrompt, messages, toolSpecs) { delta ->
+                val response = llmClient.completeStreaming(systemPrompt, messages, stepToolSpecs) { delta ->
                     if (!abortFlag.get() && delta.isNotEmpty()) {
                         val cleanDelta = tagFilter.push(delta)
                         if (cleanDelta.isNotEmpty()) {

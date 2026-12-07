@@ -187,6 +187,9 @@ class JarvisTaskCoordinator(
     @Volatile
     var onTurnCompleted: ((userText: String, assistantReply: String) -> Unit)? = null
 
+    @Volatile
+    var onWakePrewarm: (() -> Unit)? = null
+
     private val exitAfterTools = setOf(
         "end_conversation",
         "open_app", "navigate_to", "send_whatsapp", "play_music", "switch_spotify_device",
@@ -355,6 +358,7 @@ class JarvisTaskCoordinator(
 
         triggerHeadlessWakeHaptic(appCtx)
         soundEffects.play(StarkCue.WAKE)
+        onWakePrewarm?.invoke()
 
         if (!initialCommand.isNullOrBlank()) {
             _liveUserTranscript.value = initialCommand.trim()
@@ -511,6 +515,7 @@ class JarvisTaskCoordinator(
             onFallbackToStt()
             return
         }
+        onWakePrewarm?.invoke()
 
         _taskActive.value = true
         activeTaskJob = appScope.launch {
@@ -649,7 +654,7 @@ class JarvisTaskCoordinator(
         activeTaskJob = appScope.launch {
             val streamLock = Any()
             var streamSession: JarvisVoiceEngine.SpeechStreamSession? = null
-            val sentenceChunker = SentenceChunker()
+            val sentenceChunker = SentenceChunker(firstClauseEarlyFlush = true)
             var streamExitImmediately = false
             var streamFinalReply = ""
             var streamAudioStarted = false
@@ -899,7 +904,7 @@ class JarvisTaskCoordinator(
         activeTaskJob = appScope.launch {
             val streamLock = Any()
             var streamSession: JarvisVoiceEngine.SpeechStreamSession? = null
-            val sentenceChunker = SentenceChunker()
+            val sentenceChunker = SentenceChunker(firstClauseEarlyFlush = true)
             var streamExitImmediately = VoiceCommandClassifier.isConversationEndingPhrase(spoken)
             var streamFinalReply = ""
             var streamAudioStarted = false

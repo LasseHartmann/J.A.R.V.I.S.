@@ -323,7 +323,7 @@ class HyperIslandV64Test {
         assertTrue(sheetsSrc.contains("openLiveUpdatesSettings"))
 
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.5.0\""))
-        assertTrue(gradleSrc.contains("?: 45"))
+        assertTrue(gradleSrc.contains("\"6.6.0\""))
+        assertTrue(gradleSrc.contains("?: 46"))
     }
 }

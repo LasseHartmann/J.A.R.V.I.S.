@@ -14,6 +14,7 @@ import com.jarvis.assistant.agent.JarvisState
 import com.jarvis.assistant.agent.LiveTokenDeltaTracker
 import com.jarvis.assistant.agent.TokenUsageTracker
 import com.jarvis.assistant.agent.ToolCall
+import com.jarvis.assistant.agent.ToolContextRouter
 import com.jarvis.assistant.agent.ToolExecutionTrace
 import com.jarvis.assistant.agent.ToolResult
 import com.jarvis.assistant.assist.VoiceCommandClassifier
@@ -32,6 +33,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -45,9 +47,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.sqrt
 
 sealed class LiveServerEvent {
@@ -187,213 +192,48 @@ class GeminiLiveClient(
         val curatedTools = curateToolsForLive(config.tools)
         val wsUrl = buildWebSocketUrl(cleanKey)
 
+        // Fire LISTENING immediately at t=0 so HyperIsland / HUD responds instantaneously
+        // while the WebSocket connects and AudioRecord pre-captures speech in parallel.
+        onStateChanged(JarvisState.LISTENING, "Listening")
+
+        val connectedWsRef = AtomicReference<WebSocket?>(null)
+        val activeEventsRef = AtomicReference<Channel<LiveServerEvent>?>(null)
+        val micInitError = AtomicReference<String?>(null)
+        val preConnectQueue = ConcurrentLinkedQueue<ByteArray>()
+        val preConnectQueueCount = AtomicInteger(0)
+
+        val fallbackPcmBuffer = ByteArrayOutputStream(32_768)
+        val fallbackLock = Any()
+        val hasEmittedAudio = AtomicBoolean(false)
+        val hasDetectedSpeech = AtomicBoolean(false)
+        val hasExecutedTool = AtomicBoolean(false)
+        val pauseMicForTool = AtomicBoolean(false)
+        val lastActivityMs = AtomicLong(System.currentTimeMillis())
+        val lastSpeechMs = AtomicLong(0L)
+        val lastServerEventMs = AtomicLong(System.currentTimeMillis())
+
+        val userTranscriptBuf = StringBuilder()
+        val assistantTranscriptBuf = StringBuilder()
+        val traces = mutableListOf<ToolExecutionTrace>()
+
         var connectedWs: WebSocket? = null
         var connectedModel = ""
         var eventChannel: Channel<LiveServerEvent>? = null
         var lastHandshakeErr = "Unable to connect to Gemini Live."
+        var turnCompleted = false
+        var sessionError: String? = null
 
         try {
-            // 1. Handshake & model cascade (<= 3.5s per candidate model)
-            for (candidate in candidateModels) {
-                if (stopRequested.get()) {
-                    return@withContext LiveSessionResult(handledByLive = false, aborted = true)
-                }
-                val attemptChan = Channel<LiveServerEvent>(Channel.UNLIMITED)
-                val openDeferred = CompletableDeferred<Boolean>()
-                val setupDeferred = CompletableDeferred<Boolean>()
-                var attemptErr = "Setup timed out on $candidate"
-
-                val req = Request.Builder().url(wsUrl).build()
-                val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        val setupFrame = buildSetupPayload(
-                            model = candidate,
-                            systemPrompt = config.systemPrompt,
-                            voiceName = config.voiceName,
-                            tools = curatedTools,
-                            languageCode = config.languageCode
-                        )
-                        val sent = webSocket.send(setupFrame.toString())
-                        openDeferred.complete(sent)
-                        if (!sent) {
-                            attemptErr = "Failed to send setup frame for $candidate"
-                            setupDeferred.complete(false)
-                        }
-                    }
-
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        dispatchInboundFrame(text, setupDeferred, attemptChan)
-                    }
-
-                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                        dispatchInboundFrame(bytes.utf8(), setupDeferred, attemptChan)
-                    }
-
-                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        attemptErr = "Closed ($code): $reason"
-                        openDeferred.complete(false)
-                        setupDeferred.complete(false)
-                        attemptChan.trySend(LiveServerEvent.Closed(code, reason))
-                        webSocket.close(1000, null)
-                    }
-
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        attemptErr = "Closed ($code): $reason"
-                        openDeferred.complete(false)
-                        setupDeferred.complete(false)
-                        attemptChan.trySend(LiveServerEvent.Closed(code, reason))
-                        attemptChan.close()
-                    }
-
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        val codePart = response?.code?.let { "HTTP $it " } ?: ""
-                        attemptErr = "${codePart}${t.message ?: "WebSocket failure"}"
-                        openDeferred.complete(false)
-                        setupDeferred.complete(false)
-                        attemptChan.trySend(LiveServerEvent.Failure(attemptErr))
-                        attemptChan.close()
-                    }
-                })
-                activeWebSocket = ws
-
-                val opened = withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) { openDeferred.await() } == true
-                val setupOk = if (opened) {
-                    withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) { setupDeferred.await() } == true
-                } else {
-                    false
-                }
-
-                if (setupOk && !stopRequested.get()) {
-                    connectedWs = ws
-                    connectedModel = candidate
-                    eventChannel = attemptChan
-                    cachedWorkingModel = candidate
-                    Log.i(TAG, "Gemini Live setupComplete on model=$candidate tools=${curatedTools.size}")
-                    break
-                } else {
-                    lastHandshakeErr = attemptErr
-                    Log.w(TAG, "Gemini Live candidate '$candidate' failed: $attemptErr")
-                    runCatching { ws.close(1000, "cascade_next") }
-                    runCatching { ws.cancel() }
-                    attemptChan.close()
-                    if (activeWebSocket === ws) activeWebSocket = null
-                }
-            }
-
-            val ws = connectedWs
-            val events = eventChannel
-            if (ws == null || events == null) {
-                return@withContext LiveSessionResult(
-                    handledByLive = false,
-                    fallbackReason = lastHandshakeErr,
-                    aborted = stopRequested.get()
-                )
-            }
-
-            // 2. Active Bidirectional Turn: 16 kHz mic uplink + 24 kHz StarkVoiceDsp playback + tool loop
-            onStateChanged(JarvisState.LISTENING, "Listening")
-
-            val fallbackPcmBuffer = ByteArrayOutputStream(32_768)
-            val fallbackLock = Any()
-            val hasEmittedAudio = AtomicBoolean(false)
-            val hasDetectedSpeech = AtomicBoolean(false)
-            val hasExecutedTool = AtomicBoolean(false)
-            val pauseMicForTool = AtomicBoolean(false)
-            val lastActivityMs = AtomicLong(System.currentTimeMillis())
-            val lastSpeechMs = AtomicLong(0L)
-            val lastServerEventMs = AtomicLong(System.currentTimeMillis())
-
-            val userTranscriptBuf = StringBuilder()
-            val assistantTranscriptBuf = StringBuilder()
-            val traces = mutableListOf<ToolExecutionTrace>()
-
-            val playbackQueue = Channel<LiveServerEvent.AudioChunk>(Channel.UNLIMITED)
-            val playbackPaused = AtomicBoolean(false)
-            val usageDeltaTracker = LiveTokenDeltaTracker()
-            val emitLiveUsageDelta: () -> Unit = {
-                usageDeltaTracker.flushDelta()?.let { delta ->
-                    TokenUsageTracker.emit(
-                        model = connectedModel,
-                        promptTokens = delta.promptTokens,
-                        outputTokens = delta.outputTokens,
-                        thoughtTokens = delta.thoughtTokens,
-                        cachedTokens = delta.cachedTokens
-                    )
-                }
-            }
-            var turnCompleted = false
-            var sessionError: String? = null
-
             coroutineScope {
-                // Playback consumer: 24 kHz PCM16 -> stateful StarkVoiceDsp -> AudioTrack + RMS
-                val playbackJob = launch(Dispatchers.IO) {
-                    var track: AudioTrack? = null
-                    var trackRate = 0
-                    var dsp: StarkVoiceDsp.StreamingProcessor? = null
-                    var carryByte: Byte? = null
-
-                    try {
-                        for (chunk in playbackQueue) {
-                            if (stopRequested.get() || playbackPaused.get()) continue
-                            if (chunk.pcm16Bytes.isEmpty()) continue
-
-                            val combined = if (carryByte != null) {
-                                ByteArray(chunk.pcm16Bytes.size + 1).apply {
-                                    this[0] = carryByte!!
-                                    System.arraycopy(chunk.pcm16Bytes, 0, this, 1, chunk.pcm16Bytes.size)
-                                }
-                            } else {
-                                chunk.pcm16Bytes
-                            }
-                            val evenLen = combined.size and 1.inv()
-                            carryByte = if ((combined.size and 1) == 1) combined[combined.size - 1] else null
-                            if (evenLen < 2) continue
-
-                            val aligned = if (evenLen == combined.size) combined else combined.copyOf(evenLen)
-                            val rawShorts = StarkVoiceDsp.pcmBytesToShortsLittleEndian(aligned)
-                            if (rawShorts.isEmpty()) continue
-
-                            if (track == null || trackRate != chunk.sampleRateHz) {
-                                releaseAudioTrackQuietly(track)
-                                track = openLiveAudioTrack(chunk.sampleRateHz)
-                                trackRate = chunk.sampleRateHz
-                                dsp = if (config.intercomDspEnabled) {
-                                    StarkVoiceDsp.StreamingProcessor(chunk.sampleRateHz)
-                                } else null
-                            }
-
-                            val processed = dsp?.processChunk(rawShorts) ?: rawShorts
-                            val outRms = computeNormalizedRms(processed)
-                            _rmsLevel.value = outRms
-                            onRms(outRms)
-
-                            val t = track ?: continue
-                            var offset = 0
-                            while (offset < processed.size && !stopRequested.get() && !playbackPaused.get()) {
-                                val n = minOf(1024, processed.size - offset)
-                                val written = t.write(processed, offset, n, AudioTrack.WRITE_BLOCKING)
-                                if (written <= 0) break
-                                offset += written
-                            }
-                        }
-                        if (hasEmittedAudio.get() && !stopRequested.get()) {
-                            delay(150L)
-                        }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (err: Throwable) {
-                        Log.w(TAG, "Live playback error: ${err.message}")
-                    } finally {
-                        releaseAudioTrackQuietly(track)
-                    }
-                }
-
-                // Mic capture producer: 16 kHz PCM16 mono -> realtimeInput.audio + RAM fallback buffer
+                // Parallel t=0 Mic Pre-Capture Producer: opens AudioRecord immediately while the
+                // WebSocket handshake runs so first syllables are never clipped and zero-repeat
+                // Tier 1B fallback always has the complete utterance from t=0.
                 val micJob = launch(Dispatchers.IO) {
                     val recorder = openLiveAudioRecord()
                     if (recorder == null) {
-                        sessionError = "Unable to initialize 16 kHz AudioRecord for Gemini Live."
-                        events.trySend(LiveServerEvent.Failure(sessionError!!))
+                        val errMsg = "Unable to initialize 16 kHz AudioRecord for Gemini Live."
+                        micInitError.set(errMsg)
+                        activeEventsRef.get()?.trySend(LiveServerEvent.Failure(errMsg))
                         return@launch
                     }
                     activeAudioRecord = recorder
@@ -455,6 +295,31 @@ class GeminiLiveClient(
                                 continue
                             }
 
+                            val ws = connectedWsRef.get()
+                            if (ws == null) {
+                                // Still handshaking: queue PCM16 frame for immediate FIFO flush upon setupComplete
+                                preConnectQueue.add(frameBytes)
+                                if (preConnectQueueCount.incrementAndGet() > MAX_PRECONNECT_FRAMES) {
+                                    if (preConnectQueue.poll() != null) {
+                                        preConnectQueueCount.decrementAndGet()
+                                    }
+                                }
+                                continue
+                            }
+
+                            // Single-writer FIFO flush of any pre-captured frames before sending the live frame
+                            var flushedFailed = false
+                            while (true) {
+                                val queued = preConnectQueue.poll() ?: break
+                                preConnectQueueCount.decrementAndGet()
+                                val qMsg = buildRealtimeAudioChunk(queued, MIC_SAMPLE_RATE_HZ).toString()
+                                if (!ws.send(qMsg)) {
+                                    flushedFailed = true
+                                    break
+                                }
+                            }
+                            if (flushedFailed) break
+
                             val msg = buildRealtimeAudioChunk(frameBytes, MIC_SAMPLE_RATE_HZ).toString()
                             if (!ws.send(msg)) {
                                 break
@@ -478,6 +343,210 @@ class GeminiLiveClient(
                         Log.w(TAG, "Live mic loop ended: ${err.message}")
                     } finally {
                         releaseAudioRecordQuietly(recorder)
+                    }
+                }
+
+                // 1. Handshake & model cascade (runs IN PARALLEL with AudioRecord pre-capture!)
+                val handshakeStartMs = System.currentTimeMillis()
+                candidateLoop@ for (candidate in candidateModels) {
+                    if (stopRequested.get() || micInitError.get() != null) break
+
+                    // Try with high-sensitivity native VAD first; if the endpoint rejects
+                    // realtimeInputConfig, retry the same candidate once without it before cascading.
+                    var includeVad = true
+                    for (vadAttempt in 0..1) {
+                        if (stopRequested.get() || micInitError.get() != null) break@candidateLoop
+                        val attemptChan = Channel<LiveServerEvent>(Channel.UNLIMITED)
+                        val openDeferred = CompletableDeferred<Boolean>()
+                        val setupDeferred = CompletableDeferred<Boolean>()
+                        var attemptErr = "Setup timed out on $candidate"
+
+                        val req = Request.Builder().url(wsUrl).build()
+                        val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
+                            override fun onOpen(webSocket: WebSocket, response: Response) {
+                                val setupFrame = buildSetupPayload(
+                                    model = candidate,
+                                    systemPrompt = config.systemPrompt,
+                                    voiceName = config.voiceName,
+                                    tools = curatedTools,
+                                    languageCode = config.languageCode,
+                                    includeRealtimeVad = includeVad,
+                                    compactSchemas = true
+                                )
+                                val sent = webSocket.send(setupFrame.toString())
+                                openDeferred.complete(sent)
+                                if (!sent) {
+                                    attemptErr = "Failed to send setup frame for $candidate"
+                                    setupDeferred.complete(false)
+                                }
+                            }
+
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                dispatchInboundFrame(text, setupDeferred, attemptChan)
+                            }
+
+                            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                                dispatchInboundFrame(bytes.utf8(), setupDeferred, attemptChan)
+                            }
+
+                            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                                attemptErr = "Closed ($code): $reason"
+                                openDeferred.complete(false)
+                                setupDeferred.complete(false)
+                                attemptChan.trySend(LiveServerEvent.Closed(code, reason))
+                                webSocket.close(1000, null)
+                            }
+
+                            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                                attemptErr = "Closed ($code): $reason"
+                                openDeferred.complete(false)
+                                setupDeferred.complete(false)
+                                attemptChan.trySend(LiveServerEvent.Closed(code, reason))
+                                attemptChan.close()
+                            }
+
+                            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                                val codePart = response?.code?.let { "HTTP $it " } ?: ""
+                                attemptErr = "${codePart}${t.message ?: "WebSocket failure"}"
+                                openDeferred.complete(false)
+                                setupDeferred.complete(false)
+                                attemptChan.trySend(LiveServerEvent.Failure(attemptErr))
+                                attemptChan.close()
+                            }
+                        })
+                        activeWebSocket = ws
+
+                        val opened = withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) { openDeferred.await() } == true
+                        val setupOk = if (opened) {
+                            withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) { setupDeferred.await() } == true
+                        } else {
+                            false
+                        }
+
+                        if (setupOk && !stopRequested.get()) {
+                            connectedWs = ws
+                            connectedModel = candidate
+                            eventChannel = attemptChan
+                            cachedWorkingModel = candidate
+                            Log.i(
+                                TAG,
+                                "Gemini Live setupComplete in ${System.currentTimeMillis() - handshakeStartMs}ms " +
+                                    "model=$candidate tools=${curatedTools.size} preBufferedFrames=${preConnectQueueCount.get()}"
+                            )
+                            break@candidateLoop
+                        } else {
+                            lastHandshakeErr = attemptErr
+                            Log.w(TAG, "Gemini Live candidate '$candidate' (vad=$includeVad) failed: $attemptErr")
+                            runCatching { ws.close(1000, "cascade_next") }
+                            runCatching { ws.cancel() }
+                            attemptChan.close()
+                            if (activeWebSocket === ws) activeWebSocket = null
+
+                            val lowErr = attemptErr.lowercase()
+                            val vadRejected = includeVad && (
+                                lowErr.contains("realtimeinputconfig") ||
+                                    lowErr.contains("automaticactivitydetection") ||
+                                    lowErr.contains("invalid") ||
+                                    lowErr.contains("1007")
+                                )
+                            if (vadRejected) {
+                                includeVad = false
+                                continue
+                            }
+                            break
+                        }
+                    }
+                }
+
+                val ws = connectedWs
+                val events = eventChannel
+                if (ws == null || events == null || micInitError.get() != null) {
+                    sessionError = micInitError.get() ?: lastHandshakeErr
+                    micJob.cancel()
+                    runCatching { micJob.join() }
+                    return@coroutineScope
+                }
+
+                // Publish connected WebSocket so micJob flushes pre-captured PCM16 frames immediately!
+                activeEventsRef.set(events)
+                connectedWsRef.set(ws)
+                lastServerEventMs.set(System.currentTimeMillis())
+
+                val playbackQueue = Channel<LiveServerEvent.AudioChunk>(Channel.UNLIMITED)
+                val playbackPaused = AtomicBoolean(false)
+                val usageDeltaTracker = LiveTokenDeltaTracker()
+                val emitLiveUsageDelta: () -> Unit = {
+                    usageDeltaTracker.flushDelta()?.let { delta ->
+                        TokenUsageTracker.emit(
+                            model = connectedModel,
+                            promptTokens = delta.promptTokens,
+                            outputTokens = delta.outputTokens,
+                            thoughtTokens = delta.thoughtTokens,
+                            cachedTokens = delta.cachedTokens
+                        )
+                    }
+                }
+
+                // Playback consumer: 24 kHz PCM16 -> stateful StarkVoiceDsp -> AudioTrack + RMS
+                val playbackJob = launch(Dispatchers.IO) {
+                    var track: AudioTrack? = null
+                    var trackRate = 0
+                    var dsp: StarkVoiceDsp.StreamingProcessor? = null
+                    var carryByte: Byte? = null
+
+                    try {
+                        for (chunk in playbackQueue) {
+                            if (stopRequested.get() || playbackPaused.get()) continue
+                            if (chunk.pcm16Bytes.isEmpty()) continue
+
+                            val combined = if (carryByte != null) {
+                                ByteArray(chunk.pcm16Bytes.size + 1).apply {
+                                    this[0] = carryByte!!
+                                    System.arraycopy(chunk.pcm16Bytes, 0, this, 1, chunk.pcm16Bytes.size)
+                                }
+                            } else {
+                                chunk.pcm16Bytes
+                            }
+                            val evenLen = combined.size and 1.inv()
+                            carryByte = if ((combined.size and 1) == 1) combined[combined.size - 1] else null
+                            if (evenLen < 2) continue
+
+                            val aligned = if (evenLen == combined.size) combined else combined.copyOf(evenLen)
+                            val rawShorts = StarkVoiceDsp.pcmBytesToShortsLittleEndian(aligned)
+                            if (rawShorts.isEmpty()) continue
+
+                            if (track == null || trackRate != chunk.sampleRateHz) {
+                                releaseAudioTrackQuietly(track)
+                                track = openLiveAudioTrack(chunk.sampleRateHz)
+                                trackRate = chunk.sampleRateHz
+                                dsp = if (config.intercomDspEnabled) {
+                                    StarkVoiceDsp.StreamingProcessor(chunk.sampleRateHz)
+                                } else null
+                            }
+
+                            val processed = dsp?.processChunk(rawShorts) ?: rawShorts
+                            val outRms = computeNormalizedRms(processed)
+                            _rmsLevel.value = outRms
+                            onRms(outRms)
+
+                            val t = track ?: continue
+                            var offset = 0
+                            while (offset < processed.size && !stopRequested.get() && !playbackPaused.get()) {
+                                val n = minOf(1024, processed.size - offset)
+                                val written = t.write(processed, offset, n, AudioTrack.WRITE_BLOCKING)
+                                if (written <= 0) break
+                                offset += written
+                            }
+                        }
+                        if (hasEmittedAudio.get() && !stopRequested.get()) {
+                            delay(150L)
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Throwable) {
+                        Log.w(TAG, "Live playback error: ${err.message}")
+                    } finally {
+                        releaseAudioTrackQuietly(track)
                     }
                 }
 
@@ -834,9 +903,11 @@ class GeminiLiveClient(
         const val OUTPUT_DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
         const val MAX_LIVE_TOOLS = 40
-        private const val HANDSHAKE_TIMEOUT_MS = 3_500L
+        const val TRAILING_SILENCE_END_MS = 480L
+        const val NATIVE_VAD_SILENCE_DURATION_MS = 450
+        private const val HANDSHAKE_TIMEOUT_MS = 2_800L
         private const val SPEECH_RMS_THRESHOLD = 0.025f
-        private const val TRAILING_SILENCE_END_MS = 750L
+        private const val MAX_PRECONNECT_FRAMES = 150 // ~6 s of 40 ms PCM16 pre-capture buffer
         private const val POST_SPEECH_RESPONSE_TIMEOUT_MS = 7_500L
         private const val MIN_FALLBACK_PCM_BYTES = 6_400 // ~200 ms @ 16 kHz mono 16-bit
         private const val MAX_FALLBACK_PCM_BYTES = 640_000 // ~20 s cap
@@ -894,7 +965,8 @@ class GeminiLiveClient(
         val CURATED_LIVE_TOOL_NAMES: List<String> get() = CURATED_LIVE_TOOL_PRIORITY
 
         fun defaultLiveHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+            .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // Required for persistent OkHttp WebSockets
             .writeTimeout(10, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
@@ -946,7 +1018,9 @@ class GeminiLiveClient(
             systemPrompt: String,
             voiceName: String = "Charon",
             tools: List<ToolSpec> = emptyList(),
-            languageCode: String = "en-GB"
+            languageCode: String = "en-GB",
+            includeRealtimeVad: Boolean = true,
+            compactSchemas: Boolean = true
         ): JSONObject {
             val cleanModel = model.trim().removePrefix("models/").ifBlank { DEFAULT_LIVE_MODELS.first() }
             val fullModel = "models/$cleanModel"
@@ -981,10 +1055,32 @@ class GeminiLiveClient(
                 .put("inputAudioTranscription", JSONObject())
                 .put("outputAudioTranscription", JSONObject())
 
+            if (includeRealtimeVad) {
+                setup.put(
+                    "realtimeInputConfig",
+                    JSONObject().put(
+                        "automaticActivityDetection",
+                        JSONObject()
+                            .put("disabled", false)
+                            .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                            .put("silenceDurationMs", NATIVE_VAD_SILENCE_DURATION_MS)
+                    )
+                )
+            }
+
             val curated = curateToolsForLive(tools)
             if (curated.isNotEmpty()) {
                 val declarations = JSONArray()
-                for (tool in curated) {
+                for (rawTool in curated) {
+                    val tool = if (compactSchemas) {
+                        ToolContextRouter.compactToolSpec(
+                            spec = rawTool,
+                            maxToolDescChars = 135,
+                            maxParamDescChars = 72
+                        )
+                    } else {
+                        rawTool
+                    }
                     declarations.put(
                         JSONObject()
                             .put("name", tool.name)

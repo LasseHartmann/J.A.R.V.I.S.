@@ -129,7 +129,10 @@ object ModelRouter {
     )
 
     private val chatDrawPatterns = compileWordPatterns(
-        listOf("zeichne", "draw a diagram", "draw the", "illustrate", "illustriere")
+        listOf(
+            "zeichne ein diagramm", "zeichne ein schaltbild", "zeichne den kreislauf",
+            "draw a diagram", "illustrate in detail", "illustriere ausführlich"
+        )
     )
 
     private val simpleDrawMarkPatterns = compileWordPatterns(

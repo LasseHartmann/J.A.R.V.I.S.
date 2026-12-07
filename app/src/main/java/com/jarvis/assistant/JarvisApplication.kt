@@ -2,6 +2,7 @@ package com.jarvis.assistant
 
 import android.app.Application
 import android.content.Context
+import com.jarvis.assistant.agent.ActiveUiDomains
 import com.jarvis.assistant.agent.AiProvider
 import com.jarvis.assistant.agent.GeminiLlmClient
 import com.jarvis.assistant.agent.JarvisOrchestrator
@@ -32,18 +33,36 @@ import com.jarvis.assistant.voice.JarvisVoiceEngine
 import com.jarvis.assistant.voice.StarkCue
 import com.jarvis.assistant.voice.StarkSoundEffects
 import com.jarvis.assistant.widget.JarvisHudWidgetProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class JarvisAppContainer(context: Context) {
     val appContext: Context = context.applicationContext
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lastTelemetryRefreshMs = AtomicLong(0L)
+    private val lastGeminiPrewarmMs = AtomicLong(0L)
+
+    /**
+     * Shared singleton HTTP/2 OkHttpClient reused across all Gemini REST LLM turns
+     * and Gemini Neural TTS streams to eliminate cold DNS + TCP + TLS handshakes.
+     */
+    val sharedGeminiHttpClient: OkHttpClient = buildSharedGeminiHttpClient()
+
     val settingsStore = SecureSettingsStore(appContext)
     val dbHelper = JarvisDatabaseHelper(appContext)
     val repository = JarvisRepository(dbHelper)
     val telemetryMonitor = DeviceTelemetryMonitor(appContext)
     val installedAppsRepository = InstalledAppsRepository(appContext)
     val soundEffects = StarkSoundEffects { settingsStore.current().soundEffectsEnabled }
-    val voiceEngine = JarvisVoiceEngine(appContext)
+    val voiceEngine = JarvisVoiceEngine(appContext, sharedGeminiHttpClient = sharedGeminiHttpClient)
     val geminiLiveClient = GeminiLiveClient()
     val visualOverlayManager = JarvisVisualOverlayManager(settingsStore)
     val imageCanvasManager = ImageCanvasManager(appContext = appContext, settingsStore = settingsStore)
@@ -120,7 +139,7 @@ class JarvisAppContainer(context: Context) {
         toolExecutor = toolRegistry,
         store = repository,
         settingsProvider = { settingsStore.current() },
-        telemetrySummaryProvider = { telemetryMonitor.refresh().toCompactContextString() },
+        telemetrySummaryProvider = ::getCachedTelemetrySummary,
         llmClientFactory = ::createLlmClient,
         onStateFeedback = { state ->
             when (state) {
@@ -142,6 +161,14 @@ class JarvisAppContainer(context: Context) {
             if (::taskCoordinator.isInitialized) {
                 taskCoordinator.currentActiveRemoteTargetOrClear()?.let { it.deviceId to it.displayName }
             } else null
+        },
+        activeUiDomainsProvider = {
+            ActiveUiDomains(
+                hasVisualOverlay = visualOverlayManager.activeOverlays.value.isNotEmpty(),
+                hasImageCanvas = imageCanvasManager.activeCanvas.value != null,
+                hasWebAppWindow = webAppWindowManager.activeWindow.value != null,
+                hasNoteWindow = notesManager.activeWindow.value != null
+            )
         }
     )
 
@@ -187,6 +214,11 @@ class JarvisAppContainer(context: Context) {
             islandActiveFlow = hyperIslandController.isHyperIslandPrimary
         )
         taskCoordinator.pcLinkClientProvider = { pcLinkClient }
+        taskCoordinator.onWakePrewarm = { prewarmGeminiConnectionAsync() }
+        backgroundScope.launch {
+            runCatching { telemetryMonitor.refresh() }
+            lastTelemetryRefreshMs.set(System.currentTimeMillis())
+        }
         taskCoordinator.onCancelPropagateToPc = { pcLinkClient.sendCancelRelay() }
         taskCoordinator.onInterceptRemoteConfirmation = { pending ->
             pcLinkClient.tryForwardConfirmationToLaptop(pending)
@@ -356,8 +388,60 @@ class JarvisAppContainer(context: Context) {
         JarvisTileService.requestListeningStateUpdate(appContext)
     }
 
+    /**
+     * Zero-blocking telemetry snapshot for wake & prompt building (v6.6.0).
+     * Immediately returns the latest cached snapshot and refreshes asynchronously on Dispatchers.IO
+     * whenever stale (>10s), keeping StatFs / ActivityManager Binder IPC off the wake main thread.
+     */
+    fun getCachedTelemetrySummary(): String {
+        val now = System.currentTimeMillis()
+        val prev = lastTelemetryRefreshMs.get()
+        if ((now - prev) >= TELEMETRY_REFRESH_TTL_MS && lastTelemetryRefreshMs.compareAndSet(prev, now)) {
+            backgroundScope.launch {
+                runCatching { telemetryMonitor.refresh() }
+            }
+        }
+        return telemetryMonitor.telemetry.value.toCompactContextString()
+    }
+
+    /**
+     * Pre-warms DNS + TLS 1.3 + HTTP/2 connection pool to generativelanguage.googleapis.com
+     * asynchronously at wake time so the subsequent REST LLM / Neural TTS turn saves 150-400 ms.
+     */
+    fun prewarmGeminiConnectionAsync() {
+        val settings = settingsStore.current()
+        if (!settings.jarvisEnabled || settings.provider != AiProvider.GEMINI || settings.geminiApiKey.isBlank()) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val prev = lastGeminiPrewarmMs.get()
+        if ((now - prev) < GEMINI_PREWARM_COOLDOWN_MS || !lastGeminiPrewarmMs.compareAndSet(prev, now)) {
+            return
+        }
+        backgroundScope.launch {
+            runCatching {
+                val req = Request.Builder()
+                    .url(GEMINI_PREWARM_URL)
+                    .head()
+                    .build()
+                sharedGeminiHttpClient.newCall(req).execute().use { /* keep HTTP/2 socket pooled */ }
+            }
+        }
+    }
+
     companion object {
         private const val TOKEN_SYNC_THROTTLE_MS = 15_000L
+        const val TELEMETRY_REFRESH_TTL_MS = 10_000L
+        const val GEMINI_PREWARM_COOLDOWN_MS = 45_000L
+        const val GEMINI_PREWARM_URL = "https://generativelanguage.googleapis.com/"
+
+        fun buildSharedGeminiHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
     }
 
     private fun createLlmClient(settings: JarvisSettings): LlmClient? = when (settings.provider) {
@@ -366,7 +450,8 @@ class JarvisAppContainer(context: Context) {
             else GeminiLlmClient(
                 apiKey = settings.geminiApiKey,
                 model = settings.geminiModel,
-                thinkingLevel = settings.thinkingLevel
+                thinkingLevel = settings.thinkingLevel,
+                httpClient = sharedGeminiHttpClient
             )
         }
 

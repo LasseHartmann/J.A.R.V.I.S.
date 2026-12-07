@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -53,12 +54,19 @@ data class JarvisSpeechOptions(
     val language: SpokenLanguage = SpokenLanguage.ENGLISH
 )
 
-class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
+class JarvisVoiceEngine(
+    context: Context,
+    sharedGeminiHttpClient: OkHttpClient? = null
+) : TextToSpeech.OnInitListener {
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val geminiTtsClient = GeminiTtsClient()
+    private val geminiTtsClient = if (sharedGeminiHttpClient != null) {
+        GeminiTtsClient(httpClient = sharedGeminiHttpClient)
+    } else {
+        GeminiTtsClient()
+    }
 
     private var tts: TextToSpeech? = null
     @Volatile
@@ -769,7 +777,7 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
             callingPackage = appContext.packageName,
             languageMode = languageMode,
             enableLanguageSwitch = enableLanguageSwitch,
-            completeSilenceMs = 1_300L
+            completeSilenceMs = DEFAULT_STT_COMPLETE_SILENCE_MS
         )
         _isListening.value = true
         runCatching {
@@ -991,6 +999,7 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
 
     companion object {
         private const val TAG = "JarvisVoice"
+        const val DEFAULT_STT_COMPLETE_SILENCE_MS = 850L
         private const val EXTRA_ENABLE_LANGUAGE_DETECTION_COMPAT = "android.speech.extra.ENABLE_LANGUAGE_DETECTION"
         private const val EXTRA_LANGUAGE_DETECTION_ALLOWED_COMPAT = "android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES"
         private const val EXTRA_ENABLE_LANGUAGE_SWITCH_COMPAT = "android.speech.extra.ENABLE_LANGUAGE_SWITCH"
@@ -1003,7 +1012,7 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
             callingPackage: String,
             languageMode: JarvisLanguageMode,
             enableLanguageSwitch: Boolean,
-            completeSilenceMs: Long = 1_300L,
+            completeSilenceMs: Long = DEFAULT_STT_COMPLETE_SILENCE_MS,
             segmentedSession: Boolean = false,
             sdkInt: Int = Build.VERSION.SDK_INT
         ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -1012,6 +1021,10 @@ class JarvisVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, callingPackage)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                (completeSilenceMs * 3L / 4L).coerceAtLeast(500L)
+            )
 
             when (languageMode) {
                 JarvisLanguageMode.ENGLISH_ONLY -> {

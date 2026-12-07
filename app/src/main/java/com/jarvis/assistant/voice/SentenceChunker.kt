@@ -8,9 +8,12 @@ import java.util.Locale
  * "Mr.", "Dr.", "z.B.", decimal numbers ("3.5"), or version tags ("v1.2").
  */
 class SentenceChunker(
-    private val minSentenceChars: Int = 22
+    private val minSentenceChars: Int = 22,
+    private val firstClauseEarlyFlush: Boolean = false,
+    private val minFirstClauseChars: Int = 26
 ) {
     private val buffer = StringBuilder()
+    private var emittedAnyChunk = false
 
     fun append(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
@@ -21,6 +24,9 @@ class SentenceChunker(
     fun flush(): String? {
         val rem = cleanSpeechChunk(buffer.toString())
         buffer.setLength(0)
+        if (rem.isNotBlank()) {
+            emittedAnyChunk = true
+        }
         return rem.takeIf { it.isNotBlank() }
     }
 
@@ -35,6 +41,7 @@ class SentenceChunker(
                 buffer.deleteCharAt(0)
             }
             if (candidate.isNotBlank()) {
+                emittedAnyChunk = true
                 emitted.add(candidate)
             }
         }
@@ -43,10 +50,19 @@ class SentenceChunker(
 
     private fun findSplitIndex(sb: CharSequence): Int {
         val len = sb.length
+        val allowEarlyClause = firstClauseEarlyFlush && !emittedAnyChunk
         for (i in 0 until len) {
             val ch = sb[i]
             if (ch == '\n' && i >= minSentenceChars) {
                 return i
+            }
+            if (allowEarlyClause && (ch == ',' || ch == ';' || ch == ':' || ch == '—' || ch == '–')) {
+                if (i + 1 < len && sb[i + 1].isWhitespace() && !isNumericSeparator(sb, i)) {
+                    val trimmedSoFar = sb.subSequence(0, i + 1).toString().trim()
+                    if (trimmedSoFar.length >= minFirstClauseChars) {
+                        return i
+                    }
+                }
             }
             if (ch != '.' && ch != '!' && ch != '?') continue
             // Require whitespace after punctuation so we never split mid-abbreviation or mid-token
@@ -60,6 +76,12 @@ class SentenceChunker(
             }
         }
         return -1
+    }
+
+    private fun isNumericSeparator(sb: CharSequence, idx: Int): Boolean {
+        val prevIsDigit = idx > 0 && sb[idx - 1].isDigit()
+        val nextIsDigit = idx + 1 < sb.length && sb[idx + 1].isDigit()
+        return prevIsDigit && nextIsDigit
     }
 
     private fun isProtectedDot(sb: CharSequence, dotIdx: Int): Boolean {
