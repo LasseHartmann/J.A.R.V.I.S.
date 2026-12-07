@@ -250,6 +250,7 @@ enum ModelRouter {
     ]
 
     private static let complexDrawMarkers: [String] = [
+        // Heavy multi-part scientific diagrams, processes, flowcharts, anatomy, circuits, blueprints, infographics & worksheets
         "water cycle",
         "wasserkreislauf",
         "diagram",
@@ -258,65 +259,47 @@ enum ModelRouter {
         "flussdiagramm",
         "architecture",
         "architektur",
+        "blueprint",
+        "bauplan",
+        "schaltplan",
+        "infographic",
+        "infografik",
+        "mind map",
+        "mindmap",
+        "mind-map",
+        "anatomy",
+        "anatomie",
+        "circuit",
+        "schaltkreis",
+        "schematic",
+        "schematisch",
+        "process",
+        "prozess",
+        "cycle",
+        "kreislauf",
+        "timeline",
+        "zeitstrahl",
         "annotate everything",
         "label all",
         "alle teile beschriften",
-        "explain",
-        "erkläre",
-        "erklaere",
-        "cycle",
-        "kreislauf",
-        "anatomy",
-        "anatomie",
-        "scene",
-        "szene",
-        "detailed",
-        "detailliert",
-        "sketch out",
-        "skizziere",
-        "multiple",
-        "several",
-        "mehrere",
-        "map out",
-        "mindmap",
-        "timeline",
-        "zeitstrahl",
-        "process",
-        "prozess",
-        "circuit",
-        "schaltkreis",
-        // Object sketching & worksheet filling (EN + DE)
-        "top hat",
+        "photosynthesis",
+        "photosynthese",
+        "mitosis",
+        "mitose",
+        "dna replication",
+        "solar system",
+        "sonnensystem",
+        "periodic table",
+        "periodensystem",
+        "neural network",
+        "neuronales netz",
         "worksheet",
         "arbeitsblatt",
-        "fill",
-        "ausfüllen",
-        "ausfuellen",
-        "answer",
-        "antwort",
-        "people",
-        "person",
-        "gesicht",
-        "character",
-        "figure",
-        // First-class on-screen text boxes & sticky notes (EN + DE)
-        "text box",
-        "textbox",
-        "textfeld",
-        "sticky note",
-        "notiz"
-    ]
-
-    /// Short single-word visual draw cues matched on word boundaries so words like
-    /// "that"/"what"/"chat"/"shutter"/"interface" never false-trigger deep routing.
-    private static let complexDrawWordMarkers: [String] = [
-        "hat",
-        "hats",
-        "hut",
-        "hüte",
-        "huete",
-        "face",
-        "faces"
+        "übungsblatt",
+        "uebungsblatt",
+        "fill out the form",
+        "formular ausfüllen",
+        "formular ausfuellen"
     ]
 
     private static let simpleProjectionMarkers: [String] = [
@@ -383,7 +366,7 @@ enum ModelRouter {
             return ModelRouteDecision(
                 tier: .deep,
                 model: deepModel,
-                thinkingLevel: .medium,
+                thinkingLevel: taskKind == .draw ? .low : .medium,
                 reason: "Explicit deep complexity"
             )
         case "simple", "fast", "low", "light", "quick":
@@ -474,21 +457,19 @@ enum ModelRouter {
         if taskKind == .draw {
             if containsAny(lower, markers: explicitDeepMarkers)
                 || containsAny(lower, markers: complexDrawMarkers)
-                || containsAnyWholeWord(lower, words: complexDrawWordMarkers)
-                || containsAny(lower, markers: deepReasoningMarkers)
-                || trimmed.count > 110 {
+                || trimmed.count > 220 {
                 return ModelRouteDecision(
                     tier: .deep,
                     model: deepModel,
-                    thinkingLevel: .medium,
-                    reason: "Complex multi-element marker sketch"
+                    thinkingLevel: .low,
+                    reason: "Heavy multi-part diagram, process, or worksheet drawing"
                 )
             }
             return ModelRouteDecision(
                 tier: .fast,
                 model: fastModel,
                 thinkingLevel: fastThinking,
-                reason: "Fast single-pass marker annotation"
+                reason: "Fast-path Hydrogen Pass-1 drawing"
             )
         }
 
@@ -534,43 +515,6 @@ enum ModelRouter {
             if lowerText.contains(marker) {
                 return true
             }
-        }
-        return false
-    }
-
-    private static func containsAnyWholeWord(_ lowerText: String, words: [String]) -> Bool {
-        guard !lowerText.isEmpty else { return false }
-        for word in words {
-            if containsWholeWord(word, in: lowerText) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func containsWholeWord(_ word: String, in lowerText: String) -> Bool {
-        guard !word.isEmpty, !lowerText.isEmpty else { return false }
-        var searchStart = lowerText.startIndex
-        while searchStart < lowerText.endIndex,
-              let range = lowerText.range(of: word, range: searchStart..<lowerText.endIndex) {
-            let startOk: Bool
-            if range.lowerBound == lowerText.startIndex {
-                startOk = true
-            } else {
-                let prev = lowerText[lowerText.index(before: range.lowerBound)]
-                startOk = !(prev.isLetter || prev.isNumber)
-            }
-            let endOk: Bool
-            if range.upperBound == lowerText.endIndex {
-                endOk = true
-            } else {
-                let next = lowerText[range.upperBound]
-                endOk = !(next.isLetter || next.isNumber)
-            }
-            if startOk && endOk {
-                return true
-            }
-            searchStart = range.upperBound
         }
         return false
     }

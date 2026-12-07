@@ -100,19 +100,20 @@ _DEEP_VISUAL_CHAT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Complex draw triggers (used for task_kind="draw" so simple marks stay FAST while complex sketches upgrade to DEEP)
+# Complex draw triggers (v6.3.0: quick marks & simple sketches like hat/circle/arrow/underline/person/object
+# stay FAST on gemini-4-hydrogen LOW; genuinely multi-part scientific diagrams, processes, flowcharts, anatomy,
+# circuits, blueprints, water cycle, mind map, infographic, text boxes, and worksheet filling upgrade to DEEP)
 _COMPLEX_DRAW_RE = re.compile(
     r"\b(?:"
-    r"water\s+cycle|wasserkreislauf|project(?:\s+onto)?|projiziere|sketch|skizziere|skizze|"
+    r"water\s+cycle|wasserkreislauf|project(?:\s+onto)?|projiziere|"
     r"diagram|diagramm|flowchart|flussdiagramm|anatomy|anatomie|circuit|schaltkreis|schaltplan|"
     r"schematic|explain(?:\s+visually)?|erkl[aä]re(?:\s+visuell)?|cycle|kreislauf|process|prozess|"
     r"architecture|architektur|infographic|blueprint|mind\s*map|solar\s+system|sonnensystem|"
     r"ecosystem|evaporation|condensation|precipitation|runoff|verdunstung|niederschlag|"
     r"swirls|multi[\s-]part|step[\s-]by[\s-]step|schritt[\s-]f[uü]r[\s-]schritt|detailed|detailliert|"
-    r"graph|chart|plot|timeline|layers|map|karte|scene|szene|"
-    r"hat|hats|hut|h[uü]te|worksheet|worksheets|arbeitsblatt|arbeitsbl[aä]tter|"
+    r"graph|chart|plot|timeline|layers|map|karte|"
+    r"worksheet|worksheets|arbeitsblatt|arbeitsbl[aä]tter|"
     r"fill(?:\s+(?:in|out))?|ausf[uü]llen|ausf[uü]lle|answer|answers|antwort|antworten|"
-    r"people|person|personen|face|faces|gesicht|gesichter|object|objects|character|characters|figure|figures|"
     r"text\s*box(?:es)?|textfeld(?:er)?|notiz(?:en)?|sticky\s*note"
     r")\b",
     re.IGNORECASE,

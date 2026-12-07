@@ -3468,3 +3468,66 @@ body.notes-window-body {
 .notes-hud-textarea:focus {
   border-color: var(--accent);
 }
+
+/* --- v6.3.0 Ultra-Fast Streaming Drawing Engine Status Pills --- */
+
+@keyframes jarvisStreamPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.78);
+  }
+}
+
+.visual-stream-pill,
+.ic-stream-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: rgba(var(--v-accent-rgb, 240, 180, 76), 0.16);
+  border: 1px solid rgba(var(--v-accent-rgb, 240, 180, 76), 0.46);
+  color: var(--v-accent, var(--accent));
+}
+
+.visual-stream-dot,
+.ic-stream-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+  animation: jarvisStreamPulse 1.15s ease-in-out infinite;
+}
+
+.visual-stream-scanning,
+.ic-stream-scanning {
+  background: rgba(240, 180, 76, 0.16);
+  border-color: rgba(240, 180, 76, 0.48);
+  color: #f0b44c;
+}
+
+.visual-stream-drawing,
+.ic-stream-drawing {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #38bdf8;
+}
+
+.visual-stream-refining,
+.ic-stream-refining {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.48);
+  color: #34d399;
+}

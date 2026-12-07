@@ -198,6 +198,145 @@ class GeminiLlmClient(
     }
 
     /**
+     * Streaming multimodal vision call (v6.3.0 Ultra-Fast Streaming Drawing Engine):
+     * Uses `:streamGenerateContent?alt=sse` with the same `thinkingConfig`, optional `responseMimeType`,
+     * and inline JPEG part as [analyzeImage], forwarding non-thought text deltas incrementally to
+     * [onTextDelta] while emitting `usageMetadata` ONCE at stream end (zero double-counting).
+     */
+    suspend fun analyzeImageStream(
+        jpegBytes: ByteArray,
+        prompt: String,
+        systemInstruction: String = "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the image.",
+        maxOutputTokens: Int = 8192,
+        responseMimeType: String? = null,
+        onTextDelta: suspend (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val cleanModel = model.trim().removePrefix("models/").ifBlank { AiProvider.GEMINI.defaultModel }
+        val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:streamGenerateContent?alt=sse&key=${apiKey.trim()}"
+        val payload = buildAnalyzeImageStreamRequestBody(
+            cleanModel = cleanModel,
+            jpegBytes = jpegBytes,
+            prompt = prompt,
+            systemInstruction = systemInstruction,
+            maxOutputTokens = maxOutputTokens,
+            responseMimeType = responseMimeType
+        )
+        val startMs = System.currentTimeMillis()
+
+        for (attempt in 0..1) {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "text/event-stream")
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            var shouldRetry = false
+            val streamResult = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val bodyStr = resp.body?.string().orEmpty()
+                    val lowErr = bodyStr.lowercase()
+                    if (attempt == 0 && resp.code == 400 && lowErr.contains("thinking") && lowErr.contains("not supported")) {
+                        val genCfg = payload.optJSONObject("generationConfig")
+                        val tCfg = genCfg?.optJSONObject("thinkingConfig")
+                        if (genCfg != null && tCfg != null) {
+                            if (!tCfg.optString("thinkingLevel").equals("LOW", ignoreCase = true)) {
+                                genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+                            } else {
+                                genCfg.remove("thinkingConfig")
+                            }
+                            shouldRetry = true
+                            return@use null
+                        }
+                    }
+                    val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
+                    throw IOException("Gemini Vision stream error (${resp.code}): $errMsg")
+                }
+
+                val source = resp.body?.source() ?: return@use ""
+                val acc = StreamAccumulator()
+                var firstTokenLogged = false
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = source.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val dataJson = line.removePrefix("data:").trim()
+                    if (dataJson.isEmpty() || dataJson == "[DONE]") continue
+
+                    val delta = consumeSseChunk(dataJson, acc)
+                    if (delta.isNotEmpty()) {
+                        if (!firstTokenLogged) {
+                            firstTokenLogged = true
+                            Log.i(TAG, "Vision stream first-token=${System.currentTimeMillis() - startMs}ms model=$cleanModel")
+                        }
+                        onTextDelta(delta)
+                    }
+                }
+                acc.lastUsage?.let { usage ->
+                    TokenUsageTracker.emit(
+                        model = cleanModel,
+                        promptTokens = usage.promptTokens,
+                        outputTokens = usage.outputTokens,
+                        thoughtTokens = usage.thoughtTokens,
+                        cachedTokens = usage.cachedTokens,
+                        baseUrl = baseUrl
+                    )
+                }
+                val fullText = acc.spokenText.toString().trim()
+                if (fullText.isEmpty() && acc.blockReason.isNotBlank()) {
+                    "Request blocked by Gemini safety filter (${acc.blockReason})."
+                } else {
+                    fullText
+                }
+            }
+            if (!shouldRetry && streamResult != null) {
+                return@withContext streamResult
+            }
+        }
+        ""
+    }
+
+    internal fun buildAnalyzeImageStreamRequestBody(
+        cleanModel: String,
+        jpegBytes: ByteArray,
+        prompt: String,
+        systemInstruction: String,
+        maxOutputTokens: Int = 8192,
+        responseMimeType: String? = null
+    ): JSONObject {
+        val lower = cleanModel.lowercase()
+        val resolvedThinking = resolveThinkingLevel(lower)
+        val effectiveTokens = effectiveMaxOutputTokens(lower, resolvedThinking, maxOutputTokens).coerceIn(256, 16384)
+        val genConfig = JSONObject()
+            .put("temperature", 0.25)
+            .put("maxOutputTokens", effectiveTokens)
+        if (!responseMimeType.isNullOrBlank()) {
+            genConfig.put("responseMimeType", responseMimeType.trim())
+        }
+        if (lower.startsWith("gemini-4") || lower.startsWith("gemini-3")) {
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", resolvedThinking))
+        }
+
+        val parts = JSONArray()
+        if (jpegBytes.isNotEmpty()) {
+            val b64 = java.util.Base64.getEncoder().encodeToString(jpegBytes)
+            parts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", b64)
+                )
+            )
+        }
+        parts.put(JSONObject().put("text", prompt))
+
+        return JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put("generationConfig", genConfig)
+    }
+
+    /**
      * Deep Tier 2 specialist invocation (text + optional screen/camera JPEG images)
      * using configured strong model (typically gemini-4-neon with thinkingLevel=MEDIUM).
      */

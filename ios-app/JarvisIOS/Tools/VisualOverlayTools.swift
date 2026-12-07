@@ -353,6 +353,56 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         )
     }
 
+    func withDelayMs(_ newDelayMs: Int, id newId: String? = nil) -> DrawShape {
+        DrawShape(
+            id: newId ?? id,
+            type: type,
+            points: points,
+            x1: x1,
+            y1: y1,
+            x2: x2,
+            y2: y2,
+            rx: rx,
+            ry: ry,
+            cornerRadius: cornerRadius,
+            curve: curve,
+            text: text,
+            label: label,
+            color: color,
+            strokeWidth: strokeWidth,
+            brush: brush,
+            delayMs: max(0, newDelayMs),
+            smooth: smooth,
+            closed: closed,
+            fill: fill,
+            dashed: dashed,
+            badge: badge,
+            textSize: textSize,
+            svgPath: svgPath,
+            target: target,
+            fromTarget: fromTarget,
+            toTarget: toTarget,
+            title: title,
+            boxStyle: boxStyle,
+            textAlign: textAlign,
+            editable: editable,
+            opacity: opacity,
+            rotation: rotation,
+            fillGradient: fillGradient,
+            gradientType: gradientType,
+            shadow: shadow,
+            arrowHead: arrowHead,
+            tailX: tailX,
+            tailY: tailY,
+            calloutStyle: calloutStyle,
+            sides: sides,
+            innerRadius: innerRadius,
+            braceStyle: braceStyle,
+            braceSide: braceSide,
+            iconName: iconName
+        )
+    }
+
     func boundingBox01() -> (minX: Double, minY: Double, maxX: Double, maxY: Double) {
         switch type {
         case "freehand", "polygon", "star":
@@ -744,6 +794,7 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
     let expiresAt: Date?
     let attachToSharedImage: Bool
     let pinned: Bool
+    let streamingStatus: String
 
     init(
         id: String = "vis_\(UUID().uuidString.prefix(8))",
@@ -761,7 +812,8 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
         createdAt: Date = Date(),
         expiresAt: Date? = nil,
         attachToSharedImage: Bool = false,
-        pinned: Bool = false
+        pinned: Bool = false,
+        streamingStatus: String = ""
     ) {
         self.id = id
         self.kind = kind
@@ -777,7 +829,8 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
         self.durationSec = max(0.0, durationSec)
         self.createdAt = createdAt
         self.pinned = pinned
-        if pinned {
+        self.streamingStatus = streamingStatus
+        if pinned || !streamingStatus.isEmpty {
             self.expiresAt = nil
         } else {
             self.expiresAt = expiresAt ?? (self.durationSec > 0.0 ? createdAt.addingTimeInterval(self.durationSec) : nil)
@@ -802,12 +855,13 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
             createdAt: createdAt,
             expiresAt: expiresAt,
             attachToSharedImage: attachToSharedImage,
-            pinned: pinned
+            pinned: pinned,
+            streamingStatus: streamingStatus
         )
     }
 
     func withPinned(_ isPinned: Bool) -> VisualOverlayItem {
-        let nextExpires: Date? = isPinned
+        let nextExpires: Date? = (isPinned || !streamingStatus.isEmpty)
             ? nil
             : (durationSec > 0.0 ? Date().addingTimeInterval(durationSec) : nil)
         return VisualOverlayItem(
@@ -826,7 +880,44 @@ struct VisualOverlayItem: Identifiable, Equatable, Sendable {
             createdAt: createdAt,
             expiresAt: nextExpires,
             attachToSharedImage: attachToSharedImage,
-            pinned: isPinned
+            pinned: isPinned,
+            streamingStatus: streamingStatus
+        )
+    }
+
+    func withStreamingUpdate(
+        shapes newShapes: [DrawShape]? = nil,
+        title newTitle: String? = nil,
+        streamingStatus newStatus: String? = nil,
+        refreshExpiry: Bool = false
+    ) -> VisualOverlayItem {
+        let resolvedStatus = newStatus ?? streamingStatus
+        let resolvedExpires: Date?
+        if pinned || !resolvedStatus.isEmpty {
+            resolvedExpires = nil
+        } else if refreshExpiry {
+            resolvedExpires = durationSec > 0.0 ? Date().addingTimeInterval(durationSec) : nil
+        } else {
+            resolvedExpires = expiresAt ?? (durationSec > 0.0 ? Date().addingTimeInterval(durationSec) : nil)
+        }
+        return VisualOverlayItem(
+            id: id,
+            kind: kind,
+            projectionMode: projectionMode,
+            title: newTitle ?? title,
+            html: html,
+            shapes: newShapes ?? shapes,
+            modelUsed: modelUsed,
+            position: position,
+            accentColor: accentColor,
+            cardWidth: cardWidth,
+            cardHeight: cardHeight,
+            durationSec: durationSec,
+            createdAt: createdAt,
+            expiresAt: resolvedExpires,
+            attachToSharedImage: attachToSharedImage,
+            pinned: pinned,
+            streamingStatus: resolvedStatus
         )
     }
 }
@@ -1485,6 +1576,22 @@ enum VisualOverlayParser {
             }
         }
         return shapes
+    }
+
+    /// Parses a single incrementally streamed `{...}` shape dictionary with `delayMs = 0` for immediate live rendering.
+    static func parseStreamedShapeDict(
+        _ dict: [String: Any],
+        index: Int,
+        defaultBrush: DrawBrush = .marker,
+        usedIds: inout Set<String>
+    ) -> DrawShape? {
+        parseSingleDrawShape(
+            dict,
+            index: index,
+            defaultBrush: defaultBrush,
+            defaultDelayMs: 0,
+            usedIds: &usedIds
+        )
     }
 
     private static func parseSingleDrawShape(
@@ -3554,8 +3661,17 @@ final class VisualOverlayStore: ObservableObject {
     @Published private(set) var redoCount: Int = 0
 
     private var dismissalTasks: [String: Task<Void, Never>] = [:]
+    private var bgRefineTasks: [String: Task<Void, Never>] = [:]
     private var undoStack: [[VisualOverlayItem]] = []
     private var redoStack: [[VisualOverlayItem]] = []
+
+    var activeBackgroundRefineCount: Int {
+        bgRefineTasks.count
+    }
+
+    func hasBackgroundRefineTask(for overlayId: String) -> Bool {
+        bgRefineTasks[overlayId] != nil
+    }
 
     init() {}
 
@@ -3569,10 +3685,13 @@ final class VisualOverlayStore: ObservableObject {
                 task.cancel()
             }
             dismissalTasks.removeAll()
+            cancelAllBackgroundRefineTasks()
             activeOverlays = [item]
         } else {
             dismissalTasks[item.id]?.cancel()
             dismissalTasks.removeValue(forKey: item.id)
+            bgRefineTasks[item.id]?.cancel()
+            bgRefineTasks.removeValue(forKey: item.id)
             if let overwritten = activeOverlays.last(where: { $0.id == item.id && $0.kind == .draw && !$0.shapes.isEmpty }) {
                 lastArchivedDrawOverlay = overwritten
             }
@@ -3587,10 +3706,168 @@ final class VisualOverlayStore: ObservableObject {
                 }
                 dismissalTasks[dropped.id]?.cancel()
                 dismissalTasks.removeValue(forKey: dropped.id)
+                bgRefineTasks[dropped.id]?.cancel()
+                bgRefineTasks.removeValue(forKey: dropped.id)
             }
         }
 
         scheduleAutoDismissIfNeeded(for: item)
+    }
+
+    /// Starts a live streaming draw overlay at `t=0` with `streamingStatus = "scanning"` and empty `shapes`.
+    @discardableResult
+    func startStreamingOverlay(
+        id: String = "drw_\(UUID().uuidString.prefix(8))",
+        title: String = "",
+        modelUsed: String = "",
+        accentColor: String = "theme",
+        durationSec: Double = 60.0,
+        attachToSharedImage: Bool = false,
+        replace: Bool = false
+    ) -> VisualOverlayItem {
+        let item = VisualOverlayItem(
+            id: id,
+            kind: .draw,
+            projectionMode: .fullscreen,
+            title: title,
+            html: "",
+            shapes: [],
+            modelUsed: modelUsed,
+            position: "top_right",
+            accentColor: accentColor,
+            durationSec: durationSec,
+            createdAt: Date(),
+            expiresAt: nil,
+            attachToSharedImage: attachToSharedImage,
+            pinned: false,
+            streamingStatus: "scanning"
+        )
+        show(item, replace: replace)
+        return item
+    }
+
+    /// Appends newly streamed shapes to an active overlay with `delayMs = 0` so strokes animate immediately.
+    func appendStreamedShapes(
+        overlayId: String,
+        newShapes: [DrawShape],
+        title: String? = nil
+    ) {
+        guard let idx = activeOverlays.firstIndex(where: { $0.id == overlayId }) else { return }
+        let existing = activeOverlays[idx]
+        var nextShapes = existing.shapes
+        var usedIds = Set(nextShapes.map { $0.id })
+
+        for shape in newShapes {
+            if nextShapes.count >= VisualOverlayParser.maxDrawShapes { break }
+            let resolvedId: String
+            if usedIds.insert(shape.id).inserted {
+                resolvedId = shape.id
+            } else {
+                resolvedId = VisualOverlayParser.makeSemanticShapeId(
+                    explicitId: shape.id,
+                    type: shape.type,
+                    label: shape.label,
+                    title: shape.title,
+                    target: shape.target,
+                    iconName: shape.iconName,
+                    index: nextShapes.count,
+                    usedIds: &usedIds
+                )
+            }
+            nextShapes.append(shape.withDelayMs(0, id: resolvedId))
+        }
+
+        let cleanTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = cleanTitle.isEmpty ? existing.title : cleanTitle
+        let resolvedStatus: String
+        if !newShapes.isEmpty && (existing.streamingStatus.isEmpty || existing.streamingStatus == "scanning") {
+            resolvedStatus = "drawing"
+        } else {
+            resolvedStatus = existing.streamingStatus
+        }
+
+        activeOverlays[idx] = existing.withStreamingUpdate(
+            shapes: nextShapes,
+            title: resolvedTitle,
+            streamingStatus: resolvedStatus,
+            refreshExpiry: false
+        )
+    }
+
+    /// Updates the live streaming status badge (`""`, `"scanning"`, `"drawing"`, `"refining"`) and optional title.
+    func updateStreamingStatus(
+        overlayId: String,
+        status: String,
+        title: String? = nil
+    ) {
+        guard let idx = activeOverlays.firstIndex(where: { $0.id == overlayId }) else { return }
+        let existing = activeOverlays[idx]
+        let cleanTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = cleanTitle.isEmpty ? existing.title : cleanTitle
+        let updated = existing.withStreamingUpdate(
+            title: resolvedTitle,
+            streamingStatus: status,
+            refreshExpiry: status.isEmpty
+        )
+        activeOverlays[idx] = updated
+        dismissalTasks[overlayId]?.cancel()
+        dismissalTasks.removeValue(forKey: overlayId)
+        if status.isEmpty {
+            scheduleAutoDismissIfNeeded(for: updated)
+        }
+    }
+
+    /// Smoothly applies Pass-2 refined shapes in-place on an active overlay and clears `streamingStatus`.
+    func applyRefinedShapes(
+        overlayId: String,
+        refinedShapes: [DrawShape]
+    ) {
+        guard !refinedShapes.isEmpty,
+              let idx = activeOverlays.firstIndex(where: { $0.id == overlayId }) else {
+            return
+        }
+        let existing = activeOverlays[idx]
+        let immediateShapes: [DrawShape] = refinedShapes.prefix(VisualOverlayParser.maxDrawShapes).map { (s: DrawShape) -> DrawShape in
+            s.withDelayMs(0)
+        }
+        let updated = existing.withStreamingUpdate(
+            shapes: immediateShapes,
+            streamingStatus: "",
+            refreshExpiry: true
+        )
+        activeOverlays[idx] = updated
+        dismissalTasks[overlayId]?.cancel()
+        dismissalTasks.removeValue(forKey: overlayId)
+        scheduleAutoDismissIfNeeded(for: updated)
+    }
+
+    /// Launches a managed non-blocking Pass-2 background refinement task that cancels cleanly on dismiss/clearAll.
+    func launchBackgroundRefine(
+        overlayId: String,
+        operation: @escaping @Sendable () async -> Void
+    ) {
+        guard activeOverlays.contains(where: { $0.id == overlayId }) else { return }
+        bgRefineTasks[overlayId]?.cancel()
+        updateStreamingStatus(overlayId: overlayId, status: "refining")
+        let task = Task { [weak self] in
+            await operation()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.bgRefineTasks.removeValue(forKey: overlayId)
+                if let idx = self.activeOverlays.firstIndex(where: { $0.id == overlayId }),
+                   self.activeOverlays[idx].streamingStatus == "refining" {
+                    self.updateStreamingStatus(overlayId: overlayId, status: "")
+                }
+            }
+        }
+        bgRefineTasks[overlayId] = task
+    }
+
+    private func cancelAllBackgroundRefineTasks() {
+        for task in bgRefineTasks.values {
+            task.cancel()
+        }
+        bgRefineTasks.removeAll()
     }
 
     /// Restores the last dismissed, replaced, or expired `.draw` overlay back onto the active screen stage immediately.
@@ -3810,6 +4087,8 @@ final class VisualOverlayStore: ObservableObject {
         }
         dismissalTasks[cleanId]?.cancel()
         dismissalTasks.removeValue(forKey: cleanId)
+        bgRefineTasks[cleanId]?.cancel()
+        bgRefineTasks.removeValue(forKey: cleanId)
         let before = activeOverlays.count
         activeOverlays.removeAll { (item: VisualOverlayItem) -> Bool in
             item.id == cleanId
@@ -3823,6 +4102,7 @@ final class VisualOverlayStore: ObservableObject {
             task.cancel()
         }
         dismissalTasks.removeAll()
+        cancelAllBackgroundRefineTasks()
         activeOverlays.removeAll()
     }
 
@@ -3875,6 +4155,7 @@ final class VisualOverlayStore: ObservableObject {
             task.cancel()
         }
         dismissalTasks.removeAll()
+        cancelAllBackgroundRefineTasks()
         activeOverlays = items
         for item in items {
             scheduleAutoDismissIfNeeded(for: item)
@@ -3882,7 +4163,7 @@ final class VisualOverlayStore: ObservableObject {
     }
 
     private func scheduleAutoDismissIfNeeded(for item: VisualOverlayItem) {
-        guard !item.pinned, item.durationSec > 0.0 else { return }
+        guard !item.pinned, item.streamingStatus.isEmpty, item.durationSec > 0.0 else { return }
         let overlayId = item.id
         let clampedSec = min(86_400.0, max(0.5, item.durationSec))
         let delayNs = UInt64(clampedSec * 1_000_000_000.0)
@@ -4046,13 +4327,114 @@ private enum VisualToolArgHelper {
     }
 }
 
+/// Actor-isolated SSE stream coalescer for `DrawOnScreenTool` (45ms flush window, zero lock usage in async code).
+private actor DrawStreamShapeCoalescer {
+    private let extractor = IncrementalShapeStreamExtractor(maxItems: VisualOverlayParser.maxDrawShapes)
+    private let defaultBrush: DrawBrush
+    private let explicitTitle: String
+    private let minFlushIntervalNs: UInt64 = 45_000_000
+    private var usedIds = Set<String>()
+    private var pendingShapes: [DrawShape] = []
+    private var allShapes: [DrawShape] = []
+    private var latestTitle: String
+    private var lastFlushNs: UInt64 = 0
+
+    init(defaultBrush: DrawBrush, explicitTitle: String) {
+        self.defaultBrush = defaultBrush
+        self.explicitTitle = explicitTitle
+        self.latestTitle = explicitTitle
+    }
+
+    func ingest(_ delta: String) -> (shapes: [DrawShape], title: String?)? {
+        let dicts = extractor.feed(delta)
+        if explicitTitle.isEmpty && !extractor.title.isEmpty && latestTitle != extractor.title {
+            latestTitle = extractor.title
+        }
+        for dict in dicts {
+            if allShapes.count >= VisualOverlayParser.maxDrawShapes { break }
+            if let parsed = VisualOverlayParser.parseStreamedShapeDict(
+                dict,
+                index: allShapes.count,
+                defaultBrush: defaultBrush,
+                usedIds: &usedIds
+            ) {
+                let immediate = parsed.withDelayMs(0)
+                allShapes.append(immediate)
+                pendingShapes.append(immediate)
+            }
+        }
+        guard !pendingShapes.isEmpty else { return nil }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if lastFlushNs == 0 || (nowNs &- lastFlushNs) >= minFlushIntervalNs {
+            let batch = pendingShapes
+            pendingShapes.removeAll()
+            lastFlushNs = nowNs
+            return (batch, latestTitle.isEmpty ? nil : latestTitle)
+        }
+        return nil
+    }
+
+    func flushRemaining() -> (pending: [DrawShape], all: [DrawShape], title: String) {
+        if explicitTitle.isEmpty && !extractor.title.isEmpty {
+            latestTitle = extractor.title
+        }
+        let batch = pendingShapes
+        pendingShapes.removeAll()
+        return (batch, allShapes, latestTitle)
+    }
+}
+
 /// Draws live studio screen-marker strokes (marker, highlighter, pen, neon, pencil, airbrush, calligraphy, eraser)
-/// directly over the workspace or a shared photo/screenshot with Calibration-Grid Vision Grounding & 2-Pass Self-Verification.
+/// directly over the workspace or a shared photo/screenshot with Calibration-Grid Vision Grounding,
+/// live SSE stroke streaming, and non-blocking Pass-2 Self-Verification.
 struct DrawOnScreenTool: JarvisTool {
     private let overlayStore: VisualOverlayStore
 
     init(store: VisualOverlayStore) {
         self.overlayStore = store
+    }
+
+    /// Builds the compact v6.3.0 Vision Artist prompt enforcing early `"title"` before `"shapes":[...]`,
+    /// integer `0..1000` coordinates only, and omission of redundant default keys (`smooth`, `opacity`, `rotation`, `delay_ms`).
+    static func buildVisionArtistPrompt(
+        prompt: String,
+        brush: DrawBrush,
+        accentColor: String,
+        hasSceneImage: Bool
+    ) -> String {
+        let sceneContext = hasSceneImage
+            ? "Reference photo has a temporary 10x10 0..1000 calibration grid (100..900 lines & edge ticks) ONLY for coordinate reading — align every shape tightly onto real objects and NEVER draw the grid."
+            : "No photo attached; compose cleanly across the 0..1000 canvas with margin (80..920)."
+
+        return """
+        Draw live screen-marker annotation for: "\(prompt)"
+        Default brush: \(brush.rawValue) | Default accent: \(accentColor)
+        \(sceneContext)
+
+        Output STRICTLY compact single-line minified JSON (NO markdown fences, NO commentary, NO indentation):
+        {"title":"Short 2-4 word title","shapes":[...1 to 48 shape objects...]}
+        CRITICAL COMPACT RULES:
+        - Emit "title" FIRST before "shapes":[...] so the HUD title updates before strokes finish.
+        - Use INTEGER 0..1000 coordinates ONLY (e.g. 240, NEVER decimals like 240.5).
+        - OMIT redundant default keys (omit smooth:true, opacity:1, rotation:0, fill:false, dashed:false, closed:false, shadow:false, and NEVER emit delay_ms — animation timing is computed client-side).
+        - Give every key shape a concise semantic "id" (e.g. "hat_brim","arrow_1","note_1") and keep freehand strokes <= 28 integer [x,y] points.
+        Brushes: marker, highlighter, pen, neon, pencil, airbrush, calligraphy.
+        Optional non-default styling: opacity(0.1..0.95), rotation(deg), fill_gradient(["#hex1","#hex2"]), gradient_type("linear"|"radial"), shadow(true), fill(true), dashed(true), closed(true).
+        Schemas (integer 0..1000 coords):
+        - {"id":"s1","type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|black|navy|blue|#RRGGBB","stroke_width":5}
+        - {"id":"a1","type":"arrow","x1":200,"y1":300,"x2":500,"y2":450,"curve":0.2,"arrow_head":"single|double|hollow|dot","color":"amber","label":"short"}
+        - {"id":"l1","type":"line","x1":100,"y1":700,"x2":850,"y2":700,"color":"cyan"}
+        - {"id":"r1","type":"rect","x1":200,"y1":200,"x2":500,"y2":400,"corner_radius":12,"color":"yellow"}
+        - {"id":"c1","type":"circle","cx":500,"cy":500,"rx":120,"ry":90,"color":"pink"}
+        - {"id":"co1","type":"callout","box":[180,120,520,260],"tail":[480,380],"callout_style":"speech|thought","text":"Concise callout","color":"cyan"}
+        - {"id":"p1","type":"polygon","cx":500,"cy":500,"radius":110,"sides":6,"fill":true,"color":"amber"} | {"id":"st1","type":"star","cx":500,"cy":500,"radius":110,"inner_radius":50,"sides":5,"fill":true,"color":"yellow"}
+        - {"id":"b1","type":"bracket","x1":180,"y1":200,"x2":180,"y2":600,"brace_style":"curly|square","side":"left|right|top|bottom","label":"Group"}
+        - {"id":"ic1","type":"badge_icon","x":300,"y":240,"radius":24,"icon":"check|cross|warning|star|pin|1..9","color":"emerald"}
+        - {"id":"t1","type":"text","x":500,"y":120,"text":"Label","text_size":15,"color":"white"}
+        - {"id":"n1","type":"textbox","x":120,"y":180,"width":360,"title":"Header","text":"Multi-line\\nnote","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","color":"navy|white|amber"}
+        - {"id":"cv1","type":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","color":"cyan","stroke_width":5}
+        For white worksheets use textbox with box_style:"paper"|"transparent" and "navy"/"black" ink; for dark screens use "glass"|"sticky".
+        """
     }
 
     let spec = ToolSpec(
@@ -4105,7 +4487,7 @@ struct DrawOnScreenTool: JarvisTool {
         let directShapes = VisualToolArgHelper.parseShapesArg(args, defaultBrush: brush)
         var finalShapes: [DrawShape] = []
         var attachToSharedImage = false
-        var modelUsed = ""
+        let modelUsed = ""
         var detailNote = ""
 
         if !directShapes.isEmpty {
@@ -4140,76 +4522,118 @@ struct DrawOnScreenTool: JarvisTool {
             } else {
                 artistThinking = route.thinkingLevel
             }
+
+            let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
+            let overlayId = "drw_\(UUID().uuidString.prefix(8))"
+
+            // t=0: Immediately display pulsing "Scanning..." pill before encoding & Vision streaming
+            await overlayStore.startStreamingOverlay(
+                id: overlayId,
+                title: title,
+                modelUsed: route.model,
+                accentColor: accentColor,
+                durationSec: durationSec,
+                attachToSharedImage: sharedJpeg != nil,
+                replace: replace
+            )
+
+            // Single-pass 1024px calibration grid JPEG capture (quality 0.74)
+            let calibratedJpeg: Data? = sharedJpeg.flatMap { (raw: Data) -> Data? in
+                guard let uiImg = UIImage(data: raw) else { return raw }
+                let encoded = ImageCanvasEngine.encodeVisionJpegWithGrid(
+                    from: uiImg,
+                    maxDimension: 1024.0,
+                    quality: 0.74,
+                    drawGrid: true
+                )
+                return encoded.isEmpty ? raw : encoded
+            }
+
+            let artistPrompt = Self.buildVisionArtistPrompt(
+                prompt: prompt,
+                brush: brush,
+                accentColor: accentColor,
+                hasSceneImage: calibratedJpeg != nil
+            )
+            let artistSystem = "You are J.A.R.V.I.S. Vision Studio Artist. Output strictly compact single-line JSON {\"title\":\"...\",\"shapes\":[...]} with integer 0..1000 coordinates, omitting redundant defaults and delay_ms, aligned to the temporary calibration grid (never drawing the grid), zero prose and zero markdown fences."
+
             let artistClient = GeminiClient(
                 provider: .gemini,
                 apiKey: apiKey,
                 model: route.model,
                 thinkingLevel: artistThinking
             )
-            let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
-            let calibratedJpeg: Data? = sharedJpeg.map { ImageCanvasEngine.overlayCalibrationGridJpeg($0) }
-            let sceneContext = calibratedJpeg != nil
-                ? "An exact photo/screenshot is attached with a temporary translucent 10x10 coordinate calibration grid (lines & edge ticks at 100..900) overlaid ONLY for your coordinate reading. Read exact 0..1000 coordinates directly off the calibration grid so EVERY shape aligns pixel-accurately onto the real objects, and NEVER reproduce or draw the calibration grid itself."
-                : "No photo is attached; compose a clean, well-balanced sketch across the 0..1000 workspace canvas leaving breathing room around edges (80..920)."
+            let coalescer = DrawStreamShapeCoalescer(defaultBrush: brush, explicitTitle: title)
+            let storeRef = overlayStore
 
-            let artistPrompt = """
-            Draw the following live screen-marker annotation:
-            "\(prompt)"
-
-            Default brush: \(brush.rawValue)
-            Default accent: \(accentColor)
-            \(sceneContext)
-
-            Output ONLY compact single-line minified JSON (NO indentation, NO newlines, NO markdown fences, NO commentary): a JSON array of 1 to 48 shape objects.
-            Give every key shape a concise semantic "id" (e.g. "top_hat_brim", "arrow_1", "note_1") so follow-up edits can target it directly.
-            Keep every smooth freehand curve concise with at most 32 [x,y] points (the renderer applies smooth tapered Catmull-Rom curves automatically).
-            Supported brushes: marker, highlighter, pen, neon, pencil, airbrush, calligraphy.
-            Optional styling on any shape: "opacity":0.05..1.0, "rotation":degrees, "fill_gradient":["#hex1","#hex2"], "gradient_type":"linear|radial", "shadow":true|false.
-            Supported shape types in 0..1000 normalized coordinates:
-            - {"id":"stroke_1","type":"freehand","points":[[x,y],...],"brush":"\(brush.rawValue)","color":"yellow|cyan|amber|pink|emerald|red|white|black|navy|blue|#RRGGBB","stroke_width":5,"smooth":true,"closed":false,"delay_ms":0,"label":""}
-            - {"id":"arrow_1","type":"arrow","x1":200,"y1":300,"x2":500,"y2":450,"curve":0.2,"arrow_head":"single|double|hollow|dot","brush":"\(brush.rawValue)","color":"amber","stroke_width":5,"delay_ms":150,"label":"short label"}
-            - {"id":"line_1","type":"line","x1":100,"y1":700,"x2":850,"y2":700,"brush":"\(brush.rawValue)","dashed":false,"color":"cyan","delay_ms":100}
-            - {"id":"box_1","type":"rect","x1":200,"y1":200,"x2":500,"y2":400,"brush":"\(brush.rawValue)","fill":false,"corner_radius":12,"color":"yellow","delay_ms":200,"label":""}
-            - {"id":"ring_1","type":"circle","cx":500,"cy":500,"rx":120,"ry":90,"brush":"\(brush.rawValue)","fill":false,"color":"pink","delay_ms":250,"label":""}
-            - {"id":"callout_1","type":"callout","box":[180,120,520,260],"tail":[480,380],"callout_style":"speech|thought","text":"Concise callout","color":"cyan","delay_ms":220}
-            - {"id":"poly_1","type":"polygon","cx":500,"cy":500,"radius":110,"sides":6,"fill":true,"color":"amber"} OR {"id":"star_1","type":"star","cx":500,"cy":500,"radius":110,"inner_radius":50,"sides":5,"fill":true,"color":"yellow"}
-            - {"id":"brace_1","type":"bracket","x1":180,"y1":200,"x2":180,"y2":600,"brace_style":"curly|square","side":"left|right|top|bottom","label":"Group"}
-            - {"id":"step_1","type":"badge_icon","x":300,"y":240,"radius":24,"icon":"check|cross|warning|star|pin|1..9","color":"emerald"}
-            - {"id":"lbl_1","type":"text","x":500,"y":120,"text":"Concise Label","badge":true,"text_size":15,"color":"white","delay_ms":300}
-            - {"id":"note_1","type":"textbox","x":120,"y":180,"width":360,"title":"Optional Header","text":"Wrapped multi-line\\ntext box note","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|white|amber","delay_ms":280}
-            - {"id":"curve_1","type":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","brush":"\(brush.rawValue)","color":"cyan","stroke_width":5,"delay_ms":200}
-
-            For filling static worksheets or writing multi-line answers/notes directly onto blanks or panels, use "type":"textbox" with "box_style":"paper" or "transparent" and crisp contrasting ink ("navy"/"black"/"#1D4ED8" on white paper; "glass"/"sticky" for notes on dark screens), OR "type":"text" with "badge":false and "brush":"pen" for single short blanks.
-            Use staggered delay_ms (0, 100, 200, 300...) so strokes draw naturally one after another.
-            """
-            let artistSystem = "You are J.A.R.V.I.S. Vision Studio Artist. Output strictly a single-line minified JSON array of 1-48 drawing shape objects (<=32 points per freehand curve) aligned precisely using the temporary calibration grid (never drawing the grid itself), with zero prose and zero code fences."
-
-            do {
-                let rawJson = try await artistClient.generateDeepResponse(
-                    prompt: artistPrompt,
-                    imageJpeg: calibratedJpeg,
-                    systemInstruction: artistSystem,
-                    maxOutputTokens: 8192,
-                    responseMimeType: "application/json"
-                )
-                let generated = VisualOverlayParser.parseDrawShapes(raw: rawJson, defaultBrush: brush)
-                guard !generated.isEmpty else {
-                    return .fail("Scene marker artist did not produce valid drawing shapes for '\(prompt)'.")
+            let rawJson = await artistClient.analyzeImageStream(
+                jpegData: calibratedJpeg ?? Data(),
+                prompt: artistPrompt,
+                systemInstruction: artistSystem,
+                modelOverride: route.model,
+                thinkingLevelOverride: artistThinking,
+                maxOutputTokens: 8192,
+                responseMimeType: "application/json"
+            ) { delta in
+                if let flush = await coalescer.ingest(delta) {
+                    await storeRef.appendStreamedShapes(
+                        overlayId: overlayId,
+                        newShapes: flush.shapes,
+                        title: flush.title
+                    )
                 }
-                finalShapes = generated
-                attachToSharedImage = (sharedJpeg != nil)
-                modelUsed = route.model
+            }
 
-                // Phase 1: 2-Pass Visual Self-Verification ("Draw -> Inspect -> Refine")
-                var verifyNote = ""
-                if ImageCanvasEngine.shouldVerifyDrawing(
-                    prompt: prompt,
-                    complexity: complexity,
-                    verifyParam: verifyParam,
-                    routeTier: route.tier,
-                    shapeCount: finalShapes.count
-                ), let previewJpeg = ImageCanvasEngine.renderShapesForVerification(finalShapes, baseJpeg: sharedJpeg) {
-                    let shapeSummary: String = finalShapes.prefix(48).map { (s: DrawShape) -> String in
+            let remaining = await coalescer.flushRemaining()
+            if !remaining.pending.isEmpty {
+                await overlayStore.appendStreamedShapes(
+                    overlayId: overlayId,
+                    newShapes: remaining.pending,
+                    title: remaining.title.isEmpty ? nil : remaining.title
+                )
+            }
+
+            var streamedShapes = remaining.all
+            let resolvedTitle = remaining.title
+
+            // Fallback safety net for non-standard or single-object JSON payloads
+            if streamedShapes.isEmpty && !rawJson.isEmpty {
+                let fallbackParsed = VisualOverlayParser.parseDrawShapes(raw: rawJson, defaultBrush: brush)
+                    .map { $0.withDelayMs(0) }
+                if !fallbackParsed.isEmpty {
+                    streamedShapes = fallbackParsed
+                    await overlayStore.appendStreamedShapes(
+                        overlayId: overlayId,
+                        newShapes: fallbackParsed,
+                        title: resolvedTitle.isEmpty ? nil : resolvedTitle
+                    )
+                }
+            }
+
+            guard !streamedShapes.isEmpty else {
+                _ = await overlayStore.dismiss(id: overlayId)
+                return .fail("Scene marker artist did not produce valid drawing shapes for '\(prompt)'.")
+            }
+
+            var verifyNote = ""
+            if ImageCanvasEngine.shouldVerifyDrawing(
+                prompt: prompt,
+                complexity: complexity,
+                verifyParam: verifyParam,
+                routeTier: route.tier,
+                shapeCount: streamedShapes.count
+            ) {
+                let pass1Shapes = streamedShapes
+                let pass1BaseJpeg = sharedJpeg
+                let pass1Prompt = prompt
+                let pass1Brush = brush
+                let pass1ApiKey = apiKey
+                await overlayStore.launchBackgroundRefine(overlayId: overlayId) {
+                    guard !Task.isCancelled else { return }
+                    guard let previewJpeg = ImageCanvasEngine.renderShapesForVerification(pass1Shapes, baseJpeg: pass1BaseJpeg) else {
+                        return
+                    }
+                    let shapeSummary: String = pass1Shapes.prefix(48).map { (s: DrawShape) -> String in
                         let b = s.boundingBox01()
                         let x1i = Int((b.minX * 1000.0).rounded())
                         let y1i = Int((b.minY * 1000.0).rounded())
@@ -4220,53 +4644,58 @@ struct DrawOnScreenTool: JarvisTool {
 
                     let verifierClient = GeminiClient(
                         provider: .gemini,
-                        apiKey: apiKey,
+                        apiKey: pass1ApiKey,
                         model: GeminiModel.hydrogen.rawValue,
                         thinkingLevel: .low
                     )
                     let verifyPrompt = """
-                    Inspect this rendered Pass-1 drawing preview (with light 100..900 edge ticks ONLY for coordinate reference) against the user's request:
-                    "\(prompt)"
-
+                    Inspect this Pass-1 drawing preview (with light 100..900 edge ticks ONLY for coordinate reference) against:
+                    "\(pass1Prompt)"
                     Current shapes: [\(shapeSummary)]
-
-                    Check alignment with the underlying scene, unwanted overlaps, edge clipping, and text legibility.
-                    If the drawing looks well-aligned and clean, return strictly: {"ok":true}
-                    Otherwise return strictly compact JSON:
+                    Check alignment, overlaps, edge clipping, and text legibility.
+                    If clean and accurate, return strictly: {"ok":true}
+                    Otherwise return compact integer 0..1000 JSON:
                     {"ok":false,"issues":"brief note","patches":[{"action":"move","shape_id":"...","dx":0,"dy":-40},{"action":"restyle","shape_id":"...","color":"cyan","stroke_width":5},{"action":"delete","shape_id":"..."},{"action":"add","shape":{...}}]}
-                    Or if major redraw is needed: {"ok":false,"replace_all":[...full shapes array...]}.
+                    Or {"ok":false,"replace_all":[...full shapes array...]}.
                     """
                     let verifySystem = "You are J.A.R.V.I.S. Visual QA Verifier. Return strictly compact JSON only ({\"ok\":true} or targeted patches)."
-                    if let rawVerify = try? await verifierClient.generateDeepResponse(
+                    guard !Task.isCancelled else { return }
+                    guard let rawVerify = try? await verifierClient.generateDeepResponse(
                         prompt: verifyPrompt,
                         imageJpeg: previewJpeg,
                         systemInstruction: verifySystem,
                         maxOutputTokens: 4096,
                         responseMimeType: "application/json"
-                    ) {
-                        let verdict = ImageCanvasEngine.parseVerificationResponse(rawVerify)
-                        if verdict.approved {
-                            verifyNote = " [verified ok]"
-                        } else if !verdict.patches.isEmpty {
-                            let patched = VisualOverlayParser.applyShapePatches(
-                                to: finalShapes,
-                                patches: verdict.patches,
-                                defaultBrush: brush
-                            )
-                            if patched.modifiedCount > 0 && !patched.shapes.isEmpty {
-                                finalShapes = patched.shapes
-                                verifyNote = " [refined \(patched.modifiedCount) adjustment(s)]"
-                            }
+                    ), !Task.isCancelled else {
+                        return
+                    }
+                    let verdict = ImageCanvasEngine.parseVerificationResponse(rawVerify)
+                    if !verdict.approved && !verdict.patches.isEmpty {
+                        let patched = VisualOverlayParser.applyShapePatches(
+                            to: pass1Shapes,
+                            patches: verdict.patches,
+                            defaultBrush: pass1Brush
+                        )
+                        if patched.modifiedCount > 0 && !patched.shapes.isEmpty && !Task.isCancelled {
+                            await storeRef.applyRefinedShapes(overlayId: overlayId, refinedShapes: patched.shapes)
                         }
                     }
                 }
-
-                detailNote = sharedJpeg != nil
-                    ? " via \(route.model) (calibrated on shared image)\(verifyNote)"
-                    : " via \(route.model)\(verifyNote)"
-            } catch {
-                return .fail("Scene marker artist failed: \(error.localizedDescription)")
+                verifyNote = " [refining in background]"
+            } else {
+                await overlayStore.updateStreamingStatus(
+                    overlayId: overlayId,
+                    status: "",
+                    title: resolvedTitle.isEmpty ? nil : resolvedTitle
+                )
             }
+
+            let streamDetailNote = sharedJpeg != nil
+                ? " via \(route.model) (streamed, 1024px grid)\(verifyNote)"
+                : " via \(route.model) (streamed)\(verifyNote)"
+            let titleSummary = resolvedTitle.isEmpty ? "" : " '\(resolvedTitle)'"
+            let idsNote = VisualToolArgHelper.formatShapeIdsSummary(streamedShapes)
+            return .ok("Drew \(streamedShapes.count) \(brush.rawValue) shape(s) on screen\(titleSummary) (overlay_id=\(overlayId)\(idsNote))\(streamDetailNote).")
         } else {
             return .fail("Provide either 'shapes_json' or 'prompt' for draw_on_screen.")
         }
@@ -4484,28 +4913,33 @@ struct AddTextBoxTool: JarvisTool {
                 thinkingLevel: composerThinking
             )
             let sharedJpeg = inspectScreen ? ctx.sharedImageProvider() : nil
-            let calibratedJpeg: Data? = sharedJpeg.map { ImageCanvasEngine.overlayCalibrationGridJpeg($0) }
+            let calibratedJpeg: Data? = sharedJpeg.flatMap { (raw: Data) -> Data? in
+                guard let uiImg = UIImage(data: raw) else { return raw }
+                let encoded = ImageCanvasEngine.encodeVisionJpegWithGrid(
+                    from: uiImg,
+                    maxDimension: 1024.0,
+                    quality: 0.74,
+                    drawGrid: true
+                )
+                return encoded.isEmpty ? raw : encoded
+            }
             let sceneContext = calibratedJpeg != nil
-                ? "An exact photo/worksheet is attached with a temporary translucent 10x10 coordinate calibration grid (lines & edge ticks at 100..900) overlaid ONLY for your coordinate reading. Read exact 0..1000 coordinates directly off the calibration grid to align every text box onto blanks/regions without overlapping neighboring text, and NEVER reproduce the grid itself."
-                : "No photo is attached; lay out clean, well-spaced text boxes across the 0..1000 workspace canvas leaving breathing room around edges (60..940)."
+                ? "Reference photo/worksheet has a temporary 10x10 0..1000 calibration grid (100..900 lines & edge ticks) ONLY for coordinate reading — align every text box cleanly onto blanks/regions without overlap and NEVER draw the grid."
+                : "No photo attached; lay out clean, well-spaced text boxes across the 0..1000 canvas leaving margin (60..940)."
 
             let boxPrompt = """
-            Compose on-screen wrapped text box(es) for the following request:
-            "\(prompt)"
-
-            Default style: \(defaultStyle.rawValue)
-            Default alignment: \(defaultAlign)
-            Default font_size: \(Int(defaultFontSize.rounded()))
-            Default color: \(accentColor)
+            Compose on-screen wrapped text box(es) for: "\(prompt)"
+            Default style: \(defaultStyle.rawValue) | Default align: \(defaultAlign) | Default font_size: \(Int(defaultFontSize.rounded())) | Default color: \(accentColor)
             \(sceneContext)
 
-            Output ONLY compact single-line minified JSON (NO indentation, NO markdown fences, NO commentary): a JSON array of 1 to 48 text box objects.
-            Schema for each text box object (0..1000 normalized coordinates):
-            {"id":"note_1","type":"textbox","x":120,"y":180,"width":360,"title":"Optional short header","text":"Wrapped multi-line\\ntext content","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|white|amber|cyan|emerald|red|yellow|pink|#RRGGBB","delay_ms":0}
-            You may also use "box_2d":[ymin,xmin,ymax,xmax] instead of x/y/width when aligning tightly to a worksheet blank or visual box.
-            For white worksheets or static forms, prefer "box_style":"paper" or "transparent" with crisp "navy" or "black" ink. For notes on dark screens, prefer "glass" or "sticky".
+            Output STRICTLY compact single-line minified JSON (NO indentation, NO markdown fences, NO commentary):
+            {"title":"Short Title","boxes":[...1 to 48 text box objects...]}
+            Use INTEGER 0..1000 coordinates ONLY (no decimals) and OMIT redundant defaults and delay_ms.
+            Schema: {"id":"note_1","type":"textbox","x":120,"y":180,"width":360,"title":"Header","text":"Wrapped multi-line\\ntext","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","font_size":15,"color":"navy|black|blue|white|amber|cyan|emerald|red|yellow|pink|#RRGGBB"}
+            You may also use integer "box_2d":[ymin,xmin,ymax,xmax] to align tightly onto a worksheet blank.
+            For white worksheets use "box_style":"paper" or "transparent" with "navy"/"black" ink; for dark screens use "glass" or "sticky".
             """
-            let boxSystem = "You are J.A.R.V.I.S. Vision Text Box Composer. Output strictly a single-line minified JSON array of 1-48 textbox objects aligned using the temporary calibration grid (never drawing the grid), with zero prose and zero markdown fences."
+            let boxSystem = "You are J.A.R.V.I.S. Vision Text Box Composer. Output strictly compact single-line JSON {\"title\":\"...\",\"boxes\":[...]} with integer 0..1000 coordinates, zero prose and zero markdown fences."
 
             do {
                 let rawJson = try await composerClient.generateDeepResponse(

@@ -232,9 +232,10 @@ final class GeminiClient: @unchecked Sendable {
         maxOutputTokens: Int,
         thinkingLevelOverride: ThinkingLevel? = nil,
         responseMimeType: String? = nil,
-        enforceThinkingFloor: Bool = true
+        enforceThinkingFloor: Bool = true,
+        modelOverride: String? = nil
     ) -> [String: Any] {
-        let lower = model.lowercased()
+        let lower = (modelOverride ?? model).lowercased()
         let resolvedLevel = Self.effectiveThinkingLevel(model: lower, requested: thinkingLevelOverride ?? thinkingLevel)
         let effectiveTokens: Int
         if enforceThinkingFloor {
@@ -714,6 +715,150 @@ final class GeminiClient: @unchecked Sendable {
         let (data, _) = try await session.data(for: req)
         emitGeminiUsageIfPresent(from: data)
         return Self.extractFirstText(from: data) ?? "I could not interpret the image."
+    }
+
+    /// Parses a single Gemini SSE `data:` line into non-thought visible text delta and optional `usageMetadata`.
+    static func parseVisionSseLine(_ line: String) -> (delta: String, usage: ExtractedTokenUsage?)? {
+        guard line.hasPrefix("data:") else { return nil }
+        let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        if jsonStr.isEmpty || jsonStr == "[DONE]" { return nil }
+        guard let data = jsonStr.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let usage = TokenUsageTracker.extractGeminiUsage(from: root)
+        var chunkDelta = ""
+        if let candidates = root["candidates"] as? [[String: Any]],
+           let first = candidates.first,
+           let content = first["content"] as? [String: Any],
+           let parts = content["parts"] as? [[String: Any]] {
+            for part in parts {
+                if (part["thought"] as? Bool) == true { continue }
+                if let t = part["text"] as? String, !t.isEmpty {
+                    chunkDelta += t
+                }
+            }
+        }
+        return (chunkDelta, usage)
+    }
+
+    /// Streams Gemini Vision output via `:streamGenerateContent?alt=sse`, delivering non-thought text chunks
+    /// incrementally to `onTextDelta` and emitting `usageMetadata` exactly ONCE at stream completion.
+    /// Pass empty `Data()` when no reference image is attached (text-only streaming artist fallback).
+    func analyzeImageStream(
+        jpegData: Data,
+        prompt: String,
+        systemInstruction: String = "",
+        modelOverride: String? = nil,
+        thinkingLevelOverride: ThinkingLevel? = nil,
+        maxOutputTokens: Int = 8192,
+        responseMimeType: String? = nil,
+        onTextDelta: @escaping @Sendable (String) async -> Void
+    ) async -> String {
+        guard !apiKey.isEmpty else {
+            return ""
+        }
+        let trimmedOverride = (modelOverride ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedOverride = trimmedOverride.hasPrefix("models/") ? String(trimmedOverride.dropFirst(7)) : trimmedOverride
+        let effectiveModel = cleanedOverride.isEmpty ? model : cleanedOverride
+
+        guard let url = URL(
+            string: "https://generativelanguage.googleapis.com/v1beta/models/\(effectiveModel):streamGenerateContent?alt=sse&key=\(apiKey)"
+        ) else {
+            return ""
+        }
+
+        var parts: [[String: Any]] = []
+        if !jpegData.isEmpty {
+            let inlineObj: [String: Any] = [
+                "mimeType": "image/jpeg",
+                "data": jpegData.base64EncodedString()
+            ]
+            parts.append(["inlineData": inlineObj])
+        }
+        parts.append(["text": prompt])
+
+        let userContent: [String: Any] = [
+            "role": "user",
+            "parts": parts
+        ]
+        var payload: [String: Any] = [
+            "contents": [userContent],
+            "generationConfig": buildGenerationConfig(
+                temperature: 0.25,
+                maxOutputTokens: maxOutputTokens,
+                thinkingLevelOverride: thinkingLevelOverride,
+                responseMimeType: responseMimeType,
+                enforceThinkingFloor: true,
+                modelOverride: effectiveModel
+            )
+        ]
+        let cleanSys = systemInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSys.isEmpty {
+            let sysPart: [String: Any] = ["text": cleanSys]
+            let sysObj: [String: Any] = ["parts": [sysPart]]
+            payload["systemInstruction"] = sysObj
+        }
+
+        for attempt in 0..<2 {
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+                return ""
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.httpBody = bodyData
+
+            do {
+                let (bytes, response) = try await session.bytes(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    var errBody = ""
+                    for try await line in bytes.lines { errBody += line }
+                    let lowerErr = errBody.lowercased()
+                    if attempt == 0,
+                       http.statusCode == 400,
+                       lowerErr.contains("thinking"),
+                       lowerErr.contains("not supported"),
+                       var genCfg = payload["generationConfig"] as? [String: Any],
+                       let tCfg = genCfg["thinkingConfig"] as? [String: Any] {
+                        let curLevel = (tCfg["thinkingLevel"] as? String)?.uppercased() ?? ""
+                        if curLevel != ThinkingLevel.low.rawValue {
+                            genCfg["thinkingConfig"] = ["thinkingLevel": ThinkingLevel.low.rawValue]
+                        } else {
+                            genCfg.removeValue(forKey: "thinkingConfig")
+                        }
+                        payload["generationConfig"] = genCfg
+                        continue
+                    }
+                    return ""
+                }
+
+                var fullText = ""
+                var lastUsage: ExtractedTokenUsage? = nil
+
+                for try await line in bytes.lines {
+                    if Task.isCancelled { break }
+                    guard let parsed = Self.parseVisionSseLine(line) else { continue }
+                    if let usage = parsed.usage {
+                        lastUsage = usage
+                    }
+                    if !parsed.delta.isEmpty {
+                        fullText += parsed.delta
+                        await onTextDelta(parsed.delta)
+                    }
+                }
+
+                if let usage = lastUsage {
+                    TokenUsageTracker.emit(model: effectiveModel, usage: usage)
+                }
+                return fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+            } catch {
+                return ""
+            }
+        }
+
+        return ""
     }
 
     func groundedWebSearch(query: String) async throws -> String {

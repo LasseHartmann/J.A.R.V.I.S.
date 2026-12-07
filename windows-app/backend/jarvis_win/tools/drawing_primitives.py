@@ -118,29 +118,22 @@ def _load_grid_font(px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 # --- Phase 1: Calibration-Grid Vision Grounding ---
 
 
-def overlay_calibration_grid_jpeg(
-    image_bytes: bytes,
+def overlay_calibration_grid_pil(
+    img: Image.Image,
     *,
     light_ticks_only: bool = False,
-    quality: int = 88,
-) -> bytes:
+) -> Image.Image:
     """
     Renders a clean, translucent 10x10 `0..1000` coordinate calibration grid
     (faint dual-contrast hairline lines at 100..900 + crisp edge coordinate ticks
-    `100..900` on top & left borders) onto a TEMPORARY Vision copy ONLY.
-    Never mutates the user-visible image; gracefully returns `image_bytes` unchanged
-    if `image_bytes` cannot be decoded as an image.
+    `100..900` on top & left borders) directly onto an in-memory `PIL.Image` copy
+    BEFORE encoding JPEG once (eliminating the double JPEG encode/decode round-trip).
+    Never mutates the caller's `img`.
     """
-    if not image_bytes:
-        return image_bytes
-    try:
-        src = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-    except Exception:
-        return image_bytes
-
+    src = img.convert("RGBA")
     w, h = src.size
     if w < 32 or h < 32:
-        return image_bytes
+        return src.convert("RGB")
 
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -188,10 +181,290 @@ def overlay_calibration_grid_jpeg(
         draw.rounded_rectangle((lx1, ly1, lx1 + tw + 4, ly1 + th + 3), radius=3, fill=pill_bg)
         draw.text((lx1 + 2, ly1 + 1 - bbox[1]), lbl, font=font, fill=pill_fg)
 
-    composited = Image.alpha_composite(src, overlay).convert("RGB")
+    return Image.alpha_composite(src, overlay).convert("RGB")
+
+
+def overlay_calibration_grid_jpeg(
+    image_bytes: bytes,
+    *,
+    light_ticks_only: bool = False,
+    quality: int = 88,
+) -> bytes:
+    """
+    Renders a clean, translucent 10x10 `0..1000` coordinate calibration grid
+    (faint dual-contrast hairline lines at 100..900 + crisp edge coordinate ticks
+    `100..900` on top & left borders) onto a TEMPORARY Vision copy ONLY.
+    Never mutates the user-visible image; gracefully returns `image_bytes` unchanged
+    if `image_bytes` cannot be decoded as an image.
+    """
+    if not image_bytes:
+        return image_bytes
+    try:
+        src = Image.open(io.BytesIO(image_bytes))
+        w, h = src.size
+    except Exception:
+        return image_bytes
+
+    if w < 32 or h < 32:
+        return image_bytes
+
+    composited = overlay_calibration_grid_pil(src, light_ticks_only=light_ticks_only)
     buf = io.BytesIO()
     composited.save(buf, format="JPEG", quality=quality, optimize=True)
     return buf.getvalue()
+
+
+class IncrementalShapeStreamExtractor:
+    """
+    v6.3.0 Pure incremental JSON stream extractor for streaming Vision artist responses.
+    Tracks JSON strings, escape sequences, and brace/bracket depth across arbitrary chunk splits:
+      - Extracts header fields (`monitor_number: int | None`, `title: str`) early as soon as
+        they arrive before the target array.
+      - Immediately parses and returns each complete top-level `{...}` dict inside the target
+        array (`shapes`, `operations`, `ops`, `boxes`) or top-level `[...]` the exact millisecond
+        its closing `}` arrives.
+      - Tolerant of markdown fences (```json ... ```), nested objects/points arrays, and
+        truncated streams; enforces a safe item cap (`max_items = 96`).
+    """
+
+    def __init__(
+        self,
+        array_keys: tuple[str, ...] = ("shapes", "operations", "ops", "boxes"),
+        *,
+        max_items: int = MAX_DRAW_SHAPES,
+    ) -> None:
+        self._array_keys: frozenset[str] = frozenset(str(k) for k in array_keys)
+        self._max_items: int = max(1, int(max_items))
+        self.monitor_number: int | None = None
+        self.title: str = ""
+        self.items_count: int = 0
+
+        self._mode: str = "seek_root"  # "seek_root" | "root_obj" | "in_array" | "done"
+        self._from_root_obj: bool = False
+        self._array_done: bool = False
+
+        # Root-object header state
+        self._root_brace_depth: int = 0
+        self._root_bracket_depth: int = 0
+        self._last_key: str | None = None
+        self._awaiting_value: bool = False
+        self._scalar_buf: list[str] = []
+        self._str_recording: bool = False
+        self._str_buf: list[str] = []
+
+        # Shared string / array-item state
+        self._in_str: bool = False
+        self._escape: bool = False
+        self._obj_depth: int = 0
+        self._inner_bracket_depth: int = 0
+        self._obj_chars: list[str] = []
+
+    def _flush_root_scalar(self) -> None:
+        if self._awaiting_value and self._last_key == "monitor_number" and self.monitor_number is None:
+            raw_num = "".join(self._scalar_buf).strip()
+            if raw_num:
+                try:
+                    val = int(float(raw_num))
+                    if val >= 1:
+                        self.monitor_number = val
+                except (TypeError, ValueError):
+                    pass
+        self._scalar_buf = []
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        """Feeds the next streamed text chunk and returns any newly completed item dicts."""
+        if not chunk or self._mode == "done":
+            return []
+
+        emitted: list[dict[str, Any]] = []
+        for ch in chunk:
+            if self._mode == "done":
+                break
+
+            if self._mode == "seek_root":
+                if ch == "{":
+                    self._mode = "root_obj"
+                    self._from_root_obj = True
+                    self._root_brace_depth = 1
+                    self._root_bracket_depth = 0
+                    self._in_str = False
+                    self._escape = False
+                    self._last_key = None
+                    self._awaiting_value = False
+                    self._scalar_buf = []
+                    self._str_recording = False
+                    self._str_buf = []
+                elif ch == "[":
+                    self._mode = "in_array"
+                    self._from_root_obj = False
+                    self._in_str = False
+                    self._escape = False
+                    self._obj_depth = 0
+                    self._inner_bracket_depth = 0
+                    self._obj_chars = []
+                continue
+
+            if self._mode == "root_obj":
+                if self._in_str:
+                    if self._str_recording and len(self._str_buf) < 4096:
+                        self._str_buf.append(ch)
+                    if self._escape:
+                        self._escape = False
+                    elif ch == "\\":
+                        self._escape = True
+                    elif ch == '"':
+                        self._in_str = False
+                        if self._str_recording:
+                            self._str_recording = False
+                            raw_tok = "".join(self._str_buf)
+                            self._str_buf = []
+                            try:
+                                decoded = json.loads(raw_tok)
+                            except Exception:
+                                decoded = None
+                            if isinstance(decoded, str):
+                                if not self._awaiting_value:
+                                    self._last_key = decoded
+                                else:
+                                    if self._last_key == "title" and not self.title:
+                                        self.title = decoded.strip()
+                                    elif self._last_key == "monitor_number" and self.monitor_number is None:
+                                        try:
+                                            mv = int(decoded.strip())
+                                            if mv >= 1:
+                                                self.monitor_number = mv
+                                        except (TypeError, ValueError):
+                                            pass
+                                    self._last_key = None
+                                    self._awaiting_value = False
+                                    self._scalar_buf = []
+                    continue
+
+                if ch == '"':
+                    self._in_str = True
+                    self._escape = False
+                    if self._root_brace_depth == 1 and self._root_bracket_depth == 0:
+                        self._str_recording = True
+                        self._str_buf = ['"']
+                    else:
+                        self._str_recording = False
+                        self._str_buf = []
+                elif self._root_brace_depth == 1 and self._root_bracket_depth == 0:
+                    if ch == ":" and self._last_key is not None and not self._awaiting_value:
+                        self._awaiting_value = True
+                        self._scalar_buf = []
+                    elif ch == "[":
+                        if (
+                            self._awaiting_value
+                            and not self._array_done
+                            and self._last_key in self._array_keys
+                        ):
+                            self._mode = "in_array"
+                            self._obj_depth = 0
+                            self._inner_bracket_depth = 0
+                            self._obj_chars = []
+                            self._in_str = False
+                            self._escape = False
+                            self._last_key = None
+                            self._awaiting_value = False
+                            self._scalar_buf = []
+                        else:
+                            self._root_bracket_depth += 1
+                    elif ch == "{":
+                        self._root_brace_depth += 1
+                    elif ch in (",", "}"):
+                        self._flush_root_scalar()
+                        self._last_key = None
+                        self._awaiting_value = False
+                        if ch == "}":
+                            self._root_brace_depth = 0
+                            self._mode = "done"
+                    elif self._awaiting_value:
+                        if ch.isspace():
+                            if self._scalar_buf:
+                                self._flush_root_scalar()
+                        elif len(self._scalar_buf) < 64:
+                            self._scalar_buf.append(ch)
+                else:
+                    if ch == "{":
+                        self._root_brace_depth += 1
+                    elif ch == "}":
+                        self._root_brace_depth -= 1
+                        if self._root_brace_depth == 1 and self._root_bracket_depth == 0:
+                            self._last_key = None
+                            self._awaiting_value = False
+                            self._scalar_buf = []
+                        elif self._root_brace_depth <= 0:
+                            self._mode = "done"
+                    elif ch == "[":
+                        self._root_bracket_depth += 1
+                    elif ch == "]":
+                        if self._root_bracket_depth > 0:
+                            self._root_bracket_depth -= 1
+                        if self._root_brace_depth == 1 and self._root_bracket_depth == 0:
+                            self._last_key = None
+                            self._awaiting_value = False
+                            self._scalar_buf = []
+                continue
+
+            if self._mode == "in_array":
+                if self._obj_depth > 0:
+                    if self.items_count < self._max_items and len(self._obj_chars) < 65536:
+                        self._obj_chars.append(ch)
+                    if self._in_str:
+                        if self._escape:
+                            self._escape = False
+                        elif ch == "\\":
+                            self._escape = True
+                        elif ch == '"':
+                            self._in_str = False
+                    else:
+                        if ch == '"':
+                            self._in_str = True
+                            self._escape = False
+                        elif ch == "{":
+                            self._obj_depth += 1
+                        elif ch == "}":
+                            self._obj_depth -= 1
+                            if self._obj_depth == 0:
+                                frag = "".join(self._obj_chars)
+                                self._obj_chars = []
+                                if self.items_count < self._max_items and frag:
+                                    try:
+                                        parsed = json.loads(frag)
+                                    except Exception:
+                                        parsed = None
+                                    if isinstance(parsed, dict):
+                                        self.items_count += 1
+                                        emitted.append(parsed)
+                else:
+                    if self._in_str:
+                        if self._escape:
+                            self._escape = False
+                        elif ch == "\\":
+                            self._escape = True
+                        elif ch == '"':
+                            self._in_str = False
+                    else:
+                        if ch == '"':
+                            self._in_str = True
+                            self._escape = False
+                        elif ch == "[":
+                            self._inner_bracket_depth += 1
+                        elif ch == "]":
+                            if self._inner_bracket_depth > 0:
+                                self._inner_bracket_depth -= 1
+                            else:
+                                self._array_done = True
+                                self._mode = "root_obj" if self._from_root_obj else "done"
+                                self._last_key = None
+                                self._awaiting_value = False
+                                self._scalar_buf = []
+                        elif ch == "{" and self._inner_bracket_depth == 0:
+                            self._obj_depth = 1
+                            self._obj_chars = ["{"] if self.items_count < self._max_items else []
+
+        return emitted
 
 
 # --- Phase 1: 2-Pass Visual Self-Verification ("Draw -> Inspect -> Refine") ---

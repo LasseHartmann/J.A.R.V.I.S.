@@ -216,7 +216,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("6.2.1");
+  const [appVersion, setAppVersion] = useState("6.3.0");
   const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
   const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
   const [resettingTokens, setResettingTokens] = useState(false);
@@ -477,7 +477,6 @@ export const HudView: React.FC = () => {
               void window.jarvisDesktop?.setVisualOverlayState({
                 visible: true,
                 monitorIndex: pickVisualOverlayMonitorIndex(msg.visual_overlays as VisualOverlayEntry[]),
-                interactive: false,
               });
             }
             if (Array.isArray(msg.image_canvases) && window.jarvisDesktop?.imageCanvasOpenOrUpdate) {
@@ -565,7 +564,6 @@ export const HudView: React.FC = () => {
               void window.jarvisDesktop?.setVisualOverlayState({
                 visible: true,
                 monitorIndex: pickVisualOverlayMonitorIndex(nextVisuals),
-                interactive: false,
               });
             } else {
               void window.jarvisDesktop?.setVisualOverlayState({ visible: false });
@@ -3189,7 +3187,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 42}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 43}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">
@@ -3345,7 +3343,7 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Version &amp; Build</div>
                     <div className="stat-value">
-                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 42})
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 43})
                     </div>
                   </div>
                   <div className="stat-tile">

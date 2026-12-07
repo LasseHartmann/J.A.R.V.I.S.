@@ -1335,3 +1335,315 @@ object DrawingStudioHelper {
         return " shapes=[$shown$more]"
     }
 }
+
+/**
+ * Pure-JVM incremental character-by-character JSON object extractor (v6.3.0 Ultra-Fast Streaming Drawing Engine).
+ *
+ * Feeds arbitrary SSE text deltas and emits each complete top-level `{...}` object inside either a
+ * root wrapper array (`"shapes":[...]`, `"operations":[...]`, `"ops":[...]`, `"boxes":[...]`) OR a
+ * direct top-level `[...]` array the exact millisecond its closing `}` arrives.
+ *
+ * Also extracts root `"title"` and `"monitor_number"` metadata early before the target array opens,
+ * handles arbitrary chunk splits across keys/strings/escapes/nested arrays/objects, strips leading
+ * markdown fences/prose safely, and tolerates truncated streams without crashing.
+ */
+class IncrementalShapeStreamExtractor(
+    private val arrayKeys: List<String> = listOf("shapes", "operations", "ops", "boxes"),
+    private val maxItems: Int = 96
+) {
+    var title: String = ""
+    var monitorNumber: Int? = null
+
+    private val normalizedArrayKeys: Set<String> = arrayKeys.map { it.trim().lowercase(Locale.US) }.toSet()
+
+    private enum class State {
+        SEEKING_ROOT,
+        SKIPPING_FENCE_HEADER,
+        ROOT_EXPECT_KEY_OR_END,
+        ROOT_READING_KEY,
+        ROOT_EXPECT_COLON,
+        ROOT_EXPECT_VALUE,
+        ROOT_READING_STRING_VALUE,
+        ROOT_READING_PRIMITIVE_VALUE,
+        ROOT_SKIP_COMPOUND,
+        IN_TARGET_ARRAY,
+        DONE
+    }
+
+    private var state: State = State.SEEKING_ROOT
+    private var startedWithRootObject: Boolean = false
+    private var targetArrayCompleted: Boolean = false
+    private var emittedCount: Int = 0
+
+    // Root key/value scanning state
+    private val tokenBuf = StringBuilder()
+    private var currentRootKey: String = ""
+    private var rootEscaped: Boolean = false
+
+    // Compound skipping state inside root object (non-target arrays/objects)
+    private var skipDepth: Int = 0
+    private var skipInString: Boolean = false
+    private var skipEscaped: Boolean = false
+
+    // Target array item extraction state
+    private val itemBuf = StringBuilder()
+    private var itemDepth: Int = 0
+    private var itemInString: Boolean = false
+    private var itemEscaped: Boolean = false
+    private var arraySkipString: Boolean = false
+    private var arraySkipEscaped: Boolean = false
+
+    fun feed(chunk: String): List<JSONObject> {
+        if (chunk.isEmpty() || state == State.DONE) return emptyList()
+        val emitted = mutableListOf<JSONObject>()
+
+        for (i in 0 until chunk.length) {
+            val c = chunk[i]
+            when (state) {
+                State.SEEKING_ROOT -> {
+                    when (c) {
+                        '`' -> state = State.SKIPPING_FENCE_HEADER
+                        '{' -> {
+                            startedWithRootObject = true
+                            state = State.ROOT_EXPECT_KEY_OR_END
+                        }
+                        '[' -> {
+                            startedWithRootObject = false
+                            enterTargetArray()
+                        }
+                        else -> Unit // ignore leading whitespace or prose before JSON
+                    }
+                }
+
+                State.SKIPPING_FENCE_HEADER -> {
+                    if (c == '\n' || c == '\r') {
+                        state = State.SEEKING_ROOT
+                    } else if (c == '{') {
+                        startedWithRootObject = true
+                        state = State.ROOT_EXPECT_KEY_OR_END
+                    } else if (c == '[') {
+                        startedWithRootObject = false
+                        enterTargetArray()
+                    }
+                }
+
+                State.ROOT_EXPECT_KEY_OR_END -> {
+                    when {
+                        c == '"' -> {
+                            tokenBuf.clear()
+                            tokenBuf.append('"')
+                            rootEscaped = false
+                            state = State.ROOT_READING_KEY
+                        }
+                        c == '}' -> state = State.DONE
+                        else -> Unit // whitespace or ','
+                    }
+                }
+
+                State.ROOT_READING_KEY -> {
+                    tokenBuf.append(c)
+                    if (rootEscaped) {
+                        rootEscaped = false
+                    } else if (c == '\\') {
+                        rootEscaped = true
+                    } else if (c == '"') {
+                        currentRootKey = decodeJsonStringToken(tokenBuf.toString())
+                        tokenBuf.clear()
+                        state = State.ROOT_EXPECT_COLON
+                    }
+                }
+
+                State.ROOT_EXPECT_COLON -> {
+                    if (c == ':') {
+                        state = State.ROOT_EXPECT_VALUE
+                    } else if (c == '}') {
+                        state = State.DONE
+                    }
+                }
+
+                State.ROOT_EXPECT_VALUE -> {
+                    when {
+                        c.isWhitespace() -> Unit
+                        c == '[' -> {
+                            val keyNorm = currentRootKey.trim().lowercase(Locale.US)
+                            if (!targetArrayCompleted && keyNorm in normalizedArrayKeys) {
+                                currentRootKey = ""
+                                enterTargetArray()
+                            } else {
+                                skipDepth = 1
+                                skipInString = false
+                                skipEscaped = false
+                                state = State.ROOT_SKIP_COMPOUND
+                            }
+                        }
+                        c == '{' -> {
+                            skipDepth = 1
+                            skipInString = false
+                            skipEscaped = false
+                            state = State.ROOT_SKIP_COMPOUND
+                        }
+                        c == '"' -> {
+                            tokenBuf.clear()
+                            tokenBuf.append('"')
+                            rootEscaped = false
+                            state = State.ROOT_READING_STRING_VALUE
+                        }
+                        else -> {
+                            tokenBuf.clear()
+                            tokenBuf.append(c)
+                            state = State.ROOT_READING_PRIMITIVE_VALUE
+                        }
+                    }
+                }
+
+                State.ROOT_READING_STRING_VALUE -> {
+                    tokenBuf.append(c)
+                    if (rootEscaped) {
+                        rootEscaped = false
+                    } else if (c == '\\') {
+                        rootEscaped = true
+                    } else if (c == '"') {
+                        val decoded = decodeJsonStringToken(tokenBuf.toString())
+                        applyRootScalar(currentRootKey, decoded)
+                        tokenBuf.clear()
+                        currentRootKey = ""
+                        state = State.ROOT_EXPECT_KEY_OR_END
+                    }
+                }
+
+                State.ROOT_READING_PRIMITIVE_VALUE -> {
+                    if (c == ',' || c == '}' || c.isWhitespace()) {
+                        val rawVal = tokenBuf.toString().trim()
+                        applyRootScalar(currentRootKey, rawVal)
+                        tokenBuf.clear()
+                        currentRootKey = ""
+                        state = if (c == '}') State.DONE else State.ROOT_EXPECT_KEY_OR_END
+                    } else {
+                        tokenBuf.append(c)
+                    }
+                }
+
+                State.ROOT_SKIP_COMPOUND -> {
+                    if (skipInString) {
+                        if (skipEscaped) {
+                            skipEscaped = false
+                        } else if (c == '\\') {
+                            skipEscaped = true
+                        } else if (c == '"') {
+                            skipInString = false
+                        }
+                    } else {
+                        when (c) {
+                            '"' -> skipInString = true
+                            '{', '[' -> skipDepth++
+                            '}', ']' -> {
+                                skipDepth--
+                                if (skipDepth <= 0) {
+                                    currentRootKey = ""
+                                    state = State.ROOT_EXPECT_KEY_OR_END
+                                }
+                            }
+                        }
+                    }
+                }
+
+                State.IN_TARGET_ARRAY -> {
+                    if (itemDepth == 0) {
+                        if (arraySkipString) {
+                            if (arraySkipEscaped) {
+                                arraySkipEscaped = false
+                            } else if (c == '\\') {
+                                arraySkipEscaped = true
+                            } else if (c == '"') {
+                                arraySkipString = false
+                            }
+                        } else {
+                            when (c) {
+                                '{' -> {
+                                    itemDepth = 1
+                                    itemInString = false
+                                    itemEscaped = false
+                                    itemBuf.clear()
+                                    itemBuf.append('{')
+                                }
+                                ']' -> {
+                                    targetArrayCompleted = true
+                                    state = if (startedWithRootObject) State.ROOT_EXPECT_KEY_OR_END else State.DONE
+                                }
+                                '"' -> {
+                                    arraySkipString = true
+                                    arraySkipEscaped = false
+                                }
+                            }
+                        }
+                    } else {
+                        itemBuf.append(c)
+                        if (itemInString) {
+                            if (itemEscaped) {
+                                itemEscaped = false
+                            } else if (c == '\\') {
+                                itemEscaped = true
+                            } else if (c == '"') {
+                                itemInString = false
+                            }
+                        } else {
+                            when (c) {
+                                '"' -> itemInString = true
+                                '{' -> itemDepth++
+                                '}' -> {
+                                    itemDepth--
+                                    if (itemDepth == 0) {
+                                        if (emittedCount < maxItems) {
+                                            val parsed = runCatching { JSONObject(itemBuf.toString()) }.getOrNull()
+                                            if (parsed != null) {
+                                                emitted.add(parsed)
+                                                emittedCount++
+                                            }
+                                        }
+                                        itemBuf.clear()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                State.DONE -> break
+            }
+        }
+        return emitted
+    }
+
+    private fun enterTargetArray() {
+        state = State.IN_TARGET_ARRAY
+        itemDepth = 0
+        itemInString = false
+        itemEscaped = false
+        arraySkipString = false
+        arraySkipEscaped = false
+        itemBuf.clear()
+    }
+
+    private fun applyRootScalar(key: String, value: String) {
+        when (key.trim().lowercase(Locale.US)) {
+            "title" -> {
+                val trimmed = value.trim()
+                if (trimmed.isNotEmpty() && title.isEmpty()) {
+                    title = trimmed
+                }
+            }
+            "monitor_number", "monitornumber", "monitor" -> {
+                value.trim().toIntOrNull()?.let { monitorNumber = it }
+            }
+        }
+    }
+
+    private fun decodeJsonStringToken(quotedToken: String): String {
+        if (quotedToken.length < 2) return ""
+        return runCatching {
+            JSONObject("{\"v\":$quotedToken}").getString("v")
+        }.getOrElse {
+            quotedToken.removeSurrounding("\"")
+        }
+    }
+}

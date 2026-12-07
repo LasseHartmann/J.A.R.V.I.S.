@@ -308,12 +308,68 @@ def _capture_print_window_fallback(mon: dict[str, Any]) -> Image.Image:
                 pass
 
 
-def _grab_and_encode(
+def get_active_monitor_selector_sync() -> int:
+    """
+    v6.3.0: Returns the 1-based spatial monitor index matching `_describe_monitors()` that
+    contains the active foreground window center (or cursor point fallback), defaulting to `1`.
+    """
+    try:
+        import mss
+
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
+            phys = _describe_monitors(sct.monitors)
+    except Exception:
+        return 1
+
+    if len(phys) <= 1:
+        return int(phys[0]["spatial_index"]) if phys else 1
+
+    def _find_containing_monitor(px: int, py: int) -> int | None:
+        for m in phys:
+            ml = int(m.get("left", 0))
+            mt = int(m.get("top", 0))
+            mr = ml + int(m.get("width", 0))
+            mb = mt + int(m.get("height", 0))
+            if ml <= px < mr and mt <= py < mb:
+                return int(m["spatial_index"])
+        return None
+
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            fg = int(user32.GetForegroundWindow() or 0)
+            if fg and user32.IsWindowVisible(fg) and not user32.IsIconic(fg):
+                r = ctypes.wintypes.RECT()
+                if user32.GetWindowRect(fg, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
+                    cx = int((r.left + r.right) // 2)
+                    cy = int((r.top + r.bottom) // 2)
+                    found = _find_containing_monitor(cx, cy)
+                    if found is not None:
+                        return found
+        except Exception:
+            pass
+        try:
+            user32 = ctypes.windll.user32
+            pt = ctypes.wintypes.POINT()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                found = _find_containing_monitor(int(pt.x), int(pt.y))
+                if found is not None:
+                    return found
+        except Exception:
+            pass
+
+    prim = next((m for m in phys if m.get("is_primary_resolved")), phys[0])
+    return int(prim.get("spatial_index", 1))
+
+
+def _grab_monitor_image(
     sct: Any,
     mon: dict[str, Any],
     sensitive_rects: list[tuple[int, int, int, int]],
-    max_width: int = 1440,
-) -> bytes:
+    max_width: int = 1024,
+) -> Image.Image:
+    """Grabs a single physical monitor as an in-memory RGB PIL.Image with Privacy Shield redaction."""
     m_left = int(mon.get("left", 0))
     m_top = int(mon.get("top", 0))
     m_width = int(mon.get("width", 1920))
@@ -363,19 +419,31 @@ def _grab_and_encode(
         ratio = max_width / float(img.width)
         img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.LANCZOS)
 
+    return img
+
+
+def _grab_and_encode(
+    sct: Any,
+    mon: dict[str, Any],
+    sensitive_rects: list[tuple[int, int, int, int]],
+    max_width: int = 1440,
+    quality: int = 80,
+) -> bytes:
+    img = _grab_monitor_image(sct, mon, sensitive_rects, max_width=max_width)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=80, optimize=True)
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
     return buf.getvalue()
 
 
-def capture_monitors_jpeg_sync(
+def capture_monitors_images_sync(
     monitor: str | int | None = "all",
-    max_width: int = 1440,
-) -> list[tuple[str, bytes]]:
+    max_width: int = 1024,
+) -> list[tuple[str, Image.Image]]:
     """
-    Captures one or ALL connected physical monitors as crisp labeled JPEGs.
-    Uses 3-layer fallback: mss -> PIL.ImageGrab -> Win32 PrintWindow(PW_RENDERFULLCONTENT).
-    Supports monitor='all' (default), 0, 'primary', 'left', 'right', or 1-based spatial index.
+    v6.3.0: Captures one or ALL connected physical monitors as labeled in-memory `PIL.Image` objects
+    (using the exact `mss` -> `PIL.ImageGrab` -> Win32 `PrintWindow` + Privacy Shield redaction pipeline)
+    so callers can composite a calibration grid in RAM and JPEG-encode ONCE while keeping the
+    un-gridded `PIL.Image` ready for Pass-2 verification.
     """
     import mss
 
@@ -407,10 +475,10 @@ def capture_monitors_jpeg_sync(
             else:
                 chosen = phys
 
-            results: list[tuple[str, bytes]] = []
+            results: list[tuple[str, Image.Image]] = []
             for m in chosen:
                 try:
-                    results.append((m["label"], _grab_and_encode(sct, m, sensitive_rects, max_width=max_width)))
+                    results.append((m["label"], _grab_monitor_image(sct, m, sensitive_rects, max_width=max_width)))
                 except Exception:
                     continue
             return results
@@ -426,9 +494,28 @@ def capture_monitors_jpeg_sync(
             "position_tag": "",
         }
         try:
-            return [(fallback_mon["label"], _grab_and_encode(None, fallback_mon, sensitive_rects, max_width=max_width))]
+            return [(fallback_mon["label"], _grab_monitor_image(None, fallback_mon, sensitive_rects, max_width=max_width))]
         except Exception:
             return []
+
+
+def capture_monitors_jpeg_sync(
+    monitor: str | int | None = "all",
+    max_width: int = 1440,
+    quality: int = 80,
+) -> list[tuple[str, bytes]]:
+    """
+    Captures one or ALL connected physical monitors as crisp labeled JPEGs.
+    Uses 3-layer fallback: mss -> PIL.ImageGrab -> Win32 PrintWindow(PW_RENDERFULLCONTENT).
+    Supports monitor='all' (default), 0, 'primary', 'left', 'right', or 1-based spatial index.
+    """
+    imgs = capture_monitors_images_sync(monitor=monitor, max_width=max_width)
+    out: list[tuple[str, bytes]] = []
+    for lbl, img in imgs:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        out.append((lbl, buf.getvalue()))
+    return out
 
 
 def capture_screen_jpeg_sync(monitor_index: int = 1, max_width: int = 1440) -> bytes:

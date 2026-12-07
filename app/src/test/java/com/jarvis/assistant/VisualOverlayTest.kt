@@ -135,7 +135,7 @@ class VisualOverlayTest {
         val complexSketch = ModelRouter.route("Sketch the water cycle with arrows from ocean to clouds", flashLiteSettings, TaskKind.DRAW)
         assertEquals(ModelTier.DEEP, complexSketch.tier)
         assertEquals("gemini-4-neon", complexSketch.model)
-        assertEquals("MEDIUM", complexSketch.thinkingLevel)
+        assertEquals("LOW", complexSketch.thinkingLevel)
 
         val frontierSketch = ModelRouter.route("Draw the quantum wave function", flashLiteSettings, TaskKind.DRAW, requestedComplexity = "frontier")
         assertEquals(ModelTier.FRONTIER, frontierSketch.tier)
@@ -496,7 +496,7 @@ class VisualOverlayTest {
         assertEquals("FAST:gemini-4-hydrogen:LOW", drawDecisions.last())
         assertEquals(2, manager.activeOverlays.value.size) // layered (replace=false default)
 
-        // 3. DrawOnScreenTool Vision Scene Marker Artist mode: complex diagram -> DEEP (gemini-4-neon MEDIUM)
+        // 3. DrawOnScreenTool Vision Scene Marker Artist mode: complex diagram -> DEEP (gemini-4-neon LOW)
         val complexVisionDraw = drawTool.execute(
             JSONObject()
                 .put("prompt", "Sketch the water cycle diagram over this photo of the ocean and clouds")
@@ -505,7 +505,7 @@ class VisualOverlayTest {
         assertTrue(complexVisionDraw.success)
         assertEquals("gemini-4-neon", complexVisionDraw.data!!.getString("model_used"))
         assertEquals("deep", complexVisionDraw.data!!.getString("tier"))
-        assertEquals("DEEP:gemini-4-neon:MEDIUM", drawDecisions.last())
+        assertEquals("DEEP:gemini-4-neon:LOW", drawDecisions.last())
         assertEquals(3, manager.activeOverlays.value.size)
 
         // 4. ProjectOnScreenTool Vision Scene Projection mode: auto defaults to DEEP (gemini-4-neon MEDIUM), fullscreen 100% transparent
@@ -773,7 +773,7 @@ class VisualOverlayTest {
         assertEquals("circle", recoveredWrapper[0].type)
         assertEquals("line", recoveredWrapper[1].type)
 
-        // ModelRouter creative photo sketching & worksheet prompts route to Neon while quick marks stay Hydrogen
+        // ModelRouter v6.3.0 fast-path: everyday sketches/hats/marks use Hydrogen LOW; worksheets stay Neon LOW
         val flashLiteSettings = JarvisSettings(
             provider = AiProvider.GEMINI,
             geminiApiKey = "test-key",
@@ -781,7 +781,7 @@ class VisualOverlayTest {
             strongModel = GeminiModel.NEON.apiId
         )
         assertEquals(
-            GeminiModel.NEON.apiId,
+            GeminiModel.HYDROGEN.apiId,
             ModelRouter.route("Draw a top hat on the person in the photo", flashLiteSettings, TaskKind.DRAW).model
         )
         assertEquals(
@@ -1154,7 +1154,7 @@ class VisualOverlayTest {
         assertEquals("Adding text box", AmbientPillStateResolver.humanizeActionLabel("Live • add_text_box"))
         assertEquals("Adding text box", AmbientPillStateResolver.humanizeActionLabel("Step 1 • add_text_box"))
 
-        // ModelRouter complexVisualPatterns routes EN + DE text box prompts to Neon
+        // ModelRouter v6.3.0 fast-path: quick sticky notes/text boxes route to Hydrogen LOW, while worksheets/diagrams route to Neon LOW
         val flashLiteSettings = JarvisSettings(
             provider = AiProvider.GEMINI,
             geminiApiKey = "test-key",
@@ -1162,15 +1162,23 @@ class VisualOverlayTest {
             strongModel = GeminiModel.NEON.apiId
         )
         for (p in listOf(
-            "Add a text box explaining this formula",
-            "Place a textbox next to the chart",
-            "Erstelle ein Textfeld neben der Grafik",
-            "Pin a sticky note reminder here",
-            "Mach eine Notiz auf den Bildschirm"
+            "Fill in the worksheet blanks with text boxes",
+            "Arbeitsblatt mit Textfeldern ausfüllen",
+            "Add a text box explaining this circuit diagram"
         )) {
             assertEquals(
                 "Expected Neon for '$p'",
                 GeminiModel.NEON.apiId,
+                ModelRouter.route(p, flashLiteSettings, TaskKind.DRAW).model
+            )
+        }
+        for (p in listOf(
+            "Pin a sticky note reminder here",
+            "Mach eine Notiz auf den Bildschirm"
+        )) {
+            assertEquals(
+                "Expected Hydrogen fast-path for '$p'",
+                GeminiModel.HYDROGEN.apiId,
                 ModelRouter.route(p, flashLiteSettings, TaskKind.DRAW).model
             )
         }

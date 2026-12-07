@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import io
 import json
 import logging
@@ -46,6 +47,7 @@ from .drawing_primitives import (
     VALID_BRACKET_STYLES,
     VALID_BRUSHES,
     VALID_CALLOUT_STYLES,
+    IncrementalShapeStreamExtractor,
     apply_shape_patches,
     build_post_edit_inspect_prompt,
     build_post_edit_refine_prompt,
@@ -54,6 +56,7 @@ from .drawing_primitives import (
     ensure_semantic_shape_ids,
     normalize_fill_gradient,
     overlay_calibration_grid_jpeg,
+    overlay_calibration_grid_pil,
     parse_verification_response,
     point_near_shape_norm,
     regular_polygon_points,
@@ -64,14 +67,22 @@ from .drawing_primitives import (
 from .telemetry import get_foreground_window_title
 from .windows_vision import (
     _describe_monitors,
+    capture_monitors_images_sync,
     capture_monitors_jpeg_sync,
+    get_active_monitor_selector_sync,
     is_desktop_interactive,
     is_window_privacy_protected,
 )
 
+_ORIG_CAPTURE_MONITORS_JPEG_SYNC = capture_monitors_jpeg_sync
+
 log = logging.getLogger("jarvis.visual")
 
 VALID_OVERLAY_KINDS: tuple[str, ...] = ("draw", "project")
+VALID_STREAMING_STATUSES: tuple[str, ...] = ("", "scanning", "drawing", "refining")
+STREAM_COALESCE_INTERVAL_SEC = 0.045
+DRAW_CAPTURE_MAX_WIDTH = 1024
+DRAW_CAPTURE_JPEG_QUALITY = 74
 VALID_PROJECT_MODES: tuple[str, ...] = ("fullscreen", "card")
 VALID_COMPLEXITY_CHOICES: tuple[str, ...] = ("auto", "simple", "complex", "frontier")
 VALID_MODIFY_ACTIONS: tuple[str, ...] = (
@@ -165,6 +176,46 @@ _SCENE_PROJECTION_HINT_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_MULTI_MONITOR_PROMPT_RE = re.compile(
+    r"\b(?:"
+    r"all\s+monitors?|both\s+screens?|both\s+monitors?|other\s+screen|other\s+monitor|"
+    r"left\s+screen|right\s+screen|left\s+monitor|right\s+monitor|"
+    r"second\s+monitor|second\s+screen|2nd\s+monitor|2nd\s+screen|"
+    r"alle\s+bildschirme|beide\s+bildschirme|"
+    r"ander(?:er|en|em)\s+bildschirm|link(?:er|en|em)\s+bildschirm|"
+    r"recht(?:er|en|em)\s+bildschirm|zweit(?:er|en|em)\s+bildschirm"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def should_capture_all_monitors(raw_monitor: str, prompt: str) -> bool:
+    """
+    v6.3.0: Defaults to False (capture ONLY the active monitor at 1024px) unless `raw_monitor`
+    explicitly requests 'all'/'both'/'0' OR `prompt` mentions multi-monitor keywords.
+    """
+    rm = str(raw_monitor or "").strip().lower()
+    if rm in ("all", "both", "0"):
+        return True
+    if rm:
+        return False
+    return bool(prompt and _MULTI_MONITOR_PROMPT_RE.search(prompt))
+
+
+def _normalize_streaming_status(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in VALID_STREAMING_STATUSES else ""
+
+
+def _resolve_capture_selector_sync(raw_monitor: str, prompt: str) -> tuple[str, int]:
+    """Resolves `(capture_selector, initial_monitor_index)` for fast active-monitor-first capture."""
+    rm = str(raw_monitor or "").strip()
+    if should_capture_all_monitors(rm, prompt):
+        return "all", get_active_monitor_selector_sync()
+    if rm:
+        return rm, resolve_monitor_index_sync(rm)
+    active_idx = get_active_monitor_selector_sync()
+    return str(active_idx), active_idx
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -1265,6 +1316,7 @@ class VisualOverlayManager:
         self._overlays: list[dict[str, Any]] = []
         self._expires_mono: dict[str, float] = {}
         self._timers: dict[str, asyncio.Task[None]] = {}
+        self._bg_refine_tasks: dict[str, asyncio.Task[Any]] = {}
         self._undo_stack: list[list[dict[str, Any]]] = []
         self._redo_stack: list[list[dict[str, Any]]] = []
         self._last_archived_draw_overlay: dict[str, Any] | None = None
@@ -1311,6 +1363,61 @@ class VisualOverlayManager:
             except Exception:
                 pass
 
+    def _cancel_bg_refine_locked(self, overlay_id: str | None = None) -> None:
+        if overlay_id is not None:
+            task = self._bg_refine_tasks.pop(overlay_id, None)
+            if task is not None and not task.done():
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+            return
+        for oid in list(self._bg_refine_tasks.keys()):
+            task = self._bg_refine_tasks.pop(oid, None)
+            if task is not None and not task.done():
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+
+    def register_bg_refine_task(self, overlay_id: str, task: asyncio.Task[Any]) -> None:
+        """Registers a non-blocking background Pass-2 refine task, cancelling any prior task for `overlay_id`."""
+        with self._lock:
+            self._cancel_bg_refine_locked(overlay_id)
+            self._bg_refine_tasks[overlay_id] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            with self._lock:
+                if self._bg_refine_tasks.get(overlay_id) is done_task:
+                    self._bg_refine_tasks.pop(overlay_id, None)
+            try:
+                if not done_task.cancelled():
+                    exc = done_task.exception()
+                    if exc is not None:
+                        log.debug("Background overlay refine task error for %s: %s", overlay_id, exc)
+            except Exception:
+                pass
+
+        task.add_done_callback(_cleanup)
+
+    async def wait_for_bg_refine(self, overlay_id: str | None = None, timeout: float = 5.0) -> None:
+        """Awaits any active background Pass-2 refine task(s) cleanly (used in tests and graceful drains)."""
+        with self._lock:
+            if overlay_id is not None:
+                t = self._bg_refine_tasks.get(overlay_id)
+                tasks = [t] if t is not None else []
+            else:
+                tasks = list(self._bg_refine_tasks.values())
+        if not tasks:
+            return
+        done, _ = await asyncio.wait(tasks, timeout=timeout)
+        for t in done:
+            try:
+                if not t.cancelled():
+                    t.exception()
+            except Exception:
+                pass
+
     def _arm_timer_locked(self, overlay_id: str, dur_sec: float) -> None:
         self._cancel_timer_locked(overlay_id)
         if dur_sec > 0.0:
@@ -1334,6 +1441,7 @@ class VisualOverlayManager:
             if exp is not None and now_mono >= exp:
                 self._expires_mono.pop(oid, None)
                 self._cancel_timer_locked(oid)
+                self._cancel_bg_refine_locked(oid)
                 expired_items.append(ov)
                 removed_any = True
             else:
@@ -1403,6 +1511,7 @@ class VisualOverlayManager:
         snapshot: list[dict[str, Any]] = []
         with self._lock:
             self._timers.pop(overlay_id, None)
+            self._cancel_bg_refine_locked(overlay_id)
             before = len(self._overlays)
             expired_target = [ov for ov in self._overlays if ov["id"] == overlay_id]
             if expired_target:
@@ -1495,11 +1604,167 @@ class VisualOverlayManager:
             "position": pos,
             "accent_color": accent,
             "pinned": dur_sec == 0.0,
+            "streaming_status": _normalize_streaming_status(spec.get("streaming_status")),
             "created_at_ms": now_ms,
             "expires_at_ms": expires_at_ms,
             "duration_sec": round(dur_sec, 3),
         }
         return entry, expires_mono
+
+    async def start_streaming_overlay(
+        self,
+        spec: dict[str, Any],
+        *,
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        """
+        v6.3.0: Immediately shows a lightweight streaming placeholder overlay (`streaming_status='scanning'`,
+        `shapes=[]`) at t=0 on the target monitor so the user gets instant visual feedback while Vision streams.
+        """
+        stream_spec = dict(spec)
+        stream_spec.setdefault("kind", "draw")
+        stream_spec["shapes"] = []
+        stream_spec["streaming_status"] = _normalize_streaming_status(spec.get("streaming_status") or "scanning") or "scanning"
+        # Defer TTL countdown until stream completes so slow generations never expire mid-stream
+        stream_spec["duration_sec"] = 0.0
+        entry, _ = self._normalize_spec(stream_spec)
+        entry["pinned"] = _coerce_bool(spec.get("pinned"), False)
+        oid = entry["id"]
+
+        with self._lock:
+            self._prune_expired_locked()
+            self._push_history_locked()
+            if replace:
+                self._archive_draw_overlays_locked(self._overlays)
+                for old_id in list(self._timers.keys()):
+                    self._cancel_timer_locked(old_id)
+                self._cancel_bg_refine_locked(None)
+                self._overlays.clear()
+                self._expires_mono.clear()
+            else:
+                self._overlays = [ov for ov in self._overlays if ov["id"] != oid]
+                self._cancel_timer_locked(oid)
+                self._cancel_bg_refine_locked(oid)
+                self._expires_mono.pop(oid, None)
+
+            self._overlays.append(entry)
+            while len(self._overlays) > self._max_overlays:
+                dropped = self._overlays.pop(0)
+                self._archive_draw_overlays_locked([dropped])
+                self._expires_mono.pop(dropped["id"], None)
+                self._cancel_timer_locked(dropped["id"])
+                self._cancel_bg_refine_locked(dropped["id"])
+
+            snapshot = self._snapshot_locked()
+            ret = next((s for s in snapshot if s["id"] == oid), copy.deepcopy(entry))
+
+        await self._broadcast(snapshot)
+        return ret
+
+    async def append_streamed_shapes(
+        self,
+        overlay_id: str,
+        new_shapes: list[dict[str, Any]],
+        *,
+        title: str | None = None,
+        monitor_index: int | None = None,
+        streaming_status: str = "drawing",
+        model_used: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Appends live-streamed shapes in place onto an active streaming overlay without duplicating undo entries."""
+        oid = str(overlay_id or "").strip()
+        if not oid:
+            return None
+
+        with self._lock:
+            target = next((ov for ov in self._overlays if ov["id"] == oid and ov.get("kind") == "draw"), None)
+            if target is None:
+                return None
+
+            existing_shapes = list(target.get("shapes") or [])
+            existing_ids = {str(s.get("id") or "") for s in existing_shapes if s.get("id")}
+            if new_shapes:
+                assigned = ensure_semantic_shape_ids(new_shapes, existing_ids=existing_ids)
+                for sh in assigned:
+                    if len(existing_shapes) >= MAX_DRAW_SHAPES:
+                        break
+                    existing_shapes.append(sh)
+                target["shapes"] = existing_shapes
+            if title is not None and str(title).strip():
+                target["title"] = str(title).strip()
+            if monitor_index is not None and int(monitor_index) >= 1:
+                target["monitor_index"] = int(monitor_index)
+            if model_used is not None and str(model_used).strip():
+                target["model_used"] = str(model_used).strip()
+            target["streaming_status"] = _normalize_streaming_status(streaming_status)
+            snapshot = self._snapshot_locked()
+            ret = next((s for s in snapshot if s["id"] == oid), copy.deepcopy(target))
+
+        await self._broadcast(snapshot)
+        return ret
+
+    async def finish_streaming_overlay(
+        self,
+        overlay_id: str,
+        *,
+        final_shapes: list[dict[str, Any]] | None = None,
+        title: str | None = None,
+        monitor_index: int | None = None,
+        model_used: str | None = None,
+        streaming_status: str = "",
+        duration_sec: float | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Finalizes a streaming overlay (or applies background Pass-2 refinement patches in place) and arms TTL."""
+        oid = str(overlay_id or "").strip()
+        if not oid:
+            return None
+
+        with self._lock:
+            target = next((ov for ov in self._overlays if ov["id"] == oid and ov.get("kind") == "draw"), None)
+            if target is None:
+                return None
+
+            if final_shapes is not None:
+                target["shapes"] = ensure_semantic_shape_ids(final_shapes)[:MAX_DRAW_SHAPES]
+            if title is not None and str(title).strip():
+                target["title"] = str(title).strip()
+            if monitor_index is not None and int(monitor_index) >= 1:
+                target["monitor_index"] = int(monitor_index)
+            if model_used is not None and str(model_used).strip():
+                target["model_used"] = str(model_used).strip()
+            target["streaming_status"] = _normalize_streaming_status(streaming_status)
+
+            if duration_sec is not None or pinned is not None:
+                now_ms = int(time.time() * 1000)
+                is_pinned = bool(pinned) if pinned is not None else (float(duration_sec or 0.0) == 0.0)
+                dur = 0.0 if is_pinned else _clamp(float(duration_sec if duration_sec is not None else DEFAULT_DRAW_DURATION_SEC), 0.0, MAX_OVERLAY_DURATION_SEC)
+                target["pinned"] = (dur == 0.0)
+                target["duration_sec"] = round(dur, 3)
+                target["expires_at_ms"] = int(now_ms + round(dur * 1000)) if dur > 0.0 else None
+                self._arm_timer_locked(oid, dur)
+
+            snapshot = self._snapshot_locked()
+            ret = next((s for s in snapshot if s["id"] == oid), copy.deepcopy(target))
+
+        await self._broadcast(snapshot)
+        return ret
+
+    async def cancel_streaming_overlay(self, overlay_id: str) -> None:
+        """Removes an empty failed streaming placeholder cleanly without polluting archived drawings."""
+        oid = str(overlay_id or "").strip()
+        if not oid:
+            return
+        with self._lock:
+            self._cancel_timer_locked(oid)
+            self._cancel_bg_refine_locked(oid)
+            self._expires_mono.pop(oid, None)
+            before = len(self._overlays)
+            self._overlays = [ov for ov in self._overlays if ov["id"] != oid]
+            if len(self._overlays) == before:
+                return
+            snapshot = self._snapshot_locked()
+        await self._broadcast(snapshot)
 
     async def show(self, spec: dict[str, Any], replace: bool = True) -> dict[str, Any]:
         """Stores/updates an overlay, pushes undo snapshot, arms its async TTL timer, and broadcasts."""
@@ -1514,6 +1779,7 @@ class VisualOverlayManager:
                 self._archive_draw_overlays_locked(self._overlays)
                 for old_id in list(self._timers.keys()):
                     self._cancel_timer_locked(old_id)
+                self._cancel_bg_refine_locked(None)
                 self._overlays.clear()
                 self._expires_mono.clear()
             else:
@@ -1522,6 +1788,7 @@ class VisualOverlayManager:
                     self._archive_draw_overlays_locked(replaced_same)
                 self._overlays = [ov for ov in self._overlays if ov["id"] != oid]
                 self._cancel_timer_locked(oid)
+                self._cancel_bg_refine_locked(oid)
                 self._expires_mono.pop(oid, None)
 
             self._overlays.append(entry)
@@ -1533,6 +1800,7 @@ class VisualOverlayManager:
                 self._archive_draw_overlays_locked([dropped])
                 self._expires_mono.pop(dropped["id"], None)
                 self._cancel_timer_locked(dropped["id"])
+                self._cancel_bg_refine_locked(dropped["id"])
 
             if dur_sec > 0.0:
                 self._arm_timer_locked(oid, dur_sec)
@@ -1724,6 +1992,7 @@ class VisualOverlayManager:
                 self._redo_stack.pop(0)
             for oid in list(self._timers.keys()):
                 self._cancel_timer_locked(oid)
+            self._cancel_bg_refine_locked(None)
             self._expires_mono.clear()
             self._overlays = self._undo_stack.pop()
             for ov in self._overlays:
@@ -1743,6 +2012,7 @@ class VisualOverlayManager:
                 self._undo_stack.pop(0)
             for oid in list(self._timers.keys()):
                 self._cancel_timer_locked(oid)
+            self._cancel_bg_refine_locked(None)
             self._expires_mono.clear()
             self._overlays = self._redo_stack.pop()
             for ov in self._overlays:
@@ -1768,6 +2038,7 @@ class VisualOverlayManager:
                 self._overlays = [ov for ov in self._overlays if ov["id"] != target_id]
                 self._expires_mono.pop(target_id, None)
                 self._cancel_timer_locked(target_id)
+                self._cancel_bg_refine_locked(target_id)
                 removed = before - len(self._overlays)
             else:
                 removed = len(self._overlays)
@@ -1776,6 +2047,7 @@ class VisualOverlayManager:
                     self._push_history_locked()
                 for oid in list(self._timers.keys()):
                     self._cancel_timer_locked(oid)
+                self._cancel_bg_refine_locked(None)
                 self._overlays.clear()
                 self._expires_mono.clear()
             snapshot = self._snapshot_locked()
@@ -1821,10 +2093,11 @@ class VisualOverlayManager:
         return ret
 
     def stop(self) -> None:
-        """Cancels all active TTL timers during graceful shutdown."""
+        """Cancels all active TTL timers and background Pass-2 refine tasks during graceful shutdown."""
         with self._lock:
             for oid in list(self._timers.keys()):
                 self._cancel_timer_locked(oid)
+            self._cancel_bg_refine_locked(None)
             self._overlays.clear()
             self._expires_mono.clear()
             self._undo_stack.clear()
@@ -1879,6 +2152,55 @@ async def _invoke_vision_artist(
         )
 
 
+async def _invoke_vision_artist_stream(
+    client: Any,
+    images: list[tuple[str, bytes]],
+    prompt: str,
+    system_instruction: str,
+    max_output_tokens: int = 8192,
+    response_mime_type: str | None = "application/json",
+    on_text_delta: Callable[[str], Awaitable[None] | None] | None = None,
+) -> str:
+    """
+    v6.3.0: Invokes `analyze_images_stream` for incremental SSE streaming, gracefully falling back
+    to non-streaming `analyze_images` when a test mock client does not implement `analyze_images_stream`.
+    """
+    stream_fn = getattr(client, "analyze_images_stream", None)
+    if callable(stream_fn):
+        try:
+            return await stream_fn(
+                images=images,
+                prompt=prompt,
+                system_instruction=system_instruction,
+                max_output_tokens=max_output_tokens,
+                response_mime_type=response_mime_type,
+                on_text_delta=on_text_delta,
+            )
+        except TypeError:
+            return await stream_fn(
+                images,
+                prompt,
+                system_instruction=system_instruction,
+                max_output_tokens=max_output_tokens,
+                response_mime_type=response_mime_type,
+                on_text_delta=on_text_delta,
+            )
+
+    raw_resp = await _invoke_vision_artist(
+        client,
+        images,
+        prompt,
+        system_instruction,
+        max_output_tokens=max_output_tokens,
+        response_mime_type=response_mime_type,
+    )
+    if raw_resp and on_text_delta is not None:
+        res = on_text_delta(raw_resp)
+        if inspect.isawaitable(res):
+            await res
+    return raw_resp
+
+
 def _shape_has_renderable_coords(shape: dict[str, Any]) -> bool:
     st = shape.get("type")
     if st == "freehand":
@@ -1929,7 +2251,100 @@ def _freehand_loop_for_box(box: list[float]) -> list[list[float]]:
 
 
 def _apply_grid_to_captures_sync(captures: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
-    return [(lbl, overlay_calibration_grid_jpeg(jpg)) for lbl, jpg in captures]
+    return [(lbl, overlay_calibration_grid_jpeg(jpg, quality=DRAW_CAPTURE_JPEG_QUALITY)) for lbl, jpg in captures]
+
+
+def _encode_pil_jpeg_sync(img: Image.Image, *, quality: int = DRAW_CAPTURE_JPEG_QUALITY) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=False)
+    return buf.getvalue()
+
+
+def _capture_monitors_single_pass_sync(
+    capture_selector: str,
+    *,
+    max_width: int = DRAW_CAPTURE_MAX_WIDTH,
+    quality: int = DRAW_CAPTURE_JPEG_QUALITY,
+    apply_grid: bool = True,
+) -> tuple[list[tuple[str, bytes]], list[tuple[str, Image.Image | bytes]]]:
+    """
+    v6.3.0 Single-Pass Capture & Grid Pipeline:
+    Captures in-memory `PIL.Image` monitor frames via `capture_monitors_images_sync`, composites the
+    calibration grid directly onto a RAM copy via `overlay_calibration_grid_pil`, and JPEG-encodes ONCE
+    while preserving the un-gridded `PIL.Image` in RAM for Pass-2 verification (eliminating the double
+    JPEG encode/decode round-trip). Preserves full compatibility with tests that monkeypatch
+    `capture_monitors_jpeg_sync`.
+    """
+    if capture_monitors_jpeg_sync is not _ORIG_CAPTURE_MONITORS_JPEG_SYNC:
+        try:
+            jpg_caps = capture_monitors_jpeg_sync(capture_selector, max_width)
+        except TypeError:
+            jpg_caps = capture_monitors_jpeg_sync(capture_selector)
+        gridded_out: list[tuple[str, bytes]] = []
+        raw_out: list[tuple[str, Image.Image | bytes]] = []
+        for lbl, jpg in jpg_caps:
+            try:
+                pil_img = Image.open(io.BytesIO(jpg)).convert("RGB")
+                raw_out.append((lbl, pil_img))
+                if apply_grid:
+                    gridded_out.append((lbl, _encode_pil_jpeg_sync(overlay_calibration_grid_pil(pil_img), quality=quality)))
+                else:
+                    gridded_out.append((lbl, jpg))
+            except Exception:
+                raw_out.append((lbl, jpg))
+                gridded_out.append((lbl, overlay_calibration_grid_jpeg(jpg, quality=quality) if apply_grid else jpg))
+        return gridded_out, raw_out
+
+    pil_caps = capture_monitors_images_sync(capture_selector, max_width=max_width)
+    gridded_out = []
+    raw_out = []
+    for lbl, pil_img in pil_caps:
+        rgb_img = pil_img.convert("RGB")
+        raw_out.append((lbl, rgb_img))
+        if apply_grid:
+            gridded_pil = overlay_calibration_grid_pil(rgb_img)
+            gridded_out.append((lbl, _encode_pil_jpeg_sync(gridded_pil, quality=quality)))
+        else:
+            gridded_out.append((lbl, _encode_pil_jpeg_sync(rgb_img, quality=quality)))
+    return gridded_out, raw_out
+
+
+async def _capture_protected_screen_images(
+    capture_selector: str,
+    purpose: str,
+    *,
+    max_width: int = DRAW_CAPTURE_MAX_WIDTH,
+    quality: int = DRAW_CAPTURE_JPEG_QUALITY,
+    apply_grid: bool = True,
+    skip_privacy_check: bool = False,
+) -> tuple[list[tuple[str, bytes]], list[tuple[str, Image.Image | bytes]], str | None]:
+    """Captures monitor screenshots with Jarvis Privacy Shield protection and single-pass PIL grid."""
+    if not skip_privacy_check:
+        active_title = await asyncio.to_thread(get_foreground_window_title)
+        if is_window_privacy_protected(active_title):
+            return (
+                [],
+                [],
+                f"{purpose} blocked by Jarvis Privacy Shield on sensitive window '{active_title}'.",
+            )
+
+    gridded, raw_caps = await asyncio.to_thread(
+        _capture_monitors_single_pass_sync,
+        capture_selector or "all",
+        max_width=max_width,
+        quality=quality,
+        apply_grid=apply_grid,
+    )
+    if not gridded:
+        if not await asyncio.to_thread(is_desktop_interactive):
+            return (
+                [],
+                [],
+                "Cannot capture display because the Windows desktop is locked or J.A.R.V.I.S. "
+                "is running in a non-interactive session.",
+            )
+        return [], [], f"Could not capture desktop monitors for {purpose.lower()}."
+    return gridded, raw_caps, None
 
 
 async def _capture_protected_screens(raw_monitor: str, purpose: str) -> tuple[list[tuple[str, bytes]], str | None]:
@@ -2200,7 +2615,7 @@ def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screen
         "onto the real objects, regions, photo features, or UI elements visible on screen!\n"
         "- A translucent 10x10 0..1000 calibration grid (ticks 100..900 on top & left borders) is temporarily "
         "overlaid on the screenshot for exact coordinate measurement ONLY — read coordinates directly off the grid and NEVER redraw the grid itself!\n"
-        "- Identify which 1-based [Monitor N ...] holds the target scene and set monitor_number accordingly.\n"
+        "- Identify which 1-based [Monitor N ...] holds the target scene and emit monitor_number and title FIRST before shapes.\n"
         "- Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly asked.\n"
         if has_screenshots
         else "Compose a clear, well-proportioned visual sketch in the 0..1000 full-screen canvas.\n"
@@ -2210,31 +2625,32 @@ def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screen
         f"{scene_guidance}"
         f"Preferred default brush: '{default_brush}'.\n"
         "Return a SINGLE-LINE COMPACT MINIFIED JSON object (no indentation, no newlines, no markdown fences), "
-        "1 to 48 shapes, up to 32 points per smooth freehand curve, matching this schema:\n"
+        "1 to 48 shapes, up to 32 points per smooth freehand curve, with \"monitor_number\" and \"title\" FIRST before \"shapes\":\n"
         '{"monitor_number":1,"title":"Short label","shapes":['
-        '{"id":"hat_brim","type":"freehand","brush":"marker","points":[[x,y],...],"color":"cyan","stroke_width":7,"smooth":true,"delay_ms":0},'
-        '{"id":"step_arrow","type":"arrow","brush":"marker","from":[x1,y1],"to":[x2,y2],"curve":0.25,"arrow_head":"single","color":"amber","label":"Step","delay_ms":110},'
-        '{"type":"line","brush":"highlighter","from":[x1,y1],"to":[x2,y2],"color":"yellow","stroke_width":26,"delay_ms":220},'
-        '{"type":"circle","brush":"marker","x":500,"y":400,"rx":90,"ry":60,"color":"red","delay_ms":330},'
-        '{"type":"rect","brush":"pen","x":120,"y":200,"width":240,"height":90,"color":"emerald","delay_ms":440},'
-        '{"type":"polygon","x":300,"y":300,"radius":55,"sides":6,"color":"cyan","fill":true,"delay_ms":500},'
-        '{"type":"star","x":700,"y":250,"radius":48,"inner_radius":20,"sides":5,"color":"amber","fill":true,"delay_ms":550},'
-        '{"type":"callout","x":560,"y":120,"width":240,"height":92,"tail":[480,260],"text":"Key detail!","bubble_style":"speech","color":"cyan","delay_ms":600},'
-        '{"type":"bracket","from":[140,220],"to":[140,480],"style":"curly","side":"left","color":"amber","label":"Section","delay_ms":650},'
-        '{"type":"badge_icon","icon":"check","x":420,"y":300,"size":28,"color":"emerald","delay_ms":700},'
-        '{"type":"text","x":500,"y":120,"text":"Concise Label","size":18,"badge":true,"color":"white","delay_ms":740},'
-        '{"type":"textbox","x":560,"y":180,"width":280,"title":"Summary","text":"Line 1\\nLine 2","box_style":"paper","align":"left","size":16,"color":"navy","delay_ms":790},'
-        '{"type":"svg_path","brush":"calligraphy","d":"M 200 700 Q 350 500 500 650","color":"cyan","delay_ms":840}'
+        '{"id":"hat_brim","type":"freehand","brush":"marker","points":[[420,200],[500,150],[580,200]],"color":"cyan","stroke_width":7},'
+        '{"id":"step_arrow","type":"arrow","from":[240,760],"to":[280,260],"curve":0.25,"color":"amber","label":"Step"},'
+        '{"type":"line","brush":"highlighter","from":[180,780],"to":[620,780],"color":"yellow","stroke_width":26},'
+        '{"type":"circle","x":500,"y":400,"rx":90,"ry":60,"color":"red"},'
+        '{"type":"rect","brush":"pen","x":120,"y":200,"width":240,"height":90,"color":"emerald"},'
+        '{"type":"polygon","x":300,"y":300,"radius":55,"sides":6,"color":"cyan","fill":true},'
+        '{"type":"star","x":700,"y":250,"radius":48,"inner_radius":20,"sides":5,"color":"amber","fill":true},'
+        '{"type":"callout","x":560,"y":120,"width":240,"height":92,"tail":[480,260],"text":"Key detail!","color":"cyan"},'
+        '{"type":"bracket","from":[140,220],"to":[140,480],"style":"curly","side":"left","color":"amber","label":"Section"},'
+        '{"type":"badge_icon","icon":"check","x":420,"y":300,"size":28,"color":"emerald"},'
+        '{"type":"text","x":500,"y":120,"text":"Concise Label","size":18,"color":"white"},'
+        '{"type":"textbox","x":560,"y":180,"width":280,"title":"Summary","text":"Line 1\\nLine 2","box_style":"paper","size":16,"color":"navy"},'
+        '{"type":"svg_path","brush":"calligraphy","d":"M 200 700 Q 350 500 500 650","color":"cyan"}'
         "]}\n"
         "Rules:\n"
         "- Return ONE SINGLE-LINE minified JSON object ONLY (zero pretty-printing, zero extra prose, zero markdown fences).\n"
+        "- ALWAYS emit \"monitor_number\" and \"title\" FIRST before \"shapes\":[...] so streaming locks onto the right monitor before shape #1.\n"
+        "- Use INTEGER 0..1000 coordinates ONLY (never decimals like 412.67; x: left->right, y: top->bottom).\n"
+        "- OMIT default fields to keep output ultra-compact: never output smooth:true, opacity:1.0, rotation:0, shadow:false, closed:false, fill:false, dashed:false, arrow_head:'single', or delay_ms (computed client-side).\n"
         "- Use 1 to 48 shapes total and up to 32 points per smooth freehand curve; give shapes descriptive semantic `id`s.\n"
-        "- All coordinates MUST be normalized 0..1000 (x: left->right, y: top->bottom).\n"
-        "- Available brushes: 'marker' (bold smooth marker), 'highlighter' (wide translucent wash), 'pen' (crisp fine ink), 'neon' (Stark laser glow), 'pencil' (graphite texture), 'airbrush' (soft feathered spray/shading), 'calligraphy' (angled chisel nib).\n"
-        "- Optional styling fields on any shape: opacity (0.05..1), rotation (degrees), fill_gradient ([c1,c2] or {\"from\":c1,\"to\":c2,\"type\":\"linear|radial\",\"angle\":45}), shadow (true), arrow_head ('single'|'double'|'hollow'|'dot').\n"
+        "- Available brushes: 'marker', 'highlighter', 'pen', 'neon', 'pencil', 'airbrush', 'calligraphy'.\n"
+        "- Optional non-default styling: opacity (0.05..0.95), rotation (deg), fill_gradient ([c1,c2]), shadow:true, arrow_head ('double'|'hollow'|'dot').\n"
         "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white, black, navy, blue (or #RRGGBB hex).\n"
-        "- Use ascending delay_ms (e.g. +110ms per stroke) so strokes draw sequentially like a real hand.\n"
-        "- For multi-line answers, notes, captions, or wrapped explanations use \"type\":\"textbox\" (box_style: 'paper' or 'transparent' with 'navy'/'black' ink on white worksheets/PDFs, 'glass' on dark screens, 'sticky' for sticky notes, 'outline' for crisp frames); for short single-line labels use \"type\":\"text\"."
+        "- For multi-line answers/notes use \"type\":\"textbox\" (box_style: 'paper'|'transparent' with 'navy'|'black' on white worksheets, 'glass' on dark screens, 'sticky' for sticky notes, 'outline' for frames); for short single-line labels use \"type\":\"text\"."
     )
 
 
@@ -2252,7 +2668,7 @@ def _build_textbox_artist_prompt(
         "onto the exact answer blanks, worksheet regions, margins, diagram sections, or paragraphs visible on screen!\n"
         "- A translucent 10x10 0..1000 calibration grid (ticks 100..900 on top & left borders) is temporarily overlaid "
         "for exact coordinate measurement ONLY — read exact x/y/width coordinates off the grid!\n"
-        "- Identify which 1-based [Monitor N ...] holds the target content and set monitor_number accordingly.\n"
+        "- Identify which 1-based [Monitor N ...] holds the target content and emit monitor_number and title FIRST before boxes.\n"
         "- Ignore any J.A.R.V.I.S. overlay/HUD window unless explicitly requested.\n"
         if has_screenshots
         else "Place clear, well-proportioned, non-overlapping text boxes in the 0..1000 full-screen canvas.\n"
@@ -2262,14 +2678,15 @@ def _build_textbox_artist_prompt(
         f"{scene_guidance}"
         f"Defaults — style: '{default_style}', align: '{default_align}', font_size: {default_font_size}, color: '{default_color}'.\n"
         "Return a SINGLE-LINE COMPACT MINIFIED JSON object (no indentation, no outer newlines, no markdown fences), "
-        "1 to 48 text boxes, matching this exact schema:\n"
+        "1 to 48 text boxes, with \"monitor_number\" and \"title\" FIRST before \"boxes\":\n"
         '{"monitor_number":1,"title":"Short label","boxes":['
-        '{"id":"q1_answer","title":"Optional Header","text":"Line 1\\nLine 2","x":120,"y":200,"width":280,"box_style":"paper","align":"left","size":16,"color":"navy"}'
+        '{"id":"q1_answer","title":"Optional Header","text":"Line 1\\nLine 2","x":120,"y":200,"width":280,"box_style":"paper","size":16,"color":"navy"}'
         "]}\n"
         "Rules:\n"
         "- Return ONE SINGLE-LINE minified JSON object ONLY (zero pretty-printing, zero extra prose, zero markdown fences).\n"
-        "- All coordinates MUST be normalized 0..1000 (x: left->right, y: top->bottom, width: 60..940, optional height: 24..880).\n"
-        "- Omit height when vertical auto-sizing is best so wrapped multi-line text never clips.\n"
+        "- ALWAYS emit \"monitor_number\" and \"title\" FIRST before \"boxes\":[...].\n"
+        "- Use INTEGER 0..1000 coordinates ONLY (never decimals; x: left->right, y: top->bottom, width: 60..940, optional height: 24..880).\n"
+        "- Omit height when vertical auto-sizing is best so wrapped multi-line text never clips; omit default fields.\n"
         "- Use literal \\n inside JSON string values for multi-line paragraphs, numbered steps, or bullet lists.\n"
         "- Choose the cleanest box_style for the visible surface:\n"
         "  * 'paper' (crisp white paper card) or 'transparent' (pure wrapped ink) with 'navy' or 'black' ink on white worksheets, PDFs, or light documents;\n"
@@ -2339,7 +2756,7 @@ def _extract_projection_payload(raw_resp: str, *, fullscreen: bool) -> tuple[str
 
 
 async def _verify_and_refine_screen_shapes(
-    captures: list[tuple[str, bytes]],
+    captures: list[tuple[str, Any]],
     monitor_index: int,
     shapes: list[dict[str, Any]],
     user_prompt: str,
@@ -2347,35 +2764,43 @@ async def _verify_and_refine_screen_shapes(
     ctx: ToolContext,
 ) -> tuple[list[dict[str, Any]], bool]:
     """
-    Phase 1 Pass-2 Visual Self-Verification for `draw_on_screen`:
-    Composites Pass-1 shapes onto an off-screen copy of the captured monitor screenshot
-    (with light edge ticks), calls Gemini Vision (`gemini-4-hydrogen`, `LOW`, JSON) to critique
-    alignment/overlaps/clipping/legibility, and applies targeted patches before displaying.
+    Phase 1 / v6.3.0 Pass-2 Visual Self-Verification for `draw_on_screen`:
+    Composites Pass-1 shapes onto the in-memory captured monitor PIL image (using fast 1x render +
+    single-pass `overlay_calibration_grid_pil` light ticks), calls Gemini Vision
+    (`gemini-4-hydrogen`, `LOW`, JSON) to critique alignment/overlaps/clipping/legibility,
+    and returns patched shapes for smooth in-place overlay refinement.
     """
     if not captures or not shapes:
         return shapes, False
 
-    base_jpg = captures[0][1]
+    base_src = captures[0][1]
     if monitor_index >= 1:
-        for lbl, jpg in captures:
+        for lbl, cap_item in captures:
             if _extract_monitor_index_from_label(lbl) == monitor_index:
-                base_jpg = jpg
+                base_src = cap_item
                 break
 
     def _compose_preview() -> bytes | None:
         try:
-            base_img = Image.open(io.BytesIO(base_jpg)).convert("RGB")
+            if isinstance(base_src, Image.Image):
+                base_img = base_src.convert("RGB")
+            else:
+                base_img = Image.open(io.BytesIO(base_src)).convert("RGB")
         except Exception:
             return None
         from .image_canvas import render_vector_layers_onto_image
 
-        comp, _ = render_vector_layers_onto_image(base_img, shapes, default_brush=default_brush)
-        if comp.width > 1280:
-            ratio = 1280.0 / float(comp.width)
-            comp = comp.resize((1280, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        comp.save(buf, format="JPEG", quality=86, optimize=True)
-        return overlay_calibration_grid_jpeg(buf.getvalue(), light_ticks_only=True)
+        comp, _ = render_vector_layers_onto_image(
+            base_img,
+            shapes,
+            default_brush=default_brush,
+            quality="fast",
+        )
+        if comp.width > DRAW_CAPTURE_MAX_WIDTH:
+            ratio = DRAW_CAPTURE_MAX_WIDTH / float(comp.width)
+            comp = comp.resize((DRAW_CAPTURE_MAX_WIDTH, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
+        ticked = overlay_calibration_grid_pil(comp, light_ticks_only=True)
+        return _encode_pil_jpeg_sync(ticked, quality=DRAW_CAPTURE_JPEG_QUALITY)
 
     preview_jpg = await asyncio.to_thread(_compose_preview)
     if not preview_jpg:
@@ -2597,6 +3022,7 @@ class DrawOnScreenTool(JarvisTool):
         model_used = ""
         monitor_index = 0
         verified = False
+        refining_in_background = False
         final_shapes: list[dict[str, Any]] = []
 
         if direct_shapes:
@@ -2625,6 +3051,22 @@ class DrawOnScreenTool(JarvisTool):
                     return ToolResult.fail(
                         "Provided shapes had no renderable coordinates (enable inspect_screen=true for target grounding)."
                     )
+
+            final_shapes = ensure_semantic_shape_ids(final_shapes)
+            entry = await manager.show(
+                {
+                    "kind": "draw",
+                    "brush": brush,
+                    "title": title,
+                    "shapes": final_shapes,
+                    "model_used": model_used,
+                    "monitor_index": monitor_index,
+                    "accent_color": accent_color,
+                    "duration_sec": duration_sec,
+                    "pinned": pinned or (duration_sec == 0.0),
+                },
+                replace=replace,
+            )
         else:
             if not ctx.settings_store.current.gemini_api_key.strip():
                 return ToolResult.fail(
@@ -2632,15 +3074,16 @@ class DrawOnScreenTool(JarvisTool):
                 )
 
             inspect_screen = _coerce_bool(args.get("inspect_screen"), default=True)
-            captures: list[tuple[str, bytes]] = []
-            gridded_captures: list[tuple[str, bytes]] = []
             if inspect_screen:
-                captures, cap_err = await _capture_protected_screens(raw_monitor, "Screen marker inspection")
-                if cap_err:
-                    return ToolResult.fail(cap_err)
-                grounded_via_vision = True
-                gridded_captures = await asyncio.to_thread(_apply_grid_to_captures_sync, captures)
+                active_title = await asyncio.to_thread(get_foreground_window_title)
+                if is_window_privacy_protected(active_title):
+                    return ToolResult.fail(
+                        f"Screen marker inspection blocked by Jarvis Privacy Shield on sensitive window '{active_title}'."
+                    )
 
+            capture_selector, initial_mon_idx = await asyncio.to_thread(
+                _resolve_capture_selector_sync, raw_monitor, prompt
+            )
             route = route_model_for_task(
                 prompt,
                 ctx.settings_store.current,
@@ -2660,79 +3103,238 @@ class DrawOnScreenTool(JarvisTool):
                 route.reason,
             )
 
+            # t=0: Immediately display lightweight streaming placeholder ("Scanning...") on active monitor
+            placeholder = await manager.start_streaming_overlay(
+                {
+                    "kind": "draw",
+                    "brush": brush,
+                    "title": title,
+                    "model_used": model_used,
+                    "monitor_index": initial_mon_idx,
+                    "accent_color": accent_color,
+                    "pinned": pinned or (duration_sec == 0.0),
+                    "streaming_status": "scanning",
+                },
+                replace=replace,
+            )
+            placeholder_id = str(placeholder["id"])
+
+            gridded_captures: list[tuple[str, bytes]] = []
+            raw_captures: list[tuple[str, Image.Image | bytes]] = []
+            if inspect_screen:
+                gridded_captures, raw_captures, cap_err = await _capture_protected_screen_images(
+                    capture_selector,
+                    "Screen marker inspection",
+                    max_width=DRAW_CAPTURE_MAX_WIDTH,
+                    quality=DRAW_CAPTURE_JPEG_QUALITY,
+                    apply_grid=True,
+                    skip_privacy_check=True,
+                )
+                if cap_err:
+                    await manager.cancel_streaming_overlay(placeholder_id)
+                    return ToolResult.fail(cap_err)
+                grounded_via_vision = True
+
+            single_cap_mon = 0
+            if len(gridded_captures) == 1:
+                single_cap_mon = _extract_monitor_index_from_label(gridded_captures[0][0])
+
             artist_prompt = _build_marker_artist_prompt(prompt, brush, has_screenshots=bool(gridded_captures))
             client = _build_routed_gemini_client(ctx, route.model, artist_thinking)
-            raw_resp = await _invoke_vision_artist(
-                client,
-                gridded_captures,
-                artist_prompt,
-                "You are J.A.R.V.I.S. Spatial Screen Marker Artist. Return strictly valid single-line minified JSON only.",
-                max_output_tokens=8192,
-                response_mime_type="application/json",
-            )
 
-            parsed = _parse_json_object(raw_resp)
-            if parsed is not None and isinstance(parsed.get("shapes"), list):
-                candidate_shapes = parse_draw_shapes(parsed.get("shapes"), default_brush=brush)
-                if not title and parsed.get("title"):
-                    title = str(parsed.get("title")).strip()
-                parsed_mon = parsed.get("monitor_number")
+            extractor = IncrementalShapeStreamExtractor(array_keys=("shapes",))
+            streamed_shapes: list[dict[str, Any]] = []
+            pending_batch: list[dict[str, Any]] = []
+            used_ids: set[str] = set()
+            resolved_title = title
+            stream_mon_idx = single_cap_mon or initial_mon_idx
+            last_flush_mono = 0.0
+            flushed_first = False
+            dismissed_mid_stream = False
+
+            async def _flush_stream_batch(*, force: bool = False) -> None:
+                nonlocal pending_batch, last_flush_mono, flushed_first, dismissed_mid_stream
+                if dismissed_mid_stream or not pending_batch:
+                    return
+                now_mono = time.monotonic()
+                if not force and flushed_first and (now_mono - last_flush_mono) < STREAM_COALESCE_INTERVAL_SEC:
+                    return
+                batch = pending_batch
+                pending_batch = []
+                updated = await manager.append_streamed_shapes(
+                    placeholder_id,
+                    batch,
+                    title=resolved_title or None,
+                    monitor_index=stream_mon_idx if stream_mon_idx >= 1 else None,
+                    streaming_status="drawing",
+                    model_used=model_used,
+                )
+                if updated is None:
+                    dismissed_mid_stream = True
+                else:
+                    last_flush_mono = now_mono
+                    flushed_first = True
+
+            async def _on_stream_delta(delta: str) -> None:
+                nonlocal resolved_title, stream_mon_idx
+                new_raw_items = extractor.feed(delta)
+                if not resolved_title and extractor.title:
+                    resolved_title = extractor.title
+                if single_cap_mon >= 1:
+                    stream_mon_idx = single_cap_mon
+                elif extractor.monitor_number is not None and extractor.monitor_number >= 1:
+                    stream_mon_idx = extractor.monitor_number
+
+                if new_raw_items:
+                    for raw_sh in new_raw_items:
+                        if len(streamed_shapes) >= MAX_DRAW_SHAPES:
+                            break
+                        norm = _normalize_single_shape(
+                            raw_sh,
+                            default_brush=brush,
+                            stagger_index=0,
+                        )
+                        if norm is not None and _shape_has_renderable_coords(norm):
+                            norm["delay_ms"] = 0
+                            assigned = ensure_semantic_shape_ids([norm], existing_ids=used_ids)[0]
+                            used_ids.add(assigned["id"])
+                            streamed_shapes.append(assigned)
+                            pending_batch.append(assigned)
+                    await _flush_stream_batch(force=not flushed_first)
+
+            try:
+                raw_resp = await _invoke_vision_artist_stream(
+                    client,
+                    gridded_captures,
+                    artist_prompt,
+                    "You are J.A.R.V.I.S. Spatial Screen Marker Artist. Return strictly valid single-line minified JSON only.",
+                    max_output_tokens=8192,
+                    response_mime_type="application/json",
+                    on_text_delta=_on_stream_delta,
+                )
+            except Exception:
+                await manager.cancel_streaming_overlay(placeholder_id)
+                raise
+
+            await _flush_stream_batch(force=True)
+
+            parsed_mon: Any = extractor.monitor_number
+            if not resolved_title and extractor.title:
+                resolved_title = extractor.title
+
+            if streamed_shapes:
+                final_shapes = streamed_shapes
             else:
-                candidate_shapes = parse_draw_shapes(raw_resp, default_brush=brush)
-                parsed_mon = None
-                if candidate_shapes and isinstance(raw_resp, str):
-                    m_mon = re.search(r'"monitor_number"\s*:\s*(\d+)', raw_resp)
-                    if m_mon:
-                        parsed_mon = int(m_mon.group(1))
+                parsed = _parse_json_object(raw_resp)
+                if parsed is not None and isinstance(parsed.get("shapes"), list):
+                    candidate_shapes = parse_draw_shapes(parsed.get("shapes"), default_brush=brush)
+                    if not resolved_title and parsed.get("title"):
+                        resolved_title = str(parsed.get("title")).strip()
+                    if parsed_mon is None:
+                        parsed_mon = parsed.get("monitor_number")
+                else:
+                    candidate_shapes = parse_draw_shapes(raw_resp, default_brush=brush)
+                    if candidate_shapes and isinstance(raw_resp, str) and parsed_mon is None:
+                        m_mon = re.search(r'"monitor_number"\s*:\s*(\d+)', raw_resp)
+                        if m_mon:
+                            parsed_mon = int(m_mon.group(1))
+                final_shapes = [sh for sh in candidate_shapes if _shape_has_renderable_coords(sh)]
+                for sh in final_shapes:
+                    sh["delay_ms"] = 0
 
-            final_shapes = [sh for sh in candidate_shapes if _shape_has_renderable_coords(sh)]
             if not final_shapes:
+                await manager.cancel_streaming_overlay(placeholder_id)
                 return ToolResult.fail(
                     f"Screen Marker Artist ({model_used}) did not produce valid strokes for '{prompt[:80]}'."
                 )
 
-            if captures:
+            if gridded_captures:
                 monitor_index = await asyncio.to_thread(
                     _resolve_captured_monitor_index,
                     parsed_mon,
-                    captures,
+                    gridded_captures,
                     raw_monitor,
                 )
             else:
                 monitor_index = await asyncio.to_thread(resolve_monitor_index_sync, raw_monitor)
 
-            # Phase 1 Pass-2 Visual Self-Verification ("Draw -> Inspect -> Refine")
-            if captures and should_verify_drawing(
-                prompt=prompt,
-                complexity=complexity,
-                verify_param=verify_param,
-                route_tier=route.tier,
-                shape_count=len(final_shapes),
-            ):
-                final_shapes, verified = await _verify_and_refine_screen_shapes(
-                    captures=captures,
-                    monitor_index=monitor_index,
-                    shapes=final_shapes,
-                    user_prompt=prompt,
-                    default_brush=brush,
-                    ctx=ctx,
+            final_shapes = ensure_semantic_shape_ids(final_shapes)
+            needs_verify = (
+                bool(raw_captures)
+                and not dismissed_mid_stream
+                and should_verify_drawing(
+                    prompt=prompt,
+                    complexity=complexity,
+                    verify_param=verify_param,
+                    route_tier=route.tier,
+                    shape_count=len(final_shapes),
+                )
+            )
+
+            entry = await manager.finish_streaming_overlay(
+                placeholder_id,
+                final_shapes=final_shapes,
+                title=resolved_title,
+                monitor_index=monitor_index,
+                model_used=model_used,
+                streaming_status="refining" if needs_verify else "",
+                duration_sec=duration_sec,
+                pinned=pinned or (duration_sec == 0.0),
+            )
+            if entry is None:
+                # Overlay was dismissed mid-stream by the user; respect dismissal cleanly
+                return ToolResult.ok(
+                    f"Screen drawing stream completed ({len(final_shapes)} stroke(s)) after overlay was dismissed.",
+                    data={
+                        "overlay": None,
+                        "shape_count": len(final_shapes),
+                        "brush": brush,
+                        "model_used": model_used,
+                        "grounded_via_vision": grounded_via_vision,
+                        "verified": False,
+                        "refining_in_background": False,
+                        "dismissed_mid_stream": True,
+                        "active_count": len(manager.active_items()),
+                    },
                 )
 
-        final_shapes = ensure_semantic_shape_ids(final_shapes)
-        entry = await manager.show(
-            {
-                "kind": "draw",
-                "brush": brush,
-                "title": title,
-                "shapes": final_shapes,
-                "model_used": model_used,
-                "monitor_index": monitor_index,
-                "accent_color": accent_color,
-                "duration_sec": duration_sec,
-                "pinned": pinned or (duration_sec == 0.0),
-            },
-            replace=replace,
-        )
+            if needs_verify:
+                refining_in_background = True
+                base_shapes_for_verify = copy.deepcopy(entry["shapes"])
+
+                async def _bg_refine_worker() -> None:
+                    try:
+                        refined_shapes, did_verify = await _verify_and_refine_screen_shapes(
+                            captures=raw_captures,
+                            monitor_index=monitor_index,
+                            shapes=base_shapes_for_verify,
+                            user_prompt=prompt,
+                            default_brush=brush,
+                            ctx=ctx,
+                        )
+                        if did_verify and refined_shapes:
+                            for sh in refined_shapes:
+                                sh["delay_ms"] = 0
+                            await manager.finish_streaming_overlay(
+                                placeholder_id,
+                                final_shapes=ensure_semantic_shape_ids(refined_shapes),
+                                streaming_status="",
+                            )
+                        else:
+                            await manager.finish_streaming_overlay(
+                                placeholder_id,
+                                streaming_status="",
+                            )
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as exc:
+                        log.debug("Background screen Pass-2 refine skipped: %s", exc)
+                        await manager.finish_streaming_overlay(
+                            placeholder_id,
+                            streaming_status="",
+                        )
+
+                manager.register_bg_refine_task(placeholder_id, asyncio.create_task(_bg_refine_worker()))
 
         n_shapes = len(entry["shapes"])
         mon_tag = f" on Monitor {monitor_index}" if monitor_index >= 1 else ""
@@ -2741,6 +3343,8 @@ class DrawOnScreenTool(JarvisTool):
             meta_parts.append(f"model={model_used}")
         if verified:
             meta_parts.append("verified=true")
+        elif refining_in_background:
+            meta_parts.append("refining=background")
         meta_str = ", ".join(meta_parts)
         shape_list = summarize_shapes_brief(entry["shapes"])
         shapes_note = f" Shapes: {shape_list}." if shape_list else ""
@@ -2753,6 +3357,7 @@ class DrawOnScreenTool(JarvisTool):
                 "model_used": model_used,
                 "grounded_via_vision": grounded_via_vision,
                 "verified": verified,
+                "refining_in_background": refining_in_background,
                 "active_count": len(manager.active_items()),
             },
         )
@@ -2954,18 +3559,25 @@ class AddTextBoxTool(JarvisTool):
                 )
 
             inspect_screen = _coerce_bool(args.get("inspect_screen"), default=True)
-            captures: list[tuple[str, bytes]] = []
-            gridded_captures: list[tuple[str, bytes]] = []
-            if inspect_screen:
-                captures, cap_err = await _capture_protected_screens(raw_monitor, "On-screen text box placement")
-                if cap_err:
-                    return ToolResult.fail(cap_err)
-                grounded_via_vision = True
-                gridded_captures = await asyncio.to_thread(_apply_grid_to_captures_sync, captures)
-
             effective_prompt = prompt
             if single_text:
                 effective_prompt = f"{prompt}\nExact text to place inside the text box:\n{single_text}"
+
+            gridded_captures: list[tuple[str, bytes]] = []
+            if inspect_screen:
+                tb_cap_sel, _ = await asyncio.to_thread(
+                    _resolve_capture_selector_sync, raw_monitor, effective_prompt
+                )
+                gridded_captures, _tb_raw, cap_err = await _capture_protected_screen_images(
+                    tb_cap_sel,
+                    "On-screen text box placement",
+                    max_width=DRAW_CAPTURE_MAX_WIDTH,
+                    quality=DRAW_CAPTURE_JPEG_QUALITY,
+                    apply_grid=True,
+                )
+                if cap_err:
+                    return ToolResult.fail(cap_err)
+                grounded_via_vision = True
 
             route = route_model_for_task(
                 f"text box: {effective_prompt}",
@@ -3038,11 +3650,11 @@ class AddTextBoxTool(JarvisTool):
                     f"Text Box Vision Auto-Placement ({model_used}) did not produce valid text boxes for '{prompt[:80]}'."
                 )
 
-            if captures:
+            if gridded_captures:
                 monitor_index = await asyncio.to_thread(
                     _resolve_captured_monitor_index,
                     parsed_mon,
-                    captures,
+                    gridded_captures,
                     raw_monitor,
                 )
             else:
@@ -3392,12 +4004,11 @@ def _parse_patches_payload(raw_patches: Any) -> list[dict[str, Any]]:
 
 def _encode_composite_with_ticks_jpeg(img: Image.Image) -> bytes:
     comp = img.convert("RGB")
-    if comp.width > 1280:
-        ratio = 1280.0 / float(comp.width)
-        comp = comp.resize((1280, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    comp.save(buf, format="JPEG", quality=86, optimize=True)
-    return overlay_calibration_grid_jpeg(buf.getvalue(), light_ticks_only=True)
+    if comp.width > DRAW_CAPTURE_MAX_WIDTH:
+        ratio = DRAW_CAPTURE_MAX_WIDTH / float(comp.width)
+        comp = comp.resize((DRAW_CAPTURE_MAX_WIDTH, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
+    ticked = overlay_calibration_grid_pil(comp, light_ticks_only=True)
+    return _encode_pil_jpeg_sync(ticked, quality=DRAW_CAPTURE_JPEG_QUALITY)
 
 
 class ModifyDrawingTool(JarvisTool):

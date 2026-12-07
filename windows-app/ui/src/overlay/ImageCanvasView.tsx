@@ -951,6 +951,22 @@ export const ImageCanvasView: React.FC = () => {
               {vectorLayers.length > 0 ? ` · ${vectorLayers.length}L` : ""}
             </span>
           )}
+          {meta?.streaming_status && (
+            <span
+              className={`ic-stream-pill ic-stream-${meta.streaming_status}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="ic-stream-dot" />
+              <span>
+                {meta.streaming_status === "scanning"
+                  ? "Scanning…"
+                  : meta.streaming_status === "drawing"
+                  ? "Drawing…"
+                  : "Refining…"}
+              </span>
+            </span>
+          )}
         </div>
         <div className="ic-header-right">
           {zoom > 1.01 && (

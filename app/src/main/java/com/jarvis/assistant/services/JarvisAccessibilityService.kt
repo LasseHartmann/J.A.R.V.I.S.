@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.jarvis.assistant.JarvisApplication
+import com.jarvis.assistant.assist.ImageCanvasEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -433,6 +434,84 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
         return withTimeoutOrNull(4_500L) { deferred.await() }
             ?: (null to "Screen capture timed out.")
+    }
+
+    /**
+     * Single-pass 1024px Vision screen capture (v6.3.0 Ultra-Fast Streaming Drawing Engine):
+     * Captures the live screen ONCE, downscales to [maxDimension] (1024px default), draws the
+     * 0..1000 calibration grid directly onto the in-memory Bitmap via [ImageCanvasEngine.encodeVisionJpegWithGrid],
+     * and encodes JPEG ONCE at [quality] (74) — eliminating double JPEG encode/decode.
+     *
+     * @return Triple of `(visionGriddedJpeg, optionalCleanBaseJpeg, statusMessage)`.
+     */
+    suspend fun captureScreenVisionJpeg(
+        maxDimension: Int = ImageCanvasEngine.MAX_VISION_DIMENSION,
+        quality: Int = ImageCanvasEngine.VISION_JPEG_QUALITY,
+        drawGrid: Boolean = true,
+        includeCleanJpeg: Boolean = false
+    ): Triple<ByteArray?, ByteArray?, String> {
+        val pkg = currentForegroundPackage
+        if (ScreenTreeSerializer.isSensitivePackage(pkg)) {
+            return Triple(
+                null,
+                null,
+                "Screen vision blocked on protected financial/password app ($pkg) under the Stark Security Shield."
+            )
+        }
+        val deferred = CompletableDeferred<Triple<ByteArray?, ByteArray?, String>>()
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val result = runCatching {
+                            val hwBuf = screenshot.hardwareBuffer
+                            val wrapped = Bitmap.wrapHardwareBuffer(hwBuf, screenshot.colorSpace)
+                            hwBuf.close()
+                            if (wrapped == null) {
+                                return@runCatching Triple(null, null, "Hardware screenshot buffer could not be decoded.")
+                            }
+                            val soft = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                            wrapped.recycle()
+                            val scaled = scaleBitmapIfNeeded(soft, maxDimension)
+                            if (scaled !== soft) soft.recycle()
+                            val w = scaled.width
+                            val h = scaled.height
+                            val q = quality.coerceIn(45, 92)
+                            val cleanBytes = if (includeCleanJpeg) {
+                                ImageCanvasEngine.encodeVisionJpegWithGrid(
+                                    source = scaled,
+                                    maxDimension = maxDimension,
+                                    quality = q,
+                                    drawGrid = false
+                                )
+                            } else null
+                            val visionBytes = ImageCanvasEngine.encodeVisionJpegWithGrid(
+                                source = scaled,
+                                maxDimension = maxDimension,
+                                quality = q,
+                                drawGrid = drawGrid
+                            )
+                            scaled.recycle()
+                            Log.i(TAG, "captureScreenVisionJpeg ok: ${w}x${h} (${visionBytes.size / 1024} KB, grid=$drawGrid) pkg=$pkg")
+                            Triple(visionBytes, cleanBytes, "Captured screen (${w}x${h}) of $pkg.")
+                        }.getOrElse { err ->
+                            Triple(null, null, "Screenshot decode error: ${err.message}")
+                        }
+                        deferred.complete(result)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        deferred.complete(Triple(null, null, "Android takeScreenshot failed (code=$errorCode)."))
+                    }
+                }
+            )
+        } catch (err: Throwable) {
+            return Triple(null, null, "Unable to request screen capture: ${err.message}")
+        }
+        return withTimeoutOrNull(4_500L) { deferred.await() }
+            ?: Triple(null, null, "Screen capture timed out.")
     }
 
     private fun scaleBitmapIfNeeded(src: Bitmap, maxDim: Int): Bitmap {

@@ -6,11 +6,12 @@ Async Gemini 4 multimodal SSE client (direct audio/wav + image/jpeg + Google Sea
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -512,6 +513,151 @@ class GeminiClient:
                     continue
                 break
             return "No visual details returned."
+
+    async def analyze_images_stream(
+        self,
+        images: list[tuple[str, bytes]],
+        prompt: str,
+        *,
+        system_instruction: str = (
+            "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the provided desktop screenshots."
+        ),
+        max_output_tokens: int = 8192,
+        response_mime_type: str | None = None,
+        on_text_delta: Callable[[str], Awaitable[None] | None] | None = None,
+    ) -> str:
+        """
+        v6.3.0 Streaming Vision SSE client (`:streamGenerateContent?alt=sse`).
+        Streams non-thought text chunks incrementally to `on_text_delta(delta)` while accumulating
+        the complete response, and records `usageMetadata` ONCE at stream completion (zero double-counting).
+        """
+        url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse&key={self.api_key}"
+        eff_max = _effective_max_output_tokens(self.model, self.thinking_level, max_output_tokens)
+        gen_config: dict[str, Any] = {"temperature": 0.25, "maxOutputTokens": eff_max}
+        if self.model.lower().startswith(("gemini-4", "gemini-3")):
+            gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+        if response_mime_type:
+            gen_config["responseMimeType"] = response_mime_type
+
+        parts: list[dict[str, Any]] = []
+        for label, jpeg_bytes in images:
+            if label:
+                parts.append({"text": f"[{label}]"})
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": "image/jpeg",
+                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    }
+                }
+            )
+        parts.append({"text": prompt})
+
+        body: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_instruction}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_config,
+        }
+        is_heavy = eff_max > 1500 or "neon" in self.model.lower() or "carbon" in self.model.lower()
+        timeout_sec = 90.0 if is_heavy else 45.0
+
+        spoken_parts: list[str] = []
+        last_usage_chunk: dict[str, Any] | None = None
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
+            for attempt in range(2):
+                spoken_parts = []
+                finish_reason = ""
+                last_usage_chunk = None
+                async with client.stream(
+                    "POST", url, json=body, headers={"Accept": "text/event-stream"}
+                ) as resp:
+                    if resp.status_code >= 400:
+                        err_body = (await resp.aread()).decode("utf-8", errors="ignore")
+                        low_err = err_body.lower()
+                        if (
+                            attempt == 0
+                            and resp.status_code == 400
+                            and "thinking" in low_err
+                            and "not supported" in low_err
+                            and "thinkingConfig" in gen_config
+                        ):
+                            cur_lvl = str(gen_config["thinkingConfig"].get("thinkingLevel", "")).upper()
+                            if cur_lvl != "LOW":
+                                gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                            else:
+                                gen_config.pop("thinkingConfig", None)
+                            log.warning(
+                                "Retrying %s analyze_images_stream with fallback thinkingConfig after HTTP 400",
+                                self.model,
+                            )
+                            continue
+                        raise RuntimeError(
+                            f"Gemini Vision Stream error ({resp.status_code}): {_extract_error(err_body)}"
+                        )
+
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(data_str)
+                        except Exception:
+                            continue
+                        if isinstance(chunk.get("usageMetadata"), dict):
+                            last_usage_chunk = chunk
+                        cands = chunk.get("candidates") or []
+                        if not cands:
+                            continue
+                        fr = cands[0].get("finishReason")
+                        if fr:
+                            finish_reason = str(fr).upper()
+                        chunk_parts = (cands[0].get("content") or {}).get("parts") or []
+                        delta_parts: list[str] = []
+                        for part in chunk_parts:
+                            if not isinstance(part, dict):
+                                continue
+                            if bool(part.get("thought", False)):
+                                continue
+                            txt = part.get("text") or ""
+                            if txt:
+                                spoken_parts.append(txt)
+                                delta_parts.append(txt)
+                        if delta_parts and on_text_delta is not None:
+                            res = on_text_delta("".join(delta_parts))
+                            if inspect.isawaitable(res):
+                                await res
+
+                full_text_attempt = "".join(spoken_parts).strip()
+                if (
+                    attempt == 0
+                    and not full_text_attempt
+                    and (finish_reason == "MAX_TOKENS" or "thinkingConfig" in gen_config)
+                ):
+                    if "thinkingConfig" in gen_config:
+                        gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                    gen_config["maxOutputTokens"] = max(12288, int(gen_config.get("maxOutputTokens") or 0))
+                    log.warning(
+                        "Retrying %s analyze_images_stream with thinkingLevel=LOW & maxOutputTokens=%d (finishReason=%s)",
+                        self.model,
+                        gen_config["maxOutputTokens"],
+                        finish_reason or "EMPTY",
+                    )
+                    continue
+                break
+
+        if last_usage_chunk is not None:
+            u = extract_gemini_usage(last_usage_chunk)
+            if u is not None:
+                emit_token_usage(
+                    self.model,
+                    prompt_tokens=u[0],
+                    output_tokens=u[2],
+                    thought_tokens=u[3],
+                    cached_tokens=u[1],
+                )
+        return "".join(spoken_parts).strip()
 
     async def grounded_web_search(self, query: str) -> str:
         """Uses Gemini's built-in {'google_search': {}} grounding (kept separate from functionDeclarations)."""

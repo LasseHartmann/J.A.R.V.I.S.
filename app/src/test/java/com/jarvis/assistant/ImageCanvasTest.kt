@@ -423,18 +423,18 @@ class ImageCanvasTest {
         assertEquals(2, directEdit.data!!.getInt("applied_count"))
         assertEquals(2, directEdit.data!!.getInt("revision"))
 
-        // 4. Vision-guided prompt edit (auto-routed via ModelRouter)
+        // 4. Vision-guided prompt edit (auto-routed via ModelRouter v6.3.0 fast-path: everyday person/face mark -> Hydrogen LOW)
         val visionEdit = editTool.execute(
             JSONObject()
                 .put("prompt", "Blur the badge and circle the person's face in red")
                 .put("brush", "marker")
         )
         assertTrue(visionEdit.success)
-        assertEquals("gemini-4-neon", visionEdit.data!!.getString("model_used"))
+        assertEquals("gemini-4-hydrogen", visionEdit.data!!.getString("model_used"))
         assertEquals("LOW", visionEdit.data!!.getString("thinking_level"))
         assertEquals(2, visionEdit.data!!.getInt("applied_count"))
         assertEquals(3, visionEdit.data!!.getInt("revision"))
-        assertEquals("gemini-4-neon:DEEP", routedModels.last())
+        assertEquals("gemini-4-hydrogen:FAST", routedModels.last())
 
         // 5. Control tool: move, resize, inspect, undo, redo, reset, close
         assertTrue(controlTool.execute(JSONObject().put("action", "move").put("position", "center")).success)
@@ -482,8 +482,8 @@ class ImageCanvasTest {
         assertTrue(regSrc.contains("CaptureImageWindowTool("))
         assertTrue(regSrc.contains("EditImageWindowTool("))
         assertTrue(regSrc.contains("ControlImageWindowTool("))
-        assertTrue(gradleSrc.contains("\"6.2.1\""))
-        assertTrue(gradleSrc.contains("?: 42"))
+        assertTrue(gradleSrc.contains("\"6.3.0\""))
+        assertTrue(gradleSrc.contains("?: 43"))
 
         // 3. Persona doctrine includes all 3 image canvas tools
         val prompt = JarvisPersona.buildSystemPrompt(

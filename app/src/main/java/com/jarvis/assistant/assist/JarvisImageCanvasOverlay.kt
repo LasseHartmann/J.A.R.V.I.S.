@@ -1,5 +1,6 @@
 package com.jarvis.assistant.assist
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
@@ -30,6 +31,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -39,11 +41,14 @@ import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.data.SecureSettingsStore
 import com.jarvis.assistant.device.CameraPeekHelper
 import com.jarvis.assistant.services.JarvisAccessibilityService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -99,7 +104,8 @@ data class ImageCanvasSnapshot(
     val visible: Boolean,
     val statusBanner: String = "",
     val rasterBaseBytes: ByteArray = currentBytes,
-    val vectorLayers: List<JSONObject> = emptyList()
+    val vectorLayers: List<JSONObject> = emptyList(),
+    val streamingStatus: String = ""
 ) {
     val canUndo: Boolean get() = undoDepth > 0
     val canRedo: Boolean get() = redoDepth > 0
@@ -179,7 +185,8 @@ class ImageCanvasManager(
         var heightPx: Int = 820,
         var minimized: Boolean = false,
         var visible: Boolean = true,
-        var statusBanner: String = ""
+        var statusBanner: String = "",
+        var streamingStatus: String = ""
     ) {
         fun copyHistoryEntry(): CanvasHistoryEntry = CanvasHistoryEntry(
             rasterBaseBytes = rasterBaseBytes.copyOf(),
@@ -209,7 +216,8 @@ class ImageCanvasManager(
             visible = visible,
             statusBanner = statusBanner,
             rasterBaseBytes = rasterBaseBytes,
-            vectorLayers = vectorLayers.map { JSONObject(it.toString()) }
+            vectorLayers = vectorLayers.map { JSONObject(it.toString()) },
+            streamingStatus = streamingStatus
         )
     }
 
@@ -223,8 +231,239 @@ class ImageCanvasManager(
     private var session: MutableSession? = null
     private var lastClosedSession: MutableSession? = null
     private var statusClearJob: Job? = null
+    private var bgRefineJob: Job? = null
 
     val hasArchivedSession: Boolean get() = synchronized(lock) { lastClosedSession != null }
+
+    fun isBackgroundRefineActive(): Boolean = synchronized(lock) { bgRefineJob?.isActive == true }
+
+    private fun cancelBackgroundRefineLocked() {
+        bgRefineJob?.cancel()
+        bgRefineJob = null
+    }
+
+    /**
+     * Updates the live streaming status (`""` | `"scanning"` | `"drawing"` | `"refining"`) shown in
+     * the floating Image Canvas header badge (v6.3.0).
+     */
+    fun setStreamingStatus(status: String, windowId: String? = null): ImageCanvasSnapshot? =
+        synchronized(lock) {
+            val s = resolveSessionLocked(windowId) ?: return null
+            val clean = status.trim()
+            if (s.streamingStatus == clean) return s.toSnapshot()
+            s.streamingStatus = clean
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+
+    /**
+     * Streams one or more vector draw ops live into `vectorLayers` during Vision `edit_image_window`,
+     * recomposing the display image cleanly while pushing at most one Undo snapshot per streaming batch.
+     */
+    suspend fun appendStreamedVectorOps(
+        ops: List<JSONObject>,
+        defaultBrush: DrawBrush = DrawBrush.MARKER,
+        windowId: String? = null,
+        pushUndo: Boolean = false,
+        status: String = "drawing"
+    ): ImageCanvasActionResult = withContext(workerDispatcher) {
+        if (ops.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "No streamed vector operations provided.")
+        }
+        val (startRaster, _, startVectors, expectedId, startW, startH) = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return@withContext ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            SessionWorkInput(
+                rasterBytes = s.rasterBaseBytes.copyOf(),
+                currentBytes = s.currentBytes.copyOf(),
+                vectorLayers = s.vectorLayers.map { JSONObject(it.toString()) },
+                windowId = s.windowId,
+                width = s.imageWidth,
+                height = s.imageHeight
+            )
+        }
+
+        val themeArgb = activeThemePrimaryArgb()
+        val workingVectors = startVectors.toMutableList()
+        val usedIds = workingVectors.mapNotNull { it.optString("id", "").trim().takeIf(String::isNotBlank) }.toMutableSet()
+        val appliedOps = mutableListOf<String>()
+        val newShapeIds = mutableListOf<String>()
+
+        for (rawOp in ops) {
+            val typed = ImageCanvasEngine.parseSingleTypedOp(rawOp, defaultBrush) as? ImageEditOp.Draw ?: continue
+            for (rawShape in typed.shapes) {
+                if (rawShape.brush == DrawBrush.ERASER) {
+                    val pts = if (rawShape.points.isNotEmpty()) rawShape.points else listOf(rawShape.x1 to rawShape.y1)
+                    val beforeCount = workingVectors.size
+                    val remaining = workingVectors.filterNot { vJson ->
+                        val norm = ImageCanvasEngine.normalizeShape(vJson, defaultBrush)
+                        norm != null && DrawingStudioHelper.eraserStrokeHitsNormalizedShape(pts, norm)
+                    }
+                    if (remaining.size != beforeCount) {
+                        workingVectors.clear()
+                        workingVectors.addAll(remaining)
+                        appliedOps.add("erase")
+                    }
+                } else if (workingVectors.size < ImageCanvasEngine.MAX_DRAW_SHAPES_PER_OP) {
+                    val uniqueId = ShapeIdGenerator.ensureSemanticId(
+                        rawId = rawShape.id,
+                        type = rawShape.type,
+                        label = rawShape.label,
+                        text = rawShape.text,
+                        title = rawShape.title,
+                        existingIds = usedIds
+                    )
+                    val stamped = rawShape.copy(id = uniqueId)
+                    workingVectors.add(DrawingStudioHelper.normalizedShapeToVectorJson(stamped))
+                    newShapeIds.add(uniqueId)
+                    appliedOps.add("draw")
+                }
+            }
+        }
+        if (appliedOps.isEmpty()) {
+            return@withContext ImageCanvasActionResult(false, "No valid vector shapes in streamed batch.")
+        }
+
+        val composedBytes = if (workingVectors.isNotEmpty()) {
+            composeDisplayBytes(startRaster, workingVectors, defaultBrush, themeArgb) ?: startRaster
+        } else {
+            startRaster
+        }
+
+        val snap = synchronized(lock) {
+            val s = session
+            if (s == null || s.windowId != expectedId) {
+                return@withContext ImageCanvasActionResult(false, "Active image canvas changed while streaming.")
+            }
+            if (pushUndo) {
+                pushUndoLocked(s, s.copyHistoryEntry())
+                s.redoStack.clear()
+            }
+            s.vectorLayers = workingVectors.map { JSONObject(it.toString()) }.toMutableList()
+            s.currentBytes = composedBytes.copyOf()
+            s.revision++
+            s.streamingStatus = status.trim()
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        ImageCanvasActionResult(
+            ok = true,
+            message = "Streamed ${appliedOps.size} vector edit${if (appliedOps.size == 1) "" else "s"} [rev=${snap.revision}, ${startW}x${startH}].",
+            snapshot = snap,
+            appliedOps = appliedOps,
+            drawnShapeIds = newShapeIds
+        )
+    }
+
+    /**
+     * Applies Pass-2 background verification patches or full vector layer replacement in-place
+     * (without adding a noisy extra Undo step) and clears `streamingStatus`.
+     */
+    suspend fun applyBackgroundRefinedVectors(
+        windowId: String,
+        patches: List<DrawingShapePatch>? = null,
+        replaceLayers: List<JSONObject>? = null,
+        defaultBrush: DrawBrush = DrawBrush.MARKER
+    ): ImageCanvasActionResult = withContext(workerDispatcher) {
+        val (raster, existingVectors, expectedId) = synchronized(lock) {
+            val s = resolveSessionLocked(windowId)
+                ?: return@withContext ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            Triple(
+                s.rasterBaseBytes.copyOf(),
+                s.vectorLayers.map { JSONObject(it.toString()) },
+                s.windowId
+            )
+        }
+        val nextVectors: List<JSONObject> = when {
+            !replaceLayers.isNullOrEmpty() -> {
+                val usedIds = mutableSetOf<String>()
+                replaceLayers.take(ImageCanvasEngine.MAX_DRAW_SHAPES_PER_OP).mapNotNull { raw ->
+                    ImageCanvasEngine.normalizeShape(raw, defaultBrush, usedIds)
+                        ?.let { DrawingStudioHelper.normalizedShapeToVectorJson(it) }
+                }
+            }
+            !patches.isNullOrEmpty() -> {
+                val (patched, appliedCount) = DrawingStudioHelper.applyPatchesToVectorLayerJson(
+                    existingLayers = existingVectors,
+                    patches = patches,
+                    defaultBrush = defaultBrush
+                )
+                if (appliedCount == 0) {
+                    setStreamingStatus("", expectedId)
+                    return@withContext ImageCanvasActionResult(false, "No matching vector shapes to refine.")
+                }
+                patched
+            }
+            else -> {
+                setStreamingStatus("", expectedId)
+                return@withContext ImageCanvasActionResult(false, "No refinement updates provided.")
+            }
+        }
+        if (nextVectors.isEmpty()) {
+            setStreamingStatus("", expectedId)
+            return@withContext ImageCanvasActionResult(false, "Refinement produced empty vector layers.")
+        }
+        val themeArgb = activeThemePrimaryArgb()
+        val recomposed = composeDisplayBytes(raster, nextVectors, defaultBrush, themeArgb) ?: raster
+        val snap = synchronized(lock) {
+            val s = session
+            if (s == null || s.windowId != expectedId) {
+                return@withContext ImageCanvasActionResult(false, "Active image canvas changed during background refine.")
+            }
+            s.vectorLayers = nextVectors.map { JSONObject(it.toString()) }.toMutableList()
+            s.currentBytes = recomposed.copyOf()
+            s.revision++
+            s.streamingStatus = ""
+            s.toSnapshot().also { _activeCanvas.value = it }
+        }
+        ImageCanvasActionResult(
+            ok = true,
+            message = "Refined ${nextVectors.size} vector shape${if (nextVectors.size == 1) "" else "s"} in '${snap.title}' [rev=${snap.revision}].",
+            snapshot = snap,
+            appliedOps = listOf("refine"),
+            drawnShapeIds = snap.vectorShapeIds
+        )
+    }
+
+    /**
+     * Launches a managed non-blocking background Pass-2 verification job tied to [windowId].
+     * Automatically cancels cleanly whenever `close()`, `reset()`, `openImage()`, `undo()`, or `redo()` runs!
+     */
+    fun launchBackgroundRefine(
+        windowId: String,
+        block: suspend () -> Unit
+    ): Job {
+        val cleanId = windowId.trim()
+        val job = synchronized(lock) {
+            cancelBackgroundRefineLocked()
+            val active = resolveSessionLocked(cleanId)
+            if (active == null) {
+                return Job().apply { cancel() }
+            }
+            val created = workerScope.launch(start = CoroutineStart.LAZY) {
+                val self = currentCoroutineContext()[Job]
+                try {
+                    block()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Background image canvas refine failed for $cleanId: ${err.message}")
+                } finally {
+                    synchronized(lock) {
+                        if (bgRefineJob === self) {
+                            bgRefineJob = null
+                        }
+                    }
+                    val cur = currentSnapshot()
+                    if (cur != null && cur.windowId == cleanId && cur.streamingStatus == "refining") {
+                        setStreamingStatus("", cleanId)
+                    }
+                }
+            }
+            bgRefineJob = created
+            created
+        }
+        job.start()
+        return job
+    }
 
     @Volatile
     private var hostContext: Context? = null
@@ -436,6 +675,7 @@ class ImageCanvasManager(
         }
 
         val snap = synchronized(lock) {
+            cancelBackgroundRefineLocked()
             val newSession = MutableSession(
                 windowId = cleanId,
                 title = cleanTitle,
@@ -906,6 +1146,7 @@ class ImageCanvasManager(
                 return ImageCanvasActionResult(false, "Nothing to undo on '${s.title}'.", s.toSnapshot())
             }
             val prev = s.undoStack.removeLast()
+            cancelBackgroundRefineLocked()
             pushRedoLocked(s, s.copyHistoryEntry())
             s.rasterBaseBytes = prev.rasterBaseBytes.copyOf()
             s.vectorLayers = prev.vectorLayers.map { JSONObject(it.toString()) }.toMutableList()
@@ -915,6 +1156,7 @@ class ImageCanvasManager(
             updateDimsFromBytesLocked(s, s.currentBytes)
             s.revision++
             s.statusBanner = ""
+            s.streamingStatus = ""
             s.toSnapshot().also { _activeCanvas.value = it }
         }
         return ImageCanvasActionResult(
@@ -932,6 +1174,7 @@ class ImageCanvasManager(
                 return ImageCanvasActionResult(false, "Nothing to redo on '${s.title}'.", s.toSnapshot())
             }
             val next = s.redoStack.removeLast()
+            cancelBackgroundRefineLocked()
             pushUndoLocked(s, s.copyHistoryEntry())
             s.rasterBaseBytes = next.rasterBaseBytes.copyOf()
             s.vectorLayers = next.vectorLayers.map { JSONObject(it.toString()) }.toMutableList()
@@ -941,6 +1184,7 @@ class ImageCanvasManager(
             updateDimsFromBytesLocked(s, s.currentBytes)
             s.revision++
             s.statusBanner = ""
+            s.streamingStatus = ""
             s.toSnapshot().also { _activeCanvas.value = it }
         }
         return ImageCanvasActionResult(
@@ -954,8 +1198,10 @@ class ImageCanvasManager(
         val snap = synchronized(lock) {
             val s = resolveSessionLocked(windowId)
                 ?: return ImageCanvasActionResult(false, noActiveWindowMessage(windowId))
+            cancelBackgroundRefineLocked()
+            s.streamingStatus = ""
             if (s.currentBytes.contentEquals(s.originalBytes) && s.vectorLayers.isEmpty() && s.undoStack.isEmpty()) {
-                return ImageCanvasActionResult(true, "Image '${s.title}' is already at its original capture.", s.toSnapshot())
+                return ImageCanvasActionResult(true, "Image '${s.title}' is already at its original capture.", s.toSnapshot().also { _activeCanvas.value = it })
             }
             pushUndoLocked(s, s.copyHistoryEntry())
             s.redoStack.clear()
@@ -1128,6 +1374,7 @@ class ImageCanvasManager(
             if (!windowId.isNullOrBlank() && s.windowId != windowId.trim()) {
                 return false
             }
+            cancelBackgroundRefineLocked()
             lastClosedSession = MutableSession(
                 windowId = s.windowId,
                 title = s.title,
@@ -1673,6 +1920,9 @@ class JarvisImageCanvasWindowView(
     private val headerBar: LinearLayout
     private val headerDot: View
     private val titleView: TextView
+    private val streamingBadgeView: TextView
+    private val streamingBadgeBg: GradientDrawable
+    private var streamingPulseAnimator: ValueAnimator? = null
     private val sourceBadgeView: TextView
     private val sourceBadgeBg: GradientDrawable
     private val canvasImageView: InteractiveCanvasImageView
@@ -1749,6 +1999,26 @@ class JarvisImageCanvasWindowView(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
+        streamingBadgeBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 8f * density
+            setColor(0x40F0B44C)
+            setStroke((0.9f * density).roundToInt().coerceAtLeast(1), 0xCCF0B44C.toInt())
+        }
+        streamingBadgeView = TextView(context).apply {
+            text = "Scanning…"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(0xFFFFF3D6.toInt())
+            background = streamingBadgeBg
+            visibility = View.GONE
+            setPadding((6f * density).roundToInt(), (2f * density).roundToInt(), (6f * density).roundToInt(), (2f * density).roundToInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = (4f * density).roundToInt()
+                marginEnd = (2f * density).roundToInt()
+            }
+        }
+
         sourceBadgeBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = 7f * density
@@ -1777,6 +2047,7 @@ class JarvisImageCanvasWindowView(
 
         headerBar.addView(headerDot)
         headerBar.addView(titleView)
+        headerBar.addView(streamingBadgeView)
         headerBar.addView(sourceBadgeView)
         headerBar.addView(minBtn)
         headerBar.addView(closeBtn)
@@ -2123,6 +2394,24 @@ class JarvisImageCanvasWindowView(
 
         titleView.text = snap.title
         miniTitleView.text = snap.title
+        val cleanStreamStatus = snap.streamingStatus.trim().lowercase(Locale.US)
+        val streamLabel = when (cleanStreamStatus) {
+            "scanning" -> "Scanning…"
+            "drawing" -> "Drawing…"
+            "refining" -> "Refining…"
+            else -> ""
+        }
+        if (streamLabel.isNotEmpty()) {
+            streamingBadgeBg.setColor(ImageCanvasEngine.withAlpha(accent, 68))
+            streamingBadgeBg.setStroke((0.9f * density).roundToInt().coerceAtLeast(1), ImageCanvasEngine.withAlpha(accent, 215))
+            streamingBadgeView.setTextColor(highlight)
+            streamingBadgeView.text = streamLabel
+            streamingBadgeView.visibility = View.VISIBLE
+            startStreamingPulse()
+        } else {
+            streamingBadgeView.visibility = View.GONE
+            stopStreamingPulse()
+        }
         sourceBadgeView.text = if (snap.source == "screen") {
             "SCREEN"
         } else if (snap.cameraLens == "front") {
@@ -2206,6 +2495,7 @@ class JarvisImageCanvasWindowView(
     }
 
     fun releaseResources() {
+        stopStreamingPulse()
         canvasImageView.setDisplayBitmap(null)
         miniThumbView.setImageBitmap(null)
         decodedBitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -2214,6 +2504,36 @@ class JarvisImageCanvasWindowView(
         decodedOriginalBitmap = null
         lastDecodedRevision = -1
         lastOriginalHash = 0
+    }
+
+    private fun startStreamingPulse() {
+        val animatorsOn = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+        if (!animatorsOn) {
+            streamingBadgeView.alpha = 1f
+            return
+        }
+        if (streamingPulseAnimator?.isRunning == true) return
+        streamingPulseAnimator = ValueAnimator.ofFloat(0.45f, 1.0f).apply {
+            duration = 620L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                streamingBadgeView.alpha = anim.animatedValue as Float
+            }
+            start()
+        }
+    }
+
+    private fun stopStreamingPulse() {
+        streamingPulseAnimator?.cancel()
+        streamingPulseAnimator = null
+        streamingBadgeView.alpha = 1f
+    }
+
+    override fun onDetachedFromWindow() {
+        stopStreamingPulse()
+        super.onDetachedFromWindow()
     }
 
     private fun refreshDrawToggleVisual() {

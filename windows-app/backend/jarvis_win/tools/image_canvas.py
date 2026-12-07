@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime
+import inspect
 import io
 import json
 import logging
@@ -50,6 +51,7 @@ from .drawing_primitives import (
     VALID_BRACKET_STYLES,
     VALID_BRUSHES,
     VALID_CALLOUT_STYLES,
+    IncrementalShapeStreamExtractor,
     apply_shape_patches,
     build_bracket_polyline,
     build_tapered_ribbon_polygon,
@@ -59,6 +61,7 @@ from .drawing_primitives import (
     ensure_semantic_shape_ids,
     normalize_fill_gradient,
     overlay_calibration_grid_jpeg,
+    overlay_calibration_grid_pil,
     parse_svg_path_to_subpaths,
     parse_verification_response,
     point_near_shape_norm,
@@ -81,6 +84,10 @@ MAX_CANVAS_WINDOWS = 4
 MAX_HISTORY_STEPS = 20
 MAX_OPERATIONS_PER_CALL = 96
 MAX_SUPERSAMPLE_EDGE_PX = 3200
+VALID_STREAMING_STATUSES: tuple[str, ...] = ("", "scanning", "drawing", "refining")
+STREAM_COALESCE_INTERVAL_SEC = 0.045
+CANVAS_VISION_MAX_WIDTH = 1024
+CANVAS_VISION_JPEG_QUALITY = 74
 
 DEFAULT_WINDOW_WIDTH = 460
 DEFAULT_WINDOW_HEIGHT = 360
@@ -1429,18 +1436,25 @@ def render_vector_layers_onto_image(
     shapes: list[dict[str, Any]],
     *,
     default_brush: str = "marker",
+    quality: str = "high",
 ) -> tuple[Image.Image, int]:
     """
-    Phase 1: Renders vector draw layers onto a 2x supersampled RGBA buffer (clamped to max
-    3200px edge for speed) and downsamples via LANCZOS for razor-sharp anti-aliased strokes,
-    arrows, Bézier curves, polygons, callouts, and circles.
+    Phase 1 / v6.3.0 Vector Layer Renderer:
+      - `quality="high"` (default): renders vector draw layers onto a 2x supersampled RGBA buffer
+        (clamped to max 3200px edge) and downsamples via LANCZOS for razor-sharp anti-aliased strokes.
+      - `quality="fast"`: renders directly at 1x native resolution (~15ms) for live streaming strokes,
+        interactive manual strokes, and fast Pass-2 previews.
     Returns `(composited_rgb_image, drawn_shape_count)`.
     """
     if not shapes:
         return base_rgb.convert("RGB"), 0
     w, h = base_rgb.size
-    max_edge = max(1, w, h)
-    ss = 2.0 if (max_edge * 2 <= MAX_SUPERSAMPLE_EDGE_PX) else max(1.0, MAX_SUPERSAMPLE_EDGE_PX / float(max_edge))
+    q = str(quality or "high").strip().lower()
+    if q == "fast":
+        ss = 1.0
+    else:
+        max_edge = max(1, w, h)
+        ss = 2.0 if (max_edge * 2 <= MAX_SUPERSAMPLE_EDGE_PX) else max(1.0, MAX_SUPERSAMPLE_EDGE_PX / float(max_edge))
     ss_w = max(1, int(round(w * ss)))
     ss_h = max(1, int(round(h * ss)))
 
@@ -2085,6 +2099,17 @@ def _sanitize_image_filename(raw_name: str | None) -> tuple[Path | None, str]:
     return explicit_dir, clean[:140]
 
 
+def _normalize_streaming_status(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in VALID_STREAMING_STATUSES else ""
+
+
+def _encode_pil_jpeg_sync(img: Image.Image, *, quality: int = CANVAS_VISION_JPEG_QUALITY) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=False)
+    return buf.getvalue()
+
+
 class ImageCanvasSession:
     """In-memory non-destructive editing session (`raster_base` + `vector_layers`) for one floating window."""
 
@@ -2136,24 +2161,34 @@ class ImageCanvasSession:
         self.updated_at_ms = now_ms
         self.last_action = f"Captured from {source_detail}"
         self.last_saved_path: str | None = None
-        self._composed_cache: tuple[int, Image.Image] | None = None
-        self._png_cache: tuple[int, bytes] | None = None
+        self.streaming_status: str = ""
+        self.render_quality: str = "high"
+        self._composed_cache: tuple[int, str, Image.Image] | None = None
+        self._png_cache: tuple[int, str, bytes] | None = None
         self._original_png_cache: bytes | None = None
+
+    def _compose_for_quality(self, quality: str) -> Image.Image:
+        q = "fast" if str(quality or "high").strip().lower() == "fast" else "high"
+        if not self.vector_layers:
+            return self.raster_base
+        if (
+            self._composed_cache is not None
+            and self._composed_cache[0] == self.revision
+            and self._composed_cache[1] == q
+        ):
+            return self._composed_cache[2]
+        comp, _ = render_vector_layers_onto_image(self.raster_base, self.vector_layers, quality=q)
+        self._composed_cache = (self.revision, q, comp)
+        return comp
 
     @property
     def current(self) -> Image.Image:
-        """Returns the composed RGB image (`raster_base` + live 2x-AA `vector_layers`), cached by revision."""
-        if not self.vector_layers:
-            return self.raster_base
-        if self._composed_cache is not None and self._composed_cache[0] == self.revision:
-            return self._composed_cache[1]
-        comp, _ = render_vector_layers_onto_image(self.raster_base, self.vector_layers)
-        self._composed_cache = (self.revision, comp)
-        return comp
+        """Returns the composed RGB image (`raster_base` + live `vector_layers`), cached by `(revision, quality)`."""
+        return self._compose_for_quality(self.render_quality)
 
-    def rendered_image(self) -> Image.Image:
-        """Returns a fresh RGB copy of the current composed image (`raster_base` + `vector_layers`)."""
-        return self.current.copy()
+    def rendered_image(self, quality: str = "high") -> Image.Image:
+        """Returns a fresh RGB copy of the current composed image at `quality` ('fast'=1x or 'high'=2x AA)."""
+        return self._compose_for_quality(quality).copy()
 
     def push_undo_snapshot(self) -> None:
         self.undo_stack.append((self.raster_base.copy(), copy.deepcopy(self.vector_layers)))
@@ -2166,9 +2201,15 @@ class ImageCanvasSession:
         new_raster: Image.Image,
         new_vectors: list[dict[str, Any]],
         action_label: str,
+        *,
+        quality: str = "high",
+        streaming_status: str | None = None,
     ) -> None:
         self.raster_base = new_raster.convert("RGB")
         self.vector_layers = ensure_semantic_shape_ids([copy.deepcopy(v) for v in new_vectors if isinstance(v, dict)])
+        self.render_quality = "fast" if str(quality or "high").strip().lower() == "fast" else "high"
+        if streaming_status is not None:
+            self.streaming_status = _normalize_streaming_status(streaming_status)
         self.revision += 1
         self.updated_at_ms = int(time.time() * 1000)
         self.last_action = action_label[:160]
@@ -2179,13 +2220,14 @@ class ImageCanvasSession:
         """Backward-compatible helper that replaces raster_base and clears flattened vector_layers."""
         self.set_state(new_img, [], action_label)
 
-    def png_bytes(self) -> bytes:
-        if self._png_cache is not None and self._png_cache[0] == self.revision:
-            return self._png_cache[1]
+    def png_bytes(self, quality: str | None = None) -> bytes:
+        q = "fast" if str(quality or self.render_quality).strip().lower() == "fast" else "high"
+        if self._png_cache is not None and self._png_cache[0] == self.revision and self._png_cache[1] == q:
+            return self._png_cache[2]
         buf = io.BytesIO()
-        self.current.save(buf, format="PNG", optimize=False)
+        self._compose_for_quality(q).save(buf, format="PNG", optimize=False)
         data = buf.getvalue()
-        self._png_cache = (self.revision, data)
+        self._png_cache = (self.revision, q, data)
         return data
 
     def original_png_bytes(self) -> bytes:
@@ -2233,6 +2275,7 @@ class ImageCanvasSession:
             "vector_layers": self._serialize_vector_layers_meta(),
             "vector_count": len(self.vector_layers),
             "bounds": dict(self.bounds),
+            "streaming_status": self.streaming_status,
             "last_action": self.last_action,
             "last_saved_path": self.last_saved_path,
             "created_at_ms": self.created_at_ms,
@@ -2249,6 +2292,162 @@ class ImageCanvasManager:
         self._sessions: dict[str, ImageCanvasSession] = {}
         self._active_window_id: str | None = None
         self._last_closed_snapshot: dict[str, Any] | None = None
+        self._bg_refine_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _cancel_bg_refine_locked(self, window_id: str | None = None) -> None:
+        if window_id is not None:
+            task = self._bg_refine_tasks.pop(window_id, None)
+            if task is not None and not task.done():
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+            return
+        for wid in list(self._bg_refine_tasks.keys()):
+            task = self._bg_refine_tasks.pop(wid, None)
+            if task is not None and not task.done():
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+
+    def register_bg_refine_task(self, window_id: str, task: asyncio.Task[Any]) -> None:
+        """Registers a non-blocking background Pass-2 refine task for a canvas window."""
+        with self._lock:
+            self._cancel_bg_refine_locked(window_id)
+            self._bg_refine_tasks[window_id] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            with self._lock:
+                if self._bg_refine_tasks.get(window_id) is done_task:
+                    self._bg_refine_tasks.pop(window_id, None)
+            try:
+                if not done_task.cancelled():
+                    exc = done_task.exception()
+                    if exc is not None:
+                        log.debug("Background canvas refine task error for %s: %s", window_id, exc)
+            except Exception:
+                pass
+
+        task.add_done_callback(_cleanup)
+
+    async def wait_for_bg_refine(self, window_id: str | None = None, timeout: float = 5.0) -> None:
+        """Awaits any active background Pass-2 refine task(s) cleanly."""
+        with self._lock:
+            if window_id is not None:
+                t = self._bg_refine_tasks.get(window_id)
+                tasks = [t] if t is not None else []
+            else:
+                tasks = list(self._bg_refine_tasks.values())
+        if not tasks:
+            return
+        done, _ = await asyncio.wait(tasks, timeout=timeout)
+        for t in done:
+            try:
+                if not t.cancelled():
+                    t.exception()
+            except Exception:
+                pass
+
+    async def set_streaming_status(self, window_id: str | None, status: str) -> dict[str, Any] | None:
+        """Updates `streaming_status` ('scanning'|'drawing'|'refining'|'') on a canvas and broadcasts."""
+        norm = _normalize_streaming_status(status)
+        with self._lock:
+            sess = self.get_session(window_id)
+            if sess is None:
+                return None
+            sess.streaming_status = norm
+            sess.updated_at_ms = int(time.time() * 1000)
+            meta = sess.to_meta()
+        await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
+        return meta
+
+    async def append_streamed_shapes(
+        self,
+        window_id: str,
+        shapes: list[dict[str, Any]],
+        *,
+        default_brush: str = "marker",
+        streaming_status: str = "drawing",
+        push_undo_snapshot: tuple[Image.Image, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Appends live-streamed shapes using fast 1x rendering without duplicating undo entries."""
+        if not shapes:
+            return None
+        with self._lock:
+            sess = self._sessions.get(window_id)
+            if sess is None:
+                return None
+            if push_undo_snapshot is not None:
+                sess.undo_stack.append((push_undo_snapshot[0].copy(), copy.deepcopy(push_undo_snapshot[1])))
+                if len(sess.undo_stack) > MAX_HISTORY_STEPS:
+                    sess.undo_stack.pop(0)
+                sess.redo_stack.clear()
+
+            existing_ids = {str(s.get("id") or "") for s in sess.vector_layers if s.get("id")}
+            added = 0
+            for raw_sh in shapes:
+                if len(sess.vector_layers) >= MAX_DRAW_SHAPES:
+                    break
+                nsh = normalize_canvas_shape(raw_sh, default_brush=default_brush, stagger_index=len(sess.vector_layers))
+                if nsh is None or nsh.get("brush") == "eraser":
+                    continue
+                assigned = ensure_semantic_shape_ids([nsh], existing_ids=existing_ids)[0]
+                existing_ids.add(assigned["id"])
+                sess.vector_layers.append(assigned)
+                added += 1
+            if added == 0:
+                return None
+            sess.render_quality = "fast"
+            sess.streaming_status = _normalize_streaming_status(streaming_status)
+            sess.revision += 1
+            sess.updated_at_ms = int(time.time() * 1000)
+            sess.last_action = f"Streaming {len(sess.vector_layers)} shape(s)..."
+            sess._composed_cache = None
+            sess._png_cache = None
+            self._active_window_id = window_id
+            meta = sess.to_meta()
+
+        await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
+        return meta
+
+    async def finalize_streaming_edit(
+        self,
+        window_id: str,
+        *,
+        new_raster: Image.Image | None = None,
+        new_vectors: list[dict[str, Any]] | None = None,
+        action_label: str | None = None,
+        streaming_status: str = "",
+        quality: str = "high",
+        push_undo_snapshot: tuple[Image.Image, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Upgrades a streamed canvas edit to 2x AA high quality (or applies Pass-2 refinement) in place."""
+        with self._lock:
+            sess = self._sessions.get(window_id)
+            if sess is None:
+                return None
+            if push_undo_snapshot is not None:
+                sess.undo_stack.append((push_undo_snapshot[0].copy(), copy.deepcopy(push_undo_snapshot[1])))
+                if len(sess.undo_stack) > MAX_HISTORY_STEPS:
+                    sess.undo_stack.pop(0)
+                sess.redo_stack.clear()
+
+            target_raster = new_raster if new_raster is not None else sess.raster_base
+            target_vectors = new_vectors if new_vectors is not None else sess.vector_layers
+            label = action_label if action_label is not None else sess.last_action
+            sess.set_state(
+                target_raster,
+                target_vectors,
+                label,
+                quality=quality,
+                streaming_status=streaming_status,
+            )
+            self._active_window_id = window_id
+            meta = sess.to_meta()
+
+        await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
+        return meta
 
     @property
     def has_closed_snapshot(self) -> bool:
@@ -2458,6 +2657,7 @@ class ImageCanvasManager:
             target_id = str(window_id or "").strip()
             existing = self._sessions.get(target_id) if target_id else None
             if existing is not None:
+                self._cancel_bg_refine_locked(existing.window_id)
                 existing.push_undo_snapshot()
                 existing.source = src
                 existing.source_detail = source_detail
@@ -2468,7 +2668,7 @@ class ImageCanvasManager:
                     existing.title = title.strip()[:80]
                 existing.original = img.copy()
                 existing._original_png_cache = None
-                existing.set_state(img, [], f"Recaptured from {source_detail}")
+                existing.set_state(img, [], f"Recaptured from {source_detail}", quality="high", streaming_status="")
                 if position is not None or width is not None or height is not None:
                     if position is not None:
                         existing.bounds["position"] = pos
@@ -2523,6 +2723,7 @@ class ImageCanvasManager:
         *,
         default_brush: str = "marker",
         action_label: str = "",
+        render_quality: str = "high",
     ) -> tuple[dict[str, Any] | None, list[str], str | None]:
         if not operations:
             return None, [], "No image operations provided."
@@ -2530,6 +2731,7 @@ class ImageCanvasManager:
             sess = self.get_session(window_id)
             if sess is None:
                 return None, [], "No active Image Canvas window found. Capture a camera or screen image first."
+            self._cancel_bg_refine_locked(sess.window_id)
             src_raster = sess.raster_base.copy()
             src_vectors = copy.deepcopy(sess.vector_layers)
             orig_img = sess.original.copy()
@@ -2552,7 +2754,7 @@ class ImageCanvasManager:
                 return None, [], "Image Canvas window was closed during edit."
             sess.push_undo_snapshot()
             label = action_label or (", ".join(applied[:4]) + ("..." if len(applied) > 4 else ""))
-            sess.set_state(new_raster, new_vectors, f"Edited: {label}")
+            sess.set_state(new_raster, new_vectors, f"Edited: {label}", quality=render_quality, streaming_status="")
             self._active_window_id = wid
             meta = sess.to_meta()
 
@@ -2612,6 +2814,7 @@ class ImageCanvasManager:
             [op],
             default_brush=norm_brush,
             action_label=f"hand draw ({norm_brush})",
+            render_quality="fast",
         )
         return meta, err
 
@@ -2629,6 +2832,7 @@ class ImageCanvasManager:
             [{"op": "draw", "shapes": [shape]}],
             default_brush=default_brush,
             action_label=f"added {shape.get('type', 'shape')}",
+            render_quality="fast",
         )
         return meta, err
 
@@ -2690,13 +2894,14 @@ class ImageCanvasManager:
             sess = self.get_session(window_id)
             if sess is None:
                 return False, None, "No active Image Canvas window found."
+            self._cancel_bg_refine_locked(sess.window_id)
             if not sess.undo_stack:
                 return False, sess.to_meta(), "Nothing to undo."
             sess.redo_stack.append((sess.raster_base.copy(), copy.deepcopy(sess.vector_layers)))
             if len(sess.redo_stack) > MAX_HISTORY_STEPS:
                 sess.redo_stack.pop(0)
             prev_raster, prev_vectors = sess.undo_stack.pop()
-            sess.set_state(prev_raster, prev_vectors, "Undo")
+            sess.set_state(prev_raster, prev_vectors, "Undo", quality="high", streaming_status="")
             self._active_window_id = sess.window_id
             meta = sess.to_meta()
         await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
@@ -2707,13 +2912,14 @@ class ImageCanvasManager:
             sess = self.get_session(window_id)
             if sess is None:
                 return False, None, "No active Image Canvas window found."
+            self._cancel_bg_refine_locked(sess.window_id)
             if not sess.redo_stack:
                 return False, sess.to_meta(), "Nothing to redo."
             sess.undo_stack.append((sess.raster_base.copy(), copy.deepcopy(sess.vector_layers)))
             if len(sess.undo_stack) > MAX_HISTORY_STEPS:
                 sess.undo_stack.pop(0)
             nxt_raster, nxt_vectors = sess.redo_stack.pop()
-            sess.set_state(nxt_raster, nxt_vectors, "Redo")
+            sess.set_state(nxt_raster, nxt_vectors, "Redo", quality="high", streaming_status="")
             self._active_window_id = sess.window_id
             meta = sess.to_meta()
         await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
@@ -2724,8 +2930,9 @@ class ImageCanvasManager:
             sess = self.get_session(window_id)
             if sess is None:
                 return False, None, "No active Image Canvas window found."
+            self._cancel_bg_refine_locked(sess.window_id)
             sess.push_undo_snapshot()
-            sess.set_state(sess.original.copy(), [], "Reset to original")
+            sess.set_state(sess.original.copy(), [], "Reset to original", quality="high", streaming_status="")
             self._active_window_id = sess.window_id
             meta = sess.to_meta()
         await self._broadcast({"type": "image_canvas_updated", "canvas": meta})
@@ -2816,7 +3023,8 @@ class ImageCanvasManager:
             sess = self.get_session(window_id)
             if sess is None:
                 return None, None, "No active Image Canvas window found."
-            img_copy = sess.current.copy()
+            # Always upgrade to 2x AA high quality for Save PNG/JPEG
+            img_copy = sess.rendered_image(quality="high")
             wid = sess.window_id
 
         explicit_dir, safe_name = _sanitize_image_filename(filename)
@@ -2855,6 +3063,7 @@ class ImageCanvasManager:
         with self._lock:
             wid = str(window_id or "").strip()
             if wid:
+                self._cancel_bg_refine_locked(wid)
                 sess = self._sessions.get(wid)
                 if sess is not None:
                     self._archive_session_locked(sess)
@@ -2863,6 +3072,7 @@ class ImageCanvasManager:
                     if self._active_window_id == wid:
                         self._active_window_id = next(iter(self._sessions.keys()), None)
             else:
+                self._cancel_bg_refine_locked(None)
                 if self._sessions:
                     latest = (
                         self._sessions.get(self._active_window_id)
@@ -2921,6 +3131,7 @@ class ImageCanvasManager:
 
     def stop(self) -> None:
         with self._lock:
+            self._cancel_bg_refine_locked(None)
             self._sessions.clear()
             self._active_window_id = None
             self._last_closed_snapshot = None
@@ -2970,6 +3181,55 @@ async def _invoke_vision_json(
         )
 
 
+async def _invoke_vision_json_stream(
+    client: Any,
+    images: list[tuple[str, bytes]],
+    prompt: str,
+    system_instruction: str,
+    max_output_tokens: int = 8192,
+    response_mime_type: str | None = "application/json",
+    on_text_delta: Callable[[str], Awaitable[None] | None] | None = None,
+) -> str:
+    """
+    v6.3.0: Invokes `analyze_images_stream` for incremental SSE streaming on Image Canvas edits,
+    gracefully falling back to `_invoke_vision_json` for non-streaming mock clients.
+    """
+    stream_fn = getattr(client, "analyze_images_stream", None)
+    if callable(stream_fn):
+        try:
+            return await stream_fn(
+                images=images,
+                prompt=prompt,
+                system_instruction=system_instruction,
+                max_output_tokens=max_output_tokens,
+                response_mime_type=response_mime_type,
+                on_text_delta=on_text_delta,
+            )
+        except TypeError:
+            return await stream_fn(
+                images,
+                prompt,
+                system_instruction=system_instruction,
+                max_output_tokens=max_output_tokens,
+                response_mime_type=response_mime_type,
+                on_text_delta=on_text_delta,
+            )
+
+    raw_resp = await _invoke_vision_json(
+        client,
+        images,
+        prompt,
+        system_instruction,
+        max_output_tokens=max_output_tokens,
+        response_mime_type=response_mime_type,
+    )
+    if raw_resp and on_text_delta is not None:
+        res = on_text_delta(raw_resp)
+        if inspect.isawaitable(res):
+            await res
+    return raw_resp
+
+
 def _build_canvas_editor_vision_prompt(user_prompt: str, default_brush: str, img_w: int, img_h: int) -> str:
     return (
         f"Image Canvas Edit Request: {user_prompt}\n"
@@ -2977,24 +3237,24 @@ def _build_canvas_editor_vision_prompt(user_prompt: str, default_brush: str, img
         f"Default drawing brush: '{default_brush}'.\n\n"
         "A translucent 10x10 0..1000 calibration grid (ticks 100..900 along top & left borders) is temporarily "
         "overlaid on this image for exact coordinate measurement ONLY — read exact coordinates off the grid and NEVER redraw the grid itself!\n"
-        "Inspect the provided canvas image carefully and produce a SINGLE-LINE COMPACT JSON object "
+        "Inspect the provided canvas image carefully and produce a SINGLE-LINE COMPACT MINIFIED JSON object "
         "with key 'operations' containing the exact pixel-aligned editing & drawing operations to fulfill the request!\n"
-        "Coordinate system: ALL coordinates & boxes are normalized 0..1000 where x=0 is left, x=1000 is right, "
-        "y=0 is top, y=1000 is bottom. Boxes are ALWAYS [x1, y1, x2, y2].\n\n"
-        "Supported operations:\n"
-        '- Draw: {"op":"draw","shapes":[...]} where each shape supports optional semantic "id", "opacity" (0.05..1), "rotation" (deg), "fill_gradient" ([c1,c2] or {"from":c1,"to":c2,"type":"linear|radial","angle":45}), "shadow":true, and brush ("marker|highlighter|pen|neon|pencil|airbrush|calligraphy|eraser"):\n'
-        '    {"id":"hat_brim","type":"freehand","brush":"marker","points":[[x,y],...],"color":"amber","stroke_width":7,"smooth":true,"closed":false,"fill":false}\n'
-        '    {"id":"main_arrow","type":"arrow","brush":"marker","from":[x1,y1],"to":[x2,y2],"curve":0.2,"arrow_head":"single|double|hollow|dot","color":"red","stroke_width":7,"label":"Look here"}\n'
-        '    {"type":"line","brush":"highlighter","from":[x1,y1],"to":[x2,y2],"color":"yellow","stroke_width":26}\n'
-        '    {"type":"rect"|"rounded_rect","box":[x1,y1,x2,y2],"color":"cyan","stroke_width":6,"fill":false,"label":"Subject"}\n'
-        '    {"type":"circle"|"ellipse","x":500,"y":400,"rx":120,"ry":90,"color":"emerald","stroke_width":7,"fill":false}\n'
+        "Coordinate system: ALL coordinates & boxes MUST be INTEGER 0..1000 values ONLY (never decimals like 412.67) "
+        "where x=0 is left, x=1000 is right, y=0 is top, y=1000 is bottom. Boxes are ALWAYS [x1, y1, x2, y2].\n\n"
+        "Supported operations (emit individual flat shape objects inside 'operations' so each stroke streams live, or group via {\"op\":\"draw\",\"shapes\":[...]}):\n"
+        '- Shapes (optional semantic "id", non-default "opacity", "rotation", "fill_gradient", "shadow":true, "brush"):\n'
+        '    {"id":"hat_brim","type":"freehand","brush":"marker","points":[[420,200],[500,150],[580,200]],"color":"amber","stroke_width":7}\n'
+        '    {"id":"main_arrow","type":"arrow","from":[120,240],"to":[480,360],"curve":0.2,"color":"red","stroke_width":7,"label":"Look here"}\n'
+        '    {"type":"line","brush":"highlighter","from":[180,320],"to":[620,320],"color":"yellow","stroke_width":26}\n'
+        '    {"type":"rect"|"rounded_rect","box":[200,200,500,400],"color":"cyan","stroke_width":6,"label":"Subject"}\n'
+        '    {"type":"circle"|"ellipse","x":500,"y":400,"rx":120,"ry":90,"color":"emerald","stroke_width":7}\n'
         '    {"type":"polygon"|"star","x":500,"y":400,"radius":70,"inner_radius":30,"sides":5,"color":"amber","fill":true}\n'
-        '    {"type":"callout","x":120,"y":80,"width":260,"height":100,"tail":[420,280],"text":"Nice!","bubble_style":"speech|thought","color":"cyan"}\n'
-        '    {"type":"bracket","from":[100,200],"to":[100,500],"style":"curly|square","side":"left|right|top|bottom","color":"amber","label":"Group"}\n'
-        '    {"type":"badge_icon","icon":"check|cross|warning|star|pin|1..9","x":300,"y":200,"size":28,"color":"emerald"}\n'
+        '    {"type":"callout","x":120,"y":80,"width":260,"height":100,"tail":[420,280],"text":"Nice!","color":"cyan"}\n'
+        '    {"type":"bracket","from":[100,200],"to":[100,500],"style":"curly","side":"left","color":"amber","label":"Group"}\n'
+        '    {"type":"badge_icon","icon":"check","x":300,"y":200,"size":28,"color":"emerald"}\n'
         '    {"type":"svg_path","brush":"calligraphy","d":"M 200 400 C 300 200 500 200 600 400","color":"amber","stroke_width":8}\n'
-        '    {"type":"text","x":500,"y":120,"text":"Label","size":22,"color":"white","badge":true}\n'
-        '    {"type":"textbox","x":550,"y":100,"width":360,"title":"Note","text":"Line 1\\nLine 2","box_style":"glass|paper|sticky|transparent|outline","color":"amber","size":16}\n'
+        '    {"type":"text","x":500,"y":120,"text":"Label","size":22,"color":"white"}\n'
+        '    {"type":"textbox","x":550,"y":100,"width":360,"title":"Note","text":"Line 1\\nLine 2","box_style":"glass","color":"amber","size":16}\n'
         '- AI Generative Paint: {"op":"ai_paint","prompt":"photorealistic / painterly transformation..."}\n'
         '- Caption bar: {"op":"caption","text":"Bottom caption","position":"bottom|top"}\n'
         '- Geometry: {"op":"crop","box":[x1,y1,x2,y2]} or {"op":"crop","aspect":"1:1|16:9|4:3|9:16"}, '
@@ -3010,7 +3270,8 @@ def _build_canvas_editor_vision_prompt(user_prompt: str, default_brush: str, img
         '{"op":"redact_region","box":[x1,y1,x2,y2],"color":"black","label":"REDACTED"}, '
         '{"op":"spotlight_region","box":[x1,y1,x2,y2],"dim":0.65,"color":"amber"}\n\n'
         "Rules:\n"
-        "- Return ONLY valid minified JSON: {\"operations\":[...]} with ZERO markdown fences and ZERO extra prose.\n"
+        "- Return ONLY valid single-line minified JSON: {\"operations\":[...]} with ZERO markdown fences and ZERO extra prose.\n"
+        "- Use INTEGER 0..1000 coordinates ONLY (never decimals) and OMIT default fields (smooth:true, opacity:1.0, rotation:0, shadow:false, closed:false, fill:false, dashed:false, arrow_head:'single').\n"
         "- Align every region box, arrow, circle, hat, mustache, label, callout, or blur/spotlight box pixel-accurately onto the real objects/faces/text using the calibration grid!\n"
         "- Use 1 to 48 shapes and up to 32 points per smooth freehand curve; give shapes descriptive semantic IDs."
     )
@@ -3253,13 +3514,17 @@ class EditImageWindowTool(JarvisTool):
         draw_shapes = ensure_semantic_shape_ids(draw_shapes)
 
         def _render_preview_jpeg() -> bytes:
-            comp, _ = render_vector_layers_onto_image(base_img, draw_shapes, default_brush=default_brush)
-            if comp.width > 1280:
-                ratio = 1280.0 / float(comp.width)
-                comp = comp.resize((1280, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            comp.save(buf, format="JPEG", quality=86, optimize=True)
-            return overlay_calibration_grid_jpeg(buf.getvalue(), light_ticks_only=True)
+            comp, _ = render_vector_layers_onto_image(
+                base_img,
+                draw_shapes,
+                default_brush=default_brush,
+                quality="fast",
+            )
+            if comp.width > CANVAS_VISION_MAX_WIDTH:
+                ratio = CANVAS_VISION_MAX_WIDTH / float(comp.width)
+                comp = comp.resize((CANVAS_VISION_MAX_WIDTH, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
+            ticked = overlay_calibration_grid_pil(comp, light_ticks_only=True)
+            return _encode_pil_jpeg_sync(ticked, quality=CANVAS_VISION_JPEG_QUALITY)
 
         preview_jpg = await asyncio.to_thread(_render_preview_jpeg)
         verify_prompt = build_verification_prompt(user_prompt, draw_shapes, surface_label="image canvas")
@@ -3347,6 +3612,12 @@ class EditImageWindowTool(JarvisTool):
         if complexity not in VALID_COMPLEXITY_CHOICES:
             complexity = "auto"
 
+        refining_in_background = False
+        base_snapshot: tuple[Image.Image, list[dict[str, Any]]] | None = None
+        streamed_any_shapes = False
+        undo_pushed_during_stream = False
+        streamed_ops_raw: list[dict[str, Any]] = []
+
         if prompt:
             if not ctx.settings_store.current.gemini_api_key.strip():
                 return ToolResult.fail(
@@ -3361,17 +3632,30 @@ class EditImageWindowTool(JarvisTool):
             model_used = route.model
             route_tier = route.tier
             client = _build_routed_gemini_client(ctx, route.model, "LOW")
-            jpg_info = manager.get_image_jpeg(target_wid, max_width=1440)
-            if jpg_info is None:
-                return ToolResult.fail("Target Image Canvas window is no longer available.")
-            _, raw_jpg_bytes = jpg_info
-            # Phase 1: Overlay calibration grid ONLY on the temporary Vision copy
-            gridded_jpg = await asyncio.to_thread(overlay_calibration_grid_jpeg, raw_jpg_bytes)
+
+            # Snapshot pre-edit state and immediately broadcast "scanning" status pill at t=0
+            base_snapshot = (sess.raster_base.copy(), copy.deepcopy(sess.vector_layers))
+            await manager.set_streaming_status(target_wid, "scanning")
+
+            def _build_gridded_canvas_jpeg() -> tuple[bytes, int, int]:
+                rendered = sess.rendered_image(quality="high")
+                iw, ih = rendered.size
+                vis_img = rendered
+                if vis_img.width > CANVAS_VISION_MAX_WIDTH:
+                    ratio = CANVAS_VISION_MAX_WIDTH / float(vis_img.width)
+                    vis_img = vis_img.resize(
+                        (CANVAS_VISION_MAX_WIDTH, max(1, int(vis_img.height * ratio))),
+                        Image.Resampling.LANCZOS,
+                    )
+                gridded_pil = overlay_calibration_grid_pil(vis_img)
+                return _encode_pil_jpeg_sync(gridded_pil, quality=CANVAS_VISION_JPEG_QUALITY), iw, ih
+
+            gridded_jpg, img_w, img_h = await asyncio.to_thread(_build_gridded_canvas_jpeg)
             vision_prompt = _build_canvas_editor_vision_prompt(
                 prompt,
                 default_brush=brush,
-                img_w=sess.current.width,
-                img_h=sess.current.height,
+                img_w=img_w,
+                img_h=img_h,
             )
             log.info(
                 "edit_image_window Vision Editor [%s] -> %s (LOW): %s",
@@ -3379,16 +3663,87 @@ class EditImageWindowTool(JarvisTool):
                 route.model,
                 prompt[:80],
             )
-            raw_resp = await _invoke_vision_json(
-                client,
-                [(f"Canvas '{sess.title}' ({sess.current.width}x{sess.current.height})", gridded_jpg)],
-                vision_prompt,
-                "You are J.A.R.V.I.S. pixel-accurate Image Canvas Vision Editor. Return strictly valid minified JSON only.",
-                max_output_tokens=8192,
-                response_mime_type="application/json",
-            )
-            vision_ops = parse_operations_payload(raw_resp)
+
+            extractor = IncrementalShapeStreamExtractor(array_keys=("operations", "ops", "edits", "shapes"))
+            pending_stream_shapes: list[dict[str, Any]] = []
+            last_flush_mono = 0.0
+            flushed_first = False
+            saw_non_draw_op_in_stream = False
+
+            async def _flush_canvas_shapes(*, force: bool = False) -> None:
+                nonlocal pending_stream_shapes, last_flush_mono, flushed_first, streamed_any_shapes, undo_pushed_during_stream
+                if not pending_stream_shapes:
+                    return
+                now_mono = time.monotonic()
+                if not force and flushed_first and (now_mono - last_flush_mono) < STREAM_COALESCE_INTERVAL_SEC:
+                    return
+                batch = pending_stream_shapes
+                pending_stream_shapes = []
+                snap_arg = base_snapshot if not undo_pushed_during_stream else None
+                res_meta = await manager.append_streamed_shapes(
+                    target_wid,
+                    batch,
+                    default_brush=brush,
+                    streaming_status="drawing",
+                    push_undo_snapshot=snap_arg,
+                )
+                if res_meta is not None:
+                    if snap_arg is not None:
+                        undo_pushed_during_stream = True
+                    streamed_any_shapes = True
+                    last_flush_mono = now_mono
+                    flushed_first = True
+
+            async def _on_canvas_delta(delta: str) -> None:
+                nonlocal saw_non_draw_op_in_stream
+                new_items = extractor.feed(delta)
+                if not new_items:
+                    return
+                for item in new_items:
+                    if len(streamed_ops_raw) >= MAX_OPERATIONS_PER_CALL:
+                        break
+                    streamed_ops_raw.append(item)
+                    if saw_non_draw_op_in_stream:
+                        continue
+                    oname = str(
+                        item.get("op")
+                        or item.get("operation")
+                        or item.get("action")
+                        or item.get("type")
+                        or ""
+                    ).strip().lower()
+                    if oname == "draw" or oname in _DRAW_SHAPE_OPS:
+                        extracted, _ = _extract_draw_shapes_from_op(item, brush)
+                        non_eraser = [s for s in extracted if s.get("brush") != "eraser"]
+                        if len(non_eraser) == len(extracted) and non_eraser:
+                            pending_stream_shapes.extend(non_eraser)
+                        else:
+                            saw_non_draw_op_in_stream = True
+                    else:
+                        saw_non_draw_op_in_stream = True
+                if pending_stream_shapes and not saw_non_draw_op_in_stream:
+                    await _flush_canvas_shapes(force=not flushed_first)
+
+            try:
+                raw_resp = await _invoke_vision_json_stream(
+                    client,
+                    [(f"Canvas '{sess.title}' ({img_w}x{img_h})", gridded_jpg)],
+                    vision_prompt,
+                    "You are J.A.R.V.I.S. pixel-accurate Image Canvas Vision Editor. Return strictly valid minified JSON only.",
+                    max_output_tokens=8192,
+                    response_mime_type="application/json",
+                    on_text_delta=_on_canvas_delta,
+                )
+            except Exception:
+                await manager.set_streaming_status(target_wid, "")
+                raise
+
+            if not saw_non_draw_op_in_stream:
+                await _flush_canvas_shapes(force=True)
+
+            vision_ops = streamed_ops_raw if streamed_ops_raw else parse_operations_payload(raw_resp)
             if not vision_ops and not ops:
+                await manager.set_streaming_status(target_wid, "")
                 return ToolResult.fail(
                     f"Vision editor ({model_used}) did not return valid image operations for '{prompt[:80]}'."
                 )
@@ -3401,32 +3756,37 @@ class EditImageWindowTool(JarvisTool):
             if isinstance(o, dict)
         )
 
-        # Phase 1: Optional Pass-2 Visual Self-Verification for draw ops before applying
-        if not has_ai_paint_op and ctx.settings_store.current.gemini_api_key.strip():
-            draw_shape_count = 0
-            for o in ops:
-                oname = str(o.get("op") or o.get("operation") or o.get("action") or o.get("type") or "").strip().lower()
-                if oname == "draw":
-                    draw_shape_count += len(o.get("shapes") or [o]) if isinstance(o.get("shapes"), list) else 1
-                elif oname in _DRAW_SHAPE_OPS:
-                    draw_shape_count += 1
-            if draw_shape_count > 0 and should_verify_drawing(
+        draw_shape_count = 0
+        for o in ops:
+            oname = str(o.get("op") or o.get("operation") or o.get("action") or o.get("type") or "").strip().lower()
+            if oname == "draw":
+                draw_shape_count += len(o.get("shapes") or [o]) if isinstance(o.get("shapes"), list) else 1
+            elif oname in _DRAW_SHAPE_OPS:
+                draw_shape_count += 1
+
+        needs_verify = (
+            not has_ai_paint_op
+            and draw_shape_count > 0
+            and bool(ctx.settings_store.current.gemini_api_key.strip())
+            and should_verify_drawing(
                 prompt=prompt,
                 complexity=complexity,
                 verify_param=verify_param,
                 route_tier=route_tier,
                 shape_count=draw_shape_count,
-            ):
-                base_copy = sess.current.copy()
-                ops, verified = await self._verify_and_refine_draw_ops(
-                    base_copy,
-                    ops,
-                    prompt or "Align canvas vector drawing cleanly",
-                    brush,
-                    ctx,
-                )
+            )
+        )
 
         if has_ai_paint_op:
+            if streamed_any_shapes and base_snapshot is not None:
+                # Restore base snapshot cleanly before running sequential ai_paint batch
+                await manager.finalize_streaming_edit(
+                    target_wid,
+                    new_raster=base_snapshot[0],
+                    new_vectors=base_snapshot[1],
+                    streaming_status="",
+                    quality="high",
+                )
             applied_all: list[str] = []
             last_meta: dict[str, Any] | None = None
             batch: list[dict[str, Any]] = []
@@ -3460,18 +3820,91 @@ class EditImageWindowTool(JarvisTool):
                 return ToolResult.fail("No operations were applied.")
             meta = last_meta
             applied = applied_all
+        elif base_snapshot is not None:
+            # Reconcile complete Pass-1 op list cleanly from base_snapshot into 2x AA high quality in ONE undo step
+            cur_sess = manager.get_session(target_wid)
+            if cur_sess is None:
+                return ToolResult.fail("Image Canvas window was closed during edit.")
+            new_raster, new_vectors, applied = await asyncio.to_thread(
+                _apply_layered_operations_sync,
+                base_snapshot[0],
+                base_snapshot[1],
+                cur_sess.original.copy(),
+                ops,
+                brush,
+            )
+            if not applied:
+                await manager.set_streaming_status(target_wid, "")
+                return ToolResult.fail("None of the supplied image operations were recognized or applicable.")
+            action_lbl = f"Edited: {prompt[:80]}" if prompt else f"Edited: {', '.join(applied[:4])}"
+            snap_arg = base_snapshot if not undo_pushed_during_stream else None
+            meta = await manager.finalize_streaming_edit(
+                target_wid,
+                new_raster=new_raster,
+                new_vectors=new_vectors,
+                action_label=action_lbl,
+                streaming_status="refining" if needs_verify else "",
+                quality="high",
+                push_undo_snapshot=snap_arg,
+            )
+            if meta is None:
+                return ToolResult.fail("Image Canvas window was closed during edit.")
         else:
             meta, applied, err = await manager.apply_operations(
                 target_wid,
                 ops,
                 default_brush=brush,
                 action_label=prompt[:80] if prompt else "",
+                render_quality="high",
             )
             if err or meta is None:
                 return ToolResult.fail(err or "Failed to edit canvas image.")
+            if needs_verify:
+                meta = await manager.set_streaming_status(target_wid, "refining") or meta
+
+        # v6.3.0: Non-blocking background Pass-2 visual self-verification for Image Canvas
+        if needs_verify:
+            cur_sess = manager.get_session(target_wid)
+            if cur_sess is not None and cur_sess.vector_layers:
+                refining_in_background = True
+                verify_base_raster = cur_sess.raster_base.copy()
+                verify_vectors = copy.deepcopy(cur_sess.vector_layers)
+                verify_prompt_txt = prompt or "Align canvas vector drawing cleanly"
+
+                async def _bg_canvas_refine_worker() -> None:
+                    try:
+                        refined_ops, did_verify = await self._verify_and_refine_draw_ops(
+                            verify_base_raster,
+                            [{"op": "draw", "shapes": verify_vectors}],
+                            verify_prompt_txt,
+                            brush,
+                            ctx,
+                        )
+                        if did_verify and refined_ops:
+                            patched_vectors: list[dict[str, Any]] = []
+                            for rop in refined_ops:
+                                ex, _ = _extract_draw_shapes_from_op(rop, brush)
+                                patched_vectors.extend(ex)
+                            await manager.finalize_streaming_edit(
+                                target_wid,
+                                new_vectors=patched_vectors if patched_vectors else None,
+                                streaming_status="",
+                                quality="high",
+                            )
+                        else:
+                            await manager.set_streaming_status(target_wid, "")
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as exc:
+                        log.debug("Background canvas Pass-2 refine skipped: %s", exc)
+                        await manager.set_streaming_status(target_wid, "")
+
+                manager.register_bg_refine_task(target_wid, asyncio.create_task(_bg_canvas_refine_worker()))
+            else:
+                await manager.set_streaming_status(target_wid, "")
 
         model_suffix = f" via {model_used}" if model_used else ""
-        verify_suffix = " [verified]" if verified else ""
+        verify_suffix = " [verified]" if verified else (" [refining]" if refining_in_background else "")
         shape_summary = summarize_shapes_brief(meta.get("vector_layers") or [])
         shapes_note = f" Shapes: {shape_summary}." if shape_summary else ""
         return ToolResult.ok(
@@ -3482,6 +3915,7 @@ class EditImageWindowTool(JarvisTool):
                 "applied": applied,
                 "model_used": model_used or None,
                 "verified": verified,
+                "refining_in_background": refining_in_background,
                 "vector_count": meta.get("vector_count", 0),
             },
         )

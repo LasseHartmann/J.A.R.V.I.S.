@@ -26,6 +26,7 @@ let overlayWantedVisible = false;
 let overlayWantedClickThrough = false;
 let overlayDestroyTimer: ReturnType<typeof setTimeout> | null = null;
 let visualOverlayWindow: BrowserWindow | null = null;
+let visualOverlayReady = false;
 let lastVisualVisible = false;
 let lastVisualMonitorIndex = 0;
 let lastVisualInteractive = false;
@@ -398,6 +399,7 @@ function positionVisualOverlayWindow(win: BrowserWindow, monitorIndex?: number):
 }
 
 function destroyVisualOverlayWindow(): void {
+  visualOverlayReady = false;
   lastVisualVisible = false;
   lastVisualInteractive = false;
   const win = visualOverlayWindow;
@@ -408,6 +410,7 @@ function destroyVisualOverlayWindow(): void {
 }
 
 function createVisualOverlayWindow(monitorIndex = 0): BrowserWindow {
+  visualOverlayReady = false;
   const display = resolveTargetDisplay(monitorIndex);
   const b = display.bounds;
   const win = new BrowserWindow({
@@ -439,6 +442,7 @@ function createVisualOverlayWindow(monitorIndex = 0): BrowserWindow {
   win.setIgnoreMouseEvents(true, { forward: true });
   win.once("ready-to-show", () => {
     if (win.isDestroyed() || !jarvisPowerEnabled || !lastVisualVisible) return;
+    visualOverlayReady = true;
     positionVisualOverlayWindow(win, lastVisualMonitorIndex);
     win.setFocusable(lastVisualInteractive);
     win.setIgnoreMouseEvents(!lastVisualInteractive, { forward: true });
@@ -447,6 +451,7 @@ function createVisualOverlayWindow(monitorIndex = 0): BrowserWindow {
   win.on("closed", () => {
     if (visualOverlayWindow === win) {
       visualOverlayWindow = null;
+      visualOverlayReady = false;
     }
   });
   win.loadURL(viewUrl("visual"));
@@ -1240,7 +1245,9 @@ ipcMain.handle(
     if (!jarvisPowerEnabled) return;
 
     const monitorIndex = typeof opts?.monitorIndex === "number" ? opts.monitorIndex : 0;
-    const interactive = Boolean(opts?.interactive);
+    const prevInteractive = lastVisualInteractive;
+    const interactive =
+      typeof opts?.interactive === "boolean" ? opts.interactive : lastVisualInteractive;
     const monitorChanged = monitorIndex !== lastVisualMonitorIndex;
     lastVisualVisible = true;
     lastVisualMonitorIndex = monitorIndex;
@@ -1251,12 +1258,16 @@ ipcMain.handle(
       return;
     }
 
-    if (!visualOverlayWindow.isVisible() || monitorChanged) {
+    // Reuse already-open visualOverlayWindow cleanly across live streaming updates without flickering
+    if (monitorChanged) {
       positionVisualOverlayWindow(visualOverlayWindow, monitorIndex);
     }
-    visualOverlayWindow.setFocusable(interactive);
-    visualOverlayWindow.setIgnoreMouseEvents(!interactive, { forward: true });
-    if (!visualOverlayWindow.isVisible()) {
+    if (interactive !== prevInteractive) {
+      visualOverlayWindow.setFocusable(interactive);
+      visualOverlayWindow.setIgnoreMouseEvents(!interactive, { forward: true });
+    }
+    if (visualOverlayReady && !visualOverlayWindow.isVisible()) {
+      positionVisualOverlayWindow(visualOverlayWindow, monitorIndex);
       visualOverlayWindow.showInactive();
     }
   }

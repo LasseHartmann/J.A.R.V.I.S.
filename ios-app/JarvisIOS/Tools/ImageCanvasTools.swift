@@ -80,7 +80,13 @@ final class ImageCanvasStore: ObservableObject {
     private var undoStack: [ImageCanvasHistoryEntry] = []
     private var redoStack: [ImageCanvasHistoryEntry] = []
     private var dragSnapshotEntry: ImageCanvasHistoryEntry? = nil
+    private var streamingUndoSnapshot: ImageCanvasHistoryEntry? = nil
+    private var bgRefineTask: Task<Void, Never>? = nil
     private var toastTask: Task<Void, Never>? = nil
+
+    var hasActiveBackgroundRefine: Bool {
+        bgRefineTask != nil
+    }
 
     init() {}
 
@@ -130,6 +136,8 @@ final class ImageCanvasStore: ObservableObject {
         let px = ImageCanvasEngine.pixelSize(of: normalized)
         let encoded = ImageCanvasEngine.encodeHistorySnapshot(normalized)
 
+        cancelBackgroundRefine()
+        streamingUndoSnapshot = nil
         originalSnapshot = encoded
         rasterBaseData = encoded
         let expandedVectors = initialVectorLayers.isEmpty
@@ -559,6 +567,8 @@ final class ImageCanvasStore: ObservableObject {
               let prevBase = ImageCanvasEngine.decodeHistorySnapshot(prevEntry.rasterBaseData) else {
             return false
         }
+        cancelBackgroundRefine()
+        streamingUndoSnapshot = nil
         if let curRaster = rasterBaseData {
             redoStack.append(ImageCanvasHistoryEntry(rasterBaseData: curRaster, vectorLayers: vectorLayers))
             while redoStack.count > ImageCanvasEngine.maxUndoSteps {
@@ -598,6 +608,8 @@ final class ImageCanvasStore: ObservableObject {
               let nextBase = ImageCanvasEngine.decodeHistorySnapshot(nextEntry.rasterBaseData) else {
             return false
         }
+        cancelBackgroundRefine()
+        streamingUndoSnapshot = nil
         if let curRaster = rasterBaseData {
             undoStack.append(ImageCanvasHistoryEntry(rasterBaseData: curRaster, vectorLayers: vectorLayers))
             while undoStack.count > ImageCanvasEngine.maxUndoSteps {
@@ -637,6 +649,8 @@ final class ImageCanvasStore: ObservableObject {
               let origImage = ImageCanvasEngine.decodeHistorySnapshot(origData) else {
             return false
         }
+        cancelBackgroundRefine()
+        streamingUndoSnapshot = nil
         undoStack.removeAll()
         redoStack.removeAll()
         rasterBaseData = origData
@@ -655,6 +669,7 @@ final class ImageCanvasStore: ObservableObject {
         current.vectorLayerCount = 0
         current.vectorLayerIds = []
         current.hasOriginalComparison = false
+        current.streamingStatus = ""
         current.lastSummary = "Reset to original (\(px.width)×\(px.height))"
         session = current
         showStatusToast("Reset to original")
@@ -758,6 +773,8 @@ final class ImageCanvasStore: ObservableObject {
                 hasArchivedSession = true
             }
         }
+        cancelBackgroundRefine()
+        streamingUndoSnapshot = nil
         toastTask?.cancel()
         toastTask = nil
         session = nil
@@ -771,6 +788,209 @@ final class ImageCanvasStore: ObservableObject {
         statusToast = ""
     }
 
+    // MARK: - Live Streaming & Managed Background Pass-2 Refinement
+
+    func setStreamingStatus(_ status: String) {
+        guard var current = session else { return }
+        current.streamingStatus = status
+        session = current
+    }
+
+    func cancelBackgroundRefine() {
+        bgRefineTask?.cancel()
+        bgRefineTask = nil
+        if var current = session, current.streamingStatus == "refining" {
+            current.streamingStatus = ""
+            session = current
+        }
+    }
+
+    func startStreamingEdit(status: String = "scanning") {
+        guard var current = session else { return }
+        cancelBackgroundRefine()
+        let curRasterData: Data
+        if let existing = rasterBaseData, !existing.isEmpty {
+            curRasterData = existing
+        } else {
+            curRasterData = ImageCanvasEngine.encodeHistorySnapshot(current.currentImage) ?? Data()
+        }
+        streamingUndoSnapshot = ImageCanvasHistoryEntry(rasterBaseData: curRasterData, vectorLayers: vectorLayers)
+        current.streamingStatus = status
+        session = current
+    }
+
+    @discardableResult
+    func appendStreamedVectorOps(
+        _ ops: [[String: Any]],
+        defaultBrush: DrawBrush = .marker
+    ) -> Int {
+        guard var current = session, !ops.isEmpty else { return 0 }
+        let curRasterImage: UIImage
+        if let existingData = rasterBaseData, let decoded = ImageCanvasEngine.decodeHistorySnapshot(existingData) {
+            curRasterImage = decoded
+        } else {
+            curRasterImage = ImageCanvasEngine.normalizeWorkingImage(current.currentImage, maxDim: ImageCanvasEngine.maxWorkingDimension)
+            rasterBaseData = ImageCanvasEngine.encodeHistorySnapshot(curRasterImage)
+        }
+
+        let existingIds = Set(vectorLayers.compactMap { ($0["id"] as? String) }.filter { !$0.isEmpty })
+        let expanded = ImageCanvasEngine.expandVectorDrawOperations(
+            ops,
+            existingIds: existingIds,
+            defaultBrush: defaultBrush
+        )
+        guard !expanded.isEmpty else { return 0 }
+
+        if let snap = streamingUndoSnapshot {
+            undoStack.append(snap)
+            while undoStack.count > ImageCanvasEngine.maxUndoSteps {
+                undoStack.removeFirst()
+            }
+            redoStack.removeAll()
+            streamingUndoSnapshot = nil
+        }
+
+        var addedCount = 0
+        for layer in expanded {
+            if vectorLayers.count >= ImageCanvasEngine.maxShapes { break }
+            vectorLayers.append(layer)
+            addedCount += 1
+        }
+        guard addedCount > 0 else { return 0 }
+
+        activeVectorLayers = vectorLayers
+        let origImg: UIImage? = originalSnapshot.flatMap { ImageCanvasEngine.decodeHistorySnapshot($0) }
+        let composited = ImageCanvasEngine.compositeVectorLayers(vectorLayers, onto: curRasterImage, originalImage: origImg)
+        let px = ImageCanvasEngine.pixelSize(of: composited)
+
+        current.currentImage = composited
+        current.imageRevision += 1
+        current.imagePixelWidth = px.width
+        current.imagePixelHeight = px.height
+        current.canUndo = !undoStack.isEmpty
+        current.canRedo = !redoStack.isEmpty
+        current.undoCount = undoStack.count
+        current.redoCount = redoStack.count
+        current.vectorLayerCount = vectorLayers.count
+        current.vectorLayerIds = vectorLayers.compactMap { ($0["id"] as? String) }.filter { !$0.isEmpty }
+        current.hasOriginalComparison = true
+        current.streamingStatus = "drawing"
+        session = current
+        return addedCount
+    }
+
+    func finishStreamingEdit(status: String = "", summary: String? = nil) {
+        streamingUndoSnapshot = nil
+        guard var current = session else { return }
+        current.streamingStatus = status
+        if let summaryText = summary, !summaryText.isEmpty {
+            current.lastSummary = summaryText
+        }
+        session = current
+        if let summaryText = summary, !summaryText.isEmpty {
+            showStatusToast(summaryText)
+        }
+    }
+
+    func launchBackgroundRefine(
+        expectedWindowId: String,
+        operation: @escaping @Sendable () async -> Void
+    ) {
+        guard var current = session, current.windowId == expectedWindowId else { return }
+        bgRefineTask?.cancel()
+        current.streamingStatus = "refining"
+        session = current
+        let task = Task { [weak self] in
+            await operation()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.bgRefineTask = nil
+                if var cur = self.session,
+                   cur.windowId == expectedWindowId,
+                   cur.streamingStatus == "refining" {
+                    cur.streamingStatus = ""
+                    self.session = cur
+                }
+            }
+        }
+        bgRefineTask = task
+    }
+
+    @discardableResult
+    func applyBackgroundVerificationResponse(
+        expectedWindowId: String,
+        rawVerify: String,
+        defaultBrush: DrawBrush = .marker
+    ) -> Int {
+        guard var current = session,
+              current.windowId == expectedWindowId else {
+            return 0
+        }
+        let verdict = ImageCanvasEngine.parseVerificationResponse(rawVerify)
+        if verdict.approved || verdict.patches.isEmpty {
+            current.streamingStatus = ""
+            session = current
+            return 0
+        }
+        guard let curRasterData = rasterBaseData,
+              let baseImg = ImageCanvasEngine.decodeHistorySnapshot(curRasterData) else {
+            current.streamingStatus = ""
+            session = current
+            return 0
+        }
+        let patched = ImageCanvasEngine.applyVectorPatches(
+            to: vectorLayers,
+            patches: verdict.patches,
+            defaultBrush: defaultBrush
+        )
+        guard patched.modifiedCount > 0 else {
+            current.streamingStatus = ""
+            session = current
+            return 0
+        }
+        vectorLayers = patched.layers
+        activeVectorLayers = patched.layers
+        let origImg: UIImage? = originalSnapshot.flatMap { ImageCanvasEngine.decodeHistorySnapshot($0) }
+        let composited = patched.layers.isEmpty
+            ? baseImg
+            : ImageCanvasEngine.compositeVectorLayers(patched.layers, onto: baseImg, originalImage: origImg)
+        let px = ImageCanvasEngine.pixelSize(of: composited)
+
+        current.currentImage = composited
+        current.imageRevision += 1
+        current.imagePixelWidth = px.width
+        current.imagePixelHeight = px.height
+        current.vectorLayerCount = patched.layers.count
+        current.vectorLayerIds = patched.layers.compactMap { ($0["id"] as? String) }.filter { !$0.isEmpty }
+        current.streamingStatus = ""
+        current.lastSummary = "Refined \(patched.modifiedCount) adjustment(s)"
+        session = current
+        showStatusToast(current.lastSummary)
+        return patched.modifiedCount
+    }
+
+    /// Decodes a Sendable JSON array `Data` payload on MainActor and appends streamed vector ops.
+    @discardableResult
+    func appendStreamedVectorOpsJson(
+        _ data: Data,
+        defaultBrush: DrawBrush = .marker
+    ) -> Int {
+        guard let ops = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              !ops.isEmpty else {
+            return 0
+        }
+        return appendStreamedVectorOps(ops, defaultBrush: defaultBrush)
+    }
+
+    /// Decodes a Sendable JSON array `Data` payload on MainActor and applies raster/geometry ops.
+    func applyOperationsJsonData(_ data: Data) {
+        guard let ops = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              !ops.isEmpty else {
+            return
+        }
+        _ = applyOperations(ops)
+    }
+
     /// Restores the last closed floating Image Canvas session with its raster base, editable vector layers, and history intact.
     @discardableResult
     func restoreLastSession() -> ImageCanvasSessionState? {
@@ -778,6 +998,8 @@ final class ImageCanvasStore: ObservableObject {
               let baseImg = ImageCanvasEngine.decodeHistorySnapshot(archived.rasterBaseData) else {
             return nil
         }
+        cancelBackgroundRefine()
+        streamingUndoSnapshot = nil
         originalSnapshot = archived.originalSnapshot
         rasterBaseData = archived.rasterBaseData
         vectorLayers = archived.vectorLayers
@@ -822,7 +1044,8 @@ final class ImageCanvasStore: ObservableObject {
         return restored
     }
 
-    /// Renders the active floating image canvas composited with its vector layers and light coordinate edge ticks for Vision inspection/refinement.
+    /// Renders the active floating image canvas composited with its vector layers and light coordinate edge ticks
+    /// in a single 1024px (quality 0.74) pass for Vision inspection/refinement.
     func renderCurrentCompositeForVision(lightEdgeTicksOnly: Bool = true) -> Data? {
         guard let cur = session else { return nil }
         if !vectorLayers.isEmpty,
@@ -831,11 +1054,23 @@ final class ImageCanvasStore: ObservableObject {
             let resized = ImageCanvasEngine.normalizeWorkingImage(baseImg, maxDim: 1024.0)
             let origImg = originalSnapshot.flatMap { ImageCanvasEngine.decodeHistorySnapshot($0) }
             let composited = ImageCanvasEngine.compositeVectorLayers(vectorLayers, onto: resized, originalImage: origImg)
-            let gridded = ImageCanvasEngine.overlayCalibrationGrid(on: composited, lightEdgeTicksOnly: lightEdgeTicksOnly)
-            return gridded.jpegData(compressionQuality: 0.84)
+            let encoded = ImageCanvasEngine.encodeVisionJpegWithGrid(
+                from: composited,
+                maxDimension: 1024.0,
+                quality: 0.74,
+                drawGrid: true,
+                lightEdgeTicksOnly: lightEdgeTicksOnly
+            )
+            return encoded.isEmpty ? nil : encoded
         }
-        let gridded = ImageCanvasEngine.overlayCalibrationGrid(on: cur.currentImage, lightEdgeTicksOnly: lightEdgeTicksOnly)
-        return gridded.jpegData(compressionQuality: 0.84)
+        let encoded = ImageCanvasEngine.encodeVisionJpegWithGrid(
+            from: cur.currentImage,
+            maxDimension: 1024.0,
+            quality: 0.74,
+            drawGrid: true,
+            lightEdgeTicksOnly: lightEdgeTicksOnly
+        )
+        return encoded.isEmpty ? nil : encoded
     }
 
     /// Serializes active non-destructive vector layers into compact JSON for Vision-guided post-drawing refinement.
@@ -902,7 +1137,26 @@ final class ImageCanvasStore: ObservableObject {
 
     func currentImageJpegForVision() -> Data? {
         guard let image = session?.currentImage else { return nil }
-        return ImageCanvasEngine.encodeForVision(image, maxDim: 1280.0)
+        return ImageCanvasEngine.encodeForVision(image, maxDim: 1024.0, quality: 0.74)
+    }
+
+    /// Single-pass 1024px Vision JPEG + calibration grid directly from the in-memory canvas `UIImage`
+    /// (zero intermediate JPEG encode/decode).
+    func currentImageVisionJpegWithGrid(
+        maxDimension: CGFloat = 1024.0,
+        quality: CGFloat = 0.74,
+        drawGrid: Bool = true,
+        lightEdgeTicksOnly: Bool = false
+    ) -> Data? {
+        guard let image = session?.currentImage else { return nil }
+        let data = ImageCanvasEngine.encodeVisionJpegWithGrid(
+            from: image,
+            maxDimension: maxDimension,
+            quality: quality,
+            drawGrid: drawGrid,
+            lightEdgeTicksOnly: lightEdgeTicksOnly
+        )
+        return data.isEmpty ? nil : data
     }
 
     /// Captures the active foreground `UIWindow` snapshot while temporarily hiding the floating image window
@@ -1101,14 +1355,114 @@ struct CaptureImageWindowTool: JarvisTool {
     }
 }
 
+/// Actor-isolated SSE stream coalescer for `EditImageWindowTool` (45ms flush window, Sendable `Data` batches).
+private actor CanvasStreamOpCoalescer {
+    private let extractor = IncrementalShapeStreamExtractor(maxItems: ImageCanvasEngine.maxOperationsPerCall)
+    private let explicitBrush: String
+    private let minFlushIntervalNs: UInt64 = 45_000_000
+    private var pendingDrawOps: [[String: Any]] = []
+    private var lastFlushNs: UInt64 = 0
+    private var totalOpCount: Int = 0
+    private var drawOpCount: Int = 0
+
+    init(explicitBrush: String) {
+        self.explicitBrush = explicitBrush
+    }
+
+    func ingest(_ delta: String) -> (drawBatchJson: Data?, rasterBatchJson: Data?) {
+        let dicts = extractor.feed(delta)
+        guard !dicts.isEmpty else { return (nil, nil) }
+
+        var rasterOps: [[String: Any]] = []
+        for rawDict in dicts {
+            if totalOpCount >= ImageCanvasEngine.maxOperationsPerCall { break }
+            var op = rawDict
+            if !explicitBrush.isEmpty && op["brush"] == nil && op["brush_style"] == nil {
+                op["brush"] = explicitBrush
+            }
+            totalOpCount += 1
+            if ImageCanvasEngine.isVectorDrawOperation(op) {
+                drawOpCount += 1
+                pendingDrawOps.append(op)
+            } else {
+                rasterOps.append(op)
+            }
+        }
+
+        // If a raster op arrives, flush any preceding draw ops immediately so operation order stays exact
+        if !rasterOps.isEmpty {
+            let drawData = serializeBatch(pendingDrawOps)
+            pendingDrawOps.removeAll()
+            lastFlushNs = DispatchTime.now().uptimeNanoseconds
+            let rasterData = serializeBatch(rasterOps)
+            return (drawData, rasterData)
+        }
+
+        guard !pendingDrawOps.isEmpty else { return (nil, nil) }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if lastFlushNs == 0 || (nowNs &- lastFlushNs) >= minFlushIntervalNs {
+            let drawData = serializeBatch(pendingDrawOps)
+            pendingDrawOps.removeAll()
+            lastFlushNs = nowNs
+            return (drawData, nil)
+        }
+        return (nil, nil)
+    }
+
+    func flushRemaining() -> (pendingDrawJson: Data?, totalCount: Int, drawCount: Int) {
+        let drawData = serializeBatch(pendingDrawOps)
+        pendingDrawOps.removeAll()
+        return (drawData, totalOpCount, drawOpCount)
+    }
+
+    private func serializeBatch(_ ops: [[String: Any]]) -> Data? {
+        guard !ops.isEmpty else { return nil }
+        return try? JSONSerialization.data(withJSONObject: ops)
+    }
+}
+
 /// Edits or draws directly onto the image displayed inside the floating image canvas window,
-/// supporting 25+ direct JSON ops, non-destructive editable vector layers, Calibration-Grid Vision editing
-/// with 2-Pass visual self-verification, AND Gemini native AI generative paint (`op: "ai_paint"` / `mode: "paint"`).
+/// supporting 25+ direct JSON ops, non-destructive editable vector layers, single-pass 1024px Calibration-Grid
+/// Vision streaming with non-blocking Pass-2 visual self-verification, AND Gemini native AI generative paint.
 struct EditImageWindowTool: JarvisTool {
     private let canvasStore: ImageCanvasStore
 
     init(store: ImageCanvasStore) {
         self.canvasStore = store
+    }
+
+    /// Builds the compact v6.3.0 Vision Canvas planner prompt enforcing early `"title"` before `"operations":[...]`,
+    /// integer `0..1000` coordinates only, and omission of redundant defaults.
+    static func buildVisionPlannerPrompt(prompt: String, defaultBrush: DrawBrush) -> String {
+        return """
+        Inspect the attached image and generate compact edit/draw operations to fulfill: "\(prompt)"
+        Reference image has a temporary 10x10 0..1000 calibration grid (100..900 lines & edge ticks) ONLY for coordinate reading — NEVER draw the grid.
+        Default draw brush: \(defaultBrush.rawValue)
+
+        Output STRICTLY compact single-line minified JSON (NO markdown fences, NO prose, NO indentation):
+        {"title":"Short 2-4 word title","operations":[...1 to 48 operation objects...]}
+        CRITICAL COMPACT RULES:
+        - Emit "title" FIRST before "operations":[...].
+        - Use INTEGER 0..1000 coordinates ONLY (e.g. 240, NEVER decimals). Region boxes use [x1,y1,x2,y2].
+        - OMIT redundant default keys (omit smooth:true, opacity:1, rotation:0, fill:false, dashed:false, shadow:false, and NEVER emit delay_ms).
+        - Give every draw shape a concise semantic "id" (e.g. "hat_brim","arrow_1") and keep freehand strokes <= 28 integer [x,y] points.
+        Geometry: {"op":"crop","box":[x1,y1,x2,y2]} | {"op":"crop","aspect":"1:1|16:9|4:3|9:16"} | {"op":"rotate","degrees":90} | {"op":"flip","direction":"horizontal|vertical"} | {"op":"resize","width":800,"height":600} | {"op":"border","width":18,"color":"amber|#RRGGBB"}
+        Tone & Filters: {"op":"brightness","value":0.2} | {"op":"contrast","value":1.3} | {"op":"saturation","value":1.4} | {"op":"warmth","value":0.35} | {"op":"sharpness","value":0.8} | {"op":"auto_enhance"} | {"op":"grayscale"} | {"op":"sepia","intensity":0.85} | {"op":"invert"} | {"op":"blur","radius":10} | {"op":"pixelate","scale":18} | {"op":"posterize","levels":6} | {"op":"vignette","intensity":1.2} | {"op":"sketch","intensity":3.5}
+        Privacy & Focus: {"op":"blur_region","box":[x1,y1,x2,y2],"radius":20} | {"op":"pixelate_region","box":[x1,y1,x2,y2],"scale":18} | {"op":"redact_region","box":[x1,y1,x2,y2],"color":"black"} | {"op":"spotlight_region","box":[x1,y1,x2,y2],"shape":"rect|circle","color":"amber","dim_alpha":0.62}
+        Caption & Non-Destructive Vector Draw (brushes: marker, highlighter, pen, neon, pencil, airbrush, calligraphy):
+        - {"op":"caption","position":"bottom|top","text":"Caption text"}
+        - {"op":"draw","id":"s1","shape":"freehand","points":[[x,y],...],"brush":"\(defaultBrush.rawValue)","color":"amber|cyan|yellow|red|emerald|pink|white|black|navy|#RRGGBB","stroke_width":5}
+        - {"op":"draw","id":"a1","shape":"arrow|line","x1":200,"y1":200,"x2":500,"y2":450,"curve":0.15,"arrow_head":"single|double|hollow|dot","color":"amber","label":"Short"}
+        - {"op":"draw","id":"r1","shape":"rect|rounded_rect","box":[x1,y1,x2,y2],"corner_radius":14,"color":"cyan"}
+        - {"op":"draw","id":"c1","shape":"circle|ellipse","cx":500,"cy":500,"rx":120,"ry":90,"color":"yellow"}
+        - {"op":"draw","id":"cv1","shape":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","color":"cyan","stroke_width":5}
+        - {"op":"draw","id":"co1","shape":"callout","box":[180,120,520,260],"tail":[480,380],"callout_style":"speech|thought","text":"Note","color":"cyan"}
+        - {"op":"draw","id":"p1","shape":"polygon|star","cx":500,"cy":500,"radius":110,"inner_radius":50,"sides":5,"fill":true,"color":"yellow"}
+        - {"op":"draw","id":"b1","shape":"bracket","x1":180,"y1":200,"x2":180,"y2":600,"brace_style":"curly|square","side":"left|right|top|bottom","label":"Group"}
+        - {"op":"draw","id":"ic1","shape":"badge_icon","x":300,"y":240,"radius":24,"icon":"check|cross|warning|star|pin|1..9","color":"emerald"}
+        - {"op":"draw","id":"t1","shape":"text","x":500,"y":120,"text":"Label","font_size":18,"color":"white"}
+        - {"op":"draw","id":"n1","shape":"textbox","x":120,"y":180,"width":360,"title":"Header","text":"Multi-line\\ntext","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","color":"navy|white|amber"}
+        """
     }
 
     let spec = ToolSpec(
@@ -1197,18 +1551,24 @@ struct EditImageWindowTool: JarvisTool {
             return await runAiPaint(prompt: prompt, windowId: activeSession.windowId, ctx: ctx)
         }
 
-        var modelUsed = ""
-        var verifyNote = ""
-
         if operations.isEmpty && !prompt.isEmpty {
             let apiKey = ctx.keychain.getSecret(.geminiApiKey).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !apiKey.isEmpty else {
                 return .fail("Gemini API key is required for Vision-guided image editing. Add it in Settings -> AI Engine.")
             }
-            guard let currentJpeg = await canvasStore.currentImageJpegForVision() else {
+
+            // t=0: Immediately display pulsing "Scanning..." badge in the floating canvas header
+            await canvasStore.startStreamingEdit(status: "scanning")
+
+            // Single-pass 1024px calibration grid JPEG directly from in-memory UIImage (zero double encode/decode)
+            guard let calibratedJpeg = await canvasStore.currentImageVisionJpegWithGrid(
+                maxDimension: 1024.0,
+                quality: 0.74,
+                drawGrid: true
+            ) else {
+                await canvasStore.finishStreamingEdit(status: "")
                 return .fail("Could not encode current canvas image for Vision editing.")
             }
-            let calibratedJpeg = ImageCanvasEngine.overlayCalibrationGridJpeg(currentJpeg)
 
             let route = ModelRouter.route(
                 text: prompt,
@@ -1216,147 +1576,161 @@ struct EditImageWindowTool: JarvisTool {
                 taskKind: .draw,
                 requestedComplexity: complexity
             )
+            let normComplexity = complexity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerModel = route.model.lowercased()
+            let plannerThinking: ThinkingLevel
+            if lowerModel.contains("neon") || (lowerModel.contains("carbon") && normComplexity != "frontier") {
+                plannerThinking = .low
+            } else {
+                plannerThinking = route.thinkingLevel
+            }
+
             let plannerClient = GeminiClient(
                 provider: .gemini,
                 apiKey: apiKey,
                 model: route.model,
-                thinkingLevel: .low
+                thinkingLevel: plannerThinking
             )
 
-            let plannerPrompt = """
-            Inspect the attached image carefully and generate the exact JSON array of image edit/draw operations to fulfill:
-            "\(prompt)"
+            let plannerPrompt = Self.buildVisionPlannerPrompt(prompt: prompt, defaultBrush: defaultBrush)
+            let plannerSystem = "You are J.A.R.V.I.S. Vision Studio Image Editor. Output strictly compact single-line JSON {\"title\":\"...\",\"operations\":[...]} with integer 0..1000 coordinates, omitting redundant defaults and delay_ms, aligned to the temporary calibration grid (never drawing the grid), zero prose and zero markdown fences."
 
-            A temporary translucent 10x10 coordinate calibration grid (lines & edge ticks at 100..900) is overlaid ONLY on this reference image so you can read exact 0..1000 coordinates accurately — NEVER reproduce or draw the calibration grid itself.
-            Default draw brush: \(defaultBrush.rawValue)
-            Coordinate system: 0..1000 normalized (x=0 left to 1000 right, y=0 top to 1000 bottom). Region boxes use [x1,y1,x2,y2].
+            let coalescer = CanvasStreamOpCoalescer(explicitBrush: brushStr.isEmpty ? "" : defaultBrush.rawValue)
+            let storeRef = canvasStore
 
-            Output ONLY compact single-line minified JSON (a JSON array of 1 to 48 operation objects, NO markdown fences, NO prose):
-            Geometry:
-            - {"op":"crop","box":[x1,y1,x2,y2]} OR {"op":"crop","aspect":"1:1|16:9|4:3|9:16"}
-            - {"op":"rotate","degrees":90}
-            - {"op":"flip","direction":"horizontal|vertical"}
-            - {"op":"resize","width":800,"height":600} OR {"op":"resize","scale":0.5}
-            - {"op":"border","width":18,"color":"amber|#RRGGBB"}
-            Tone & Filters:
-            - {"op":"brightness","value":0.2} (-1.0..1.0)
-            - {"op":"contrast","value":1.3} (0.2..3.0)
-            - {"op":"saturation","value":1.4} (0.0..3.0)
-            - {"op":"warmth","value":0.35} (-1.0 cool..1.0 warm)
-            - {"op":"sharpness","value":0.8} (0.0..2.0)
-            - {"op":"auto_enhance"}
-            - {"op":"grayscale"} | {"op":"sepia","intensity":0.85} | {"op":"invert"} | {"op":"blur","radius":10} | {"op":"pixelate","scale":18} | {"op":"posterize","levels":6} | {"op":"vignette","intensity":1.2} | {"op":"sketch","intensity":3.5}
-            Privacy & Focus Regions (align box tightly to the exact visual object!):
-            - {"op":"blur_region","box":[x1,y1,x2,y2],"radius":20}
-            - {"op":"pixelate_region","box":[x1,y1,x2,y2],"scale":18}
-            - {"op":"redact_region","box":[x1,y1,x2,y2],"color":"black","label":""}
-            - {"op":"spotlight_region","box":[x1,y1,x2,y2],"shape":"rect|circle","color":"amber","dim_alpha":0.62}
-            Caption & Non-Destructive Studio Vector Drawing (give every shape a semantic "id", e.g. "top_hat_brim", "arrow_1"):
-            Supported brushes: marker, highlighter, pen, neon, pencil, airbrush, calligraphy.
-            Optional styling: "opacity":0.05..1.0, "rotation":degrees, "fill_gradient":["#hex1","#hex2"], "gradient_type":"linear|radial", "shadow":true|false.
-            - {"op":"caption","position":"bottom|top","text":"Caption text","subtitle":""}
-            - {"op":"draw","id":"stroke_1","shape":"freehand","points":[[x,y],...],"brush":"\(defaultBrush.rawValue)","color":"amber|cyan|yellow|red|emerald|pink|white|black|navy|#RRGGBB","stroke_width":5}
-            - {"op":"draw","id":"arrow_1","shape":"arrow|line","x1":200,"y1":200,"x2":500,"y2":450,"curve":0.15,"arrow_head":"single|double|hollow|dot","brush":"\(defaultBrush.rawValue)","color":"amber","label":"Short label"}
-            - {"op":"draw","id":"box_1","shape":"rect|rounded_rect","box":[x1,y1,x2,y2],"corner_radius":14,"fill":false,"brush":"\(defaultBrush.rawValue)","color":"cyan","label":""}
-            - {"op":"draw","id":"ring_1","shape":"circle|ellipse","cx":500,"cy":500,"rx":120,"ry":90,"fill":false,"brush":"\(defaultBrush.rawValue)","color":"yellow","label":""}
-            - {"op":"draw","id":"curve_1","shape":"svg_path","svg_path":"M 200 600 Q 350 450 500 600","brush":"\(defaultBrush.rawValue)","color":"cyan","stroke_width":5}
-            - {"op":"draw","id":"callout_1","shape":"callout","box":[180,120,520,260],"tail":[480,380],"callout_style":"speech|thought","text":"Callout note","color":"cyan"}
-            - {"op":"draw","id":"poly_1","shape":"polygon|star","cx":500,"cy":500,"radius":110,"inner_radius":50,"sides":5,"fill":true,"color":"yellow"}
-            - {"op":"draw","id":"brace_1","shape":"bracket","x1":180,"y1":200,"x2":180,"y2":600,"brace_style":"curly|square","side":"left|right|top|bottom","label":"Group"}
-            - {"op":"draw","id":"step_1","shape":"badge_icon","x":300,"y":240,"radius":24,"icon":"check|cross|warning|star|pin|1..9","color":"emerald"}
-            - {"op":"draw","id":"lbl_1","shape":"text","x":500,"y":120,"text":"Label","badge":true,"font_size":18,"color":"white"}
-            - {"op":"draw","id":"note_1","shape":"textbox","x":120,"y":180,"width":360,"title":"Header","text":"Multi-line\\nwrapped text","box_style":"glass|paper|sticky|transparent|outline","align":"left|center|right","color":"navy|white|amber"}
-            Keep every freehand stroke <= 32 points.
-            """
-
-            let plannerSystem = "You are J.A.R.V.I.S. Vision Studio Image Editor. Inspect the attached image with its temporary 0..1000 calibration grid (never drawing the grid itself) and output strictly a single-line minified JSON array of 1-48 valid edit/draw operation objects aligned precisely to 0..1000 coordinates. Zero commentary, zero markdown fences."
-
-            do {
-                let rawJson = try await plannerClient.generateDeepResponse(
-                    prompt: plannerPrompt,
-                    imageJpeg: calibratedJpeg,
-                    systemInstruction: plannerSystem,
-                    maxOutputTokens: 8192,
-                    responseMimeType: "application/json"
-                )
-                operations = ImageCanvasEngine.parseOperationsJson(rawJson)
-                guard !operations.isEmpty else {
-                    return .fail("Vision image editor did not produce valid operations for '\(prompt)'.")
+            let rawJson = await plannerClient.analyzeImageStream(
+                jpegData: calibratedJpeg,
+                prompt: plannerPrompt,
+                systemInstruction: plannerSystem,
+                modelOverride: route.model,
+                thinkingLevelOverride: plannerThinking,
+                maxOutputTokens: 8192,
+                responseMimeType: "application/json"
+            ) { delta in
+                let batches = await coalescer.ingest(delta)
+                if let drawData = batches.drawBatchJson {
+                    _ = await storeRef.appendStreamedVectorOpsJson(drawData, defaultBrush: defaultBrush)
                 }
-                modelUsed = route.model
-
-                // Phase 1: 2-Pass Visual Self-Verification for generated draw operations
-                let drawOps = operations.filter { ImageCanvasEngine.isVectorDrawOperation($0) }
-                let nonDrawOps = operations.filter { !ImageCanvasEngine.isVectorDrawOperation($0) }
-                if !drawOps.isEmpty,
-                   ImageCanvasEngine.shouldVerifyDrawing(
-                       prompt: prompt,
-                       complexity: complexity,
-                       verifyParam: verifyParam,
-                       routeTier: route.tier,
-                       shapeCount: drawOps.count
-                   ) {
-                    var previewBase = activeSession.currentImage
-                    if !nonDrawOps.isEmpty {
-                        previewBase = ImageCanvasEngine.applyOperations(nonDrawOps, to: previewBase).image
-                    }
-                    let expandedDrawOps = ImageCanvasEngine.expandVectorDrawOperations(drawOps, existingIds: [], defaultBrush: defaultBrush)
-                    if let previewJpeg = ImageCanvasEngine.renderVectorLayersForVerification(expandedDrawOps, onto: previewBase) {
-                        let shapeSummary: String = expandedDrawOps.prefix(48).map { (d: [String: Any]) -> String in
-                            let sid = ImageCanvasEngine.firstString(in: d, keys: ["id"])
-                            let stype = ImageCanvasEngine.firstString(in: d, keys: ["shape", "type"])
-                            let b = ImageCanvasEngine.vectorLayerBoundingBox01(d)
-                            let x1i = Int((Double(b.minX) * 1000.0).rounded())
-                            let y1i = Int((Double(b.minY) * 1000.0).rounded())
-                            let x2i = Int((Double(b.maxX) * 1000.0).rounded())
-                            let y2i = Int((Double(b.maxY) * 1000.0).rounded())
-                            return "{\"id\":\"\(sid)\",\"shape\":\"\(stype)\",\"box\":[\(x1i),\(y1i),\(x2i),\(y2i)]}"
-                        }.joined(separator: ",")
-
-                        let verifierClient = GeminiClient(
-                            provider: .gemini,
-                            apiKey: apiKey,
-                            model: GeminiModel.hydrogen.rawValue,
-                            thinkingLevel: .low
-                        )
-                        let verifyPrompt = """
-                        Inspect this Pass-1 canvas preview (with light 100..900 edge ticks ONLY for coordinate reference) against the user's request:
-                        "\(prompt)"
-                        Drawn vector layers: [\(shapeSummary)]
-                        Check alignment, overlaps, clipping, and text legibility.
-                        If clean and accurate, return strictly: {"ok":true}
-                        Otherwise return strictly compact JSON:
-                        {"ok":false,"issues":"brief note","patches":[{"action":"move","shape_id":"...","dx":0,"dy":-40},{"action":"restyle","shape_id":"...","color":"cyan"},{"action":"delete","shape_id":"..."},{"action":"add","shape":{...}}]}
-                        Or {"ok":false,"replace_all":[...full draw operations array...]}.
-                        """
-                        let verifySystem = "You are J.A.R.V.I.S. Visual QA Verifier. Output strictly compact JSON only."
-                        if let rawVerify = try? await verifierClient.generateDeepResponse(
-                            prompt: verifyPrompt,
-                            imageJpeg: previewJpeg,
-                            systemInstruction: verifySystem,
-                            maxOutputTokens: 4096,
-                            responseMimeType: "application/json"
-                        ) {
-                            let verdict = ImageCanvasEngine.parseVerificationResponse(rawVerify)
-                            if verdict.approved {
-                                verifyNote = " [verified ok]"
-                            } else if !verdict.patches.isEmpty {
-                                let patched = ImageCanvasEngine.applyVectorPatches(
-                                    to: expandedDrawOps,
-                                    patches: verdict.patches,
-                                    defaultBrush: defaultBrush
-                                )
-                                if patched.modifiedCount > 0 {
-                                    operations = nonDrawOps + patched.layers
-                                    verifyNote = " [refined \(patched.modifiedCount) adjustment(s)]"
-                                }
-                            }
-                        }
-                    }
+                if let rasterData = batches.rasterBatchJson {
+                    await storeRef.applyOperationsJsonData(rasterData)
                 }
-            } catch {
-                return .fail("Vision image editing failed: \(error.localizedDescription)")
             }
+
+            let remaining = await coalescer.flushRemaining()
+            if let tailDrawData = remaining.pendingDrawJson {
+                _ = await canvasStore.appendStreamedVectorOpsJson(tailDrawData, defaultBrush: defaultBrush)
+            }
+
+            var appliedTotalCount = remaining.totalCount
+            var appliedDrawCount = remaining.drawCount
+
+            // Fallback safety net if model returned a single non-array object or non-standard JSON
+            if appliedTotalCount == 0 && !rawJson.isEmpty {
+                var parsedFallback = ImageCanvasEngine.parseOperationsJson(rawJson)
+                if !brushStr.isEmpty {
+                    parsedFallback = parsedFallback.map { (op: [String: Any]) -> [String: Any] in
+                        var copy = op
+                        if copy["brush"] == nil && copy["brush_style"] == nil {
+                            copy["brush"] = defaultBrush.rawValue
+                        }
+                        return copy
+                    }
+                }
+                if !parsedFallback.isEmpty,
+                   let fallbackOut = await canvasStore.applyOperations(
+                       parsedFallback,
+                       summaryOverride: "Vision edit (\(parsedFallback.count) ops via \(route.model))"
+                   ) {
+                    appliedTotalCount = fallbackOut.applied.count
+                    appliedDrawCount = parsedFallback.filter { ImageCanvasEngine.isVectorDrawOperation($0) }.count
+                }
+            }
+
+            guard appliedTotalCount > 0 else {
+                await canvasStore.finishStreamingEdit(status: "")
+                return .fail("Vision image editor did not produce valid operations for '\(prompt)'.")
+            }
+
+            var streamVerifyNote = ""
+            let windowId = activeSession.windowId
+            if appliedDrawCount > 0,
+               ImageCanvasEngine.shouldVerifyDrawing(
+                   prompt: prompt,
+                   complexity: complexity,
+                   verifyParam: verifyParam,
+                   routeTier: route.tier,
+                   shapeCount: appliedDrawCount
+               ) {
+                let pass1Prompt = prompt
+                let pass1ApiKey = apiKey
+                let pass1Brush = defaultBrush
+                await canvasStore.finishStreamingEdit(
+                    status: "refining",
+                    summary: "Vision edit (\(appliedTotalCount) ops via \(route.model))"
+                )
+                await canvasStore.launchBackgroundRefine(expectedWindowId: windowId) {
+                    guard !Task.isCancelled else { return }
+                    guard let previewJpeg = await storeRef.renderCurrentCompositeForVision(lightEdgeTicksOnly: true) else {
+                        return
+                    }
+                    let layersJson = await storeRef.currentVectorLayersJson()
+                    let verifierClient = GeminiClient(
+                        provider: .gemini,
+                        apiKey: pass1ApiKey,
+                        model: GeminiModel.hydrogen.rawValue,
+                        thinkingLevel: .low
+                    )
+                    let verifyPrompt = """
+                    Inspect this Pass-1 canvas preview (with light 100..900 edge ticks ONLY for coordinate reference) against:
+                    "\(pass1Prompt)"
+                    Drawn vector layers: \(layersJson)
+                    Check alignment, overlaps, clipping, and text legibility.
+                    If clean and accurate, return strictly: {"ok":true}
+                    Otherwise return compact integer 0..1000 JSON:
+                    {"ok":false,"issues":"brief note","patches":[{"action":"move","shape_id":"...","dx":0,"dy":-40},{"action":"restyle","shape_id":"...","color":"cyan"},{"action":"delete","shape_id":"..."},{"action":"add","shape":{...}}]}
+                    Or {"ok":false,"replace_all":[...full draw operations array...]}.
+                    """
+                    let verifySystem = "You are J.A.R.V.I.S. Visual QA Verifier. Output strictly compact JSON only."
+                    guard !Task.isCancelled else { return }
+                    guard let rawVerify = try? await verifierClient.generateDeepResponse(
+                        prompt: verifyPrompt,
+                        imageJpeg: previewJpeg,
+                        systemInstruction: verifySystem,
+                        maxOutputTokens: 4096,
+                        responseMimeType: "application/json"
+                    ), !Task.isCancelled else {
+                        return
+                    }
+                    _ = await storeRef.applyBackgroundVerificationResponse(
+                        expectedWindowId: windowId,
+                        rawVerify: rawVerify,
+                        defaultBrush: pass1Brush
+                    )
+                }
+                streamVerifyNote = " [refining in background]"
+            } else {
+                await canvasStore.finishStreamingEdit(
+                    status: "",
+                    summary: "Vision edit (\(appliedTotalCount) ops via \(route.model))"
+                )
+            }
+
+            let updatedSession = await canvasStore.session
+            let w = updatedSession?.imagePixelWidth ?? activeSession.imagePixelWidth
+            let h = updatedSession?.imagePixelHeight ?? activeSession.imagePixelHeight
+            let undoDepth = updatedSession?.undoCount ?? 0
+            let layerIds = updatedSession?.vectorLayerIds ?? []
+            let idsNote: String
+            if layerIds.isEmpty {
+                idsNote = ""
+            } else {
+                let shown = layerIds.prefix(12).joined(separator: ", ")
+                let more = layerIds.count > 12 ? ", +\(layerIds.count - 12) more" : ""
+                idsNote = ", shape_ids=[\(shown)\(more)]"
+            }
+            return .ok(
+                "Applied \(appliedTotalCount) streamed operation(s) via \(route.model) (1024px grid)\(streamVerifyNote) to window '\(windowId)' (\(w)×\(h), undo_steps=\(undoDepth)\(idsNote))."
+            )
         }
 
         guard !operations.isEmpty else {
@@ -1374,11 +1748,7 @@ struct EditImageWindowTool: JarvisTool {
             }
         }
 
-        let summaryOverride: String? = modelUsed.isEmpty
-            ? nil
-            : "Vision edit (\(operations.count) ops via \(modelUsed))"
-
-        guard let outcome = await canvasStore.applyOperations(operations, summaryOverride: summaryOverride) else {
+        guard let outcome = await canvasStore.applyOperations(operations) else {
             return .fail("No active floating image window to edit.")
         }
         guard !outcome.applied.isEmpty else {
@@ -1397,10 +1767,9 @@ struct EditImageWindowTool: JarvisTool {
             let more = layerIds.count > 12 ? ", +\(layerIds.count - 12) more" : ""
             idsNote = ", shape_ids=[\(shown)\(more)]"
         }
-        let viaNote = modelUsed.isEmpty ? "" : " via \(modelUsed)"
         let skippedNote = outcome.skipped.isEmpty ? "" : "; skipped: \(outcome.skipped.joined(separator: ", "))"
         return .ok(
-            "Applied \(outcome.applied.count) operation(s) [\(outcome.applied.joined(separator: ", "))]\(viaNote)\(verifyNote) to window '\(activeSession.windowId)' (\(outcome.width)×\(outcome.height), undo_steps=\(undoDepth)\(idsNote))\(skippedNote)."
+            "Applied \(outcome.applied.count) operation(s) [\(outcome.applied.joined(separator: ", "))] to window '\(activeSession.windowId)' (\(outcome.width)×\(outcome.height), undo_steps=\(undoDepth)\(idsNote))\(skippedNote)."
         )
     }
 

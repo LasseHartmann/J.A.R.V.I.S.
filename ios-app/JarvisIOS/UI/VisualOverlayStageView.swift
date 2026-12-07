@@ -273,6 +273,7 @@ struct VisualOverlayStageView: View {
         let primary = sceneItems.last ?? sceneItems[0]
         let accent = VisualAccentPalette.resolve(name: primary.accentColor, theme: theme)
         let modelBadge = VisualModelBadge.shortLabel(for: primary.modelUsed)
+        let activeStreamingStatus = sceneItems.last(where: { !$0.streamingStatus.isEmpty })?.streamingStatus ?? primary.streamingStatus
         let headerKindLabel = primary.kind == .project ? "SCENE PROJECTION" : "SCREEN MARKER"
         let imgWidth = Double(uiImage.size.width)
         let imgHeight = max(1.0, Double(uiImage.size.height))
@@ -296,6 +297,10 @@ struct VisualOverlayStageView: View {
 
                     if !modelBadge.isEmpty {
                         ModelBadgePill(label: modelBadge, accent: accent)
+                    }
+
+                    if !activeStreamingStatus.isEmpty {
+                        StarkStreamingStatusBadge(status: activeStreamingStatus, accent: accent)
                     }
 
                     if !primary.title.isEmpty {
@@ -426,6 +431,7 @@ struct VisualOverlayStageView: View {
         let primary = sceneItems.last ?? sceneItems[0]
         let accent = VisualAccentPalette.resolve(name: primary.accentColor, theme: theme)
         let modelBadge = VisualModelBadge.shortLabel(for: primary.modelUsed)
+        let activeStreamingStatus = sceneItems.last(where: { !$0.streamingStatus.isEmpty })?.streamingStatus ?? primary.streamingStatus
         let defaultKindName = primary.kind == .project ? "Projection" : "Marker"
         let pillTitle = primary.title.isEmpty ? defaultKindName : primary.title
 
@@ -498,6 +504,10 @@ struct VisualOverlayStageView: View {
 
                         if !modelBadge.isEmpty {
                             ModelBadgePill(label: modelBadge, accent: accent)
+                        }
+
+                        if !activeStreamingStatus.isEmpty {
+                            StarkStreamingStatusBadge(status: activeStreamingStatus, accent: accent)
                         }
 
                         Text(pillTitle)
@@ -822,6 +832,72 @@ private struct ModelBadgePill: View {
             .padding(.vertical, 2)
             .background(accent.opacity(0.16), in: Capsule())
             .overlay(Capsule().stroke(accent.opacity(0.40), lineWidth: 0.8))
+    }
+}
+
+/// Pulsing Stark HUD status badge ("Scanning…" / "Drawing…" / "Refining…") shared across
+/// screen marker pills and the floating Image Canvas header.
+struct StarkStreamingStatusBadge: View {
+    let status: String
+    let accent: Color
+
+    @State private var isPulsing: Bool = false
+
+    static func displayLabel(for status: String) -> String {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "scanning": return "Scanning…"
+        case "drawing": return "Drawing…"
+        case "refining": return "Refining…"
+        default: return ""
+        }
+    }
+
+    private var labelText: String {
+        Self.displayLabel(for: status)
+    }
+
+    private var badgeColor: Color {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "scanning": return Color(red: 0.320, green: 0.840, blue: 0.990)
+        case "refining": return Color(red: 0.204, green: 0.827, blue: 0.600)
+        default: return accent
+        }
+    }
+
+    var body: some View {
+        if !labelText.isEmpty {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(badgeColor)
+                    .frame(width: 6, height: 6)
+                    .scaleEffect(isPulsing ? 1.25 : 0.72)
+                    .opacity(isPulsing ? 1.0 : 0.40)
+                    .shadow(color: badgeColor.opacity(0.85), radius: 3)
+
+                Text(labelText)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .tracking(0.5)
+                    .foregroundStyle(badgeColor)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(badgeColor.opacity(0.14), in: Capsule())
+            .overlay(Capsule().stroke(badgeColor.opacity(0.48), lineWidth: 0.8))
+            .onAppear {
+                isPulsing = false
+                withAnimation(.easeInOut(duration: 0.72).repeatForever(autoreverses: true)) {
+                    isPulsing = true
+                }
+            }
+            .onChange(of: status) { _, _ in
+                isPulsing = false
+                withAnimation(.easeInOut(duration: 0.72).repeatForever(autoreverses: true)) {
+                    isPulsing = true
+                }
+            }
+            .accessibilityLabel(labelText)
+        }
     }
 }
 
@@ -1205,9 +1281,14 @@ private struct DrawAnnotationOverlay: View {
         ZStack(alignment: .topLeading) {
             if canvasSize.width > 1.0 && canvasSize.height > 1.0 {
                 ForEach(indexed) { (row: IndexedDrawShape) in
-                    let delaySec: Double = row.shape.delayMs > 0
-                        ? (Double(row.shape.delayMs) / 1000.0)
-                        : min(1.2, Double(row.index) * 0.09)
+                    let delaySec: Double
+                    if row.shape.delayMs > 0 {
+                        delaySec = Double(row.shape.delayMs) / 1000.0
+                    } else if !item.streamingStatus.isEmpty {
+                        delaySec = 0.0
+                    } else {
+                        delaySec = min(1.2, Double(row.index) * 0.09)
+                    }
                     let linearT = max(0.0, min(1.0, (ageSec - delaySec) / 0.50))
                     let inv = 1.0 - linearT
                     let reveal = 1.0 - (inv * inv * inv)

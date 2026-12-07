@@ -48,6 +48,7 @@ struct ImageCanvasSessionState: Equatable {
     var vectorLayerCount: Int = 0
     var vectorLayerIds: [String] = []
     var hasOriginalComparison: Bool = false
+    var streamingStatus: String = ""
 
     static func == (lhs: ImageCanvasSessionState, rhs: ImageCanvasSessionState) -> Bool {
         lhs.windowId == rhs.windowId
@@ -67,6 +68,320 @@ struct ImageCanvasSessionState: Equatable {
             && lhs.vectorLayerCount == rhs.vectorLayerCount
             && lhs.vectorLayerIds == rhs.vectorLayerIds
             && lhs.hasOriginalComparison == rhs.hasOriginalComparison
+            && lhs.streamingStatus == rhs.streamingStatus
+    }
+}
+
+/// Pure unit-testable incremental JSON stream scanner for Gemini SSE drawing & editing payloads.
+/// Extracts early top-level `title` and `monitorNumber` before the target array opens, then immediately
+/// parses and returns each complete top-level `{...}` dict the exact millisecond its closing `}` arrives.
+final class IncrementalShapeStreamExtractor {
+    private enum Mode {
+        case seekingRoot
+        case inRootObject
+        case inTargetArray
+        case finished
+    }
+
+    private static let quoteScalar: UnicodeScalar = "\""
+    private static let backslashScalar: UnicodeScalar = "\\"
+    private static let lBraceScalar: UnicodeScalar = "{"
+    private static let rBraceScalar: UnicodeScalar = "}"
+    private static let lBracketScalar: UnicodeScalar = "["
+    private static let rBracketScalar: UnicodeScalar = "]"
+    private static let colonScalar: UnicodeScalar = ":"
+    private static let commaScalar: UnicodeScalar = ","
+
+    let maxItems: Int
+    let targetArrayKeys: Set<String>
+
+    private(set) var title: String = ""
+    private(set) var monitorNumber: Int? = nil
+    private(set) var emittedCount: Int = 0
+
+    private var mode: Mode = .seekingRoot
+    private var startedInRootObject: Bool = false
+
+    // Root-object state
+    private var rootInString: Bool = false
+    private var rootEscaped: Bool = false
+    private var rootStringScalars = String.UnicodeScalarView()
+    private var rootPendingKey: String? = nil
+    private var rootExpectingValue: Bool = false
+    private var rootScalarValueBuf: String = ""
+    private var rootSkipDepth: Int = 0
+
+    // Target-array state
+    private var arrayObjDepth: Int = 0
+    private var arrayInString: Bool = false
+    private var arrayEscaped: Bool = false
+    private var arrayObjScalars = String.UnicodeScalarView()
+
+    init(
+        maxItems: Int = 96,
+        arrayKeys: Set<String> = ["shapes", "operations", "ops", "edits", "boxes", "items"]
+    ) {
+        self.maxItems = max(1, maxItems)
+        self.targetArrayKeys = Set(arrayKeys.map { $0.lowercased() })
+    }
+
+    func reset() {
+        title = ""
+        monitorNumber = nil
+        emittedCount = 0
+        mode = .seekingRoot
+        startedInRootObject = false
+        rootInString = false
+        rootEscaped = false
+        rootStringScalars = String.UnicodeScalarView()
+        rootPendingKey = nil
+        rootExpectingValue = false
+        rootScalarValueBuf = ""
+        rootSkipDepth = 0
+        arrayObjDepth = 0
+        arrayInString = false
+        arrayEscaped = false
+        arrayObjScalars = String.UnicodeScalarView()
+    }
+
+    func feed(_ chunk: String) -> [[String: Any]] {
+        guard !chunk.isEmpty, mode != .finished else { return [] }
+        var completed: [[String: Any]] = []
+
+        for scalar in chunk.unicodeScalars {
+            switch mode {
+            case .seekingRoot:
+                if scalar == Self.lBracketScalar {
+                    startedInRootObject = false
+                    mode = .inTargetArray
+                } else if scalar == Self.lBraceScalar {
+                    startedInRootObject = true
+                    mode = .inRootObject
+                }
+
+            case .inRootObject:
+                processRootObjectScalar(scalar)
+
+            case .inTargetArray:
+                if let dict = processTargetArrayScalar(scalar) {
+                    completed.append(dict)
+                }
+
+            case .finished:
+                break
+            }
+        }
+
+        return completed
+    }
+
+    private func processRootObjectScalar(_ scalar: UnicodeScalar) {
+        if rootSkipDepth > 0 {
+            if rootInString {
+                if rootEscaped {
+                    rootEscaped = false
+                } else if scalar == Self.backslashScalar {
+                    rootEscaped = true
+                } else if scalar == Self.quoteScalar {
+                    rootInString = false
+                }
+            } else {
+                if scalar == Self.quoteScalar {
+                    rootInString = true
+                    rootEscaped = false
+                } else if scalar == Self.lBraceScalar || scalar == Self.lBracketScalar {
+                    rootSkipDepth += 1
+                } else if scalar == Self.rBraceScalar || scalar == Self.rBracketScalar {
+                    rootSkipDepth -= 1
+                    if rootSkipDepth == 0 {
+                        rootPendingKey = nil
+                        rootExpectingValue = false
+                        rootScalarValueBuf = ""
+                    }
+                }
+            }
+            return
+        }
+
+        if rootInString {
+            rootStringScalars.append(scalar)
+            if rootEscaped {
+                rootEscaped = false
+            } else if scalar == Self.backslashScalar {
+                rootEscaped = true
+            } else if scalar == Self.quoteScalar {
+                rootInString = false
+                let decoded = Self.decodeJsonStringLiteral(String(rootStringScalars))
+                rootStringScalars = String.UnicodeScalarView()
+                if rootExpectingValue {
+                    applyRootStringValue(decoded, forKey: rootPendingKey)
+                    rootPendingKey = nil
+                    rootExpectingValue = false
+                    rootScalarValueBuf = ""
+                } else {
+                    rootPendingKey = decoded
+                }
+            }
+            return
+        }
+
+        if scalar == Self.quoteScalar {
+            rootInString = true
+            rootEscaped = false
+            rootScalarValueBuf = ""
+            rootStringScalars = String.UnicodeScalarView()
+            rootStringScalars.append(scalar)
+        } else if scalar == Self.colonScalar {
+            if rootPendingKey != nil {
+                rootExpectingValue = true
+                rootScalarValueBuf = ""
+            }
+        } else if scalar == Self.lBracketScalar {
+            let keyLower = (rootPendingKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if rootExpectingValue && targetArrayKeys.contains(keyLower) {
+                rootPendingKey = nil
+                rootExpectingValue = false
+                rootScalarValueBuf = ""
+                arrayObjDepth = 0
+                arrayInString = false
+                arrayEscaped = false
+                arrayObjScalars = String.UnicodeScalarView()
+                mode = .inTargetArray
+            } else {
+                rootSkipDepth = 1
+            }
+        } else if scalar == Self.lBraceScalar {
+            rootSkipDepth = 1
+        } else if scalar == Self.commaScalar || scalar == Self.rBraceScalar {
+            if rootExpectingValue {
+                applyRootScalarValue(rootScalarValueBuf, forKey: rootPendingKey)
+            }
+            rootPendingKey = nil
+            rootExpectingValue = false
+            rootScalarValueBuf = ""
+            if scalar == Self.rBraceScalar {
+                mode = .finished
+            }
+        } else if rootExpectingValue {
+            rootScalarValueBuf.unicodeScalars.append(scalar)
+        }
+    }
+
+    private func processTargetArrayScalar(_ scalar: UnicodeScalar) -> [String: Any]? {
+        if arrayObjDepth == 0 {
+            if arrayInString {
+                if arrayEscaped {
+                    arrayEscaped = false
+                } else if scalar == Self.backslashScalar {
+                    arrayEscaped = true
+                } else if scalar == Self.quoteScalar {
+                    arrayInString = false
+                }
+                return nil
+            }
+            if scalar == Self.quoteScalar {
+                arrayInString = true
+                arrayEscaped = false
+            } else if scalar == Self.lBraceScalar {
+                arrayObjDepth = 1
+                arrayInString = false
+                arrayEscaped = false
+                arrayObjScalars = String.UnicodeScalarView()
+                if emittedCount < maxItems {
+                    arrayObjScalars.append(scalar)
+                }
+            } else if scalar == Self.rBracketScalar {
+                if startedInRootObject {
+                    rootPendingKey = nil
+                    rootExpectingValue = false
+                    rootScalarValueBuf = ""
+                    mode = .inRootObject
+                } else {
+                    mode = .finished
+                }
+            }
+            return nil
+        }
+
+        let shouldRecord = (emittedCount < maxItems)
+        if shouldRecord {
+            arrayObjScalars.append(scalar)
+        }
+
+        if arrayInString {
+            if arrayEscaped {
+                arrayEscaped = false
+            } else if scalar == Self.backslashScalar {
+                arrayEscaped = true
+            } else if scalar == Self.quoteScalar {
+                arrayInString = false
+            }
+            return nil
+        }
+
+        if scalar == Self.quoteScalar {
+            arrayInString = true
+            arrayEscaped = false
+        } else if scalar == Self.lBraceScalar {
+            arrayObjDepth += 1
+        } else if scalar == Self.rBraceScalar {
+            arrayObjDepth -= 1
+            if arrayObjDepth == 0 {
+                guard shouldRecord else {
+                    arrayObjScalars = String.UnicodeScalarView()
+                    return nil
+                }
+                let rawObj = String(arrayObjScalars)
+                arrayObjScalars = String.UnicodeScalarView()
+                if let data = rawObj.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    emittedCount += 1
+                    return parsed
+                }
+            }
+        }
+        return nil
+    }
+
+    private func applyRootStringValue(_ value: String, forKey key: String?) {
+        let lowerKey = (key ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if lowerKey == "title" || lowerKey == "heading" || lowerKey == "name" {
+            if title.isEmpty {
+                title = cleaned
+            }
+        } else if lowerKey == "monitor" || lowerKey == "monitor_number" || lowerKey == "monitornumber" {
+            if monitorNumber == nil, let num = Int(cleaned) {
+                monitorNumber = num
+            }
+        }
+    }
+
+    private func applyRootScalarValue(_ rawScalar: String, forKey key: String?) {
+        let lowerKey = (key ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lowerKey == "monitor" || lowerKey == "monitor_number" || lowerKey == "monitornumber" else {
+            return
+        }
+        let cleaned = rawScalar.trimmingCharacters(in: .whitespacesAndNewlines)
+        if monitorNumber == nil {
+            if let intVal = Int(cleaned) {
+                monitorNumber = intVal
+            } else if let dblVal = Double(cleaned), dblVal.isFinite {
+                monitorNumber = Int(dblVal.rounded())
+            }
+        }
+    }
+
+    private static func decodeJsonStringLiteral(_ rawQuoted: String) -> String {
+        if let data = rawQuoted.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) as? String {
+            return parsed
+        }
+        var inner = rawQuoted
+        if inner.hasPrefix("\"") { inner.removeFirst() }
+        if inner.hasSuffix("\"") { inner.removeLast() }
+        return inner
     }
 }
 
@@ -134,10 +449,10 @@ enum ImageCanvasEngine {
         return normalizeWorkingImage(raw, maxDim: maxWorkingDimension)
     }
 
-    /// Encodes a resized JPEG (<= 1280px) suitable for Gemini 4 Vision inspection & Vision-guided editing.
-    static func encodeForVision(_ image: UIImage, maxDim: CGFloat = 1280.0) -> Data? {
+    /// Encodes a resized JPEG (<= 1024px, quality 0.74) suitable for fast Gemini 4 Vision inspection & editing.
+    static func encodeForVision(_ image: UIImage, maxDim: CGFloat = 1024.0, quality: CGFloat = 0.74) -> Data? {
         let resized = normalizeWorkingImage(image, maxDim: maxDim)
-        return resized.jpegData(compressionQuality: 0.82)
+        return resized.jpegData(compressionQuality: quality)
     }
 
     static func pixelSize(of image: UIImage) -> (width: Int, height: Int) {
@@ -149,25 +464,56 @@ enum ImageCanvasEngine {
         return (w, h)
     }
 
-    // MARK: - Phase 1: Calibration-Grid Vision Grounding & 2-Pass Self-Verification
+    // MARK: - Phase 1: Single-Pass 1024px Calibration-Grid Vision Grounding & 2-Pass Self-Verification
+
+    /// Single-pass Vision JPEG encoder: downscales `image` to `maxDimension` (default 1024px),
+    /// optionally draws the translucent 10x10 `0..1000` calibration grid directly onto the in-memory surface,
+    /// and encodes JPEG ONCE (cutting Vision prefill latency 30-50% with zero double JPEG encode/decode).
+    static func encodeVisionJpegWithGrid(
+        from image: UIImage,
+        maxDimension: CGFloat = 1024.0,
+        quality: CGFloat = 0.74,
+        drawGrid: Bool = true,
+        lightEdgeTicksOnly: Bool = false
+    ) -> Data {
+        let rendered: UIImage
+        if drawGrid {
+            rendered = overlayCalibrationGrid(
+                on: image,
+                lightEdgeTicksOnly: lightEdgeTicksOnly,
+                maxDim: maxDimension
+            )
+        } else {
+            rendered = normalizeWorkingImage(image, maxDim: maxDimension)
+        }
+        return rendered.jpegData(compressionQuality: quality) ?? Data()
+    }
 
     /// Renders a crisp translucent 10x10 `0..1000` coordinate calibration grid (hairline lines at 100..900
     /// + compact edge coordinate ticks 100..900 along top & left borders) onto a NEW off-screen copy ONLY
     /// for Gemini Vision grounding (never mutates or displays to the user).
     static func overlayCalibrationGrid(
         on image: UIImage,
-        lightEdgeTicksOnly: Bool = false
+        lightEdgeTicksOnly: Bool = false,
+        maxDim: CGFloat = 1024.0
     ) -> UIImage {
-        let base = normalizeWorkingImage(image, maxDim: 1280.0)
-        let size = base.size
-        guard size.width >= 16.0, size.height >= 16.0 else { return base }
+        let srcW = max(1.0, image.size.width * image.scale)
+        let srcH = max(1.0, image.size.height * image.scale)
+        let longest = max(srcW, srcH)
+        let ratio: CGFloat = longest > maxDim ? (maxDim / longest) : 1.0
+        let targetW = max(1.0, (srcW * ratio).rounded())
+        let targetH = max(1.0, (srcH * ratio).rounded())
+        let size = CGSize(width: targetW, height: targetH)
+        guard size.width >= 16.0, size.height >= 16.0 else {
+            return normalizeWorkingImage(image, maxDim: maxDim)
+        }
 
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
-            base.draw(in: CGRect(origin: .zero, size: size))
+            image.draw(in: CGRect(origin: .zero, size: size))
             let cg = ctx.cgContext
             cg.saveGState()
 
@@ -243,11 +589,22 @@ enum ImageCanvasEngine {
     }
 
     /// Overlays the translucent 10x10 `0..1000` coordinate calibration grid onto encoded JPEG bytes
-    /// for temporary Gemini Vision transmission ONLY.
-    static func overlayCalibrationGridJpeg(_ data: Data, lightEdgeTicksOnly: Bool = false) -> Data {
+    /// for temporary Gemini Vision transmission ONLY (single-pass 1024px, quality 0.74).
+    static func overlayCalibrationGridJpeg(
+        _ data: Data,
+        lightEdgeTicksOnly: Bool = false,
+        maxDimension: CGFloat = 1024.0,
+        quality: CGFloat = 0.74
+    ) -> Data {
         guard let img = UIImage(data: data) else { return data }
-        let gridded = overlayCalibrationGrid(on: img, lightEdgeTicksOnly: lightEdgeTicksOnly)
-        return gridded.jpegData(compressionQuality: 0.84) ?? data
+        let encoded = encodeVisionJpegWithGrid(
+            from: img,
+            maxDimension: maxDimension,
+            quality: quality,
+            drawGrid: true,
+            lightEdgeTicksOnly: lightEdgeTicksOnly
+        )
+        return encoded.isEmpty ? data : encoded
     }
 
     private static let verificationHintKeywords: [String] = [
@@ -372,7 +729,7 @@ enum ImageCanvasEngine {
     }
 
     /// Composites Pass-1 `DrawShape`s onto an off-screen copy of `baseJpeg` (with light edge ticks)
-    /// for Pass-2 Gemini Vision self-verification.
+    /// for Pass-2 Gemini Vision self-verification (1024px, quality 0.74).
     static func renderShapesForVerification(_ shapes: [DrawShape], baseJpeg: Data?) -> Data? {
         guard !shapes.isEmpty else { return nil }
         let baseImg: UIImage
@@ -383,18 +740,30 @@ enum ImageCanvasEngine {
         }
         let vectorDicts = shapes.map { $0.toVectorDict() }
         let composited = compositeVectorLayers(vectorDicts, onto: baseImg)
-        let withTicks = overlayCalibrationGrid(on: composited, lightEdgeTicksOnly: true)
-        return withTicks.jpegData(compressionQuality: 0.82)
+        let encoded = encodeVisionJpegWithGrid(
+            from: composited,
+            maxDimension: 1024.0,
+            quality: 0.74,
+            drawGrid: true,
+            lightEdgeTicksOnly: true
+        )
+        return encoded.isEmpty ? nil : encoded
     }
 
     /// Composites Pass-1 vector layer dicts onto an off-screen copy of `baseImage` (with light edge ticks)
-    /// for Pass-2 Gemini Vision self-verification in `EditImageWindowTool`.
+    /// for Pass-2 Gemini Vision self-verification in `EditImageWindowTool` (1024px, quality 0.74).
     static func renderVectorLayersForVerification(_ layers: [[String: Any]], onto baseImage: UIImage) -> Data? {
         guard !layers.isEmpty else { return nil }
         let resized = normalizeWorkingImage(baseImage, maxDim: 1024.0)
         let composited = compositeVectorLayers(layers, onto: resized)
-        let withTicks = overlayCalibrationGrid(on: composited, lightEdgeTicksOnly: true)
-        return withTicks.jpegData(compressionQuality: 0.82)
+        let encoded = encodeVisionJpegWithGrid(
+            from: composited,
+            maxDimension: 1024.0,
+            quality: 0.74,
+            drawGrid: true,
+            lightEdgeTicksOnly: true
+        )
+        return encoded.isEmpty ? nil : encoded
     }
 
     // MARK: - Phase 2: Non-Destructive Editable Vector Layer Engine

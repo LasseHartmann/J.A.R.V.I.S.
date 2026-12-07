@@ -30,11 +30,12 @@ data class ModelRouteDecision(
 }
 
 /**
- * Automatic Multi-Tier Model Router (v5.6.0).
+ * Automatic Multi-Tier Model Router (v5.6.0 -> v6.3.0 Fast-Path Streaming Drawing).
  *
  * Strictly routes to live-verified Gemini 4 tiers:
- * - FAST     -> user's primary model (upgraded off flash-lite to `gemini-4-hydrogen` LOW for Vision DRAW/PROJECT)
- * - DEEP     -> `gemini-4-neon` (`MEDIUM`) — or user's configured strongModel (sanitized away from deprecated `argon`)
+ * - FAST     -> user's primary model (`gemini-4-hydrogen` LOW for everyday quick marks/sketches/hats/people/objects)
+ * - DEEP     -> `gemini-4-neon` (`LOW` for heavy DRAW diagrams/worksheets; `MEDIUM` for CHAT/PROJECT/DEEP_THINK)
+ *               — or user's configured strongModel (sanitized away from deprecated `argon`)
  * - FRONTIER -> `gemini-4-carbon` (`MEDIUM`)
  *
  * Deprecated `gemini-4-argon` (HTTP 404) is NEVER auto-routed under any condition.
@@ -42,7 +43,7 @@ data class ModelRouteDecision(
 object ModelRouter {
 
     private const val LONG_PROMPT_DEEP_THRESHOLD = 200
-    private const val SIMPLE_DRAW_MAX_CHARS = 95
+    private const val SIMPLE_DRAW_MAX_CHARS = 180
     private const val EXTREME_PROJECT_FRONTIER_CHARS = 360
 
     private fun compileWordPatterns(keywords: List<String>): List<Regex> =
@@ -98,24 +99,32 @@ object ModelRouter {
         )
     )
 
+    /**
+     * Heavy multi-part scientific diagrams, processes, flowcharts, anatomy, circuits, blueprints,
+     * mind maps, infographics, and worksheet filling (EN + DE) — routed to `gemini-4-neon` (`LOW`)
+     * for `TaskKind.DRAW`. Everyday quick sketches, marks, hats, people, faces, objects, and sticky
+     * notes intentionally stay on fast `gemini-4-hydrogen` (`LOW`) for 2x-3x faster Pass-1 streaming.
+     */
     private val complexVisualPatterns = compileWordPatterns(
         listOf(
-            // Complicated sketches, diagrams & scene projections (EN + DE)
+            // Heavy multi-part scientific diagrams, processes & technical schematics (EN + DE)
             "water cycle", "wasserkreislauf", "carbon cycle", "kohlenstoffkreislauf",
             "project onto", "projiziere", "projection", "projektion",
-            "sketch", "skizziere", "skizze", "diagram", "diagramm",
-            "flowchart", "flussdiagramm", "anatomy", "anatomie",
-            "circuit", "schaltplan", "schaltkreis", "schematic", "schema",
+            "diagram", "diagramm", "flowchart", "flussdiagramm",
+            "anatomy", "anatomie", "circuit", "schaltplan", "schaltkreis",
+            "schematic", "schema", "blueprint", "bauplan", "blaupause",
             "infographic", "infografik", "cross-section", "querschnitt",
             "mind map", "mindmap", "solar system", "sonnensystem",
             "food chain", "nahrungskette", "photosynthesis", "photosynthese",
-            "cycle", "kreislauf", "hologram", "hologramm", "visualize", "visualisiere",
-            "explain", "erkläre", "erklaere", "labeled", "beschriftet", "detailed", "detailliert",
-            "animate", "animiere", "stages", "phasen",
-            // Creative sketching onto photos, filling worksheets & on-screen text boxes (EN + DE)
-            "hat", "hut", "top hat", "worksheet", "arbeitsblatt", "fill", "ausfüllen", "ausfuellen",
-            "answer", "antwort", "people", "person", "face", "gesicht", "character", "figure",
-            "text box", "textbox", "textfeld", "sticky note", "notiz"
+            "process", "prozess", "lifecycle", "life cycle", "lebenszyklus",
+            "cycle", "kreislauf", "hologram", "hologramm", "stages", "phasen",
+            "timeline", "zeitstrahl", "venn diagram", "venn-diagramm",
+            "org chart", "organigramm", "periodic table", "periodensystem",
+            "cell structure", "zellaufbau",
+            // Worksheet & exam filling (EN + DE)
+            "worksheet", "arbeitsblatt", "fill in", "fill out", "fill the worksheet",
+            "ausfüllen", "ausfuellen", "homework", "hausaufgabe", "hausaufgaben",
+            "quiz", "exam", "klausur"
         )
     )
 
@@ -148,7 +157,7 @@ object ModelRouter {
         val normComplexity = requestedComplexity.trim().lowercase()
 
         val fastDecision = buildFastDecision(settings, taskKind)
-        val deepDecision = buildDeepDecision(settings)
+        val deepDecision = buildDeepDecision(settings, taskKind)
         val frontierDecision = buildFrontierDecision()
 
         // Non-Gemini chat providers stay untouched on FAST
@@ -215,10 +224,10 @@ object ModelRouter {
                         )
                     isSimpleMark ->
                         fastDecision.copy(reason = "simple_quick_screen_mark")
-                    hasComplexVisualCue || hasDeepReasoningCue || cleanText.length >= SIMPLE_DRAW_MAX_CHARS ->
-                        deepDecision.copy(reason = "complex_scene_sketch_or_diagram")
+                    hasComplexVisualCue || cleanText.length >= SIMPLE_DRAW_MAX_CHARS ->
+                        deepDecision.copy(reason = "complex_diagram_or_worksheet")
                     else ->
-                        fastDecision.copy(reason = "quick_screen_mark_default")
+                        fastDecision.copy(reason = "fast_hydrogen_draw_pass1")
                 }
             }
 
@@ -257,6 +266,7 @@ object ModelRouter {
         if (taskKind == TaskKind.DRAW || taskKind == TaskKind.PROJECT) {
             val visionModel = if (isFlashLite) GeminiModel.HYDROGEN.apiId else rawPrimary
             val visionThinking = when {
+                taskKind == TaskKind.DRAW -> ThinkingLevel.LOW.apiValue
                 visionModel.contains("neon", ignoreCase = true) || visionModel.contains("carbon", ignoreCase = true) ->
                     ThinkingLevel.MEDIUM.apiValue
                 else -> ThinkingLevel.LOW.apiValue
@@ -287,12 +297,17 @@ object ModelRouter {
         )
     }
 
-    private fun buildDeepDecision(settings: JarvisSettings): ModelRouteDecision {
+    private fun buildDeepDecision(settings: JarvisSettings, taskKind: TaskKind): ModelRouteDecision {
         val deepModel = sanitizeModel(settings.strongModel, GeminiModel.NEON.apiId)
+        val deepThinking = if (taskKind == TaskKind.DRAW) {
+            ThinkingLevel.LOW.apiValue
+        } else {
+            ThinkingLevel.MEDIUM.apiValue
+        }
         return ModelRouteDecision(
             tier = ModelTier.DEEP,
             model = deepModel,
-            thinkingLevel = ThinkingLevel.MEDIUM.apiValue,
+            thinkingLevel = deepThinking,
             reason = "deep_neon"
         )
     }

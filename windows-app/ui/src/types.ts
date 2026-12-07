@@ -309,6 +309,8 @@ export type VisualOverlayKind = "draw" | "project";
 
 export type VisualProjectMode = "fullscreen" | "card";
 
+export type StreamingDrawStatus = "" | "scanning" | "drawing" | "refining";
+
 export type DrawBrush =
   | "marker"
   | "highlighter"
@@ -459,6 +461,7 @@ export interface VisualOverlayEntry {
   position?: VisualPosition;
   accent_color?: VisualAccentColor | string;
   pinned?: boolean;
+  streaming_status?: StreamingDrawStatus;
   can_undo?: boolean;
   can_redo?: boolean;
   created_at_ms?: number;
@@ -495,6 +498,7 @@ export interface ImageCanvasMeta {
   vector_layers?: DrawShape[];
   vector_count?: number;
   bounds: ImageCanvasBounds;
+  streaming_status?: StreamingDrawStatus;
   last_action?: string;
   last_saved_path?: string | null;
   created_at_ms?: number;

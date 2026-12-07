@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "6.2.1"
-    assert is_newer_version("6.3.0", "6.2.1") is True
-    assert is_newer_version("7.0.0", "6.2.1") is True
-    assert is_newer_version("6.2.1", "6.2.1") is False
-    assert is_newer_version("6.2.0", "6.2.1") is False
+    assert __version__ == "6.3.0"
+    assert is_newer_version("6.4.0", "6.3.0") is True
+    assert is_newer_version("7.0.0", "6.3.0") is True
+    assert is_newer_version("6.3.0", "6.3.0") is False
+    assert is_newer_version("6.2.1", "6.3.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "6.2.1"
-        assert body["build"] == 42
+        assert body["version"] == "6.3.0"
+        assert body["build"] == 43
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -4718,8 +4718,8 @@ async def test_v561_history_sanitization_token_budgets_truncation_recovery_and_s
     assert recovered[0]["color"] == "#1D4ED8"
     assert recovered[1]["type"] == "circle" and recovered[1]["x"] == 500.0
 
-    # Expanded _COMPLEX_DRAW_RE routes objects/worksheets to gemini-4-neon while keeping simple marks on hydrogen
-    assert route_model_for_task("Draw a hat on the person", store.current, task_kind="draw").model == "gemini-4-neon"
+    # v6.3.0: quick sketches/hats/people fast-path on gemini-4-hydrogen; worksheets/diagrams route to gemini-4-neon
+    assert route_model_for_task("Draw a hat on the person", store.current, task_kind="draw").model == "gemini-4-hydrogen"
     assert route_model_for_task("Fülle das Arbeitsblatt aus", store.current, task_kind="draw").model == "gemini-4-neon"
     assert route_model_for_task("Write answers on the worksheet", store.current, task_kind="draw").model == "gemini-4-neon"
     assert route_model_for_task("Circle the save button", store.current, task_kind="draw").model == "gemini-4-hydrogen"
@@ -4771,7 +4771,10 @@ async def test_v561_history_sanitization_token_budgets_truncation_recovery_and_s
     monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 1)
 
     try:
-        r_draw = await draw_tool.execute({"prompt": "Draw a red hat on the person", "brush": "marker", "duration_sec": 0}, ctx)
+        r_draw = await draw_tool.execute(
+            {"prompt": "Draw a detailed flowchart of the worksheet steps", "brush": "marker", "duration_sec": 0},
+            ctx,
+        )
         assert r_draw.success is True
         assert captured_calls[-1]["model"] == "gemini-4-neon"
         assert captured_calls[-1]["thinking"] == "LOW"
@@ -5725,7 +5728,7 @@ async def test_v590_image_canvas_manager_tools_vision_and_rest(
         image_canvas_tools,
     )
 
-    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
+    assert __version__ == "6.3.0" and APP_BUILD == 43 and BUILD_NUMBER == 43
 
     def _make_jpeg(rgb: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
         buf = io.BytesIO()
@@ -6121,20 +6124,25 @@ async def test_v600_phase1_calibration_grid_2pass_verify_supersampling_and_svg_p
     draw_tool = DrawOnScreenTool(vm)
     r_screen = await draw_tool.execute({"prompt": "Draw a top hat on the portrait", "duration_sec": 0}, ctx)
     assert r_screen.success and r_screen.data is not None
-    assert r_screen.data["verified"] is True
+    assert r_screen.data["refining_in_background"] is True
+    assert r_screen.data["overlay"]["streaming_status"] == "refining"
+    # Wait for non-blocking background Pass 2 critic to complete & patch in place
+    await vm.wait_for_bg_refine()
     # Pass 2 critic ran on gemini-4-hydrogen LOW with JSON MIME & 4096 max_output_tokens
     assert len(calls) == 2
     assert calls[1]["model"] == "gemini-4-hydrogen"
     assert calls[1]["thinking"] == "LOW"
     assert calls[1]["response_mime_type"] == "application/json"
     assert calls[1]["max_output_tokens"] == 4096
-    # Verify patch was actually applied before displaying
-    hat_shape = r_screen.data["overlay"]["shapes"][0]
+    # Verify patch was applied cleanly in place and streaming_status cleared
+    refined_ov = vm.get_latest_draw_overlay(r_screen.data["overlay"]["id"])
+    assert refined_ov is not None and refined_ov["streaming_status"] == ""
+    hat_shape = refined_ov["shapes"][0]
     assert hat_shape["id"] == "top_hat_brim"
     assert hat_shape["x"] == 415.0 and hat_shape["y"] == 260.0 and hat_shape["color"] == "amber"
     assert "top_hat_brim" in r_screen.output
 
-    # Same 2-pass verification in edit_image_window
+    # Same non-blocking 2-pass verification in edit_image_window
     calls.clear()
     meta_c = await cm.create_from_image(base_img, title="Verify Canvas")
     edit_tool = EditImageWindowTool(cm)
@@ -6143,9 +6151,13 @@ async def test_v600_phase1_calibration_grid_2pass_verify_supersampling_and_svg_p
         ctx,
     )
     assert r_canvas.success and r_canvas.data is not None
-    assert r_canvas.data["verified"] is True
+    assert r_canvas.data["refining_in_background"] is True
+    assert r_canvas.data["canvas"]["streaming_status"] == "refining"
+    await cm.wait_for_bg_refine()
     assert len(calls) == 2
-    v_layers = r_canvas.data["canvas"]["vector_layers"]
+    sess_after = cm.get_session(meta_c["window_id"])
+    assert sess_after is not None and sess_after.streaming_status == ""
+    v_layers = sess_after.vector_layers
     assert len(v_layers) == 1
     assert v_layers[0]["id"] == "top_hat_brim"
     assert v_layers[0]["x"] == 415.0 and v_layers[0]["y"] == 260.0 and v_layers[0]["color"] == "amber"
@@ -6641,7 +6653,7 @@ async def test_v600_phase5_rest_endpoints_persona_and_version(
     from jarvis_win.tools import image_canvas as ic_mod
     from jarvis_win.tools import visual_overlay as vo_mod
 
-    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
+    assert __version__ == "6.3.0" and APP_BUILD == 43 and BUILD_NUMBER == 43
 
     store = SettingsStore(tmp_path / "v600_p5_settings.json")
     store.update({"tts_enabled": False, "sound_effects_enabled": False})
@@ -7003,7 +7015,7 @@ async def test_v610_web_app_presets_sanitization_tools_and_rest(tmp_path: Path) 
         wrap_sandboxed_web_app_html,
     )
 
-    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
+    assert __version__ == "6.3.0" and APP_BUILD == 43 and BUILD_NUMBER == 43
 
     # 1) All 10 built-in presets + aliases + config injection + CSP
     assert len(WEB_APP_PRESET_CATALOG) == 10
@@ -7228,7 +7240,7 @@ async def test_v620_smart_notes_db_crdt_mirror_and_undo(tmp_path: Path) -> None:
     from jarvis_win.config import GLOBAL_CONFIG_KEYS
     from jarvis_win.tools.notes import MAX_NOTE_UNDO_STEPS, NotesManager
 
-    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
+    assert __version__ == "6.3.0" and APP_BUILD == 43 and BUILD_NUMBER == 43
     assert MAX_NOTE_UNDO_STEPS == 20
     assert "notes_auto_show_window" in GLOBAL_CONFIG_KEYS
     assert "notes_mirror_dir" not in GLOBAL_CONFIG_KEYS
@@ -7417,7 +7429,7 @@ async def test_v620_smart_notes_tools_capture_adapt_rest_and_live(
     from jarvis_win.tools.base import ToolContext
     from jarvis_win.tools.notes import NotesManager, notes_tools
 
-    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
+    assert __version__ == "6.3.0" and APP_BUILD == 43 and BUILD_NUMBER == 43
 
     store = SettingsStore(tmp_path / "v620_tools_settings.json")
     store.update({"gemini_api_key": "test-key-v620", "tts_enabled": False, "sound_effects_enabled": False})
@@ -7709,12 +7721,12 @@ async def test_v621_master_power_zero_idle_polling_and_electron_anti_cheat_safet
     from jarvis_win.config import GLOBAL_CONFIG_KEYS
     from jarvis_win import main as main_mod
 
-    assert __version__ == "6.2.1" and APP_BUILD == 42 and BUILD_NUMBER == 42
+    assert __version__ == "6.3.0" and APP_BUILD == 43 and BUILD_NUMBER == 43
     assert "jarvis_enabled" not in GLOBAL_CONFIG_KEYS
 
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg_json = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg_json["version"] == "6.2.1"
+    assert pkg_json["version"] == "6.3.0"
 
     cfg_path = tmp_path / "v621_power_settings.json"
     store = SettingsStore(cfg_path)
@@ -7966,3 +7978,536 @@ async def test_v621_master_power_zero_idle_polling_and_electron_anti_cheat_safet
     assert '"taskkill"' in electron_src and '"/T"' in electron_src and '"/F"' in electron_src
 
     db.close()
+
+
+# ==============================================================================
+# J.A.R.V.I.S. v6.3.0 (Build 43) — Ultra-Fast Streaming Drawing Engine Tests
+# ==============================================================================
+
+
+def test_v630_incremental_shape_stream_extractor_and_pil_grid() -> None:
+    """v6.3.0: Verifies IncrementalShapeStreamExtractor across arbitrary & 1-char chunk splits,
+    escaped quotes, nested points/gradient objects, early monitor_number/title extraction,
+    markdown fences, top-level JSON array, max_items cap, truncated streams, and single-pass PIL grid."""
+    from PIL import Image
+    from jarvis_win import APP_BUILD, BUILD_NUMBER, __version__
+    from jarvis_win.tools.drawing_primitives import (
+        IncrementalShapeStreamExtractor,
+        overlay_calibration_grid_pil,
+    )
+
+    assert __version__ == "6.3.0" and APP_BUILD == 43 and BUILD_NUMBER == 43
+
+    # 1) Early monitor_number & title extraction BEFORE first shape arrives + escaped quotes + nested points/dict
+    ext = IncrementalShapeStreamExtractor()
+    c1 = '```json\n{"monitor_number": 2, "title": "Bob\'s \\"Cool\\" Hat", "shapes": ['
+    assert ext.feed(c1) == []
+    assert ext.monitor_number == 2
+    assert ext.title == 'Bob\'s "Cool" Hat'
+
+    # Split a complex shape with escaped quotes, braces in strings, nested points & fill_gradient across tiny chunks
+    sh1_json = (
+        '{"id":"hat_brim","type":"freehand","points":[[420,200],[500,150],[580,200]],'
+        '"fill_gradient":{"from":"#F0B44C","to":"#38BDF8"},"label":"Say \\"hi {there}\\" \\\\ ok"}'
+    )
+    sh2_json = ',{"id":"star_1","type":"star","x":500,"y":120,"radius":36,"sides":5}'
+    partial_sh3 = ',{"id":"trunc","type":"freehand","points":[[10,20],[30,'
+
+    got: list[dict] = []
+    # Feed 1 character at a time!
+    for ch in sh1_json[:-1]:
+        assert ext.feed(ch) == []
+    # Exact closing brace emits sh1 immediately!
+    emitted_1 = ext.feed(sh1_json[-1])
+    assert len(emitted_1) == 1
+    assert emitted_1[0]["id"] == "hat_brim"
+    assert emitted_1[0]["points"] == [[420, 200], [500, 150], [580, 200]]
+    assert emitted_1[0]["fill_gradient"]["from"] == "#F0B44C"
+    assert emitted_1[0]["label"] == 'Say "hi {there}" \\ ok'
+    got.extend(emitted_1)
+
+    # Feed sh2 + truncated sh3 in irregular chunks
+    for piece in (sh2_json[:18], sh2_json[18:], partial_sh3[:15], partial_sh3[15:]):
+        got.extend(ext.feed(piece))
+    assert len(got) == 2
+    assert got[1]["id"] == "star_1" and got[1]["x"] == 500
+    assert ext.items_count == 2
+
+    # 2) Top-level JSON array [...] support + max_items cap
+    ext_arr = IncrementalShapeStreamExtractor(max_items=2)
+    arr_items = ext_arr.feed('[{"type":"circle","x":100,"y":100},{"type":"circle","x":200,"y":200},{"type":"circle","x":300,"y":300}]')
+    assert len(arr_items) == 2
+    assert arr_items[0]["x"] == 100 and arr_items[1]["x"] == 200
+
+    # 3) Operations key support (for Image Canvas streaming)
+    ext_ops = IncrementalShapeStreamExtractor(array_keys=("operations", "ops", "shapes"))
+    op_items = ext_ops.feed('{"operations":[{"op":"freehand","points":[[10,10],[50,50]]},{"op":"arrow","from":[10,10],"to":[90,90]}]}')
+    assert len(op_items) == 2
+    assert op_items[0]["op"] == "freehand" and op_items[1]["op"] == "arrow"
+
+    # 4) Single-pass overlay_calibration_grid_pil does not mutate caller's image
+    orig = Image.new("RGB", (640, 360), (20, 30, 48))
+    orig_bytes_before = orig.tobytes()
+    gridded = overlay_calibration_grid_pil(orig)
+    light_gridded = overlay_calibration_grid_pil(orig, light_ticks_only=True)
+    assert orig.tobytes() == orig_bytes_before  # zero mutation!
+    assert gridded.size == (640, 360) and gridded.mode == "RGB"
+    assert gridded.tobytes() != orig_bytes_before
+    assert light_gridded.tobytes() != orig_bytes_before
+    assert light_gridded.tobytes() != gridded.tobytes()
+
+
+@pytest.mark.asyncio
+async def test_v630_analyze_images_stream_sse_and_single_token_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v6.3.0: Verifies GeminiClient.analyze_images_stream SSE parsing, thought filtering,
+    incremental async on_text_delta delivery, thinkingConfig/responseMimeType forwarding,
+    and single emit_token_usage call at stream completion (zero double-counting)."""
+    import copy
+    import httpx
+    from jarvis_win.agent import gemini_client as gc_mod
+    from jarvis_win.agent.gemini_client import GeminiClient
+
+    captured_reqs: list[tuple[str, dict]] = []
+    usage_events: list[dict] = []
+
+    def _record_usage(model: str, **kw) -> None:
+        usage_events.append({"model": model, **kw})
+
+    monkeypatch.setattr(gc_mod, "emit_token_usage", _record_usage)
+
+    sse_lines = [
+        'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"planning coords..."}]}}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":12,"thoughtsTokenCount":40}}',
+        'data: {"candidates":[{"content":{"parts":[{"text":"{\\"monitor_number\\":1,\\"title\\":\\"Quick\\","}]}}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":30,"thoughtsTokenCount":40}}',
+        'data: {"candidates":[{"content":{"parts":[{"text":"\\"shapes\\":[{\\"type\\":\\"circle\\",\\"x\\":500,\\"y\\":500,\\"r\\":40}]}"}]}}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":65,"thoughtsTokenCount":40,"cachedContentTokenCount":100}}',
+        "data: [DONE]",
+    ]
+
+    class _FakeStreamClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method: str, url: str, json: dict | None = None, **kwargs):
+            captured_reqs.append((url, copy.deepcopy(json or {})))
+
+            class _Ctx:
+                status_code = 200
+
+                async def __aenter__(self_inner):
+                    return self_inner
+
+                async def __aexit__(self_inner, *args):
+                    return False
+
+                async def aiter_lines(self_inner):
+                    for ln in sse_lines:
+                        yield ln
+
+            return _Ctx()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeStreamClient)
+
+    deltas: list[str] = []
+
+    async def _on_delta(chunk: str) -> None:
+        deltas.append(chunk)
+
+    client = GeminiClient("fake-stream-key", model="gemini-4-hydrogen", thinking_level="LOW")
+    full = await client.analyze_images_stream(
+        images=[("Monitor 1", b"\xff\xd8test")],
+        prompt="Draw a circle",
+        system_instruction="Return compact JSON.",
+        max_output_tokens=8192,
+        response_mime_type="application/json",
+        on_text_delta=_on_delta,
+    )
+
+    assert len(captured_reqs) == 1
+    req_url, req_body = captured_reqs[0]
+    assert ":streamGenerateContent?alt=sse&key=fake-stream-key" in req_url
+    assert req_body["generationConfig"]["responseMimeType"] == "application/json"
+    assert req_body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert len(deltas) == 2  # thought chunk excluded!
+    assert "planning coords" not in full
+    assert json.loads(full)["monitor_number"] == 1
+    assert json.loads(full)["shapes"][0]["type"] == "circle"
+
+    # Usage emitted EXACTLY ONCE with final chunk totals (zero double-counting!)
+    assert len(usage_events) == 1
+    assert usage_events[0]["model"] == "gemini-4-hydrogen"
+    assert usage_events[0]["prompt_tokens"] == 500
+    assert usage_events[0]["output_tokens"] == 65
+    assert usage_events[0]["thought_tokens"] == 40
+    assert usage_events[0]["cached_tokens"] == 100
+
+
+@pytest.mark.asyncio
+async def test_v630_streaming_draw_on_screen_bg_pass2_and_dismiss_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.3.0: Verifies streaming draw_on_screen emits instant t=0 'scanning' -> incremental
+    'drawing' shapes (delay_ms=0) -> non-blocking background Pass-2 'refining' -> in-place
+    patch update & clean cancellation on dismiss()."""
+    from PIL import Image
+    from jarvis_win.tools import visual_overlay as vo_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.visual_overlay import DrawOnScreenTool, VisualOverlayManager
+
+    store = SettingsStore(tmp_path / "v630_draw_settings.json")
+    store.update({"gemini_api_key": "fake-v630-key", "tts_enabled": False, "sound_effects_enabled": False})
+    db = JarvisDatabase(tmp_path / "v630_draw.db")
+
+    broadcasts: list[dict] = []
+
+    async def _capture_ui(payload: dict) -> None:
+        broadcasts.append(payload)
+
+    vm = VisualOverlayManager(emit_ui=_capture_ui)
+    draw_tool = DrawOnScreenTool(vm)
+
+    pass2_started = asyncio.Event()
+    pass2_release = asyncio.Event()
+    pass2_calls: list[dict] = []
+
+    class _StreamingVisionClient:
+        def __init__(self, model=None, thinking=None) -> None:
+            self.model = model
+            self.thinking = thinking
+
+        async def analyze_images_stream(
+            self,
+            images,
+            prompt,
+            *,
+            system_instruction="",
+            max_output_tokens=8192,
+            response_mime_type=None,
+            on_text_delta=None,
+        ) -> str:
+            chunks = [
+                '{"monitor_number":1,"title":"Stream Hat","shapes":[',
+                '{"id":"hat_brim","type":"rect","x":400,"y":300,"width":200,"height":30,"color":"red"},',
+                '{"id":"hat_crown","type":"rect","x":440,"y":200,"width":120,"height":100,"color":"cyan"}',
+                "]}",
+            ]
+            for idx, ch in enumerate(chunks):
+                if idx == 2:
+                    await asyncio.sleep(0.055)  # Exceed 45ms coalescing interval to confirm live incremental flush
+                if on_text_delta is not None:
+                    res = on_text_delta(ch)
+                    if asyncio.iscoroutine(res):
+                        await res
+            return "".join(chunks)
+
+        async def analyze_images(
+            self, images, prompt, system_instruction="", max_output_tokens=4096, response_mime_type=None
+        ) -> str:
+            pass2_calls.append({"model": self.model, "thinking": self.thinking})
+            pass2_started.set()
+            await pass2_release.wait()
+            return json.dumps(
+                {
+                    "ok": False,
+                    "issues": "Shift brim up slightly",
+                    "patches": [{"op": "move", "shape_id": "hat_brim", "dx": 10, "dy": -20}],
+                }
+            )
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _StreamingVisionClient(m, t),
+        phone_hub=None,
+        notify_ui=_capture_ui,
+    )
+
+    pil_screen = Image.new("RGB", (1024, 576), (18, 28, 44))
+    captured_selectors: list[tuple[str | int | None, int]] = []
+
+    def _fake_capture_images(monitor="all", max_width=1024):
+        captured_selectors.append((monitor, max_width))
+        return [("Monitor 1 (Primary, 1024x576)", pil_screen)]
+
+    monkeypatch.setattr(vo_mod, "get_foreground_window_title", lambda: "Photos")
+    monkeypatch.setattr(vo_mod, "get_active_monitor_selector_sync", lambda: 1)
+    monkeypatch.setattr(vo_mod, "capture_monitors_images_sync", _fake_capture_images)
+    monkeypatch.setattr(vo_mod, "resolve_monitor_index_sync", lambda m: 1)
+
+    try:
+        # 1) Execute streaming draw_on_screen (prompt triggers auto Pass 2 because of "hat" + "portrait")
+        res = await draw_tool.execute(
+            {"prompt": "Draw a top hat on the portrait", "duration_sec": 0},
+            ctx,
+        )
+        assert res.success and res.data is not None
+        assert res.data["model_used"] == "gemini-4-hydrogen"  # Fast-path Pass 1!
+        assert res.data["refining_in_background"] is True
+        assert captured_selectors == [("1", 1024)]  # Active monitor ONLY at 1024px!
+
+        # Verify streamed lifecycle progression in UI broadcasts: scanning -> drawing (1 shape) -> drawing (2 shapes) -> refining
+        statuses_and_counts = [
+            (ev["items"][0]["streaming_status"], len(ev["items"][0]["shapes"]))
+            for ev in broadcasts
+            if ev.get("type") == "visual_overlay" and ev.get("items")
+        ]
+        assert statuses_and_counts[0] == ("scanning", 0)
+        assert ("drawing", 1) in statuses_and_counts
+        assert ("drawing", 2) in statuses_and_counts
+        assert statuses_and_counts[-1] == ("refining", 2)
+        # Live-streamed strokes use delay_ms=0
+        assert all(sh["delay_ms"] == 0 for sh in res.data["overlay"]["shapes"])
+
+        # Release background Pass 2 and await clean in-place patch
+        pass2_release.set()
+        await vm.wait_for_bg_refine()
+        assert len(pass2_calls) == 1
+        assert pass2_calls[0]["model"] == "gemini-4-hydrogen"
+
+        final_ov = vm.get_latest_draw_overlay(res.data["overlay"]["id"])
+        assert final_ov is not None
+        assert final_ov["streaming_status"] == ""
+        brim = next(s for s in final_ov["shapes"] if s["id"] == "hat_brim")
+        assert brim["x"] == 410.0 and brim["y"] == 280.0
+
+        # 2) Clean cancellation of in-flight background Pass-2 task on dismiss()
+        pass2_started.clear()
+        pass2_release.clear()
+        res2 = await draw_tool.execute(
+            {"prompt": "Draw a top hat on the portrait", "duration_sec": 0, "replace": True},
+            ctx,
+        )
+        assert res2.success and res2.data["refining_in_background"] is True
+        await asyncio.wait_for(pass2_started.wait(), timeout=2.0)
+        oid2 = res2.data["overlay"]["id"]
+        assert oid2 in vm._bg_refine_tasks
+        bg_task = vm._bg_refine_tasks[oid2]
+
+        await vm.dismiss(oid2)
+        await asyncio.sleep(0.02)
+        assert bg_task.cancelled() or bg_task.done()
+        assert oid2 not in vm._bg_refine_tasks
+        assert vm.active_items() == []
+    finally:
+        vm.stop()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_v630_active_monitor_capture_fast_routing_and_streaming_image_canvas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.3.0: Verifies should_capture_all_monitors EN/DE rules, fast-path vs complex model routing,
+    compact integer prompt instructions, 1x fast vs 2x AA Image Canvas vector rendering, streaming
+    edit_image_window + background Pass 2 + clean close() cancellation, and preserved v6.2.1 anti-cheat checks."""
+    from PIL import Image
+    from jarvis_win.agent.model_router import route_model_for_task
+    from jarvis_win.tools import image_canvas as ic_mod
+    from jarvis_win.tools.base import ToolContext
+    from jarvis_win.tools.image_canvas import (
+        EditImageWindowTool,
+        ImageCanvasManager,
+        render_vector_layers_onto_image,
+    )
+    from jarvis_win.tools.visual_overlay import (
+        _build_marker_artist_prompt,
+        should_capture_all_monitors,
+    )
+
+    # 1) should_capture_all_monitors active-monitor default vs explicit & EN/DE multi-monitor keywords
+    assert should_capture_all_monitors("", "Circle the save button") is False
+    assert should_capture_all_monitors("1", "Highlight the other screen") is False
+    assert should_capture_all_monitors("all", "Circle the save button") is True
+    assert should_capture_all_monitors("both", "Draw an arrow") is True
+    assert should_capture_all_monitors("", "Mark the icon on all monitors") is True
+    assert should_capture_all_monitors("", "Circle errors on both screens") is True
+    assert should_capture_all_monitors("", "Arrow on the other screen") is True
+    assert should_capture_all_monitors("", "Highlight the left screen") is True
+    assert should_capture_all_monitors("", "Highlight the right screen") is True
+    assert should_capture_all_monitors("", "Point to the second monitor") is True
+    assert should_capture_all_monitors("", "Zeige es auf alle Bildschirme") is True
+    assert should_capture_all_monitors("", "Markiere auf dem anderen Bildschirm") is True
+    assert should_capture_all_monitors("", "Kreise es auf dem linken Bildschirm ein") is True
+    assert should_capture_all_monitors("", "Pfeil auf dem rechten Bildschirm") is True
+
+    # 2) Fast-path gemini-4-hydrogen vs complex gemini-4-neon routing + compact integer prompt rules
+    store = SettingsStore(tmp_path / "v630_router_settings.json")
+    store.update({"gemini_api_key": "fake-v630-key", "tts_enabled": False, "sound_effects_enabled": False})
+    for fast_prompt in (
+        "Draw a red hat",
+        "Circle the icon",
+        "Point an arrow at the person",
+        "Underline the object",
+        "Make a simple sketch of a star",
+    ):
+        dec = route_model_for_task(fast_prompt, store.current, task_kind="draw")
+        assert dec.model == "gemini-4-hydrogen" and dec.thinking_level == "LOW", f"Expected fast for: {fast_prompt}"
+
+    for deep_prompt in (
+        "Draw the water cycle diagram",
+        "Sketch a login flowchart",
+        "Draw heart anatomy labels",
+        "Draw an electrical circuit",
+        "Draw a house blueprint",
+        "Create a mind map",
+        "Draw an infographic",
+        "Fill in the math worksheet",
+    ):
+        dec = route_model_for_task(deep_prompt, store.current, task_kind="draw")
+        assert dec.model == "gemini-4-neon", f"Expected deep neon for: {deep_prompt}"
+
+    marker_prompt = _build_marker_artist_prompt("Draw a hat", "marker", has_screenshots=True)
+    assert "INTEGER 0..1000" in marker_prompt
+    assert "monitor_number" in marker_prompt and "FIRST" in marker_prompt
+    assert "OMIT default fields" in marker_prompt
+
+    # 3) Fast 1x vs High 2x AA rendering in image_canvas.py
+    base_img = Image.new("RGB", (400, 300), (15, 22, 34))
+    test_shapes = [
+        {"id": "diag_arrow", "type": "arrow", "from": [60, 60], "to": [340, 240], "color": "amber", "stroke_width": 6},
+        {"id": "ring_1", "type": "circle", "x": 500, "y": 500, "radius": 140, "color": "cyan", "stroke_width": 5},
+    ]
+    fast_img, fast_n = render_vector_layers_onto_image(base_img, test_shapes, quality="fast")
+    high_img, high_n = render_vector_layers_onto_image(base_img, test_shapes, quality="high")
+    assert fast_n == 2 and high_n == 2
+    assert fast_img.size == base_img.size and high_img.size == base_img.size
+    assert fast_img.tobytes() != base_img.tobytes()
+    assert high_img.tobytes() != base_img.tobytes()
+    # 2x supersampled LANCZOS produces anti-aliased intermediate pixels distinct from 1x direct render
+    assert fast_img.tobytes() != high_img.tobytes()
+
+    # 4) Streaming edit_image_window + fast manual stroke + high-quality Save PNG + background Pass 2
+    canvas_events: list[dict] = []
+
+    async def _emit_canvas(payload: dict) -> None:
+        canvas_events.append(payload)
+
+    cm = ImageCanvasManager(emit_ui=_emit_canvas)
+    db = JarvisDatabase(tmp_path / "v630_canvas.db")
+    meta0 = await cm.create_from_image(base_img, title="Studio Stream Test")
+    wid = meta0["window_id"]
+
+    # Manual stroke uses fast 1x quality; Save PNG upgrades cleanly to 2x high quality
+    m_stroke, err_st = await cm.apply_stroke(wid, [[100, 100], [300, 220], [500, 180]], color="#38BDF8")
+    assert err_st is None and m_stroke is not None
+    sess = cm.get_session(wid)
+    assert sess is not None and sess.render_quality == "fast"
+    assert sess.rendered_image(quality="fast").tobytes() != sess.rendered_image(quality="high").tobytes()
+    saved_path, _, save_err = await cm.save_image(wid, filename=str(tmp_path / "hq_save.png"))
+    assert save_err is None and saved_path is not None and saved_path.is_file()
+
+    # Now test streaming edit_image_window with SSE deltas + non-blocking Pass 2
+    canvas_events.clear()
+    await cm.reset(wid)
+    canvas_events.clear()
+
+    canvas_p2_started = asyncio.Event()
+    canvas_p2_release = asyncio.Event()
+
+    class _StreamingCanvasVisionClient:
+        def __init__(self, model=None, thinking=None) -> None:
+            self.model = model
+            self.thinking = thinking
+
+        async def analyze_images_stream(
+            self,
+            images,
+            prompt,
+            *,
+            system_instruction="",
+            max_output_tokens=8192,
+            response_mime_type=None,
+            on_text_delta=None,
+        ) -> str:
+            chunks = [
+                '{"operations":[',
+                '{"id":"crown_base","type":"rect","x":350,"y":250,"width":200,"height":40,"color":"amber"},',
+                '{"id":"crown_tip","type":"star","x":450,"y":200,"radius":35,"sides":5,"color":"cyan"}',
+                "]}",
+            ]
+            for idx, ch in enumerate(chunks):
+                if idx == 2:
+                    await asyncio.sleep(0.055)
+                if on_text_delta is not None:
+                    r = on_text_delta(ch)
+                    if asyncio.iscoroutine(r):
+                        await r
+            return "".join(chunks)
+
+        async def analyze_images(
+            self, images, prompt, system_instruction="", max_output_tokens=4096, response_mime_type=None
+        ) -> str:
+            canvas_p2_started.set()
+            await canvas_p2_release.wait()
+            return json.dumps(
+                {
+                    "ok": False,
+                    "issues": "Adjust crown height",
+                    "patches": [{"op": "move", "shape_id": "crown_base", "dx": 0, "dy": -15}],
+                }
+            )
+
+    ctx = ToolContext(
+        settings_store=store,
+        db=db,
+        gemini_factory=lambda m=None, t=None: _StreamingCanvasVisionClient(m, t),
+        phone_hub=None,
+        image_canvas_manager=cm,
+    )
+    edit_tool = EditImageWindowTool(cm)
+
+    try:
+        r_ed = await edit_tool.execute(
+            {"prompt": "Draw a crown on the portrait", "window_id": wid},
+            ctx,
+        )
+        assert r_ed.success and r_ed.data is not None
+        assert r_ed.data["refining_in_background"] is True
+        assert r_ed.data["canvas"]["streaming_status"] == "refining"
+        # After Pass 1 finalize, session upgraded to 2x AA high quality
+        assert cm.get_session(wid).render_quality == "high"
+
+        stream_statuses = [
+            ev["canvas"].get("streaming_status")
+            for ev in canvas_events
+            if ev.get("type") == "image_canvas_updated" and ev.get("canvas")
+        ]
+        assert "scanning" in stream_statuses
+        assert "drawing" in stream_statuses
+        assert stream_statuses[-1] == "refining"
+
+        canvas_p2_release.set()
+        await cm.wait_for_bg_refine(wid)
+        sess_done = cm.get_session(wid)
+        assert sess_done is not None and sess_done.streaming_status == ""
+        cb = next(s for s in sess_done.vector_layers if s["id"] == "crown_base")
+        assert cb["y"] == 235.0
+
+        # Confirm close() cleanly cancels any active background canvas refine task
+        canvas_p2_started.clear()
+        canvas_p2_release.clear()
+        r_ed2 = await edit_tool.execute({"prompt": "Draw a crown on the portrait", "window_id": wid}, ctx)
+        assert r_ed2.success and r_ed2.data["refining_in_background"] is True
+        await asyncio.wait_for(canvas_p2_started.wait(), timeout=2.0)
+        bg_c_task = cm._bg_refine_tasks[wid]
+        await cm.close(wid)
+        await asyncio.sleep(0.02)
+        assert bg_c_task.cancelled() or bg_c_task.done()
+        assert wid not in cm._bg_refine_tasks
+    finally:
+        cm.stop()
+        db.close()
+
+    # 5) Verify preserved v6.2.1 Anti-Cheat Safe Idle guarantees + v6.3.0 smooth mid-stream reuse in electron/main.ts
+    electron_src = (Path(__file__).resolve().parents[2] / "ui" / "electron" / "main.ts").read_text(encoding="utf-8")
+    assert "visualOverlayReady" in electron_src
+    assert "destroyVisualOverlayWindow()" in electron_src
+    assert "win.destroy()" in electron_src
+    assert '"taskkill"' in electron_src and '"/T"' in electron_src and '"/F"' in electron_src
+

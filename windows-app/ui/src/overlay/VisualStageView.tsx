@@ -1193,7 +1193,7 @@ export const VisualStageView: React.FC = () => {
         if (sh.type !== "textbox") {
           remainingVisible += 1;
         } else {
-          const k = `${entryId}-tb-${idx}`;
+          const k = sh.id ? `${entryId}-tb-${sh.id}` : `${entryId}-tb-${idx}`;
           if (k !== boxKey && !dismissedBoxKeys.has(k)) {
             remainingVisible += 1;
           }
@@ -1222,7 +1222,7 @@ export const VisualStageView: React.FC = () => {
         if (shape.type !== "textbox" || !shape.text || shape.x == null || shape.y == null) {
           return;
         }
-        const key = `${entry.id}-tb-${idx}`;
+        const key = shape.id ? `${entry.id}-tb-${shape.id}` : `${entry.id}-tb-${idx}`;
         if (dismissedBoxKeys.has(key)) return;
         const pal = resolveShapePalette(shape.color, entryPal, themeFinish);
         const explicitColor = Boolean(
@@ -1243,7 +1243,7 @@ export const VisualStageView: React.FC = () => {
           size: clamp(shape.size ?? 16, 10, 48),
           cornerRadius: clamp(shape.corner_radius ?? 10, 0, 32),
           editable: shape.editable !== false,
-          delayMs: clamp(shape.delay_ms ?? idx * 110, 0, 10000),
+          delayMs: clamp(shape.delay_ms ?? (entry.streaming_status ? 0 : idx * 110), 0, 10000),
           palette: pal,
           isExplicitColor: explicitColor,
         });
@@ -1261,8 +1261,8 @@ export const VisualStageView: React.FC = () => {
       shapes.forEach((shape, idx) => {
         if (shape.type === "textbox") return;
         const pal = resolveShapePalette(shape.color, entryPal, themeFinish);
-        const key = `${entry.id}-txt-${idx}`;
-        const delayMs = clamp(shape.delay_ms ?? idx * 110, 0, 10000);
+        const key = shape.id ? `${entry.id}-txt-${shape.id}` : `${entry.id}-txt-${idx}`;
+        const delayMs = clamp(shape.delay_ms ?? (entry.streaming_status ? 0 : idx * 110), 0, 10000);
         const opVal = typeof shape.opacity === "number" ? clamp(shape.opacity, 0.05, 1) : undefined;
 
         if (shape.type === "callout" && shape.text && shape.x != null && shape.y != null) {
@@ -1426,12 +1426,27 @@ export const VisualStageView: React.FC = () => {
       shapes.forEach((sh, idx) => {
         const g = normalizeGradient(sh.fill_gradient, themeFinish);
         if (g) {
-          defs.push({ id: `jarvis-grad-${entry.id}-${idx}`, ...g });
+          defs.push({ id: `jarvis-grad-${entry.id}-${sh.id || idx}`, ...g });
         }
       });
     }
     return defs;
   }, [drawEntries, themeFinish]);
+
+  const activeStreamingStatus = useMemo<"" | "scanning" | "drawing" | "refining">(() => {
+    for (let i = drawEntries.length - 1; i >= 0; i--) {
+      const st = drawEntries[i].streaming_status;
+      if (st === "scanning" || st === "drawing" || st === "refining") {
+        return st;
+      }
+    }
+    return "";
+  }, [drawEntries]);
+
+  const hasRenderableDrawShapes = useMemo(
+    () => drawEntries.some((entry) => Array.isArray(entry.shapes) && entry.shapes.length > 0),
+    [drawEntries]
+  );
 
   if (!stageVisible) {
     return <div className="visual-stage-root" />;
@@ -1545,7 +1560,7 @@ export const VisualStageView: React.FC = () => {
                   const dashed = Boolean(shape.dashed);
                   const shapeOpacity = typeof shape.opacity === "number" ? clamp(shape.opacity, 0.05, 1) : 1;
                   const grad = normalizeGradient(shape.fill_gradient, themeFinish);
-                  const gradId = `jarvis-grad-${entry.id}-${idx}`;
+                  const gradId = `jarvis-grad-${entry.id}-${shape.id || idx}`;
                   let fillColor = "none";
                   if (grad) {
                     fillColor = `url(#${gradId})`;
@@ -1561,10 +1576,10 @@ export const VisualStageView: React.FC = () => {
 
                   const animClass = dashed ? "visual-draw-fade" : "visual-draw-stroke";
                   const dashAttr = dashed ? "10 7" : undefined;
-                  const delayMs = clamp(shape.delay_ms ?? idx * 110, 0, 10000);
+                  const delayMs = clamp(shape.delay_ms ?? (entry.streaming_status ? 0 : idx * 110), 0, 10000);
                   const delayStyle = { animationDelay: `${delayMs}ms` } as React.CSSProperties;
                   const headDelayStyle = { animationDelay: `${delayMs + 280}ms` } as React.CSSProperties;
-                  const key = `${entry.id}-sh-${idx}`;
+                  const key = shape.id ? `${entry.id}-sh-${shape.id}` : `${entry.id}-sh-${idx}`;
 
                   if (shape.type === "freehand" && shape.points && shape.points.length >= 2) {
                     const useTaperedRibbon =
@@ -2245,6 +2260,22 @@ export const VisualStageView: React.FC = () => {
               )}
               <span className="visual-draw-clear-title">{clearPillLabel}</span>
               {clearPillModel && <span className="visual-model-badge">{clearPillModel}</span>}
+              {activeStreamingStatus && (
+                <span
+                  className={`visual-stream-pill visual-stream-${activeStreamingStatus}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="visual-stream-dot" />
+                  <span>
+                    {activeStreamingStatus === "scanning"
+                      ? "Scanning…"
+                      : activeStreamingStatus === "drawing"
+                      ? "Drawing…"
+                      : "Refining…"}
+                  </span>
+                </span>
+              )}
             </span>
 
             <span className="visual-marker-sep" />
@@ -2290,7 +2321,7 @@ export const VisualStageView: React.FC = () => {
               <span>{whiteboardMode ? "Done" : "Draw"}</span>
             </button>
 
-            {drawEntries.length > 0 && (
+            {hasRenderableDrawShapes && (
               <button
                 type="button"
                 className="visual-marker-btn"

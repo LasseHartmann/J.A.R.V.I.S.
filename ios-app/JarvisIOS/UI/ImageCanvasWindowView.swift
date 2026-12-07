@@ -216,6 +216,10 @@ struct ImageCanvasWindowView: View {
                     .background(accent.opacity(0.16), in: Capsule())
             }
 
+            if !session.streamingStatus.isEmpty {
+                StarkStreamingStatusBadge(status: session.streamingStatus, accent: accent)
+            }
+
             Spacer(minLength: 4)
 
             Button {
@@ -918,7 +922,8 @@ struct ImageCanvasWindowView: View {
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
-                Text("Tap to expand")
+                let miniStatus = StarkStreamingStatusBadge.displayLabel(for: session.streamingStatus)
+                Text(miniStatus.isEmpty ? "Tap to expand" : miniStatus)
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(accent.opacity(0.85))
                     .lineLimit(1)

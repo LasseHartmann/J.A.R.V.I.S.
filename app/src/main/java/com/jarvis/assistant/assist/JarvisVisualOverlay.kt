@@ -41,11 +41,14 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.jarvis.assistant.agent.HudColorTheme
 import com.jarvis.assistant.data.SecureSettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -630,7 +633,8 @@ data class VisualOverlayItem(
     val durationSec: Float = 60f,
     val createdAtMs: Long = 0L,
     val expiresAtMs: Long = 0L,
-    val pinned: Boolean = false
+    val pinned: Boolean = false,
+    val streamingStatus: String = ""
 )
 
 data class VisualAccentPalette(
@@ -928,6 +932,17 @@ object VisualOverlayParser {
         }
         return recovered
     }
+
+    /**
+     * Parses a single streamed shape [JSONObject] directly (v6.3.0 live stroke streaming)
+     * with caller-controlled [defaultDelayMs] (`0L` for instant live draw-in) and shared [existingIds].
+     */
+    fun parseSingleDrawShapeObject(
+        obj: JSONObject,
+        defaultBrush: DrawBrush = DrawBrush.MARKER,
+        defaultDelayMs: Long = 0L,
+        existingIds: MutableSet<String> = mutableSetOf()
+    ): DrawShape? = parseSingleDrawShape(obj, defaultBrush, defaultDelayMs, existingIds)
 
     private fun parseSingleDrawShape(
         obj: JSONObject,
@@ -1741,6 +1756,7 @@ class JarvisVisualOverlayManager(
     private val undoStack = ArrayDeque<List<VisualOverlayItem>>()
     private val redoStack = ArrayDeque<List<VisualOverlayItem>>()
     private val expiryJobs = mutableMapOf<String, Job>()
+    private val bgRefineJobs = mutableMapOf<String, Job>()
 
     private var _lastArchivedDrawItem: VisualOverlayItem? = null
     val lastArchivedDrawItem: VisualOverlayItem? get() = synchronized(lock) { _lastArchivedDrawItem }
@@ -1818,7 +1834,7 @@ class JarvisVisualOverlayManager(
         expiryJobs.values.forEach { it.cancel() }
         expiryJobs.clear()
         for (item in items) {
-            if (!item.pinned && item.durationSec > 0f && item.expiresAtMs > 0L) {
+            if (!item.pinned && item.streamingStatus.isEmpty() && item.durationSec > 0f && item.expiresAtMs > 0L) {
                 val waitMs = (item.expiresAtMs - nowMs).coerceAtLeast(1L)
                 expiryJobs[item.id] = timerScope.launch {
                     delay(waitMs)
@@ -1826,6 +1842,19 @@ class JarvisVisualOverlayManager(
                 }
             }
         }
+    }
+
+    private fun cancelBackgroundRefineLocked(overlayId: String? = null) {
+        if (overlayId == null) {
+            bgRefineJobs.values.forEach { it.cancel() }
+            bgRefineJobs.clear()
+        } else {
+            bgRefineJobs.remove(overlayId)?.cancel()
+        }
+    }
+
+    fun activeBackgroundRefineCount(): Int = synchronized(lock) {
+        bgRefineJobs.values.count { it.isActive }
     }
 
     private fun archiveDrawOverlayLocked(candidates: List<VisualOverlayItem>) {
@@ -1867,14 +1896,16 @@ class JarvisVisualOverlayManager(
                 archiveDrawOverlayLocked(_activeOverlays.value)
                 expiryJobs.values.forEach { it.cancel() }
                 expiryJobs.clear()
+                cancelBackgroundRefineLocked(null)
                 mutableListOf()
             } else {
                 val kept = mutableListOf<VisualOverlayItem>()
                 val removed = mutableListOf<VisualOverlayItem>()
                 for (existing in _activeOverlays.value) {
-                    val expired = !existing.pinned && existing.expiresAtMs in 1..nowMs
+                    val expired = !existing.pinned && existing.streamingStatus.isEmpty() && existing.expiresAtMs in 1..nowMs
                     if (expired || existing.id == normalized.id) {
                         expiryJobs.remove(existing.id)?.cancel()
+                        cancelBackgroundRefineLocked(existing.id)
                         removed.add(existing)
                     } else {
                         kept.add(existing)
@@ -1888,6 +1919,7 @@ class JarvisVisualOverlayManager(
             while (baseList.size > MAX_ACTIVE_OVERLAYS) {
                 val dropped = baseList.removeAt(0)
                 expiryJobs.remove(dropped.id)?.cancel()
+                cancelBackgroundRefineLocked(dropped.id)
                 if (dropped.kind == VisualOverlayKind.DRAW && dropped.shapes.isNotEmpty()) {
                     _lastArchivedDrawItem = dropped
                 }
@@ -1895,7 +1927,7 @@ class JarvisVisualOverlayManager(
 
             _activeOverlays.value = baseList.toList()
 
-            if (!normalized.pinned && clampedDuration > 0f) {
+            if (!normalized.pinned && normalized.streamingStatus.isEmpty() && clampedDuration > 0f) {
                 val waitMs = (expires - nowMs).coerceAtLeast(1L)
                 expiryJobs[normalized.id] = timerScope.launch {
                     delay(waitMs)
@@ -1905,6 +1937,282 @@ class JarvisVisualOverlayManager(
         }
 
         return normalized
+    }
+
+    /**
+     * Starts an instant t=0 streaming overlay (`streamingStatus = "scanning"` by default) so the
+     * user immediately sees visual feedback before Vision generation finishes (v6.3.0).
+     */
+    fun startStreamingOverlay(
+        overlayId: String = "draw_${UUID.randomUUID().toString().take(8)}",
+        title: String = "",
+        modelUsed: String = "",
+        accentColor: String = "theme",
+        durationSec: Float = DEFAULT_DRAW_DURATION_SEC,
+        replace: Boolean = false,
+        initialStatus: String = "scanning"
+    ): VisualOverlayItem {
+        val nowMs = clock()
+        val clampedDuration = durationSec.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
+        val cleanId = overlayId.trim().ifBlank { "draw_${UUID.randomUUID().toString().take(8)}" }
+        val item = VisualOverlayItem(
+            id = cleanId,
+            kind = VisualOverlayKind.DRAW,
+            title = title.trim(),
+            shapes = emptyList(),
+            modelUsed = modelUsed.trim(),
+            accentColor = VisualOverlayParser.normalizeAccentColor(accentColor),
+            durationSec = clampedDuration,
+            createdAtMs = nowMs,
+            expiresAtMs = 0L,
+            pinned = false,
+            streamingStatus = initialStatus.trim()
+        )
+        synchronized(lock) {
+            pushUndoSnapshotLocked(_activeOverlays.value)
+            redoStack.clear()
+            val baseList = if (replace) {
+                archiveDrawOverlayLocked(_activeOverlays.value)
+                expiryJobs.values.forEach { it.cancel() }
+                expiryJobs.clear()
+                cancelBackgroundRefineLocked(null)
+                mutableListOf()
+            } else {
+                val kept = mutableListOf<VisualOverlayItem>()
+                val removed = mutableListOf<VisualOverlayItem>()
+                for (existing in _activeOverlays.value) {
+                    val expired = !existing.pinned && existing.streamingStatus.isEmpty() && existing.expiresAtMs in 1..nowMs
+                    if (expired || existing.id == cleanId) {
+                        expiryJobs.remove(existing.id)?.cancel()
+                        cancelBackgroundRefineLocked(existing.id)
+                        removed.add(existing)
+                    } else {
+                        kept.add(existing)
+                    }
+                }
+                archiveDrawOverlayLocked(removed)
+                kept
+            }
+            baseList.add(item)
+            while (baseList.size > MAX_ACTIVE_OVERLAYS) {
+                val dropped = baseList.removeAt(0)
+                expiryJobs.remove(dropped.id)?.cancel()
+                cancelBackgroundRefineLocked(dropped.id)
+                if (dropped.kind == VisualOverlayKind.DRAW && dropped.shapes.isNotEmpty()) {
+                    _lastArchivedDrawItem = dropped
+                }
+            }
+            _activeOverlays.value = baseList.toList()
+        }
+        return item
+    }
+
+    /**
+     * Appends live-streamed shapes onto an active streaming overlay with `delayMs = 0L` so newly
+     * arrived strokes draw in immediately without re-animating earlier strokes. Returns `null` if
+     * the user already dismissed the overlay mid-stream.
+     */
+    fun appendStreamedShapes(
+        overlayId: String,
+        newShapes: List<DrawShape>,
+        title: String = "",
+        modelUsed: String = "",
+        status: String = "drawing"
+    ): VisualOverlayItem? {
+        val cleanId = overlayId.trim()
+        if (cleanId.isEmpty()) return null
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val idx = before.indexOfFirst { it.id == cleanId }
+            if (idx < 0) return null
+            val current = before[idx]
+            val existingIds = current.shapes.mapNotNull { it.id.takeIf(String::isNotBlank) }.toMutableSet()
+            val remaining = (VisualOverlayParser.MAX_DRAW_SHAPES - current.shapes.size).coerceAtLeast(0)
+            val stamped = if (newShapes.isNotEmpty() && remaining > 0) {
+                newShapes.take(remaining).map { s ->
+                    val uniqueId = if (s.id.isNotBlank() && existingIds.add(s.id)) {
+                        s.id
+                    } else {
+                        ShapeIdGenerator.ensureSemanticId(
+                            rawId = s.id,
+                            type = s.type,
+                            label = s.label,
+                            text = s.text,
+                            title = s.title,
+                            existingIds = existingIds
+                        )
+                    }
+                    s.copy(id = uniqueId, delayMs = 0L)
+                }
+            } else emptyList()
+
+            val updatedItem = current.copy(
+                title = title.trim().ifBlank { current.title },
+                modelUsed = modelUsed.trim().ifBlank { current.modelUsed },
+                shapes = current.shapes + stamped,
+                streamingStatus = status.trim()
+            )
+            val updated = before.toMutableList().apply { this[idx] = updatedItem }.toList()
+            _activeOverlays.value = updated
+            return updatedItem
+        }
+    }
+
+    /**
+     * Updates the live `streamingStatus` (`""` | `"scanning"` | `"drawing"` | `"refining"`) of an
+     * active overlay and arms its auto-dismiss TTL once streaming/refining finishes (`status == ""`).
+     */
+    fun updateStreamingStatus(
+        overlayId: String,
+        status: String,
+        title: String? = null,
+        modelUsed: String? = null
+    ): VisualOverlayItem? {
+        val cleanId = overlayId.trim()
+        if (cleanId.isEmpty()) return null
+        val cleanStatus = status.trim()
+        val nowMs = clock()
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val idx = before.indexOfFirst { it.id == cleanId }
+            if (idx < 0) return null
+            val current = before[idx]
+            val nextExpires = if (cleanStatus.isEmpty() && !current.pinned && current.durationSec > 0f) {
+                nowMs + (current.durationSec * 1000f).toLong().coerceAtLeast(1L)
+            } else if (cleanStatus.isNotEmpty()) {
+                0L
+            } else {
+                current.expiresAtMs
+            }
+            val updatedItem = current.copy(
+                title = title?.trim()?.takeIf { it.isNotBlank() } ?: current.title,
+                modelUsed = modelUsed?.trim()?.takeIf { it.isNotBlank() } ?: current.modelUsed,
+                streamingStatus = cleanStatus,
+                expiresAtMs = nextExpires
+            )
+            val updated = before.toMutableList().apply { this[idx] = updatedItem }.toList()
+            _activeOverlays.value = updated
+            if (cleanStatus.isEmpty()) {
+                expiryJobs.remove(cleanId)?.cancel()
+                if (!updatedItem.pinned && updatedItem.durationSec > 0f && updatedItem.expiresAtMs > 0L) {
+                    val waitMs = (updatedItem.expiresAtMs - nowMs).coerceAtLeast(1L)
+                    expiryJobs[cleanId] = timerScope.launch {
+                        delay(waitMs)
+                        dismiss(cleanId)
+                    }
+                }
+            } else {
+                expiryJobs.remove(cleanId)?.cancel()
+            }
+            return updatedItem
+        }
+    }
+
+    /**
+     * Silently removes an aborted/empty streaming overlay (e.g. capture or API failure before any
+     * shapes arrived) without polluting the archive or leaving an empty scanning chip.
+     */
+    fun cancelStreamingOverlay(overlayId: String) {
+        val cleanId = overlayId.trim()
+        if (cleanId.isEmpty()) return
+        synchronized(lock) {
+            expiryJobs.remove(cleanId)?.cancel()
+            cancelBackgroundRefineLocked(cleanId)
+            val before = _activeOverlays.value
+            val after = before.filterNot { it.id == cleanId }
+            if (after.size != before.size) {
+                _activeOverlays.value = after
+                if (after.none { it.kind == VisualOverlayKind.DRAW }) {
+                    _whiteboardMode.value = false
+                }
+            }
+        }
+    }
+
+    /**
+     * Applies Pass-2 background refined shapes in-place onto an active overlay without pushing a
+     * noisy extra undo step or re-animating unchanged strokes. Returns `null` if dismissed.
+     */
+    fun applyRefinedShapes(
+        overlayId: String,
+        refinedShapes: List<DrawShape>,
+        clearStatus: Boolean = true
+    ): VisualOverlayItem? {
+        val cleanId = overlayId.trim()
+        if (cleanId.isEmpty() || refinedShapes.isEmpty()) return null
+        val nowMs = clock()
+        synchronized(lock) {
+            val before = _activeOverlays.value
+            val idx = before.indexOfFirst { it.id == cleanId }
+            if (idx < 0) return null
+            val current = before[idx]
+            val stamped = refinedShapes.take(VisualOverlayParser.MAX_DRAW_SHAPES).map { it.copy(delayMs = 0L) }
+            val nextStatus = if (clearStatus) "" else current.streamingStatus
+            val nextExpires = if (nextStatus.isEmpty() && !current.pinned && current.durationSec > 0f) {
+                nowMs + (current.durationSec * 1000f).toLong().coerceAtLeast(1L)
+            } else {
+                current.expiresAtMs
+            }
+            val updatedItem = current.copy(
+                shapes = stamped,
+                streamingStatus = nextStatus,
+                expiresAtMs = nextExpires
+            )
+            val updated = before.toMutableList().apply { this[idx] = updatedItem }.toList()
+            _activeOverlays.value = updated
+            if (nextStatus.isEmpty()) {
+                expiryJobs.remove(cleanId)?.cancel()
+                if (!updatedItem.pinned && updatedItem.durationSec > 0f && updatedItem.expiresAtMs > 0L) {
+                    val waitMs = (updatedItem.expiresAtMs - nowMs).coerceAtLeast(1L)
+                    expiryJobs[cleanId] = timerScope.launch {
+                        delay(waitMs)
+                        dismiss(cleanId)
+                    }
+                }
+            }
+            return updatedItem
+        }
+    }
+
+    /**
+     * Launches a managed non-blocking background Pass-2 refinement job tied to [overlayId].
+     * Automatically cancels cleanly whenever `dismiss`, `dismissAll`, `clearAll`, or `clearDrawOverlays` runs!
+     */
+    fun launchBackgroundRefine(
+        overlayId: String,
+        block: suspend () -> Unit
+    ): Job {
+        val cleanId = overlayId.trim()
+        val job = synchronized(lock) {
+            cancelBackgroundRefineLocked(cleanId)
+            if (cleanId.isEmpty() || _activeOverlays.value.none { it.id == cleanId }) {
+                return Job().apply { cancel() }
+            }
+            val created = timerScope.launch(start = CoroutineStart.LAZY) {
+                val self = currentCoroutineContext()[Job]
+                try {
+                    block()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Background Pass-2 refine failed for $cleanId: ${err.message}")
+                } finally {
+                    synchronized(lock) {
+                        if (bgRefineJobs[cleanId] === self) {
+                            bgRefineJobs.remove(cleanId)
+                        }
+                    }
+                    val cur = _activeOverlays.value.firstOrNull { it.id == cleanId }
+                    if (cur != null && cur.streamingStatus == "refining") {
+                        updateStreamingStatus(cleanId, "")
+                    }
+                }
+            }
+            bgRefineJobs[cleanId] = created
+            created
+        }
+        job.start()
+        return job
     }
 
     /**
@@ -2281,6 +2589,7 @@ class JarvisVisualOverlayManager(
         }
         synchronized(lock) {
             expiryJobs.remove(cleanId)?.cancel()
+            cancelBackgroundRefineLocked(cleanId)
             val before = _activeOverlays.value
             val removedItems = before.filter { it.id == cleanId }
             val after = before.filterNot { it.id == cleanId }
@@ -2308,6 +2617,7 @@ class JarvisVisualOverlayManager(
             val count = before.size
             expiryJobs.values.forEach { it.cancel() }
             expiryJobs.clear()
+            cancelBackgroundRefineLocked(null)
             _whiteboardMode.value = false
             if (count > 0) {
                 archiveDrawOverlayLocked(before)
@@ -2327,7 +2637,10 @@ class JarvisVisualOverlayManager(
             val removedItems = before.filter { it.kind == VisualOverlayKind.DRAW }
             val after = before.filterNot { item ->
                 val isDraw = item.kind == VisualOverlayKind.DRAW
-                if (isDraw) expiryJobs.remove(item.id)?.cancel()
+                if (isDraw) {
+                    expiryJobs.remove(item.id)?.cancel()
+                    cancelBackgroundRefineLocked(item.id)
+                }
                 isDraw
             }
             val removed = before.size - after.size
@@ -2364,9 +2677,10 @@ class JarvisVisualOverlayManager(
             val before = _activeOverlays.value
             val expiredItems = mutableListOf<VisualOverlayItem>()
             val after = before.filter { item ->
-                val expired = !item.pinned && item.expiresAtMs in 1..nowMs
+                val expired = !item.pinned && item.streamingStatus.isEmpty() && item.expiresAtMs in 1..nowMs
                 if (expired) {
                     expiryJobs.remove(item.id)?.cancel()
+                    cancelBackgroundRefineLocked(item.id)
                     expiredItems.add(item)
                 }
                 !expired
@@ -2432,6 +2746,8 @@ class JarvisVisualOverlayManager(
         val wm = windowManager ?: return
 
         val drawItems = items.filter { it.kind == VisualOverlayKind.DRAW && it.shapes.isNotEmpty() }
+        val streamingDrawItems = items.filter { it.kind == VisualOverlayKind.DRAW && it.streamingStatus.isNotEmpty() }
+        val activeStreamingStatus = streamingDrawItems.lastOrNull()?.streamingStatus.orEmpty()
         val fullscreenProjections = items.filter {
             it.kind == VisualOverlayKind.PROJECT &&
                 it.projectionMode == ProjectionMode.FULLSCREEN &&
@@ -2510,7 +2826,8 @@ class JarvisVisualOverlayManager(
         }
 
         // 4. Upgraded compact Stark Marker Control Pill (Pin, Undo, Draw whiteboard, Window promote, Clear ×)
-        if (drawItems.isNotEmpty() || topFullscreen != null || isWhiteboard) {
+        // Shows immediately at t=0 during "scanning" even when shapes.isEmpty()!
+        if (drawItems.isNotEmpty() || streamingDrawItems.isNotEmpty() || topFullscreen != null || isWhiteboard) {
             val chipPos = if (topCard != null && topCard.position == "top_right") "top_left" else "top_right"
             val chip = ensureDrawClearChipAttached(ctx, wm, chipPos)
             if (chip != null) {
@@ -2520,7 +2837,7 @@ class JarvisVisualOverlayManager(
                         wm.updateViewLayout(chip, buildCardLayoutParams(ctx, wm, chipPos, "JarvisDrawClearChip"))
                     }
                 }
-                val latestPassThrough = (fullscreenProjections + drawItems).maxByOrNull { it.createdAtMs }
+                val latestPassThrough = (fullscreenProjections + drawItems + streamingDrawItems).maxByOrNull { it.createdAtMs }
                 val allTextBoxes = drawItems.isNotEmpty() &&
                     drawItems.all { item -> item.shapes.all { it.type == "textbox" } }
                 val modePrefix = when {
@@ -2541,7 +2858,8 @@ class JarvisVisualOverlayManager(
                     canUndo = canUndo,
                     whiteboardActive = isWhiteboard,
                     showDrawControls = drawItems.isNotEmpty() || isWhiteboard,
-                    whiteboardInkArgb = wbInk
+                    whiteboardInkArgb = wbInk,
+                    streamingStatus = activeStreamingStatus
                 )
             }
         } else {
@@ -2828,6 +3146,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
     private var lastAnimatorTickUptimeMs: Long = 0L
     private var elapsedSec: Float = 0f
     private val itemEntranceUptime = mutableMapOf<String, Long>()
+    private val shapeEntranceUptime = mutableMapOf<String, Long>()
 
     private val boxRect = RectF()
     private val textBoxRect = RectF()
@@ -2972,9 +3291,18 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         val nowUptime = SystemClock.uptimeMillis()
         val liveIds = items.map { it.id }.toSet()
         itemEntranceUptime.keys.retainAll(liveIds)
+        val liveShapeKeys = HashSet<String>()
         for (it in items) {
-            itemEntranceUptime.putIfAbsent(it.id, nowUptime)
+            val isNewItem = !itemEntranceUptime.containsKey(it.id)
+            val baseUptime = itemEntranceUptime.getOrPut(it.id) { nowUptime }
+            it.shapes.forEachIndexed { idx, shape ->
+                val sKey = "${it.id}#${shape.id.ifBlank { idx.toString() }}"
+                liveShapeKeys.add(sKey)
+                // Preserve original entrance uptime for existing shapes so streamed appends never re-animate them!
+                shapeEntranceUptime.putIfAbsent(sKey, if (isNewItem) baseUptime else nowUptime)
+            }
         }
+        shapeEntranceUptime.keys.retainAll(liveShapeKeys)
         annotations = items
         theme = newTheme
         if (items.isNotEmpty()) {
@@ -3038,9 +3366,8 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         for (item in annotations) {
             if (item.kind != VisualOverlayKind.DRAW || item.shapes.isEmpty()) continue
             val itemStartUptime = itemEntranceUptime[item.id] ?: nowUptime
-            val drawElapsedMs = (nowUptime - itemStartUptime).coerceAtLeast(0L)
             val palette = VisualOverlayColors.resolvePalette(item.accentColor, theme)
-            if (drawVectorShapes(canvas, w, h, item, palette, drawElapsedMs, animateReveal)) {
+            if (drawVectorShapes(canvas, w, h, item, palette, nowUptime, itemStartUptime, animateReveal)) {
                 needsNextFrame = true
             }
         }
@@ -3065,19 +3392,27 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
         h: Float,
         item: VisualOverlayItem,
         basePalette: VisualAccentPalette,
-        drawElapsedMs: Long,
+        nowUptime: Long,
+        itemStartUptime: Long,
         animateReveal: Boolean
     ): Boolean {
         val pulse = 0.5f + 0.5f * sin(elapsedSec * 4.5f)
         var stillRevealing = false
 
-        for (shape in item.shapes) {
+        for ((shapeIdx, shape) in item.shapes.withIndex()) {
             val revealT: Float
             val fadeT: Float
             if (!animateReveal) {
                 revealT = 1f
                 fadeT = 1f
             } else {
+                val sKey = "${item.id}#${shape.id.ifBlank { shapeIdx.toString() }}"
+                val shapeStart = if (shape.delayMs == 0L) {
+                    shapeEntranceUptime[sKey] ?: itemStartUptime
+                } else {
+                    itemStartUptime
+                }
+                val drawElapsedMs = (nowUptime - shapeStart).coerceAtLeast(0L)
                 if (drawElapsedMs < shape.delayMs) {
                     stillRevealing = true
                     continue
@@ -4789,6 +5124,7 @@ class JarvisDrawClearChipView(
     private val inkDotBg: GradientDrawable
     private val windowBtn: TextView
     private val clearBtn: TextView
+    private var pulseAnimator: ValueAnimator? = null
 
     init {
         val pad = (4f * density).toInt()
@@ -4925,21 +5261,38 @@ class JarvisDrawClearChipView(
         canUndo: Boolean = false,
         whiteboardActive: Boolean = false,
         showDrawControls: Boolean = true,
-        whiteboardInkArgb: Int = theme.primaryArgb
+        whiteboardInkArgb: Int = theme.primaryArgb,
+        streamingStatus: String = ""
     ) {
         val palette = VisualOverlayColors.resolvePalette(accentColor, theme)
+        val cleanStatus = streamingStatus.trim().lowercase()
+        val isStreaming = cleanStatus.isNotEmpty()
         pillBg.setStroke(
             (1.2f * density).toInt().coerceAtLeast(1),
             Color.argb(
-                if (whiteboardActive) 240 else 190,
+                if (whiteboardActive || isStreaming) 240 else 190,
                 Color.red(palette.primaryArgb),
                 Color.green(palette.primaryArgb),
                 Color.blue(palette.primaryArgb)
             )
         )
-        (dotView.background as? GradientDrawable)?.setColor(palette.highlightArgb)
+        (dotView.background as? GradientDrawable)?.setColor(
+            if (isStreaming) palette.primaryArgb else palette.highlightArgb
+        )
+        val statusLabel = when (cleanStatus) {
+            "scanning" -> "Scanning…"
+            "drawing" -> "Drawing…"
+            "refining" -> "Refining…"
+            else -> ""
+        }
+        val effectiveLabel = statusLabel.ifBlank { modeLabel }
         val cleanModel = modelTag.trim()
-        labelView.text = if (cleanModel.isNotEmpty()) "$modeLabel · $cleanModel" else modeLabel
+        labelView.text = if (cleanModel.isNotEmpty()) "$effectiveLabel · $cleanModel" else effectiveLabel
+        if (isStreaming) {
+            startStatusPulse()
+        } else {
+            stopStatusPulse()
+        }
 
         val drawVis = if (showDrawControls) View.VISIBLE else View.GONE
         pinBtn.visibility = drawVis
@@ -4953,5 +5306,38 @@ class JarvisDrawClearChipView(
         undoBtn.alpha = if (canUndo) 1f else 0.36f
         undoBtn.isEnabled = canUndo
         drawBg.setColor(if (whiteboardActive) ImageCanvasEngine.withAlpha(palette.primaryArgb, 210) else 0x24FFFFFF)
+    }
+
+    private fun startStatusPulse() {
+        val animatorsOn = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+        if (!animatorsOn) {
+            dotView.alpha = 1f
+            return
+        }
+        if (pulseAnimator?.isRunning == true) return
+        pulseAnimator = ValueAnimator.ofFloat(0.30f, 1.0f).apply {
+            duration = 620L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                val a = anim.animatedValue as Float
+                dotView.alpha = a
+                labelView.alpha = 0.72f + 0.28f * a
+            }
+            start()
+        }
+    }
+
+    private fun stopStatusPulse() {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        dotView.alpha = 1f
+        labelView.alpha = 1f
+    }
+
+    override fun onDetachedFromWindow() {
+        stopStatusPulse()
+        super.onDetachedFromWindow()
     }
 }

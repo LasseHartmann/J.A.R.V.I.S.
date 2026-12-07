@@ -2156,7 +2156,7 @@ final class JarvisIOSTests: XCTestCase {
         let deepComplexDraw = ModelRouter.route(text: "Sketch a detailed labeled water cycle diagram", settings: settings, taskKind: .draw)
         XCTAssertEqual(deepComplexDraw.tier, .deep)
         XCTAssertEqual(deepComplexDraw.model, GeminiModel.neon.rawValue)
-        XCTAssertEqual(deepComplexDraw.thinkingLevel, .medium)
+        XCTAssertEqual(deepComplexDraw.thinkingLevel, .low)
 
         let deepProject = ModelRouter.route(
             text: "Explain the water cycle over this photo of the sea and clouds",
@@ -2719,19 +2719,19 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(recoveredWrapped[0].type, "rect")
         XCTAssertEqual(recoveredWrapped[1].type, "line")
 
-        // 3. Expanded ModelRouter draw keywords route object sketching & worksheet filling to DEEP (Neon),
-        //    without false-triggering on "that" or "interface"
+        // 3. v6.3.0 Fast-path ModelRouter draw routing: everyday sketches/hats/people stay FAST (Hydrogen .low),
+        //    while worksheet filling stays DEEP (Neon .low), with zero false triggers on "that" / "interface"
         var settings = JarvisSettings()
         settings.provider = .gemini
         settings.geminiModel = GeminiModel.hydrogen.rawValue
         settings.autoEscalateStrongModel = true
         settings.strongModel = GeminiModel.neon.rawValue
 
-        XCTAssertEqual(ModelRouter.route(text: "Draw a top hat on the person", settings: settings, taskKind: .draw).tier, .deep)
-        XCTAssertEqual(ModelRouter.route(text: "Zeichne einen Hut auf das Gesicht", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Draw a top hat on the person", settings: settings, taskKind: .draw).tier, .fast)
+        XCTAssertEqual(ModelRouter.route(text: "Zeichne einen Hut auf das Gesicht", settings: settings, taskKind: .draw).tier, .fast)
         XCTAssertEqual(ModelRouter.route(text: "Fill in this worksheet with answers", settings: settings, taskKind: .draw).tier, .deep)
         XCTAssertEqual(ModelRouter.route(text: "Arbeitsblatt ausfüllen mit Antwort", settings: settings, taskKind: .draw).tier, .deep)
-        XCTAssertEqual(ModelRouter.route(text: "Draw a hat", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Draw a hat", settings: settings, taskKind: .draw).tier, .fast)
         XCTAssertEqual(ModelRouter.route(text: "Circle that export button", settings: settings, taskKind: .draw).tier, .fast)
         XCTAssertEqual(ModelRouter.route(text: "Circle the interface icon", settings: settings, taskKind: .draw).tier, .fast)
 
@@ -2989,16 +2989,16 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(curatedSpecNames.contains("project_on_screen"))
         XCTAssertTrue(curatedSpecNames.contains("dismiss_visual_overlay"))
 
-        // 4. ModelRouter draw cues & JarvisPersona doctrine include add_text_box / text box cues
+        // 4. v6.3.0 Fast-path ModelRouter keeps quick text boxes / sticky notes on FAST (Hydrogen) & JarvisPersona includes add_text_box cues
         var settings = JarvisSettings()
         settings.provider = .gemini
         settings.geminiModel = GeminiModel.hydrogen.rawValue
         settings.autoEscalateStrongModel = true
         settings.strongModel = GeminiModel.neon.rawValue
 
-        XCTAssertEqual(ModelRouter.route(text: "Add a text box with notes", settings: settings, taskKind: .draw).tier, .deep)
-        XCTAssertEqual(ModelRouter.route(text: "Erstelle ein Textfeld mit Notiz", settings: settings, taskKind: .draw).tier, .deep)
-        XCTAssertEqual(ModelRouter.route(text: "Place a sticky note on screen", settings: settings, taskKind: .draw).tier, .deep)
+        XCTAssertEqual(ModelRouter.route(text: "Add a text box with notes", settings: settings, taskKind: .draw).tier, .fast)
+        XCTAssertEqual(ModelRouter.route(text: "Erstelle ein Textfeld mit Notiz", settings: settings, taskKind: .draw).tier, .fast)
+        XCTAssertEqual(ModelRouter.route(text: "Place a sticky note on screen", settings: settings, taskKind: .draw).tier, .fast)
 
         let personaPrompt = JarvisPersona.buildSystemPrompt(
             settings: settings,
@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.2.1")
+        XCTAssertEqual(devRec.appVersion, "6.3.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.2.1")
+        XCTAssertEqual(devRec.appVersion, "6.3.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.2.1")
+        XCTAssertEqual(devRec.appVersion, "6.3.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5336,10 +5336,362 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(enabledAfterOn)
         XCTAssertTrue(keychain.loadSettings().jarvisEnabled)
 
-        // 4. Semver & MeshDeviceRecord default appVersion 6.2.1
+        // 4. Semver & MeshDeviceRecord default appVersion 6.3.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.2.1")
+        XCTAssertEqual(devRec.appVersion, "6.3.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
+    }
+
+    // MARK: - v6.3.0 (Build 43) Ultra-Fast Streaming Drawing Engine Tests
+
+    private actor StreamCancelTracker {
+        var completedPastSleep: Bool = false
+        func markCompleted() { completedPastSleep = true }
+        func didComplete() -> Bool { completedPastSleep }
+    }
+
+    func testV630IncrementalShapeStreamExtractor() throws {
+        // 1. Split chunks across arbitrary boundaries (mid-key, mid-escape, mid-nested points),
+        //    early title & monitorNumber extracted BEFORE shapes array opens
+        let extractor = IncrementalShapeStreamExtractor()
+        XCTAssertEqual(extractor.maxItems, 96)
+
+        let chunks: [String] = [
+            "```json\n{\"ti",
+            "tle\":\"Hero \\\"Top\\\" Hat\",\"moni",
+            "tor\":2,\"sh",
+            "apes\":[{\"id\":\"brim\",\"type\":\"free",
+            "hand\",\"points\":[[100,200],[300,220],[500,",
+            "200]],\"label\":\"Keep } inside \\\"quotes\\\"\"},{\"id\":\"arr",
+            "ow_1\",\"type\":\"arrow\",\"x1\":150,\"y1\":120,\"x2\":420,\"y2\":280",
+            ",\"meta\":{\"nested\":true}},{\"id\":\"trunc\",\"type\":\"circle\",\"cx\":50"
+        ]
+
+        var allEmitted: [[String: Any]] = []
+        let r0 = extractor.feed(chunks[0])
+        XCTAssertTrue(r0.isEmpty)
+        XCTAssertEqual(extractor.title, "")
+
+        let r1 = extractor.feed(chunks[1])
+        XCTAssertTrue(r1.isEmpty)
+        XCTAssertEqual(extractor.title, "Hero \"Top\" Hat")
+        XCTAssertNil(extractor.monitorNumber)
+
+        let r2 = extractor.feed(chunks[2])
+        XCTAssertTrue(r2.isEmpty)
+        XCTAssertEqual(extractor.monitorNumber, 2)
+
+        let r3 = extractor.feed(chunks[3])
+        XCTAssertTrue(r3.isEmpty)
+        let r4 = extractor.feed(chunks[4])
+        XCTAssertTrue(r4.isEmpty)
+
+        // Chunk 5 closes shape #1 immediately on its closing `}`
+        let r5 = extractor.feed(chunks[5])
+        XCTAssertEqual(r5.count, 1)
+        XCTAssertEqual(r5[0]["id"] as? String, "brim")
+        XCTAssertEqual(r5[0]["label"] as? String, "Keep } inside \"quotes\"")
+        let pts = try XCTUnwrap(r5[0]["points"] as? [Any])
+        XCTAssertEqual(pts.count, 3)
+        allEmitted.append(contentsOf: r5)
+
+        let r6 = extractor.feed(chunks[6])
+        XCTAssertTrue(r6.isEmpty)
+
+        // Chunk 7 closes shape #2 (with nested dict) and starts truncated shape #3
+        let r7 = extractor.feed(chunks[7])
+        XCTAssertEqual(r7.count, 1)
+        XCTAssertEqual(r7[0]["id"] as? String, "arrow_1")
+        XCTAssertEqual(r7[0]["x2"] as? Int, 420)
+        allEmitted.append(contentsOf: r7)
+        XCTAssertEqual(allEmitted.count, 2)
+        XCTAssertEqual(extractor.emittedCount, 2)
+
+        // 2. Character-by-character streaming on top-level `[...]` array with escaped backslashes
+        let arrayExtractor = IncrementalShapeStreamExtractor()
+        let rawTopArray = "[{\"id\":\"s1\",\"type\":\"text\",\"text\":\"path\\\\end\",\"x\":100,\"y\":200},{\"id\":\"s2\",\"type\":\"rect\",\"x1\":10,\"y1\":20,\"x2\":300,\"y2\":400}]"
+        var streamedFromChars: [[String: Any]] = []
+        for ch in rawTopArray {
+            let batch = arrayExtractor.feed(String(ch))
+            streamedFromChars.append(contentsOf: batch)
+        }
+        XCTAssertEqual(streamedFromChars.count, 2)
+        XCTAssertEqual(streamedFromChars[0]["id"] as? String, "s1")
+        XCTAssertEqual(streamedFromChars[0]["text"] as? String, "path\\end")
+        XCTAssertEqual(streamedFromChars[1]["id"] as? String, "s2")
+
+        // 3. Safe maxItems cap enforcement
+        let capped = IncrementalShapeStreamExtractor(maxItems: 3)
+        let sixItems = "{\"title\":\"Six\",\"shapes\":[{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"c\"},{\"id\":\"d\"},{\"id\":\"e\"},{\"id\":\"f\"}]}"
+        let cappedOut = capped.feed(sixItems)
+        XCTAssertEqual(capped.title, "Six")
+        XCTAssertEqual(cappedOut.count, 3)
+        XCTAssertEqual(capped.emittedCount, 3)
+    }
+
+    func testV630SinglePass1024pxGridAndVisionSseParser() throws {
+        // 1. Single-pass 1024px calibration grid JPEG caps large image <= 1024px without mutating source
+        let big = makeSyntheticCanvasTestImage(width: 2400, height: 1600)
+        let origPx = samplePixelRGBA(big, x: 240, y: 160)
+        let griddedData = ImageCanvasEngine.encodeVisionJpegWithGrid(
+            from: big,
+            maxDimension: 1024.0,
+            quality: 0.74,
+            drawGrid: true
+        )
+        XCTAssertFalse(griddedData.isEmpty)
+        let decodedGridded = try XCTUnwrap(UIImage(data: griddedData))
+        let griddedSize = ImageCanvasEngine.pixelSize(of: decodedGridded)
+        XCTAssertLessThanOrEqual(max(griddedSize.width, griddedSize.height), 1024)
+        XCTAssertEqual(griddedSize.width, 1024)
+        XCTAssertEqual(griddedSize.height, 683)
+
+        // Source image remains completely untouched
+        let afterOrigPx = samplePixelRGBA(big, x: 240, y: 160)
+        XCTAssertEqual(afterOrigPx.r, origPx.r)
+        XCTAssertEqual(afterOrigPx.g, origPx.g)
+        XCTAssertEqual(afterOrigPx.b, origPx.b)
+
+        // drawGrid: false produces clean 1024px JPEG
+        let plainData = ImageCanvasEngine.encodeVisionJpegWithGrid(
+            from: big,
+            maxDimension: 1024.0,
+            quality: 0.74,
+            drawGrid: false
+        )
+        XCTAssertFalse(plainData.isEmpty)
+        let decodedPlain = try XCTUnwrap(UIImage(data: plainData))
+        let plainSize = ImageCanvasEngine.pixelSize(of: decodedPlain)
+        XCTAssertEqual(plainSize.width, 1024)
+        XCTAssertEqual(plainSize.height, 683)
+
+        // 2. GeminiClient.parseVisionSseLine filters thought chunks and extracts non-thought text + usageMetadata
+        let thoughtLine = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"internal reasoning\"},{\"text\":\"{\\\"title\\\":\\\"Hat\\\"}\"}]}}],\"usageMetadata\":{\"promptTokenCount\":320,\"candidatesTokenCount\":48,\"thoughtsTokenCount\":90,\"totalTokenCount\":458}}"
+        let parsedSse = try XCTUnwrap(GeminiClient.parseVisionSseLine(thoughtLine))
+        XCTAssertEqual(parsedSse.delta, "{\"title\":\"Hat\"}")
+        let usage = try XCTUnwrap(parsedSse.usage)
+        XCTAssertEqual(usage.promptTokens, 320)
+        XCTAssertEqual(usage.outputTokens, 48)
+        XCTAssertEqual(usage.thoughtTokens, 90)
+        XCTAssertNil(GeminiClient.parseVisionSseLine("data: [DONE]"))
+        XCTAssertNil(GeminiClient.parseVisionSseLine("event: ping"))
+    }
+
+    func testV630StreamingOverlayAndCanvasLifecycleAndCancellation() async throws {
+        // 1. VisualOverlayStore streaming lifecycle: scanning -> appendStreamedShapes -> refining -> applyRefinedShapes
+        let overlayStore = await VisualOverlayStore()
+        let started = await overlayStore.startStreamingOverlay(
+            id: "drw_stream_1",
+            title: "",
+            modelUsed: GeminiModel.hydrogen.rawValue,
+            accentColor: "amber",
+            durationSec: 60.0,
+            attachToSharedImage: false,
+            replace: true
+        )
+        XCTAssertEqual(started.id, "drw_stream_1")
+        XCTAssertEqual(started.streamingStatus, "scanning")
+        XCTAssertTrue(started.shapes.isEmpty)
+        XCTAssertNil(started.expiresAt)
+
+        let s1 = DrawShape(id: "circle_1", type: "circle", x1: 0.5, y1: 0.5, rx: 0.1, ry: 0.1, color: "cyan", delayMs: 450)
+        let s2 = DrawShape(id: "circle_1", type: "arrow", x1: 0.2, y1: 0.2, x2: 0.5, y2: 0.5, color: "amber", delayMs: 900)
+        await overlayStore.appendStreamedShapes(overlayId: "drw_stream_1", newShapes: [s1, s2], title: "Quick Sketch")
+
+        let afterAppend = await overlayStore.latestDrawOverlay(id: "drw_stream_1")
+        let appendedItem = try XCTUnwrap(afterAppend)
+        XCTAssertEqual(appendedItem.streamingStatus, "drawing")
+        XCTAssertEqual(appendedItem.title, "Quick Sketch")
+        XCTAssertEqual(appendedItem.shapes.count, 2)
+        XCTAssertEqual(appendedItem.shapes[0].delayMs, 0)
+        XCTAssertEqual(appendedItem.shapes[1].delayMs, 0)
+        XCTAssertNotEqual(appendedItem.shapes[0].id, appendedItem.shapes[1].id)
+
+        // Launch non-blocking background refine and update in-place
+        let refinedShape = DrawShape(id: "circle_1", type: "circle", x1: 0.52, y1: 0.48, rx: 0.12, ry: 0.12, color: "emerald", delayMs: 250)
+        await overlayStore.launchBackgroundRefine(overlayId: "drw_stream_1") {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled else { return }
+            await overlayStore.applyRefinedShapes(overlayId: "drw_stream_1", refinedShapes: [refinedShape])
+        }
+        let duringRefine = await overlayStore.latestDrawOverlay(id: "drw_stream_1")
+        XCTAssertEqual(duringRefine?.streamingStatus, "refining")
+        let hasTaskDuring = await overlayStore.hasBackgroundRefineTask(for: "drw_stream_1")
+        XCTAssertTrue(hasTaskDuring)
+
+        for _ in 0..<30 {
+            let cur = await overlayStore.latestDrawOverlay(id: "drw_stream_1")
+            if let item = cur, item.streamingStatus.isEmpty {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let afterRefine = await overlayStore.latestDrawOverlay(id: "drw_stream_1")
+        let refinedItem = try XCTUnwrap(afterRefine)
+        XCTAssertEqual(refinedItem.streamingStatus, "")
+        XCTAssertEqual(refinedItem.shapes.count, 1)
+        XCTAssertEqual(refinedItem.shapes[0].color, "emerald")
+        XCTAssertEqual(refinedItem.shapes[0].delayMs, 0)
+        XCTAssertNotNil(refinedItem.expiresAt)
+
+        // Background refine cancellation on dismissAll()
+        let overlayCancelTracker = StreamCancelTracker()
+        _ = await overlayStore.startStreamingOverlay(id: "drw_cancel_1", replace: false)
+        await overlayStore.launchBackgroundRefine(overlayId: "drw_cancel_1") {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            await overlayCancelTracker.markCompleted()
+        }
+        let activeRefineBeforeDismiss = await overlayStore.activeBackgroundRefineCount
+        XCTAssertEqual(activeRefineBeforeDismiss, 1)
+
+        await overlayStore.dismissAll()
+        let overlaysAfterDismiss = await overlayStore.activeOverlays.count
+        let activeRefineAfterDismiss = await overlayStore.activeBackgroundRefineCount
+        XCTAssertEqual(overlaysAfterDismiss, 0)
+        XCTAssertEqual(activeRefineAfterDismiss, 0)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let overlayRanAfterCancel = await overlayCancelTracker.didComplete()
+        XCTAssertFalse(overlayRanAfterCancel)
+
+        // 2. ImageCanvasStore streaming lifecycle & background refine cancellation on reset() and close()
+        let canvasStore = await ImageCanvasStore()
+        let baseImg = makeSyntheticCanvasTestImage(width: 400, height: 300)
+        let opened = await canvasStore.openImage(baseImg, title: "Stream Canvas", source: "screen")
+        XCTAssertEqual(opened.streamingStatus, "")
+
+        await canvasStore.startStreamingEdit(status: "scanning")
+        let statusScanning = await canvasStore.session?.streamingStatus
+        XCTAssertEqual(statusScanning, "scanning")
+
+        let op1: [String: Any] = ["op": "draw", "id": "arrow_1", "shape": "arrow", "x1": 100, "y1": 100, "x2": 400, "y2": 300, "color": "amber"]
+        let op2: [String: Any] = ["op": "draw", "id": "ring_1", "shape": "circle", "cx": 500, "cy": 500, "rx": 100, "ry": 100, "color": "cyan"]
+        let added1 = await canvasStore.appendStreamedVectorOps([op1], defaultBrush: .marker)
+        let added2 = await canvasStore.appendStreamedVectorOps([op2], defaultBrush: .marker)
+        XCTAssertEqual(added1, 1)
+        XCTAssertEqual(added2, 1)
+        let sessionDrawing = await canvasStore.session
+        XCTAssertEqual(sessionDrawing?.streamingStatus, "drawing")
+        XCTAssertEqual(sessionDrawing?.vectorLayerCount, 2)
+        XCTAssertEqual(sessionDrawing?.undoCount, 1)
+
+        let canvasCancelTracker = StreamCancelTracker()
+        await canvasStore.launchBackgroundRefine(expectedWindowId: opened.windowId) {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            await canvasCancelTracker.markCompleted()
+        }
+        let canvasRefining = await canvasStore.session?.streamingStatus
+        let canvasHasRefine = await canvasStore.hasActiveBackgroundRefine
+        XCTAssertEqual(canvasRefining, "refining")
+        XCTAssertTrue(canvasHasRefine)
+
+        let didReset = await canvasStore.reset()
+        XCTAssertTrue(didReset)
+        let canvasHasRefineAfterReset = await canvasStore.hasActiveBackgroundRefine
+        let canvasStatusAfterReset = await canvasStore.session?.streamingStatus
+        XCTAssertFalse(canvasHasRefineAfterReset)
+        XCTAssertEqual(canvasStatusAfterReset, "")
+
+        await canvasStore.launchBackgroundRefine(expectedWindowId: opened.windowId) {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            await canvasCancelTracker.markCompleted()
+        }
+        await canvasStore.close()
+        let canvasHasRefineAfterClose = await canvasStore.hasActiveBackgroundRefine
+        let canvasSessionAfterClose = await canvasStore.session
+        XCTAssertFalse(canvasHasRefineAfterClose)
+        XCTAssertNil(canvasSessionAfterClose)
+        let canvasRanAfterCancel = await canvasCancelTracker.didComplete()
+        XCTAssertFalse(canvasRanAfterCancel)
+
+        // 3. StarkStreamingStatusBadge label helper
+        XCTAssertEqual(StarkStreamingStatusBadge.displayLabel(for: "scanning"), "Scanning…")
+        XCTAssertEqual(StarkStreamingStatusBadge.displayLabel(for: "drawing"), "Drawing…")
+        XCTAssertEqual(StarkStreamingStatusBadge.displayLabel(for: "refining"), "Refining…")
+        XCTAssertEqual(StarkStreamingStatusBadge.displayLabel(for: ""), "")
+    }
+
+    func testV630FastPathModelRouterCompactPromptsAndVersion() {
+        var settings = JarvisSettings()
+        settings.provider = .gemini
+        settings.geminiModel = GeminiModel.hydrogen.rawValue
+        settings.autoEscalateStrongModel = true
+        settings.strongModel = GeminiModel.neon.rawValue
+
+        // 1. Everyday quick sketches/marks/hats/people/objects -> FAST (gemini-4-hydrogen .low)
+        let fastPrompts: [String] = [
+            "Circle the button",
+            "Draw a top hat on the person",
+            "Sketch a cute cat with sunglasses",
+            "Zeichne einen Hut auf das Gesicht",
+            "Point an arrow at the red car",
+            "Add a sticky note reminding me to buy milk"
+        ]
+        for p in fastPrompts {
+            let dec = ModelRouter.route(text: p, settings: settings, taskKind: .draw)
+            XCTAssertEqual(dec.tier, .fast, "Expected fast Hydrogen tier for: \(p)")
+            XCTAssertEqual(dec.model, GeminiModel.hydrogen.rawValue)
+            XCTAssertEqual(dec.thinkingLevel, .low)
+        }
+
+        // 2. Genuinely heavy multi-part scientific diagrams, flowcharts, anatomy, circuits, blueprints, mind maps, infographics & worksheets -> DEEP (gemini-4-neon .low)
+        let heavyPrompts: [String] = [
+            "Draw the water cycle over this photo",
+            "Draw a system architecture flowchart",
+            "Sketch the human heart anatomy with labels",
+            "Draw an electrical circuit schematic",
+            "Create a house floorplan blueprint",
+            "Draw a mind map of renewable energy",
+            "Create an infographic of solar power",
+            "Fill in this math worksheet with answers",
+            "Arbeitsblatt ausfüllen"
+        ]
+        for p in heavyPrompts {
+            let dec = ModelRouter.route(text: p, settings: settings, taskKind: .draw)
+            XCTAssertEqual(dec.tier, .deep, "Expected deep Neon tier for: \(p)")
+            XCTAssertEqual(dec.model, GeminiModel.neon.rawValue)
+            XCTAssertEqual(dec.thinkingLevel, .low)
+        }
+
+        // 3. Explicit complexity overrides
+        let explicitComplex = ModelRouter.route(text: "Draw a small hat", settings: settings, taskKind: .draw, requestedComplexity: "complex")
+        XCTAssertEqual(explicitComplex.tier, .deep)
+        XCTAssertEqual(explicitComplex.model, GeminiModel.neon.rawValue)
+        XCTAssertEqual(explicitComplex.thinkingLevel, .low)
+
+        let explicitFrontier = ModelRouter.route(text: "Draw a small hat", settings: settings, taskKind: .draw, requestedComplexity: "frontier")
+        XCTAssertEqual(explicitFrontier.tier, .frontier)
+        XCTAssertEqual(explicitFrontier.model, GeminiModel.carbon.rawValue)
+        XCTAssertEqual(explicitFrontier.thinkingLevel, .medium)
+
+        // 4. Compact integer JSON artist & canvas planner prompt rules
+        let artistPrompt = DrawOnScreenTool.buildVisionArtistPrompt(
+            prompt: "Draw a red hat",
+            brush: .marker,
+            accentColor: "amber",
+            hasSceneImage: true
+        )
+        XCTAssertTrue(artistPrompt.contains("Emit \"title\" FIRST before \"shapes\""))
+        XCTAssertTrue(artistPrompt.contains("INTEGER 0..1000"))
+        XCTAssertTrue(artistPrompt.contains("NEVER emit delay_ms"))
+        XCTAssertTrue(artistPrompt.contains("OMIT redundant default"))
+
+        let canvasPrompt = EditImageWindowTool.buildVisionPlannerPrompt(
+            prompt: "Circle the mug",
+            defaultBrush: .marker
+        )
+        XCTAssertTrue(canvasPrompt.contains("Emit \"title\" FIRST before \"operations\""))
+        XCTAssertTrue(canvasPrompt.contains("INTEGER 0..1000"))
+        XCTAssertTrue(canvasPrompt.contains("NEVER emit delay_ms"))
+        XCTAssertTrue(canvasPrompt.contains("OMIT redundant default"))
+
+        // 5. Version 6.3.0 (Build 43) semver & MeshDeviceRecord default
+        let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.3.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
 }
