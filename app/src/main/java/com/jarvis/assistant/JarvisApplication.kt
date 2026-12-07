@@ -12,6 +12,7 @@ import com.jarvis.assistant.agent.OpenAiCompatibleLlmClient
 import com.jarvis.assistant.agent.TokenUsageTracker
 import com.jarvis.assistant.assist.ImageCanvasManager
 import com.jarvis.assistant.assist.JarvisAmbientIndicator
+import com.jarvis.assistant.assist.JarvisHyperIslandController
 import com.jarvis.assistant.assist.JarvisTaskCoordinator
 import com.jarvis.assistant.assist.JarvisVisualOverlayManager
 import com.jarvis.assistant.assist.NotesManager
@@ -53,6 +54,9 @@ class JarvisAppContainer(context: Context) {
         private set
 
     lateinit var ambientIndicator: JarvisAmbientIndicator
+        private set
+
+    lateinit var hyperIslandController: JarvisHyperIslandController
         private set
 
     lateinit var pcLinkClient: JarvisPcLinkClient
@@ -158,12 +162,23 @@ class JarvisAppContainer(context: Context) {
             telemetryMonitor = telemetryMonitor,
             orchestratorProvider = { orchestrator }
         )
+        hyperIslandController = JarvisHyperIslandController(
+            context = appContext,
+            orchestrator = orchestrator,
+            voiceEngine = voiceEngine,
+            settingsStore = settingsStore,
+            taskCoordinator = taskCoordinator,
+            visualOverlayManager = visualOverlayManager,
+            imageCanvasManager = imageCanvasManager,
+            remoteProgressFlow = pcLinkClient.activeRemoteProgress
+        )
         ambientIndicator = JarvisAmbientIndicator(
             orchestrator = orchestrator,
             voiceEngine = voiceEngine,
             settingsStore = settingsStore,
             taskCoordinator = taskCoordinator,
-            remoteProgressFlow = pcLinkClient.activeRemoteProgress
+            remoteProgressFlow = pcLinkClient.activeRemoteProgress,
+            islandActiveFlow = hyperIslandController.isIslandVisiblyActive
         )
         taskCoordinator.pcLinkClientProvider = { pcLinkClient }
         taskCoordinator.onCancelPropagateToPc = { pcLinkClient.sendCancelRelay() }
@@ -327,6 +342,7 @@ class JarvisAppContainer(context: Context) {
             webAppWindowManager.close()
             notesManager.closeWindow()
             ambientIndicator.setPreviewOverride(null)
+            hyperIslandController.cancelImmediately()
         } else {
             JarvisWakeWordService.syncWithSettings(appContext, settingsStore.current())
         }
@@ -368,6 +384,7 @@ class JarvisApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = JarvisAppContainer(this)
+        container.hyperIslandController.start()
         container.pcLinkClient.start()
         runCatching {
             ReminderScheduler.rescheduleAllActive(this, container.repository)
@@ -381,6 +398,7 @@ class JarvisApplication : Application() {
     }
 
     override fun onTerminate() {
+        container.hyperIslandController.shutdown()
         container.geminiLiveClient.stop()
         container.pcLinkClient.shutdown()
         container.voiceEngine.shutdown()

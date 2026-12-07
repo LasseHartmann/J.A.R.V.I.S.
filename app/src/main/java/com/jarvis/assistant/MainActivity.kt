@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
                         onChangeCurrency = viewModel::setCostCurrency,
                         onResetTokenUsage = viewModel::resetMeshTokenUsage,
                         onTestVoice = viewModel::testVoiceSample,
+                        onTestHyperIsland = viewModel::triggerHyperIslandPreview,
                         onPermissionsUpdated = viewModel::refreshTelemetry,
                         onRecordVoiceprintSample = viewModel::recordVoiceprintSample,
                         onTestVoiceprint = viewModel::testVoiceprintMatch,

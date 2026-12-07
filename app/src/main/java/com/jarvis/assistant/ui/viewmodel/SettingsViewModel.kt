@@ -193,10 +193,16 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshTelemetry() {
+        container.hyperIslandController.refreshCapabilities(force = true)
         container.telemetryMonitor.refresh()
         container.repository.reloadMeshTokenUsage(container.settingsStore.current().meshId)
         syncWakeWordService()
         JarvisHudWidgetProvider.requestUpdate(getApplication())
+    }
+
+    fun triggerHyperIslandPreview() {
+        container.hyperIslandController.runDemoPreview()
+        container.telemetryMonitor.refresh()
     }
 
     fun syncWakeWordService() {

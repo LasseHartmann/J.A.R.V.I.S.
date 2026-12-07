@@ -548,6 +548,8 @@ data class JarvisSettings(
     val liveClipboardAutoSync: Boolean = false,
     val conversationContinuityEnabled: Boolean = true,
     val notesAutoShowWindow: Boolean = true,
+    val hyperIslandEnabled: Boolean = true,
+    val hyperIslandSuppressFloatingPill: Boolean = true,
     val meshGlobalConfigUpdatedAtMs: Long = 0L
 ) {
     fun effectiveMeshToken(): String = pcBridgeToken.trim().ifBlank { meshSecret.trim() }

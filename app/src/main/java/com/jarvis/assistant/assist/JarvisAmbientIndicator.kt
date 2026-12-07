@@ -41,9 +41,10 @@ object AmbientPillStateResolver {
         isListening: Boolean,
         isSpeakingHeadless: Boolean,
         isAnyTaskRunning: Boolean = true,
-        remoteProgressLabel: String = ""
+        remoteProgressLabel: String = "",
+        suppressForNativeIsland: Boolean = false
     ): AmbientPillSnapshot {
-        if (overlayVisible) {
+        if (overlayVisible || suppressForNativeIsland) {
             return AmbientPillSnapshot(visible = false)
         }
 
@@ -147,7 +148,8 @@ class JarvisAmbientIndicator(
     private val voiceEngine: JarvisVoiceEngine,
     private val settingsStore: SecureSettingsStore,
     private val taskCoordinator: JarvisTaskCoordinator,
-    private val remoteProgressFlow: StateFlow<String> = MutableStateFlow("")
+    private val remoteProgressFlow: StateFlow<String> = MutableStateFlow(""),
+    private val islandActiveFlow: StateFlow<Boolean> = MutableStateFlow(false)
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -209,9 +211,10 @@ class JarvisAmbientIndicator(
             taskCoordinator.taskActive,
             taskCoordinator.isLiveVoiceActive,
             orchestrator.isBusy,
-            remoteProgressFlow
-        ) { taskActive, liveActive, orchBusy, remoteProg ->
-            (taskActive || liveActive || orchBusy) to remoteProg
+            remoteProgressFlow,
+            islandActiveFlow
+        ) { taskActive, liveActive, orchBusy, remoteProg, islandActive ->
+            Triple(taskActive || liveActive || orchBusy, remoteProg, islandActive)
         }
 
         collectJob = scope.launch {
@@ -221,7 +224,10 @@ class JarvisAmbientIndicator(
                 voiceEngine.isSpeaking,
                 settingsStore.settings,
                 previewOverride
-            ) { core, (anyTaskRunning, remoteProg), speakingNow, settings, override ->
+            ) { core, (anyTaskRunning, remoteProg, islandActive), speakingNow, settings, override ->
+                val suppressPill = islandActive &&
+                    settings.hyperIslandEnabled &&
+                    settings.hyperIslandSuppressFloatingPill
                 val resolved = if (!settings.jarvisEnabled) {
                     AmbientPillSnapshot(visible = false)
                 } else {
@@ -232,7 +238,8 @@ class JarvisAmbientIndicator(
                         isListening = core.isListening,
                         isSpeakingHeadless = core.isSpeakingHeadless && speakingNow,
                         isAnyTaskRunning = anyTaskRunning,
-                        remoteProgressLabel = remoteProg
+                        remoteProgressLabel = remoteProg,
+                        suppressForNativeIsland = suppressPill
                     )
                 }
                 resolved to settings.hudColorTheme

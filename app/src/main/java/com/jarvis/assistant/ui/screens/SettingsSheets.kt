@@ -128,6 +128,7 @@ enum class ActiveSettingsSheet {
     ECOSYSTEM,
     ROUTINES,
     PERMISSIONS,
+    HYPER_ISLAND,
     NOTES,
     MEMORY,
     ACTIVITY,
@@ -159,6 +160,7 @@ fun JarvisSheetHost(
     onChangeCurrency: (CostCurrency) -> Unit = { c -> onUpdateSettings { it.copy(costCurrency = c) } },
     onResetTokenUsage: () -> Unit = {},
     onTestVoice: (SpokenLanguage?) -> Unit,
+    onTestHyperIsland: () -> Unit = {},
     onRequestRuntimePermissions: () -> Unit,
     onRecordVoiceprintSample: () -> Unit = {},
     onTestVoiceprint: () -> Unit = {},
@@ -259,6 +261,13 @@ fun JarvisSheetHost(
                 )
                 ActiveSettingsSheet.ROUTINES -> RoutinesSheetContent(protocols, reminders, onDeleteProtocol, onCancelReminder)
                 ActiveSettingsSheet.PERMISSIONS -> PermissionsSheetContent(telemetry, accent, onRequestRuntimePermissions)
+                ActiveSettingsSheet.HYPER_ISLAND -> HyperIslandSheetContent(
+                    settings = settings,
+                    telemetry = telemetry,
+                    accent = accent,
+                    onUpdateSettings = onUpdateSettings,
+                    onTestHyperIsland = onTestHyperIsland
+                )
                 ActiveSettingsSheet.NOTES -> NotesSheetContent(
                     notes = notes,
                     settings = settings,
@@ -2406,6 +2415,21 @@ private fun PermissionsSheetContent(
         PermRow("Do Not Disturb", "Silent mode & Focus protocol", telemetry.dndAccessEnabled) {
             DeviceSetupHelper.openDndAccessSettings(context)
         }
+        if (telemetry.isLiveIslandSupported) {
+            SheetDivider()
+            val liveTitle = if (telemetry.supportsXiaomiHyperIsland) {
+                "HyperIsland & Live Updates"
+            } else {
+                "Live Updates (Promoted)"
+            }
+            PermRow(
+                liveTitle,
+                "Show live capsule around camera cutout during voice, piloting & drawing",
+                telemetry.isLiveIslandReady
+            ) {
+                DeviceSetupHelper.openLiveUpdatesSettings(context)
+            }
+        }
     }
 
     Spacer(Modifier.height(16.dp))
@@ -2430,6 +2454,150 @@ private fun PermissionsSheetContent(
         SheetDivider()
         PermRow("App info", "Allow restricted settings if needed", null) {
             DeviceSetupHelper.openAppDetailsSettings(context)
+        }
+    }
+}
+
+@Composable
+private fun HyperIslandSheetContent(
+    settings: JarvisSettings,
+    telemetry: DeviceTelemetry,
+    accent: Color,
+    onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onTestHyperIsland: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetTitle = if (telemetry.supportsXiaomiHyperIsland) {
+        "HyperIsland & Live Updates"
+    } else {
+        "Android Live Updates"
+    }
+    val sheetSub = if (telemetry.supportsXiaomiHyperIsland) {
+        "Stream J.A.R.V.I.S. voice, piloting, confirmations, and live drawing progress directly into Xiaomi HyperIsland (Focus v${telemetry.hyperOsFocusProtocolVersion.coerceAtLeast(3)}) and Android 16/17 Live Updates."
+    } else {
+        "Show live J.A.R.V.I.S. status chips and progress capsules via native Android 16/17 Promoted Ongoing Notifications."
+    }
+
+    SheetHeading(sheetTitle, sheetSub)
+    Spacer(Modifier.height(14.dp))
+
+    Text("Device status", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        PermRow(
+            title = "Android Live Updates",
+            subtitle = if (telemetry.supportsLiveUpdates) {
+                "Promoted ongoing status chip & ProgressStyle (${telemetry.androidVersion})"
+            } else {
+                "Requires Android 16 (API 36) or newer"
+            },
+            granted = if (telemetry.supportsLiveUpdates) telemetry.canPostPromotedNotifications else false
+        ) {
+            DeviceSetupHelper.openLiveUpdatesSettings(context)
+        }
+        if (telemetry.supportsXiaomiHyperIsland) {
+            SheetDivider()
+            PermRow(
+                title = "Xiaomi HyperIsland (Focus v${telemetry.hyperOsFocusProtocolVersion.coerceAtLeast(3)})",
+                subtitle = if (telemetry.xiaomiFocusPermissionGranted) {
+                    "Native punch-hole capsule & expanded card granted"
+                } else {
+                    "Enable HyperIsland / Focus notifications in App Notifications"
+                },
+                granted = telemetry.xiaomiFocusPermissionGranted
+            ) {
+                DeviceSetupHelper.openAppNotificationSettings(context)
+            }
+        }
+        SheetDivider()
+        PermRow(
+            title = "Post notifications",
+            subtitle = "Required to publish live island status updates",
+            granted = telemetry.postNotificationsGranted
+        ) {
+            DeviceSetupHelper.openAppNotificationSettings(context)
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text("Behavior", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        SheetToggleRow(
+            title = if (telemetry.supportsXiaomiHyperIsland) "Enable HyperIsland" else "Enable Live Updates",
+            subtitle = "Show listening, thinking, piloting, drawing & confirmation cards",
+            checked = settings.hyperIslandEnabled,
+            accent = accent
+        ) { enabled ->
+            onUpdateSettings { it.copy(hyperIslandEnabled = enabled) }
+        }
+        SheetDivider()
+        SheetToggleRow(
+            title = "Replace floating status pill",
+            subtitle = "Hide the Accessibility overlay pill when HyperIsland is active to avoid duplicates",
+            checked = settings.hyperIslandSuppressFloatingPill,
+            accent = accent
+        ) { suppress ->
+            onUpdateSettings { it.copy(hyperIslandSuppressFloatingPill = suppress) }
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    if (!telemetry.postNotificationsGranted) {
+        Text(
+            text = "Notifications are currently turned off for J.A.R.V.I.S. — enable Show notifications (and HyperIsland / Live Updates) in App Notifications below before testing.",
+            fontSize = 12.sp,
+            color = accent,
+            modifier = Modifier.padding(bottom = 10.dp)
+        )
+    }
+    Button(
+        onClick = {
+            if (telemetry.postNotificationsGranted) {
+                onTestHyperIsland()
+            } else {
+                DeviceSetupHelper.openAppNotificationSettings(context)
+            }
+        },
+        enabled = settings.jarvisEnabled && settings.hyperIslandEnabled,
+        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+    ) {
+        Icon(JarvisIcons.Play, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (telemetry.postNotificationsGranted) "Test HyperIsland Live (9s)" else "Enable Notifications to Test",
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.5.sp
+        )
+    }
+
+    Spacer(Modifier.height(10.dp))
+    OutlinedButton(
+        onClick = { DeviceSetupHelper.openLiveUpdatesSettings(context) },
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.8.dp, JarvisPalette.HairlineStrong),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+    ) {
+        Text("Open Live Updates / HyperIsland Settings", color = JarvisPalette.TextPrimary, fontSize = 13.sp)
+    }
+
+    if (telemetry.supportsXiaomiHyperIsland) {
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = { DeviceSetupHelper.openAppNotificationSettings(context) },
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.8.dp, JarvisPalette.Hairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+        ) {
+            Text("Open Xiaomi App Notification Toggles", color = JarvisPalette.TextSecondary, fontSize = 12.5.sp)
         }
     }
 }

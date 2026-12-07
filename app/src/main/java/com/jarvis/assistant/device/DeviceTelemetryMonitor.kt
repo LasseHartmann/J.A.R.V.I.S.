@@ -54,8 +54,18 @@ data class DeviceTelemetry(
     val calendarGranted: Boolean = false,
     val postNotificationsGranted: Boolean = false,
     val cameraGranted: Boolean = false,
-    val locationGranted: Boolean = false
+    val locationGranted: Boolean = false,
+    val supportsLiveUpdates: Boolean = false,
+    val canPostPromotedNotifications: Boolean = false,
+    val supportsXiaomiHyperIsland: Boolean = false,
+    val xiaomiFocusPermissionGranted: Boolean = false,
+    val hyperOsFocusProtocolVersion: Int = 0
 ) {
+    val isLiveIslandSupported: Boolean
+        get() = supportsLiveUpdates || supportsXiaomiHyperIsland
+
+    val isLiveIslandReady: Boolean
+        get() = postNotificationsGranted && (canPostPromotedNotifications || xiaomiFocusPermissionGranted)
     val readinessScorePercent: Int
         get() {
             val checks = listOf(
@@ -144,6 +154,7 @@ class DeviceTelemetryMonitor(private val context: Context) {
         }.getOrDefault("")
         val isDefaultAssist = currentAssistant.contains(appContext.packageName) ||
             currentVoiceInteractor.contains(appContext.packageName)
+        val islandCaps = DeviceSetupHelper.detectHyperIslandCapabilities(appContext)
 
         return DeviceTelemetry(
             deviceModel = DeviceSetupHelper.deviceDisplayName(),
@@ -174,12 +185,18 @@ class DeviceTelemetryMonitor(private val context: Context) {
             callGranted = hasPermission(Manifest.permission.CALL_PHONE),
             smsGranted = hasPermission(Manifest.permission.SEND_SMS),
             calendarGranted = hasPermission(Manifest.permission.READ_CALENDAR) && hasPermission(Manifest.permission.WRITE_CALENDAR),
-            postNotificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-            } else true,
+            postNotificationsGranted = (notifManager?.areNotificationsEnabled() != false) &&
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+                } else true,
             cameraGranted = hasPermission(Manifest.permission.CAMERA),
             locationGranted = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
-                hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
+            supportsLiveUpdates = islandCaps.supportsAndroidLiveUpdates,
+            canPostPromotedNotifications = islandCaps.canPostPromotedNotifications,
+            supportsXiaomiHyperIsland = islandCaps.supportsXiaomiHyperIsland,
+            xiaomiFocusPermissionGranted = islandCaps.xiaomiCanShowFocus,
+            hyperOsFocusProtocolVersion = islandCaps.hyperOsFocusProtocolVersion
         )
     }
 

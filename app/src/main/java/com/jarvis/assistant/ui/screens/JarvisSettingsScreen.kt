@@ -109,6 +109,7 @@ fun JarvisSettingsScreen(
     onChangeCurrency: (CostCurrency) -> Unit = { c -> onUpdateSettings { it.copy(costCurrency = c) } },
     onResetTokenUsage: () -> Unit = {},
     onTestVoice: (SpokenLanguage?) -> Unit,
+    onTestHyperIsland: () -> Unit = {},
     onPermissionsUpdated: () -> Unit,
     onRecordVoiceprintSample: () -> Unit = {},
     onTestVoiceprint: () -> Unit = {},
@@ -703,6 +704,31 @@ fun JarvisSettingsScreen(
                     valueColor = if (readyCount >= 6) JarvisPalette.Success else JarvisPalette.TextSecondary,
                     onClick = { activeSheet = ActiveSettingsSheet.PERMISSIONS }
                 )
+                GroupDivider()
+                val islandRowTitle = if (telemetry.supportsXiaomiHyperIsland) {
+                    "HyperIsland"
+                } else {
+                    "Live Updates"
+                }
+                val islandRowValue = when {
+                    !settings.hyperIslandEnabled -> "Off"
+                    telemetry.isLiveIslandReady -> "Active"
+                    telemetry.isLiveIslandSupported -> "Enable"
+                    else -> "Android 16+"
+                }
+                val islandRowColor = when {
+                    !settings.hyperIslandEnabled -> JarvisPalette.TextTertiary
+                    telemetry.isLiveIslandReady -> JarvisPalette.Success
+                    telemetry.isLiveIslandSupported -> accent
+                    else -> JarvisPalette.TextTertiary
+                }
+                NavigationRow(
+                    icon = JarvisIcons.Sparkle,
+                    title = islandRowTitle,
+                    value = islandRowValue,
+                    valueColor = islandRowColor,
+                    onClick = { activeSheet = ActiveSettingsSheet.HYPER_ISLAND }
+                )
             }
         }
 
@@ -795,6 +821,7 @@ fun JarvisSettingsScreen(
             onChangeCurrency = onChangeCurrency,
             onResetTokenUsage = onResetTokenUsage,
             onTestVoice = onTestVoice,
+            onTestHyperIsland = onTestHyperIsland,
             onRequestRuntimePermissions = { permLauncher.launch(runtimePermissions) },
             onRecordVoiceprintSample = onRecordVoiceprintSample,
             onTestVoiceprint = onTestVoiceprint,

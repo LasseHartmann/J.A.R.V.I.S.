@@ -206,6 +206,8 @@ class SecureSettingsStore(context: Context) {
             liveClipboardAutoSync = prefs.getBoolean(KEY_LIVE_CLIPBOARD_AUTO_SYNC, false),
             conversationContinuityEnabled = prefs.getBoolean(KEY_CONVERSATION_CONTINUITY, true),
             notesAutoShowWindow = prefs.getBoolean(KEY_NOTES_AUTO_SHOW_WINDOW, true),
+            hyperIslandEnabled = prefs.getBoolean(KEY_HYPER_ISLAND_ENABLED, true),
+            hyperIslandSuppressFloatingPill = prefs.getBoolean(KEY_HYPER_ISLAND_SUPPRESS_PILL, true),
             meshGlobalConfigUpdatedAtMs = prefs.getLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, 0L)
         )
     }
@@ -273,6 +275,8 @@ class SecureSettingsStore(context: Context) {
             .putBoolean(KEY_LIVE_CLIPBOARD_AUTO_SYNC, s.liveClipboardAutoSync)
             .putBoolean(KEY_CONVERSATION_CONTINUITY, s.conversationContinuityEnabled)
             .putBoolean(KEY_NOTES_AUTO_SHOW_WINDOW, s.notesAutoShowWindow)
+            .putBoolean(KEY_HYPER_ISLAND_ENABLED, s.hyperIslandEnabled)
+            .putBoolean(KEY_HYPER_ISLAND_SUPPRESS_PILL, s.hyperIslandSuppressFloatingPill)
             .putLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, s.meshGlobalConfigUpdatedAtMs)
             .apply()
     }
@@ -396,6 +400,8 @@ class SecureSettingsStore(context: Context) {
         private const val KEY_LIVE_CLIPBOARD_AUTO_SYNC = "live_clipboard_auto_sync"
         private const val KEY_CONVERSATION_CONTINUITY = "conversation_continuity_enabled"
         private const val KEY_NOTES_AUTO_SHOW_WINDOW = "notes_auto_show_window"
+        const val KEY_HYPER_ISLAND_ENABLED = "hyper_island_enabled"
+        const val KEY_HYPER_ISLAND_SUPPRESS_PILL = "hyper_island_suppress_floating_pill"
         private const val KEY_MESH_GLOBAL_CONFIG_UPDATED_AT = "mesh_global_config_updated_at_ms"
     }
 }

@@ -1,5 +1,7 @@
 package com.jarvis.assistant.device
 
+import android.annotation.SuppressLint
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -7,10 +9,26 @@ import android.content.pm.PackageManager
 import android.hardware.ConsumerIrManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
 import com.jarvis.assistant.services.JarvisAccessibilityService
 import com.jarvis.assistant.services.JarvisNotificationListenerService
+
+data class HyperIslandCapabilities(
+    val supportsAndroidLiveUpdates: Boolean = false,
+    val canPostPromotedNotifications: Boolean = false,
+    val isXiaomiHyperOs: Boolean = false,
+    val hyperOsFocusProtocolVersion: Int = 0,
+    val supportsXiaomiHyperIsland: Boolean = false,
+    val xiaomiCanShowFocus: Boolean = false
+) {
+    val isAnyLiveIslandReady: Boolean
+        get() = canPostPromotedNotifications || xiaomiCanShowFocus
+
+    val isAnyLiveIslandSupported: Boolean
+        get() = supportsAndroidLiveUpdates || supportsXiaomiHyperIsland
+}
 
 enum class OemBackgroundKind(val sectionTitle: String) {
     STANDARD("Background & reliability"),
@@ -234,6 +252,102 @@ object DeviceSetupHelper {
 
     fun openDndAccessSettings(context: Context) {
         launchSafe(context, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+    }
+
+    /**
+     * Detects both native Android 16/17 Live Updates (Promoted Ongoing Notifications)
+     * and Xiaomi HyperOS 3+ HyperIsland (Focus Protocol v3) availability and grants.
+     */
+    fun detectHyperIslandCapabilities(context: Context): HyperIslandCapabilities {
+        val supportsLiveUpdates = Build.VERSION.SDK_INT >= 36
+        val canPostPromoted = if (supportsLiveUpdates) {
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.canPostPromotedNotifications() == true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val isXiaomi = detectOemBackgroundKind() == OemBackgroundKind.XIAOMI
+        val focusProtocol = if (isXiaomi) {
+            runCatching {
+                Settings.System.getInt(context.contentResolver, "notification_focus_protocol", 0)
+            }.getOrDefault(0)
+        } else {
+            0
+        }
+
+        val dynamicIslandSetting = if (isXiaomi) {
+            runCatching {
+                Settings.System.getInt(context.contentResolver, "support_dynamic_island", 0) == 1
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val islandPropSupported = if (isXiaomi) readSystemPropertyBoolean("persist.sys.feature.island") else false
+        val supportsXiaomiIsland = isXiaomi && (islandPropSupported || dynamicIslandSetting || focusProtocol >= 3)
+
+        val xiaomiFocusGranted = if (supportsXiaomiIsland) {
+            queryXiaomiCanShowFocus(context)
+        } else {
+            false
+        }
+
+        return HyperIslandCapabilities(
+            supportsAndroidLiveUpdates = supportsLiveUpdates,
+            canPostPromotedNotifications = canPostPromoted,
+            isXiaomiHyperOs = isXiaomi,
+            hyperOsFocusProtocolVersion = focusProtocol,
+            supportsXiaomiHyperIsland = supportsXiaomiIsland,
+            xiaomiCanShowFocus = xiaomiFocusGranted
+        )
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun readSystemPropertyBoolean(key: String): Boolean = runCatching {
+        val spClass = Class.forName("android.os.SystemProperties")
+        val getBool = runCatching {
+            spClass.getDeclaredMethod("getBoolean", String::class.java, Boolean::class.javaPrimitiveType)
+        }.getOrNull()
+        if (getBool != null) {
+            val res = getBool.invoke(null, key, false) as? Boolean
+            if (res == true) return true
+        }
+        val getStr = spClass.getDeclaredMethod("get", String::class.java, String::class.java)
+        val raw = (getStr.invoke(null, key, "") as? String).orEmpty().trim().lowercase()
+        raw == "1" || raw == "true"
+    }.getOrDefault(false)
+
+    private fun queryXiaomiCanShowFocus(context: Context): Boolean = runCatching {
+        val uri = Uri.parse("content://miui.statusbar.notification.public")
+        val extras = Bundle().apply { putString("package", context.packageName) }
+        val res = context.contentResolver.call(uri, "canShowFocus", null, extras)
+        res?.getBoolean("canShowFocus", false) ?: false
+    }.getOrDefault(false)
+
+    /**
+     * Opens the Android 16/17 Live Updates promotion settings screen (or falls back directly
+     * to App Notification Settings where Xiaomi HyperOS displays the HyperIsland toggle).
+     */
+    fun openLiveUpdatesSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= 36) {
+            val promoted = Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+            if (launchSafe(context, promoted, fallbackToAppInfo = false)) return
+        }
+        openAppNotificationSettings(context)
+    }
+
+    fun openAppNotificationSettings(context: Context) {
+        val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+        if (!launchSafe(context, notifIntent, fallbackToAppInfo = false)) {
+            openAppDetailsSettings(context)
+        }
     }
 
     private fun launchSafe(
