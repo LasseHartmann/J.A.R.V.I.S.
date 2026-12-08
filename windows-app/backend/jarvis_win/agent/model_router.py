@@ -139,12 +139,16 @@ def _sanitize_live_model(raw_model: str | None, fallback: str) -> str:
 
 def _resolve_fast_decision(settings: JarvisWinSettings, task_kind: str, reason: str) -> ModelRouteDecision:
     primary = _sanitize_live_model(getattr(settings, "gemini_model", None), FAST_VISION_MODEL)
-    if task_kind in ("draw", "project") and "flash-lite" in primary.lower():
+    if task_kind == "draw" or (task_kind == "project" and "flash-lite" in primary.lower()):
         return ModelRouteDecision(
             tier=ModelTier.FAST.value,
             model=FAST_VISION_MODEL,
             thinking_level="LOW",
-            reason=f"{reason} (vision accuracy upgrade off flash-lite)",
+            reason=(
+                f"{reason} (vision accuracy upgrade off flash-lite)"
+                if "flash-lite" in primary.lower()
+                else f"{reason} (fast hydrogen draw pass1)"
+            ),
         )
     lvl = resolve_thinking_level(primary, getattr(settings, "thinking_level", None))
     return ModelRouteDecision(

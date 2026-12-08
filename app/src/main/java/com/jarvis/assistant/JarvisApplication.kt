@@ -472,13 +472,7 @@ class JarvisAppContainer(context: Context) {
         const val GEMINI_PREWARM_COOLDOWN_MS = 45_000L
         const val GEMINI_PREWARM_URL = "https://generativelanguage.googleapis.com/"
 
-        fun buildSharedGeminiHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+        fun buildSharedGeminiHttpClient(): OkHttpClient = GeminiLlmClient.defaultHttpClient()
     }
 
     private fun createLlmClient(settings: JarvisSettings): LlmClient? = when (settings.provider) {

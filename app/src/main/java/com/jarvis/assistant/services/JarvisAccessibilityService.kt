@@ -24,10 +24,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 
 class JarvisAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val screenshotExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "jarvis-screenshot-worker").apply { isDaemon = true }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -68,6 +72,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
+        runCatching { screenshotExecutor.shutdownNow() }
         super.onDestroy()
     }
 
@@ -826,7 +831,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
-                mainExecutor,
+                screenshotExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val result = runCatching {
@@ -892,7 +897,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
-                mainExecutor,
+                screenshotExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val result = runCatching {

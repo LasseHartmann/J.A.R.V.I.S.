@@ -674,9 +674,19 @@ class GeminiLiveSession:
 
         if self._cancel_evt.is_set():
             return LiveTurnResult(ok=True, emitted_audio=emitted_audio, model_used=self.model)
-        if not speech_started and not emitted_audio:
+        if not speech_started and not emitted_audio and not user_txt:
             return LiveTurnResult(ok=True, no_speech=True, model_used=self.model)
-        if ws_failed and not emitted_audio and not executed_any_tool:
+        if not is_live_turn_handled(
+            emitted_audio=emitted_audio,
+            executed_any_tool=executed_any_tool,
+            assistant_transcript=asst_txt,
+        ):
+            reason = ws_error or "Gemini Live ended turn without audio or tool call."
+            log.warning(
+                "Gemini Live turn produced no audio/tool/text (%s, user_transcript=%dch) — triggering Tier 1B fallback",
+                reason,
+                len(user_txt),
+            )
             return LiveTurnResult(
                 ok=False,
                 emitted_audio=False,
@@ -684,7 +694,7 @@ class GeminiLiveSession:
                 user_transcript=user_txt,
                 assistant_transcript=asst_txt,
                 model_used=self.model,
-                error=ws_error or "Gemini Live stream failed.",
+                error=reason,
             )
         return LiveTurnResult(
             ok=True,
@@ -694,6 +704,20 @@ class GeminiLiveSession:
             assistant_transcript=asst_txt,
             model_used=self.model,
         )
+
+
+def is_live_turn_handled(
+    *,
+    emitted_audio: bool,
+    executed_any_tool: bool,
+    assistant_transcript: str,
+) -> bool:
+    """
+    Returns True only when Gemini Live produced meaningful assistant output
+    (spoken audio, a tool execution, or a non-empty assistant transcript).
+    Prevents silent empty turnComplete frames from dropping user commands.
+    """
+    return bool(emitted_audio or executed_any_tool or (assistant_transcript or "").strip())
 
 
 class GeminiLiveClient:

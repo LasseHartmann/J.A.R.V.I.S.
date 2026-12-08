@@ -56,10 +56,29 @@ def _make_ctx(tmp_path: Path, vision_reply: str = "") -> ToolContext:
 
 
 def test_v680_version_and_package_json() -> None:
-    assert __version__ == "6.8.0"
+    assert __version__ == "6.8.1"
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.8.0"
+    assert pkg["version"] == "6.8.1"
+
+
+def test_v681_live_empty_turn_guard_and_fast_draw_hydrogen_routing() -> None:
+    from jarvis_win.agent.model_router import route_model_for_task
+    from jarvis_win.audio.gemini_live import is_live_turn_handled
+    from jarvis_win.config import JarvisWinSettings
+
+    assert not is_live_turn_handled(emitted_audio=False, executed_any_tool=False, assistant_transcript="")
+    assert not is_live_turn_handled(emitted_audio=False, executed_any_tool=False, assistant_transcript="   ")
+    assert is_live_turn_handled(emitted_audio=True, executed_any_tool=False, assistant_transcript="")
+    assert is_live_turn_handled(emitted_audio=False, executed_any_tool=True, assistant_transcript="")
+    assert is_live_turn_handled(emitted_audio=False, executed_any_tool=False, assistant_transcript="Done, Sir.")
+
+    for primary in ("gemini-4-neon", "gemini-4-carbon"):
+        s = JarvisWinSettings(gemini_model=primary, strong_model="gemini-4-neon")
+        dec = route_model_for_task("Sketch a top hat, mustache, and monocle", s, task_kind="draw")
+        assert dec.tier == "fast"
+        assert dec.model == "gemini-4-hydrogen"
+        assert dec.thinking_level == "LOW"
 
 
 def test_v680_virtual_xy_to_sendinput_abs_dual_monitor_negative_x() -> None:

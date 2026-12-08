@@ -1872,8 +1872,19 @@ final class JarvisOrchestrator: ObservableObject {
                     continue
                 }
 
-                // Transparent zero-repeat fallback to Tier 1B when Live fails before emitting audio
+                // Transparent zero-repeat fallback to Tier 1B when Live fails or ends an empty turn without audio/tool call
                 useLiveMode = false
+                let capturedText = liveResult.inputTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !capturedText.isEmpty {
+                    endConversationRequested = false
+                    _ = await executeTurn(userText: capturedText, audioWav: nil, speak: settings.ttsEnabled)
+                    if !endConversationRequested {
+                        await runTier1BFollowUpLoop(startingTurnCount: liveTurns + 1)
+                    }
+                    endConversationRequested = false
+                    await finishVoiceLoopUI()
+                    return
+                }
                 if let bufferedWav = liveResult.bufferedAudioWav {
                     endConversationRequested = false
                     _ = await executeTurn(userText: "", audioWav: bufferedWav, speak: settings.ttsEnabled)

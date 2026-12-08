@@ -962,7 +962,7 @@ class ModifyDrawingTool(
 
     override val spec = ToolSpec(
         name = "modify_drawing",
-        description = "Edit, visually refine, inspect, scale, batch-patch, or restore active/finished drawings on screen OR inside the floating Image Canvas window without redrawing from scratch: use action='refine' with natural-language 'prompt' for Vision-guided multi-shape refinement over the composited drawing, 'inspect' with 'question' to visually verify the drawing, 'move'/'scale'/'restyle' on a specific 'shape_id' OR shape_id='all' to move/scale/recolor the entire drawing together, 'batch' with 'patches_json' for atomic multi-shape edits, 'delete'/'add', 'undo'/'redo', 'pin'/'unpin', 'promote_to_window', 'restore' (brings back the last dismissed/expired/closed drawing), or 'list_shapes'.",
+        description = "Edit/refine an ALREADY-VISIBLE drawing (for new drawings use draw_on_screen). Supports action='refine' with natural-language 'prompt' for Vision-guided multi-shape refinement over the composited drawing, 'inspect' with 'question' to visually verify the drawing, 'move'/'scale'/'restyle' on a specific 'shape_id' OR shape_id='all' to move/scale/recolor the entire drawing together, 'batch' with 'patches_json' for atomic multi-shape edits, 'delete'/'add', 'undo'/'redo', 'pin'/'unpin', 'promote_to_window', 'restore' (brings back the last dismissed/expired/closed drawing), or 'list_shapes'.",
         params = listOf(
             ToolParam(
                 name = "action",

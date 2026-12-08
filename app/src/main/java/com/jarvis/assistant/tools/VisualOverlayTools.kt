@@ -1,5 +1,6 @@
 package com.jarvis.assistant.tools
 
+import android.util.Log
 import com.jarvis.assistant.agent.GeminiLlmClient
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisSettings
@@ -469,12 +470,12 @@ class DrawOnScreenTool(
 
     override val spec = ToolSpec(
         name = "draw_on_screen",
-        description = "Draw directly over ANY app on screen with 8 studio brushes (marker, translucent highlighter, precision pen, Stark neon, graphite pencil, soft airbrush, angled calligraphy, eraser) and rich primitives (freehand, arrow, line, rect, circle, text, textbox, callout, polygon, star, bracket/brace, badge_icon, svg_path) — 100% click-through with staggered hand-drawn reveal, calibration-grid Vision precision, semantic shape IDs for follow-up modify_drawing edits, and automatic 2-pass visual self-verification ('Draw -> Inspect -> Refine') on complex drawings. Pass 'prompt' (with inspect_screen=true) for Vision Scene Marker Artist mode OR pass direct 'shapes_json' for instant 0ms vector drawing.",
+        description = "Draw/sketch directly over ANY app on screen: pass 'prompt' (with inspect_screen=true) for Vision drawing, or 'shapes_json' for 0ms vectors. Supports 8 studio brushes (marker, translucent highlighter, precision pen, Stark neon, graphite pencil, soft airbrush, angled calligraphy, eraser) and rich primitives (freehand, arrow, line, rect, circle, text, textbox, callout, polygon, star, bracket/brace, badge_icon, svg_path) — 100% click-through with staggered hand-drawn reveal, calibration-grid Vision precision, semantic shape IDs for follow-up modify_drawing edits, and automatic 2-pass visual self-verification ('Draw -> Inspect -> Refine') on complex drawings.",
         params = listOf(
             ToolParam(
                 name = "prompt",
                 type = "string",
-                description = "Natural-language description of what to draw, circle, underline, highlight, or sketch onto the current screen (Vision Scene Marker Artist mode when shapes_json is omitted).",
+                description = "What to draw/sketch on screen (preferred Vision mode, inspect_screen=true).",
                 required = false
             ),
             ToolParam(
@@ -635,7 +636,8 @@ class DrawOnScreenTool(
             else -> decision.thinkingLevel
         }
 
-        // t=0: Immediately show pulsing "Scanning…" overlay chip before capture/Vision finishes!
+        val tStartMs = System.currentTimeMillis()
+        // t=0: Immediately show pulsing "Scanning…" state (HyperIsland / chip) before capture/Vision finishes!
         val streamOverlay = visualOverlayManager.startStreamingOverlay(
             title = title.ifBlank { prompt.take(42) },
             modelUsed = decision.model,
@@ -647,14 +649,23 @@ class DrawOnScreenTool(
         val overlayId = streamOverlay.id
 
         val inspectScreen = args.optBoolean("inspect_screen", true)
+        val visionDim = if (decision.tier == ModelTier.FAST) FAST_DRAW_VISION_DIMENSION else ImageCanvasEngine.MAX_VISION_DIMENSION
+        val visionQuality = if (decision.tier == ModelTier.FAST) FAST_DRAW_JPEG_QUALITY else ImageCanvasEngine.VISION_JPEG_QUALITY
         var visionJpeg: ByteArray? = null
         var rawScreenJpeg: ByteArray? = null
+        var captureMs = 0L
         if (inspectScreen) {
-            val (gridded, cleanBase, capMsg) = captureLiveScreenForVision(
-                prepareScreenForPilot = prepareScreenForPilot,
-                screenCaptureOverride = screenCaptureOverride,
-                includeCleanCopy = true
-            )
+            val tCap0 = System.currentTimeMillis()
+            val (gridded, cleanBase, capMsg) = visualOverlayManager.withOverlaysTemporarilyHidden {
+                captureLiveScreenForVision(
+                    prepareScreenForPilot = prepareScreenForPilot,
+                    screenCaptureOverride = screenCaptureOverride,
+                    includeCleanCopy = (verifyParam != false),
+                    maxDimension = visionDim,
+                    quality = visionQuality
+                )
+            }
+            captureMs = System.currentTimeMillis() - tCap0
             if (gridded == null || gridded.isEmpty()) {
                 visualOverlayManager.cancelStreamingOverlay(overlayId)
                 return ToolExecutionOutput(false, capMsg)
@@ -671,6 +682,9 @@ class DrawOnScreenTool(
             if (visionJpeg != null) {
                 appendLine("Read exact integer 0..1000 coordinates straight off the temporary calibration grid so every stroke aligns with real objects/text/blanks. Never draw the grid.")
             }
+            if (decision.tier == ModelTier.FAST) {
+                appendLine("Keep everyday sketches/marks crisp and concise (typically 3-10 clean shapes, <= 12 points per freehand curve) so strokes render fast and accurately.")
+            }
             appendLine("Emit compact single-line JSON with \"title\" BEFORE \"shapes\":[...]. Integer 0..1000 coordinates ONLY (no decimals). Omit redundant defaults (smooth:true, opacity:1, rotation:0, fill:false, dashed:false, shadow:false, delay_ms).")
         }
 
@@ -683,6 +697,9 @@ class DrawOnScreenTool(
         val pendingFlush = mutableListOf<DrawShape>()
         var lastFlushMs = 0L
         var resolvedTitle = title
+        val tVisionStartMs = System.currentTimeMillis()
+        var firstTokenMs = -1L
+        var firstShapeMs = -1L
 
         fun flushPending(force: Boolean) {
             if (pendingFlush.isEmpty()) return
@@ -702,6 +719,9 @@ class DrawOnScreenTool(
 
         suspend fun handleStreamDelta(delta: String) {
             if (delta.isEmpty()) return
+            if (firstTokenMs < 0L) {
+                firstTokenMs = System.currentTimeMillis() - tVisionStartMs
+            }
             val newObjs = extractor.feed(delta)
             if (resolvedTitle.isBlank() && extractor.title.isNotBlank()) {
                 resolvedTitle = extractor.title.take(48)
@@ -714,6 +734,9 @@ class DrawOnScreenTool(
                     defaultDelayMs = 0L,
                     existingIds = usedIds
                 )?.let { parsed ->
+                    if (firstShapeMs < 0L) {
+                        firstShapeMs = System.currentTimeMillis() - tVisionStartMs
+                    }
                     streamedShapes.add(parsed)
                     pendingFlush.add(parsed)
                 }
@@ -915,6 +938,15 @@ class DrawOnScreenTool(
         val idsNote = DrawingStudioHelper.formatShapeIdsSummary(shapeIds)
         val msg = "Drew ${shown.shapes.size} scene-aligned ${defaultBrush.wireName} stroke${if (shown.shapes.size == 1) "" else "s"} via ${decision.model} (${decision.tier.name.lowercase()})$verifyNote$ttlNote [overlay_id=${shown.id}].$idsNote$hostNote"
 
+        val totalMs = System.currentTimeMillis() - tStartMs
+        Log.i(
+            "DrawBench",
+            "pass1 ok model=${decision.model} thinking=$artistThinking tier=${decision.tier.name.lowercase()} " +
+                "dim=$visionDim jpgKb=${(visionJpeg?.size ?: 0) / 1024} captureMs=$captureMs " +
+                "firstTokenMs=$firstTokenMs firstShapeMs=$firstShapeMs totalMs=$totalMs " +
+                "shapes=${shown.shapes.size} verifyPending=$verificationPending"
+        )
+
         val data = JSONObject()
             .put("overlay_id", shown.id)
             .put("kind", shown.kind.wireName)
@@ -931,6 +963,11 @@ class DrawOnScreenTool(
             .put("verification_pending", verificationPending)
             .put("verification_summary", verificationSummary)
             .put("streaming_status", shown.streamingStatus)
+            .put("capture_ms", captureMs)
+            .put("first_token_ms", firstTokenMs)
+            .put("first_shape_ms", firstShapeMs)
+            .put("total_ms", totalMs)
+            .put("vision_dim", visionDim)
             .put("active_count", visualOverlayManager.activeOverlays.value.size)
             .put("host_attached", hostAttached)
 
@@ -940,6 +977,8 @@ class DrawOnScreenTool(
     companion object {
         const val DEFAULT_DRAW_DURATION_SEC = 60f
         const val STREAM_FRAME_COALESCE_MS = 45L
+        const val FAST_DRAW_VISION_DIMENSION = 768
+        const val FAST_DRAW_JPEG_QUALITY = 68
 
         internal val VISION_ARTIST_SYSTEM_PROMPT = """
             You are J.A.R.V.I.S. Vision Screen Marker Artist (v6.3 Streaming Drawing Studio).
@@ -1822,15 +1861,17 @@ internal suspend fun captureLiveScreen(
 internal suspend fun captureLiveScreenForVision(
     prepareScreenForPilot: suspend () -> Unit,
     screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)?,
-    includeCleanCopy: Boolean = true
+    includeCleanCopy: Boolean = true,
+    maxDimension: Int = ImageCanvasEngine.MAX_VISION_DIMENSION,
+    quality: Int = ImageCanvasEngine.VISION_JPEG_QUALITY
 ): Triple<ByteArray?, ByteArray?, String> {
     if (screenCaptureOverride != null) {
         val (jpeg, msg) = screenCaptureOverride.invoke()
         if (jpeg == null || jpeg.isEmpty()) return Triple(null, null, msg)
         val gridded = ImageCanvasEngine.overlayCalibrationGridJpeg(
             jpegBytes = jpeg,
-            maxDimension = ImageCanvasEngine.MAX_VISION_DIMENSION,
-            quality = ImageCanvasEngine.VISION_JPEG_QUALITY
+            maxDimension = maxDimension,
+            quality = quality
         )
         return Triple(gridded, if (includeCleanCopy) jpeg else null, msg)
     }
@@ -1841,10 +1882,9 @@ internal suspend fun captureLiveScreenForVision(
             "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it in Jarvis permissions to inspect and draw/project onto the live screen."
         )
     prepareScreenForPilot()
-    delay(120L)
     return service.captureScreenVisionJpeg(
-        maxDimension = ImageCanvasEngine.MAX_VISION_DIMENSION,
-        quality = ImageCanvasEngine.VISION_JPEG_QUALITY,
+        maxDimension = maxDimension,
+        quality = quality,
         drawGrid = true,
         includeCleanJpeg = includeCleanCopy
     )

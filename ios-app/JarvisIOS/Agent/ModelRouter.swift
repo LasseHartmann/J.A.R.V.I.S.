@@ -339,7 +339,7 @@ enum ModelRouter {
         let fastThinking: ThinkingLevel
         let sanitizedPrimary = sanitizeModel(settings.geminiModel, fallback: GeminiModel.hydrogen.rawValue)
         if taskKind == .draw || taskKind == .project {
-            if sanitizedPrimary.lowercased().contains("flash-lite") {
+            if taskKind == .draw || sanitizedPrimary.lowercased().contains("flash-lite") {
                 fastModel = GeminiModel.hydrogen.rawValue
             } else {
                 fastModel = sanitizedPrimary

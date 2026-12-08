@@ -1804,6 +1804,8 @@ class JarvisVisualOverlayManager(
     private var drawClearChipAttached = false
     private var lastClearChipPosition: String = ""
     private var hyperIslandPrimaryFlow: StateFlow<Boolean> = MutableStateFlow(false)
+    @Volatile
+    private var temporarilyHidden: Boolean = false
 
     fun bindHyperIslandPrimary(flow: StateFlow<Boolean>) {
         hyperIslandPrimaryFlow = flow
@@ -2562,26 +2564,32 @@ class JarvisVisualOverlayManager(
 
     suspend fun <T> withOverlaysTemporarilyHidden(block: suspend () -> T): T {
         val hadAny = annotationAttached || fullscreenProjectionAttached || customCardAttached || drawClearChipAttached
-        if (!hadAny) return block()
-        val mainDisp = uiDispatcher ?: Dispatchers.Main.immediate
-        runCatching {
-            withContext(mainDisp) {
-                annotationView?.visibility = View.INVISIBLE
-                fullscreenProjectionView?.visibility = View.INVISIBLE
-                customCardView?.visibility = View.INVISIBLE
-                drawClearChipView?.visibility = View.INVISIBLE
+        temporarilyHidden = true
+        if (hadAny) {
+            runCatching {
+                val mainDisp = uiDispatcher ?: Dispatchers.Main.immediate
+                withContext(mainDisp) {
+                    annotationView?.visibility = View.INVISIBLE
+                    fullscreenProjectionView?.visibility = View.INVISIBLE
+                    customCardView?.visibility = View.INVISIBLE
+                    drawClearChipView?.visibility = View.INVISIBLE
+                }
             }
+            delay(70L)
         }
-        delay(140L)
         return try {
             block()
         } finally {
-            runCatching {
-                withContext(mainDisp) {
-                    if (annotationAttached) annotationView?.visibility = View.VISIBLE
-                    if (fullscreenProjectionAttached) fullscreenProjectionView?.visibility = View.VISIBLE
-                    if (customCardAttached) customCardView?.visibility = View.VISIBLE
-                    if (drawClearChipAttached) drawClearChipView?.visibility = View.VISIBLE
+            temporarilyHidden = false
+            if (hadAny || annotationAttached || fullscreenProjectionAttached || customCardAttached || drawClearChipAttached) {
+                runCatching {
+                    val mainDisp = uiDispatcher ?: Dispatchers.Main.immediate
+                    withContext(mainDisp) {
+                        if (annotationAttached) annotationView?.visibility = View.VISIBLE
+                        if (fullscreenProjectionAttached) fullscreenProjectionView?.visibility = View.VISIBLE
+                        if (customCardAttached) customCardView?.visibility = View.VISIBLE
+                        if (drawClearChipAttached) drawClearChipView?.visibility = View.VISIBLE
+                    }
                 }
             }
         }
@@ -2882,6 +2890,13 @@ class JarvisVisualOverlayManager(
             }
         } else {
             detachDrawClearChipWindow()
+        }
+
+        if (temporarilyHidden) {
+            annotationView?.visibility = View.INVISIBLE
+            fullscreenProjectionView?.visibility = View.INVISIBLE
+            customCardView?.visibility = View.INVISIBLE
+            drawClearChipView?.visibility = View.INVISIBLE
         }
     }
 
@@ -4655,7 +4670,7 @@ class JarvisAnnotationCanvasView(context: Context) : View(context) {
     }
 
     companion object {
-        const val STROKE_REVEAL_DURATION_MS = 500f
+        const val STROKE_REVEAL_DURATION_MS = 320f
     }
 }
 

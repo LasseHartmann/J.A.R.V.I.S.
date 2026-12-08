@@ -519,6 +519,7 @@ class JarvisTaskCoordinator(
 
         _taskActive.value = true
         activeTaskJob = appScope.launch {
+            var handedOffToFallback = false
             try {
                 val liveVoiceLang = if (settingsSnapshot.languageMode == JarvisLanguageMode.GERMAN_ONLY) {
                     SpokenLanguage.GERMAN
@@ -617,25 +618,43 @@ class JarvisTaskCoordinator(
                     return@launch
                 }
 
-                // Live failed before emitting audio — transparent zero-repeat Tier 1B fallback!
-                Log.i(TAG, "Gemini Live fallback triggered: ${result.fallbackReason ?: "unavailable"}")
+                // Live failed or emitted a silent empty turnComplete — transparent zero-repeat Tier 1B fallback!
+                val capturedTranscript = result.userTranscript.trim()
                 val bufferedWav = result.bufferedMicWav
-                if (bufferedWav != null && bufferedWav.isNotEmpty()) {
-                    _taskActive.value = false
-                    submitBufferedAudioFallback(bufferedWav)
-                } else {
-                    _taskActive.value = false
-                    onFallbackToStt()
+                Log.i(
+                    TAG,
+                    "Gemini Live fallback triggered: ${result.fallbackReason ?: "unavailable"} " +
+                        "(transcript=${capturedTranscript.length}ch, wav=${bufferedWav?.size ?: 0}B)"
+                )
+                // Cleanly release Live state & job handle BEFORE launching fallback so our finally block
+                // never clobbers the newly spawned Tier 1B task!
+                handedOffToFallback = true
+                _liveVoiceState.value = JarvisState.IDLE
+                _liveVoiceDetail.value = ""
+                _taskActive.value = false
+                activeTaskJob = null
+                when {
+                    capturedTranscript.isNotBlank() -> {
+                        submitSpokenDirective(capturedTranscript)
+                    }
+                    bufferedWav != null && bufferedWav.isNotEmpty() -> {
+                        submitBufferedAudioFallback(bufferedWav)
+                    }
+                    else -> {
+                        onFallbackToStt()
+                    }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 geminiLiveClient.stop()
                 throw ce
             } finally {
-                _taskActive.value = false
-                _headlessSpeechActive.value = false
-                _liveVoiceState.value = JarvisState.IDLE
-                _liveVoiceDetail.value = ""
-                orchestrator.resetToIdle()
+                if (!handedOffToFallback) {
+                    _taskActive.value = false
+                    _headlessSpeechActive.value = false
+                    _liveVoiceState.value = JarvisState.IDLE
+                    _liveVoiceDetail.value = ""
+                    orchestrator.resetToIdle()
+                }
             }
         }
     }

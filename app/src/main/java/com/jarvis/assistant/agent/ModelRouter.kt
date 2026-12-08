@@ -267,7 +267,13 @@ object ModelRouter {
         val isFlashLite = rawPrimary.contains("flash-lite", ignoreCase = true)
 
         if (taskKind == TaskKind.DRAW || taskKind == TaskKind.PROJECT) {
-            val visionModel = if (isFlashLite) GeminiModel.HYDROGEN.apiId else rawPrimary
+            // Everyday fast drawings ALWAYS run on fast gemini-4-hydrogen (never leak slow Neon/Carbon
+            // primary settings into quick sketches; complex diagrams/worksheets escalate via buildDeepDecision).
+            val visionModel = if (taskKind == TaskKind.DRAW || isFlashLite) {
+                GeminiModel.HYDROGEN.apiId
+            } else {
+                rawPrimary
+            }
             val visionThinking = when {
                 taskKind == TaskKind.DRAW -> ThinkingLevel.LOW.apiValue
                 visionModel.contains("neon", ignoreCase = true) || visionModel.contains("carbon", ignoreCase = true) ->
@@ -278,7 +284,11 @@ object ModelRouter {
                 tier = ModelTier.FAST,
                 model = visionModel,
                 thinkingLevel = visionThinking,
-                reason = if (isFlashLite) "vision_upgraded_to_hydrogen" else "fast_vision_primary"
+                reason = when {
+                    isFlashLite -> "vision_upgraded_to_hydrogen"
+                    taskKind == TaskKind.DRAW -> "fast_hydrogen_draw_pass1"
+                    else -> "fast_vision_primary"
+                }
             )
         }
 

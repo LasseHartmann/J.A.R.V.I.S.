@@ -562,7 +562,11 @@ final class GeminiLiveClient: @unchecked Sendable {
             LanguageDetector.parseAndStripTag(outputTranscript).cleanedText
         )
 
-        if emittedAudio || executedAnyTool || (turnCompleted && failureReason.isEmpty) {
+        if Self.isLiveTurnHandled(
+            emittedAudio: emittedAudio,
+            executedAnyTool: executedAnyTool,
+            assistantTranscript: cleanOutput
+        ) {
             recordDiagnostics(summary: "Gemini Live (\(activeModel))", error: "")
             return GeminiLiveTurnResult(
                 succeeded: true,
@@ -575,14 +579,17 @@ final class GeminiLiveClient: @unchecked Sendable {
             )
         }
 
-        // Live failed before emitting audio: return exact buffered RAM WAV for seamless Tier 1B fallback!
+        // Live failed or ended an empty turnComplete without audio/tool/text: return exact buffered RAM WAV + transcript for seamless Tier 1B fallback!
+        let resolvedFailure = !failureReason.isEmpty
+            ? failureReason
+            : (turnCompleted ? "Gemini Live ended turn without audio or tool call" : "Gemini Live disconnected before audio")
         let fallbackWav: Data? = micState.withLock { state -> Data? in
-            guard state.speechStarted, state.ramSamples.count >= 4_000 else { return nil }
+            guard (state.speechStarted || !cleanInput.isEmpty), state.ramSamples.count >= 4_000 else { return nil }
             return StarkSoundEffects.encodePCM16Wav(samples: state.ramSamples, sampleRate: 16_000)
         }
         recordDiagnostics(
             summary: "Tier 1B Fallback",
-            error: failureReason.isEmpty ? "Gemini Live disconnected before audio" : failureReason
+            error: resolvedFailure
         )
         return GeminiLiveTurnResult(
             succeeded: false,
@@ -591,8 +598,16 @@ final class GeminiLiveClient: @unchecked Sendable {
             inputTranscript: cleanInput,
             outputTranscript: cleanOutput,
             bufferedAudioWav: fallbackWav,
-            failureReason: failureReason.isEmpty ? "Gemini Live disconnected before audio" : failureReason
+            failureReason: resolvedFailure
         )
+    }
+
+    static func isLiveTurnHandled(
+        emittedAudio: Bool,
+        executedAnyTool: Bool,
+        assistantTranscript: String
+    ) -> Bool {
+        emittedAudio || executedAnyTool || !assistantTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // MARK: - Connection & Handshake Cascade

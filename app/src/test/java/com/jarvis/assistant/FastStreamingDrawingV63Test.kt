@@ -492,10 +492,94 @@ class FastStreamingDrawingV63Test {
         assertTrue(engineSrc.contains("fun overlayCalibrationGridOnBitmap("))
         assertTrue(engineSrc.contains("fun encodeVisionJpegWithGrid("))
 
-        // Version bump 6.8.0 / build 49 in app/build.gradle.kts
+        // Version bump 6.8.1 / build 50 in app/build.gradle.kts
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.0\""))
-        assertTrue(gradleSrc.contains("?: 49"))
+        assertTrue(gradleSrc.contains("\"6.8.1\""))
+        assertTrue(gradleSrc.contains("?: 50"))
+    }
+
+    @Test
+    fun v681DrawingReliabilityAndSpeedFixesVerified() {
+        // 1. ModelRouter fast draw ALWAYS stays on gemini-4-hydrogen even when user primary model is Neon or Carbon!
+        val neonPrimary = JarvisSettings(
+            provider = AiProvider.GEMINI,
+            geminiApiKey = "test-key",
+            geminiModel = GeminiModel.NEON.apiId,
+            strongModel = GeminiModel.NEON.apiId
+        )
+        val carbonPrimary = neonPrimary.copy(geminiModel = GeminiModel.CARBON.apiId)
+        for (s in listOf(neonPrimary, carbonPrimary)) {
+            val fast = ModelRouter.route("Sketch a top hat, mustache, and monocle", s, TaskKind.DRAW)
+            assertEquals(ModelTier.FAST, fast.tier)
+            assertEquals(GeminiModel.HYDROGEN.apiId, fast.model)
+            assertEquals(ThinkingLevel.LOW.apiValue, fast.thinkingLevel)
+
+            // Explicit complex/frontier still escalates properly
+            val complex = ModelRouter.route("Draw a detailed flowchart of OAuth login", s, TaskKind.DRAW)
+            assertEquals(ModelTier.DEEP, complex.tier)
+            assertEquals(GeminiModel.NEON.apiId, complex.model)
+        }
+
+        // 2. GeminiLlmClient.defaultHttpClient() returns a shared process-wide HTTP/2 singleton (no cold TLS per draw!)
+        val c1 = GeminiLlmClient.defaultHttpClient()
+        val c2 = GeminiLlmClient.defaultHttpClient()
+        assertTrue("Expected shared singleton OkHttpClient instance", c1 === c2)
+        assertTrue("Expected JarvisAppContainer to reuse the same singleton", com.jarvis.assistant.JarvisAppContainer.buildSharedGeminiHttpClient() === c1)
+
+        // 3. Fast drawing resolution constants & snappy stroke reveal duration
+        assertEquals(768, DrawOnScreenTool.FAST_DRAW_VISION_DIMENSION)
+        assertEquals(68, DrawOnScreenTool.FAST_DRAW_JPEG_QUALITY)
+        assertEquals(320f, com.jarvis.assistant.assist.JarvisAnnotationCanvasView.STROKE_REVEAL_DURATION_MS, 0.01f)
+
+        // 4. Compacted draw_on_screen spec (135 chars for Gemini Live) preserves Vision prompt+inspect_screen guidance!
+        val visualManager = JarvisVisualOverlayManager(clock = { 1_000L })
+        val drawSpec = DrawOnScreenTool(visualOverlayManager = visualManager).spec
+        val compacted = com.jarvis.assistant.agent.ToolContextRouter.compactToolSpec(drawSpec, maxToolDescChars = 135, maxParamDescChars = 72)
+        assertTrue("Compacted Live draw_on_screen must mention 'prompt'", compacted.description.contains("prompt"))
+        assertTrue("Compacted Live draw_on_screen must mention 'inspect_screen'", compacted.description.contains("inspect_screen"))
+
+        // 5. Gemini Live empty turnComplete guard (prevents silent dropped drawing turns!)
+        assertFalse(
+            "Empty turnComplete without audio/tool/text must NOT be marked handledByLive",
+            com.jarvis.assistant.voice.GeminiLiveClient.isLiveTurnHandled(
+                hasEmittedAudio = false,
+                hasExecutedTool = false,
+                assistantTranscript = "",
+                stopRequested = false
+            )
+        )
+        assertTrue(
+            com.jarvis.assistant.voice.GeminiLiveClient.isLiveTurnHandled(
+                hasEmittedAudio = true,
+                hasExecutedTool = false,
+                assistantTranscript = "",
+                stopRequested = false
+            )
+        )
+        assertTrue(
+            com.jarvis.assistant.voice.GeminiLiveClient.isLiveTurnHandled(
+                hasEmittedAudio = false,
+                hasExecutedTool = true,
+                assistantTranscript = "",
+                stopRequested = false
+            )
+        )
+        assertTrue(
+            com.jarvis.assistant.voice.GeminiLiveClient.isLiveTurnHandled(
+                hasEmittedAudio = false,
+                hasExecutedTool = false,
+                assistantTranscript = "Done, Sir.",
+                stopRequested = false
+            )
+        )
+        assertFalse(
+            com.jarvis.assistant.voice.GeminiLiveClient.isLiveTurnHandled(
+                hasEmittedAudio = true,
+                hasExecutedTool = true,
+                assistantTranscript = "Done",
+                stopRequested = true
+            )
+        )
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 3_000L, condition: () -> Boolean) {

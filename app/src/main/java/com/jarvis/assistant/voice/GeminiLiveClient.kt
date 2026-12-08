@@ -710,27 +710,44 @@ class GeminiLiveClient(
                 }
             }
 
-            val handled = (turnCompleted || hasEmittedAudio.get() || hasExecutedTool.get()) && !stopRequested.get()
-            val bufferedWav = if (!handled && !stopRequested.get() && hasDetectedSpeech.get()) {
+            val cleanAssistant = JarvisLanguageDetector.stripLanguageTag(assistantTranscriptBuf.toString()).trim()
+                .ifBlank {
+                    if (hasExecutedTool.get() && traces.isNotEmpty()) traces.last().output.take(240) else ""
+                }
+            val cleanUser = userTranscriptBuf.toString().trim()
+            val handled = isLiveTurnHandled(
+                hasEmittedAudio = hasEmittedAudio.get(),
+                hasExecutedTool = hasExecutedTool.get(),
+                assistantTranscript = cleanAssistant,
+                stopRequested = stopRequested.get()
+            )
+            if (turnCompleted && !handled && !stopRequested.get()) {
+                Log.w(
+                    TAG,
+                    "Gemini Live emitted empty turnComplete without audio/tool/text (userTranscript=${cleanUser.length}ch) — triggering Tier 1B fallback"
+                )
+            }
+            val bufferedWav = if (!handled && !stopRequested.get() && (hasDetectedSpeech.get() || cleanUser.isNotBlank())) {
                 val rawPcm = synchronized(fallbackLock) { fallbackPcmBuffer.toByteArray() }
                 if (rawPcm.size >= MIN_FALLBACK_PCM_BYTES) {
                     encodePcm16Wav(rawPcm, MIC_SAMPLE_RATE_HZ)
                 } else null
             } else null
-
-            val cleanAssistant = JarvisLanguageDetector.stripLanguageTag(assistantTranscriptBuf.toString()).trim()
-                .ifBlank {
-                    if (hasExecutedTool.get() && traces.isNotEmpty()) traces.last().output.take(240) else ""
-                }
+            val resolvedFallbackReason = when {
+                handled -> null
+                !sessionError.isNullOrBlank() -> sessionError
+                turnCompleted -> "Gemini Live ended turn without audio or tool call"
+                else -> "Gemini Live session ended before response"
+            }
 
             LiveSessionResult(
                 handledByLive = handled,
                 modelUsed = connectedModel,
-                userTranscript = userTranscriptBuf.toString().trim(),
+                userTranscript = cleanUser,
                 assistantTranscript = cleanAssistant,
                 traces = traces.toList(),
                 bufferedMicWav = bufferedWav,
-                fallbackReason = if (handled) null else sessionError,
+                fallbackReason = resolvedFallbackReason,
                 aborted = stopRequested.get()
             )
         } catch (ce: CancellationException) {
@@ -903,9 +920,24 @@ class GeminiLiveClient(
         const val OUTPUT_DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
         const val MAX_LIVE_TOOLS = 53
-        const val TRAILING_SILENCE_END_MS = 480L
-        const val NATIVE_VAD_SILENCE_DURATION_MS = 450
+        const val TRAILING_SILENCE_END_MS = 680L
+        const val NATIVE_VAD_SILENCE_DURATION_MS = 600
         private const val HANDSHAKE_TIMEOUT_MS = 2_800L
+
+        /**
+         * Determines whether a Gemini Live session actually produced meaningful assistant output
+         * (spoken audio, tool execution, or non-blank assistant transcript). Prevents silent empty
+         * `turnComplete` frames from falsely succeeding without triggering Tier 1B fallback.
+         */
+        internal fun isLiveTurnHandled(
+            hasEmittedAudio: Boolean,
+            hasExecutedTool: Boolean,
+            assistantTranscript: String,
+            stopRequested: Boolean
+        ): Boolean {
+            if (stopRequested) return false
+            return hasEmittedAudio || hasExecutedTool || assistantTranscript.isNotBlank()
+        }
         private const val SPEECH_RMS_THRESHOLD = 0.025f
         private const val MAX_PRECONNECT_FRAMES = 150 // ~6 s of 40 ms PCM16 pre-capture buffer
         private const val POST_SPEECH_RESPONSE_TIMEOUT_MS = 7_500L

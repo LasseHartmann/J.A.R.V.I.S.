@@ -827,13 +827,19 @@ class JarvisOrchestrator:
                     and bool(s.gemini_api_key.strip())
                 )
                 fallback_wav: bytes | None = None
+                fallback_text: str = ""
                 if use_live:
+                    self._last_live_fallback_transcript = ""
                     live_handled, fallback_wav = await self._run_live_voice_loop(loop)
                     if live_handled:
                         return
+                    fallback_text = getattr(self, "_last_live_fallback_transcript", "").strip()
+                    self._last_live_fallback_transcript = ""
 
-                if fallback_wav is not None:
-                    wav_bytes: bytes | None = fallback_wav
+                if fallback_text:
+                    wav_bytes: bytes | None = None
+                elif fallback_wav is not None:
+                    wav_bytes = fallback_wav
                 else:
                     wav_bytes = await asyncio.to_thread(
                         capture_utterance_wav,
@@ -845,15 +851,15 @@ class JarvisOrchestrator:
                         0.30,
                     )
 
-                if not wav_bytes or self._capture_cancel.is_set():
+                if (not fallback_text and not wav_bytes) or self._capture_cancel.is_set():
                     await self._set_state("IDLE", "", overlay_visible=False)
                     return
 
                 self._end_conversation_requested = False
                 await self._set_state("THINKING", "Processing...", overlay_visible=True)
                 await self._execute_turn(
-                    user_text="",
-                    audio_wav=wav_bytes,
+                    user_text=fallback_text,
+                    audio_wav=None if fallback_text else wav_bytes,
                     speak=s.tts_enabled,
                     play_done_cue=not self._settings_store.current.continuous_conversation,
                 )
@@ -1093,6 +1099,7 @@ class JarvisOrchestrator:
             )
             if not turn_res.ok and not turn_res.emitted_audio:
                 log.warning("Gemini Live dropped before speaking (%s) — falling back to Tier 1B", turn_res.error)
+                self._last_live_fallback_transcript = (turn_res.user_transcript or "").strip()
                 return False, turn_res.fallback_wav
 
             if self._capture_cancel.is_set() or turn_res.no_speech:
@@ -1157,13 +1164,13 @@ class JarvisOrchestrator:
                 if f_res.no_speech or self._capture_cancel.is_set():
                     break
                 if not f_res.ok and not f_res.emitted_audio:
-                    if f_res.fallback_wav:
+                    if f_res.user_transcript.strip() or f_res.fallback_wav:
                         await session.close()
                         self._active_live_session = None
                         await self._set_state("THINKING", "Processing...", overlay_visible=True)
                         await self._execute_turn(
-                            user_text="",
-                            audio_wav=f_res.fallback_wav,
+                            user_text=f_res.user_transcript.strip(),
+                            audio_wav=None if f_res.user_transcript.strip() else f_res.fallback_wav,
                             speak=self._settings_store.current.tts_enabled,
                             play_done_cue=False,
                         )

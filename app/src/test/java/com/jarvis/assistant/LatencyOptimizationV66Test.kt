@@ -241,8 +241,8 @@ class LatencyOptimizationV66Test {
         assertFalse(vad.getBoolean("disabled"))
         assertEquals("END_SENSITIVITY_HIGH", vad.getString("endOfSpeechSensitivity"))
         assertEquals(GeminiLiveClient.NATIVE_VAD_SILENCE_DURATION_MS, vad.getInt("silenceDurationMs"))
-        assertEquals(450, GeminiLiveClient.NATIVE_VAD_SILENCE_DURATION_MS)
-        assertEquals(480L, GeminiLiveClient.TRAILING_SILENCE_END_MS)
+        assertEquals(600, GeminiLiveClient.NATIVE_VAD_SILENCE_DURATION_MS)
+        assertEquals(680L, GeminiLiveClient.TRAILING_SILENCE_END_MS)
 
         assertFalse(verbosePayload.getJSONObject("setup").has("realtimeInputConfig"))
         assertTrue(
@@ -396,8 +396,8 @@ class LatencyOptimizationV66Test {
         assertEquals(2_500L, JarvisPcLinkClient.OUTBOUND_WS_CONNECT_TIMEOUT_MS)
 
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.0\""))
-        assertTrue(gradleSrc.contains("?: 49"))
+        assertTrue(gradleSrc.contains("\"6.8.1\""))
+        assertTrue(gradleSrc.contains("?: 50"))
 
         val appSrc = File("src/main/java/com/jarvis/assistant/JarvisApplication.kt").readText()
         assertTrue(appSrc.contains("sharedGeminiHttpClient"))

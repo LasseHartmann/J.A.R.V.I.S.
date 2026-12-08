@@ -364,6 +364,39 @@ class DebugPilotReceiver : BroadcastReceiver() {
                         }
                     }
 
+                    "bench_draw" -> {
+                        val app = context.applicationContext as? JarvisApplication
+                        val prompt = intent.getStringExtra("prompt") ?: "Sketch a top hat, mustache, and monocle"
+                        val complexity = intent.getStringExtra("complexity") ?: "auto"
+                        val verifyFlag = if (intent.hasExtra("verify")) intent.getBooleanExtra("verify", true) else null
+                        if (app != null) {
+                            app.container.prewarmGeminiConnectionAsync()
+                            val t0 = System.currentTimeMillis()
+                            val args = org.json.JSONObject()
+                                .put("prompt", prompt)
+                                .put("inspect_screen", true)
+                                .put("complexity", complexity)
+                            if (verifyFlag != null) args.put("verify", verifyFlag)
+                            val res = app.container.toolRegistry.execute(
+                                com.jarvis.assistant.agent.ToolCall(
+                                    id = "dbg_draw",
+                                    name = "draw_on_screen",
+                                    arguments = args
+                                )
+                            )
+                            val elapsed = System.currentTimeMillis() - t0
+                            Log.i(TAG, "BENCH_DRAW: ok=${res.success} elapsedMs=$elapsed out=${res.output.take(360).replace('\n', ' ')}")
+                        }
+                    }
+
+                    "clear_draw" -> {
+                        val app = context.applicationContext as? JarvisApplication
+                        if (app != null) {
+                            val cleared = app.container.visualOverlayManager.dismissAll()
+                            Log.i(TAG, "RESULT_CLEAR_DRAW: cleared=$cleared")
+                        }
+                    }
+
                     else -> Log.w(TAG, "RESULT: unknown action=$action")
                 }
             } finally {

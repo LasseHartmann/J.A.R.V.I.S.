@@ -2903,12 +2903,12 @@ class DrawOnScreenTool(JarvisTool):
     spec = ToolSpec(
         name="draw_on_screen",
         description=(
-            "Real click-through Drawing Studio canvas over the Windows desktop and apps (up to 96 shapes, 8 studio brushes, "
-            "Calibration-Grid Vision grounding, and optional 2-pass visual self-verification). "
-            "Pass `prompt` (with `inspect_screen=true`, the default) to let J.A.R.V.I.S. inspect the live screen/photo and draw "
-            "pixel-aligned strokes directly onto real objects or UI — auto-routing between Gemini 4 Hydrogen, Neon, and Carbon. "
-            "Or pass `shapes_json` directly for instant vector shapes (freehand, arrow, line, rect, circle, polygon, star, callout, "
-            "bracket/brace, badge_icon, text, textbox, svg_path) with brushes ('marker', 'highlighter', 'pen', 'neon', 'pencil', "
+            "Draw/sketch directly over the Windows desktop and apps: pass `prompt` (with `inspect_screen=true`, default) "
+            "for Calibration-Grid Vision drawing, or `shapes_json` for instant 0ms vectors (up to 96 shapes, 8 studio brushes, "
+            "and optional 2-pass visual self-verification). "
+            "Auto-routes between Gemini 4 Hydrogen, Neon, and Carbon. "
+            "Supports freehand, arrow, line, rect, circle, polygon, star, callout, "
+            "bracket/brace, badge_icon, text, textbox, svg_path with brushes ('marker', 'highlighter', 'pen', 'neon', 'pencil', "
             "'airbrush', 'calligraphy', 'eraser'), semantic IDs, opacity, rotation, fill_gradient, shadow, and arrow_head. "
             "Defaults to duration_sec=60 and replace=false so consecutive strokes layer naturally."
         ),
