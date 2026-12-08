@@ -800,6 +800,12 @@ final class JarvisStore: @unchecked Sendable {
         return true
     }
 
+    func listAllNotesIncludingDeleted() -> [JarvisNote] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(state.notes.values)
+    }
+
     // MARK: - Audit Logs
 
     func logAudit(toolName: String, riskLevel: RiskLevel, approved: Bool, success: Bool, summary: String) {

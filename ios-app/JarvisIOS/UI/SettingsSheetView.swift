@@ -10,6 +10,9 @@ struct SettingsSheetView: View {
     @State private var openAiKeyDraft: String = ""
     @State private var haTokenDraft: String = ""
     @State private var alexaTokenDraft: String = ""
+    @State private var googleClientSecretDraft: String = ""
+    @State private var showGoogleSetupGuide = false
+    @State private var showSpotifySetupGuide = false
     @State private var showQrScanner = false
     @State private var showAddDeviceQr = false
     @State private var showNotesBrowser = false
@@ -485,7 +488,11 @@ struct SettingsSheetView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // 5. Smart Home & Alexa (100% Standalone + Mesh Synced)
+                // 5. Google Workspace (Free) & Spotify (PKCE · Mesh Synced)
+                googleWorkspaceSection
+                spotifySection
+
+                // 6. Smart Home & Alexa (100% Standalone + Mesh Synced)
                 Section("Home Assistant & Amazon Alexa") {
                     TextField("Home Assistant URL", text: binding(\.homeAssistantUrl))
                         .autocorrectionDisabled()
@@ -652,7 +659,222 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.3.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.7.0"
+    }
+
+    private var googleWorkspaceSection: some View {
+        let isConnected = orchestrator.registry.isGoogleWorkspaceConnected
+        let email = orchestrator.settings.googleAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasClientId = !orchestrator.settings.googleClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasSecret = !orchestrator.keychain.getSecret(.googleClientSecret).isEmpty
+
+        return Section {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(isConnected ? Color.green : Color.gray.opacity(0.55))
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isConnected ? (email.isEmpty ? "Connected to Google" : email) : "Not Connected")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("Gmail · Calendar · Drive · Docs · Sheets · Slides · Tasks · Contacts")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(isConnected ? "Connected" : "Free")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isConnected ? Color.green : accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((isConnected ? Color.green : accent).opacity(0.15), in: Capsule())
+            }
+
+            TextField("Google OAuth Client ID", text: binding(\.googleClientId))
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+
+            HStack {
+                SecureField(
+                    hasSecret ? "Google Client Secret stored (replace)" : "Google Client Secret (optional for iOS client)",
+                    text: $googleClientSecretDraft
+                )
+                Button("Save") {
+                    orchestrator.keychain.setSecret(.googleClientSecret, value: googleClientSecretDraft)
+                    googleClientSecretDraft = ""
+                    orchestrator.notifyGlobalSecretUpdated()
+                    orchestrator.showToast("Google Client Secret saved to Keychain.")
+                }
+                .foregroundStyle(accent)
+                .disabled(googleClientSecretDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            Button {
+                Task { @MainActor in
+                    await orchestrator.connectGoogleWorkspace()
+                }
+            } label: {
+                HStack {
+                    Label(
+                        isConnected ? "Reconnect Google Workspace" : "Connect Google Workspace",
+                        systemImage: isConnected ? "arrow.triangle.2.circlepath" : "person.crop.circle.badge.checkmark"
+                    )
+                    .foregroundStyle(accent)
+                    .fontWeight(.medium)
+                    Spacer()
+                    if orchestrator.isConnectingGoogle {
+                        ProgressView()
+                            .tint(accent)
+                    }
+                }
+            }
+            .disabled(!hasClientId || orchestrator.isConnectingGoogle)
+
+            if isConnected {
+                Button("Disconnect Google Workspace", role: .destructive) {
+                    orchestrator.disconnectGoogleWorkspace()
+                }
+            }
+
+            Toggle("Google Drive Notes Sync", isOn: binding(\.googleNotesDriveSyncEnabled))
+                .tint(accent)
+
+            if isConnected {
+                Button {
+                    Task { @MainActor in
+                        await orchestrator.syncGoogleDriveNotesNow()
+                    }
+                } label: {
+                    HStack {
+                        Label("Sync Notes Now", systemImage: "arrow.triangle.2.circlepath.icloud")
+                            .foregroundStyle(accent)
+                        Spacer()
+                        if orchestrator.isSyncingDriveNotes {
+                            ProgressView()
+                                .tint(accent)
+                        }
+                    }
+                }
+                .disabled(orchestrator.isSyncingDriveNotes)
+
+                if !orchestrator.googleDriveLastSyncSummary.isEmpty {
+                    Text(orchestrator.googleDriveLastSyncSummary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Toggle("Workspace Enterprise Keep API", isOn: binding(\.googleWorkspaceEnterpriseKeep))
+                .tint(accent)
+            Text("Off by default — Google restricts the direct Keep API to Workspace Enterprise domains. Personal accounts automatically use Bidirectional Google Drive Notes Sync ('J.A.R.V.I.S. Notes') and the 1-tap Keep export button.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            DisclosureGroup("Free Setup Guide", isExpanded: $showGoogleSetupGuide) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Mesh Auto-Sync: If you already connected Google Workspace on J.A.R.V.I.S. for Windows or Android in your mesh, your encrypted tokens sync here automatically — zero re-login needed.")
+                    Text("1. Open console.cloud.google.com (free) and create a project.")
+                    Text("2. Enable Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks, and People APIs.")
+                    Text("3. Create an OAuth Client ID (iOS client needs no secret; Desktop/Web clients use redirect URI jarvis://oauth/google), paste it above, and tap Connect.")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text("Google Workspace (Free)")
+        }
+    }
+
+    private var spotifySection: some View {
+        let isConnected = orchestrator.registry.isSpotifyConnected
+        let account = orchestrator.settings.spotifyAccountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tier = orchestrator.settings.spotifyProductTier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isPremium = tier == "premium"
+        let hasClientId = !orchestrator.settings.spotifyClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let spotifyGreen = Color(red: 0.11, green: 0.73, blue: 0.33)
+
+        return Section {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(isConnected ? spotifyGreen : Color.gray.opacity(0.55))
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isConnected ? (account.isEmpty ? "Connected to Spotify" : account) : "Not Connected")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("Playback · Spotify Connect · Playlists · Liked Songs · PKCE")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isConnected {
+                    Text(tier.isEmpty ? "Connected" : (isPremium ? "Premium" : "Free"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isPremium ? spotifyGreen : accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((isPremium ? spotifyGreen : accent).opacity(0.16), in: Capsule())
+                } else {
+                    Text("PKCE")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                }
+            }
+
+            TextField("Spotify Client ID (No Secret Needed)", text: binding(\.spotifyClientId))
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+
+            Button {
+                Task { @MainActor in
+                    await orchestrator.connectSpotify()
+                }
+            } label: {
+                HStack {
+                    Label(
+                        isConnected ? "Reconnect Spotify" : "Connect Spotify",
+                        systemImage: isConnected ? "arrow.triangle.2.circlepath" : "music.note.list"
+                    )
+                    .foregroundStyle(accent)
+                    .fontWeight(.medium)
+                    Spacer()
+                    if orchestrator.isConnectingSpotify {
+                        ProgressView()
+                            .tint(accent)
+                    }
+                }
+            }
+            .disabled(!hasClientId || orchestrator.isConnectingSpotify)
+
+            if isConnected {
+                Button("Disconnect Spotify", role: .destructive) {
+                    orchestrator.disconnectSpotify()
+                }
+            }
+
+            DisclosureGroup("Free Setup Guide", isExpanded: $showSpotifySetupGuide) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Mesh Auto-Sync: Connecting Spotify on PC or Android syncs automatically to your iPad/iPhone via encrypted mesh config.")
+                    Text("1. Open developer.spotify.com/dashboard (free) and click Create App.")
+                    Text("2. Add Redirect URI: jarvis://oauth/spotify (and Web API enabled).")
+                    Text("3. Copy the Client ID above (no Client Secret needed — uses RFC 7636 PKCE) and tap Connect.")
+                    Text("Note: Search, playlists, and Liked Songs work on both Free & Premium; remote playback control uses Spotify Premium (Free accounts open tracks directly in the Spotify app).")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text("Spotify")
+        }
     }
 
     private var activeVoiceEngineLabel: String {
@@ -1202,11 +1424,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.3.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.7.0"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "43"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "47"
     }
 
     private var costCurrencyBinding: Binding<CostCurrency> {

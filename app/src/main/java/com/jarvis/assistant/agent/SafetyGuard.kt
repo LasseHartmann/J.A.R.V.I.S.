@@ -73,6 +73,37 @@ object SafetyGuard {
             reason = "System power menu interaction."
         }
 
+        // Dynamic action-based safety elevation for Google Workspace outbound & destructive operations (v6.7.0)
+        val wsAction = call.arguments.optString("action", "").trim().lowercase()
+        when (call.name) {
+            "google_gmail" -> when (wsAction) {
+                "send", "reply" -> {
+                    risk = RiskLevel.SENSITIVE
+                    reason = "Outbound email transmission via Gmail."
+                }
+                "trash" -> {
+                    risk = RiskLevel.SENSITIVE
+                    reason = "Moves a Gmail message to Trash."
+                }
+            }
+            "google_calendar" -> if (wsAction == "delete_event") {
+                risk = RiskLevel.SENSITIVE
+                reason = "Deletes a Google Calendar event."
+            }
+            "google_drive" -> if (wsAction == "trash_file") {
+                risk = RiskLevel.SENSITIVE
+                reason = "Moves a Google Drive file to Trash."
+            }
+            "google_tasks" -> if (wsAction == "delete_task") {
+                risk = RiskLevel.SENSITIVE
+                reason = "Deletes a Google Task."
+            }
+            "google_keep" -> if (wsAction == "delete") {
+                risk = RiskLevel.SENSITIVE
+                reason = "Deletes a Google Keep note."
+            }
+        }
+
         val requiresConfirmation = when (safetyMode) {
             SafetyMode.STRICT -> risk != RiskLevel.SAFE || call.name in screenMutationTools
             SafetyMode.BALANCED -> risk == RiskLevel.SENSITIVE || risk == RiskLevel.CRITICAL
@@ -112,6 +143,28 @@ object SafetyGuard {
         "locate_and_tap", "tap_element", "tap_coordinates" -> "Authorize Screen Interaction"
         "type_text" -> "Authorize Text Entry"
         "create_calendar_event" -> "Authorize Calendar Entry"
+        "google_gmail" -> when (call.arguments.optString("action").trim().lowercase()) {
+            "send" -> "Authorize Outbound Gmail"
+            "reply" -> "Authorize Gmail Reply"
+            "trash" -> "Authorize Trash Gmail Message"
+            else -> "Authorize Gmail Action"
+        }
+        "google_calendar" -> when (call.arguments.optString("action").trim().lowercase()) {
+            "delete_event" -> "Authorize Delete Calendar Event"
+            else -> "Authorize Google Calendar Action"
+        }
+        "google_drive" -> when (call.arguments.optString("action").trim().lowercase()) {
+            "trash_file" -> "Authorize Trash Google Drive File"
+            else -> "Authorize Google Drive Action"
+        }
+        "google_tasks" -> when (call.arguments.optString("action").trim().lowercase()) {
+            "delete_task" -> "Authorize Delete Google Task"
+            else -> "Authorize Google Tasks Action"
+        }
+        "google_keep" -> when (call.arguments.optString("action").trim().lowercase()) {
+            "delete" -> "Authorize Delete Google Keep Note"
+            else -> "Authorize Google Keep Action"
+        }
         else -> "Authorize ${call.name.replace('_', ' ').replaceFirstChar { it.uppercase() }}"
     }
 
@@ -123,6 +176,39 @@ object SafetyGuard {
         "tap_element" -> {
             val label = resolveTargetLabel(call, lastNodes)
             if (label.isNotBlank()) "Tap '$label'" else "Tap node #${call.arguments.optInt("node_id")}"
+        }
+        "google_gmail" -> {
+            val act = call.arguments.optString("action").trim().lowercase()
+            when (act) {
+                "send" -> "Send email to ${call.arguments.optString("to")}: \"${call.arguments.optString("subject")}\""
+                "reply" -> "Reply to message ${call.arguments.optString("message_id")}: \"${call.arguments.optString("body").take(100)}\""
+                "trash" -> "Move Gmail message ${call.arguments.optString("message_id")} to Trash"
+                else -> call.arguments.toString().take(180)
+            }
+        }
+        "google_calendar" -> {
+            val evId = call.arguments.optString("event_id")
+            if (call.arguments.optString("action").equals("delete_event", ignoreCase = true)) {
+                "Delete Google Calendar event '$evId'"
+            } else call.arguments.toString().take(180)
+        }
+        "google_drive" -> {
+            val fid = call.arguments.optString("file_id")
+            if (call.arguments.optString("action").equals("trash_file", ignoreCase = true)) {
+                "Move Google Drive file '$fid' to Trash"
+            } else call.arguments.toString().take(180)
+        }
+        "google_tasks" -> {
+            val tid = call.arguments.optString("task_id")
+            if (call.arguments.optString("action").equals("delete_task", ignoreCase = true)) {
+                "Delete Google Task '$tid'"
+            } else call.arguments.toString().take(180)
+        }
+        "google_keep" -> {
+            val nid = call.arguments.optString("note_id")
+            if (call.arguments.optString("action").equals("delete", ignoreCase = true)) {
+                "Delete Google Keep note '$nid'"
+            } else call.arguments.toString().take(180)
         }
 
         else -> call.arguments.toString().take(180)

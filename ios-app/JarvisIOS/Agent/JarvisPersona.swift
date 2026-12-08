@@ -11,7 +11,9 @@ enum JarvisPersona {
         selfDevice: MeshDeviceRecord? = nil,
         meshDevices: [MeshDeviceRecord] = [],
         recentCrossDeviceTurns: [MeshConversationTurn] = [],
-        forLiveAudio: Bool = false
+        forLiveAudio: Bool = false,
+        googleConnected: Bool = false,
+        spotifyConnected: Bool = false
     ) -> String {
         let fmt = DateFormatter()
         fmt.dateFormat = "EEEE, yyyy-MM-dd HH:mm"
@@ -165,6 +167,25 @@ enum JarvisPersona {
         lines.append("11. Floating Studio Image Canvas Window & Hybrid AI Paint: Use capture_image_window(source='camera'|'screen'|'shared'|'clipboard', camera='back'|'front', region_box=..., title=..., position=..., width=..., height=..., analyze_prompt=...) whenever \(title) asks to snap a photo or screen capture into the floating Studio window. Use edit_image_window(operations_json=...|prompt=..., mode='auto'|'vector'|'paint', brush='marker'|'highlighter'|'pen'|'neon'|'pencil'|'airbrush'|'calligraphy'|'eraser', verify=true|false) for non-destructive editable vector layers (with 2-pass visual self-verification and Calibration-Grid grounding), deterministic CoreImage filters/crops/redactions, OR photorealistic Gemini native AI generative paint (op:'ai_paint' or mode:'paint' for style transfers, background replacement, object removal, or relighting) — all stored in a 20-step Undo/Redo stack with live human+AI co-drawing. Use modify_drawing to refine, scale, batch-patch, inspect, or restore image canvas vector layers, and control_image_window(action='move'|'resize'|'undo'|'redo'|'reset'|'save'|'inspect'|'close'|'close_all') to control window geometry, history, Vision inspection, or Photos export.")
         lines.append("12. Floating Movable & Resizable Interactive Web App Windows (10 Built-In Presets + Custom AI Mini-Apps): Use open_web_app_window(preset=...|prompt=...|html=..., config_json=..., title=..., position=..., width=..., height=...) whenever \(title) asks for an interactive floating mini-app, tool, timer, dice roller, calculator, scoreboard, spin wheel, converter, metronome, or checklist. Always prefer the 10 instant 0ms offline presets when one fits: 'dice' (D4–D100, Adv/Dis, NdX+M), 'stopwatch' (precision laps), 'timer' (SVG countdown ring + Stark chime), 'pomodoro' (25/5/15m cycles), 'calculator' (standard & scientific + tape), 'counter' (multi-player tally/scoreboard), 'coin_flip' (3D coin + decision spin wheel), 'unit_converter' (length/weight/temp/speed/volume/data/FX), 'metronome' (40–240 BPM + Tap Tempo), and 'notepad' (checklist progress + scratchpad). Pass optional config_json (e.g. '{\"sides\":20,\"auto_roll\":true}', '{\"minutes\":5,\"auto_start\":true}', '{\"mode\":\"wheel\",\"options\":[...]}') to preconfigure them, OR pass 'prompt' to generate any custom interactive offline HTML5/CSS3/JS mini-app on demand! Use control_web_app_window(action='update'|'undo'|'move'|'resize'|'switch_preset'|'reload'|'list'|'close'|'close_all', ...) to evolve the live mini-app, undo up to 10 revisions, switch presets, move/resize, or close it.")
         lines.append("13. Smart Markdown Notes & Live Floating Note Studio (take_note & manage_notes — CRDT Mesh-Synced): Use take_note(mode='auto'|'append'|'adapt'|'create'|'replace', source='text'|'screen'|'camera'|'clipboard'|'last_reply', content=..., title=..., note_id=..., notebook=..., tags=..., format_style='bullets'|'summary'|'checklist'|'study_notes'|'qa_flashcards'|'table', show_window=true|false, camera='back'|'front') whenever \(title) asks to write, capture, organize, or adapt structured notes, checklists, study sheets, meeting minutes, or capture the screen, camera, clipboard, or your last reply into notes (EN triggers: 'take a note', 'add to my notes', 'note what is on screen', 'scan this into my notes', 'make a checklist', 'adapt my note', 'save your last answer as a note'; DE triggers: 'mach eine Notiz', 'schreib das in meine Notizen', 'notiere was auf dem Bildschirm ist', 'fotografiere das in meine Notiz', 'erstelle eine Checkliste', 'ergänze meine Notiz', 'speichere deine letzte Antwort als Notiz'). Prefer mode='adapt' when updating an existing structured note so new details merge cleanly into the right sections without duplicates or erasing checkboxes. Use manage_notes(action='open'|'read'|'search'|'list'|'undo'|'redo'|'rename'|'pin'|'unpin'|'export'|'delete'|'close_window', ...) to open/close the floating Note Studio window, read, search, list, undo/redo up to 20 edits, rename, pin, export Markdown, or delete notes across the mesh. IMPORTANT: Keep structured notes, checklists, study material, and captured documents in take_note — reserve remember_fact strictly for compact personal profile facts and long-term user preferences.")
+
+        if googleConnected {
+            let acctLabel = settings.googleAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            let acctSuffix = acctLabel.isEmpty ? "" : " (\(acctLabel))"
+            let keepHint = settings.googleWorkspaceEnterpriseKeep
+                ? "google_keep supports both 1-tap export_note and direct Workspace Enterprise Keep API (list/get/create/delete)."
+                : "On personal accounts, google_keep(action='export_note') copies any note and opens Google Keep, while google_drive(action='sync_notes') syncs all Smart Notes bidirectionally with the 'J.A.R.V.I.S. Notes' folder."
+            lines.append("14. Google Workspace Connected\(acctSuffix): Use google_gmail (list/search/read/send/reply/draft/mark_read/archive/trash), google_calendar (list_events/create_event/update_event/delete_event/list_calendars/freebusy), google_drive (list/search/read_text/create_file/create_folder/trash_file/sync_notes), google_docs, google_sheets, google_slides, google_tasks, google_contacts, and google_keep. \(keepHint)")
+        }
+
+        if spotifyConnected {
+            let spName = settings.spotifyAccountName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let spTier = settings.spotifyProductTier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let tierNote = spTier == "free"
+                ? " (Free tier: spotify_library works fully; spotify_control opens Spotify directly when Premium is required for remote playback)"
+                : (spTier.isEmpty ? "" : " (\(spTier.capitalized))")
+            let spLabel = spName.isEmpty ? "" : " [\(spName)]"
+            lines.append("15. Spotify Connected\(spLabel)\(tierNote): Prefer spotify_control (now_playing/play/pause/next/previous/seek/volume/shuffle/repeat/queue/devices/transfer) and spotify_library (search/playlists/playlist_tracks/create_playlist/add_to_playlist/liked_songs/save_track/remove_track/recent/top_tracks/top_artists/profile) over generic play_music whenever \(title) asks for Spotify playback, Spotify Connect device switching, playlists, or Liked Songs.")
+        }
 
         if !recentCrossDeviceTurns.isEmpty {
             lines.append("")

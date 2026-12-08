@@ -106,6 +106,8 @@ fun JarvisSettingsScreen(
     updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
     meshTokenUsage: MeshTokenUsageSummary = MeshTokenUsageSummary(),
     isHyperIslandPrimary: Boolean = false,
+    integrationsStatusMessage: String = "",
+    oauthInProgress: String = "",
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
     onSetJarvisEnabled: (Boolean) -> Unit = { enabled -> onUpdateSettings { it.copy(jarvisEnabled = enabled) } },
     onChangeCurrency: (CostCurrency) -> Unit = { c -> onUpdateSettings { it.copy(costCurrency = c) } },
@@ -135,6 +137,13 @@ fun JarvisSettingsScreen(
     onToggleNotePin: (String) -> Unit = {},
     onDeleteNote: (String) -> Unit = {},
     onOpenNoteFloatingWindow: (String) -> Unit = {},
+    onExportNoteToKeep: (String) -> Unit = {},
+    onConnectGoogleWorkspace: () -> Unit = {},
+    onDisconnectGoogleWorkspace: () -> Unit = {},
+    onSyncGoogleDriveNotes: () -> Unit = {},
+    onConnectSpotify: () -> Unit = {},
+    onDisconnectSpotify: () -> Unit = {},
+    onClearIntegrationsStatus: () -> Unit = {},
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
     onClearAuditLogs: () -> Unit,
@@ -654,6 +663,8 @@ fun JarvisSettingsScreen(
             val alexaConfigured = settings.alexaVoiceMonkeyToken.isNotBlank() || settings.alexaWebhookUrl.isNotBlank()
             val pcConfigured = settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()
             val connectedParts = buildList {
+                if (settings.isGoogleWorkspaceConnected()) add("Google")
+                if (settings.isSpotifyConnected()) add("Spotify")
                 if (haConfigured) add("HA")
                 if (alexaConfigured) add("Alexa")
                 if (pcLinkState.connected) add("PC Live")
@@ -815,6 +826,8 @@ fun JarvisSettingsScreen(
             registeredToolsCount = registeredToolsCount,
             updateCheckUi = updateCheckUi,
             meshTokenUsage = meshTokenUsage,
+            integrationsStatusMessage = integrationsStatusMessage,
+            oauthInProgress = oauthInProgress,
             accent = accent,
             onDismiss = { activeSheet = null },
             onUpdateSettings = onUpdateSettings,
@@ -839,6 +852,13 @@ fun JarvisSettingsScreen(
             onToggleNotePin = onToggleNotePin,
             onDeleteNote = onDeleteNote,
             onOpenNoteFloatingWindow = onOpenNoteFloatingWindow,
+            onExportNoteToKeep = onExportNoteToKeep,
+            onConnectGoogleWorkspace = onConnectGoogleWorkspace,
+            onDisconnectGoogleWorkspace = onDisconnectGoogleWorkspace,
+            onSyncGoogleDriveNotes = onSyncGoogleDriveNotes,
+            onConnectSpotify = onConnectSpotify,
+            onDisconnectSpotify = onDisconnectSpotify,
+            onClearIntegrationsStatus = onClearIntegrationsStatus,
             onDeleteProtocol = onDeleteProtocol,
             onCancelReminder = onCancelReminder,
             onClearAuditLogs = onClearAuditLogs

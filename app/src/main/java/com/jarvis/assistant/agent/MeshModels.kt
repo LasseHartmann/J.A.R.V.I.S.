@@ -329,6 +329,16 @@ object MeshCrypto {
         put("max_agent_steps", settings.maxAgentSteps.coerceIn(2, 50))
         put("cost_currency", settings.costCurrency.code)
         put("notes_auto_show_window", settings.notesAutoShowWindow)
+        put("google_client_id", settings.googleClientId)
+        put("google_client_secret", settings.googleClientSecret)
+        put("google_refresh_token", settings.googleRefreshToken)
+        put("google_account_email", settings.googleAccountEmail)
+        put("google_notes_drive_sync_enabled", settings.googleNotesDriveSyncEnabled)
+        put("google_workspace_enterprise_keep", settings.googleWorkspaceEnterpriseKeep)
+        put("spotify_client_id", settings.spotifyClientId)
+        put("spotify_refresh_token", settings.spotifyRefreshToken)
+        put("spotify_account_name", settings.spotifyAccountName)
+        put("spotify_product_tier", settings.spotifyProductTier)
     }
 
     fun applyGlobalConfigPlaintext(
@@ -412,6 +422,20 @@ object MeshCrypto {
         } else {
             current.notesAutoShowWindow
         }
+        val googleNotesDriveSyncEnabled = if (
+            plaintext.has("google_notes_drive_sync_enabled") && !plaintext.isNull("google_notes_drive_sync_enabled")
+        ) {
+            plaintext.optBoolean("google_notes_drive_sync_enabled", current.googleNotesDriveSyncEnabled)
+        } else {
+            current.googleNotesDriveSyncEnabled
+        }
+        val googleWorkspaceEnterpriseKeep = if (
+            plaintext.has("google_workspace_enterprise_keep") && !plaintext.isNull("google_workspace_enterprise_keep")
+        ) {
+            plaintext.optBoolean("google_workspace_enterprise_keep", current.googleWorkspaceEnterpriseKeep)
+        } else {
+            current.googleWorkspaceEnterpriseKeep
+        }
 
         return current.copy(
             provider = provider,
@@ -441,7 +465,17 @@ object MeshCrypto {
             maxAgentSteps = maxAgentSteps,
             costCurrency = costCurrency,
             notesAutoShowWindow = notesAutoShowWindow,
-            meshGlobalConfigUpdatedAtMs = maxOf(current.meshGlobalConfigUpdatedAtMs, updatedAtMs)
+            meshGlobalConfigUpdatedAtMs = maxOf(current.meshGlobalConfigUpdatedAtMs, updatedAtMs),
+            googleClientId = optKey("google_client_id", current.googleClientId),
+            googleClientSecret = optKey("google_client_secret", current.googleClientSecret),
+            googleRefreshToken = optKey("google_refresh_token", current.googleRefreshToken),
+            googleAccountEmail = optKey("google_account_email", current.googleAccountEmail),
+            googleNotesDriveSyncEnabled = googleNotesDriveSyncEnabled,
+            googleWorkspaceEnterpriseKeep = googleWorkspaceEnterpriseKeep,
+            spotifyClientId = optKey("spotify_client_id", current.spotifyClientId),
+            spotifyRefreshToken = optKey("spotify_refresh_token", current.spotifyRefreshToken),
+            spotifyAccountName = optKey("spotify_account_name", current.spotifyAccountName),
+            spotifyProductTier = optKey("spotify_product_tier", current.spotifyProductTier)
         )
     }
 
@@ -472,7 +506,17 @@ object MeshCrypto {
             prev.customSystemNotes != next.customSystemNotes ||
             prev.maxAgentSteps != next.maxAgentSteps ||
             prev.costCurrency != next.costCurrency ||
-            prev.notesAutoShowWindow != next.notesAutoShowWindow
+            prev.notesAutoShowWindow != next.notesAutoShowWindow ||
+            prev.googleClientId != next.googleClientId ||
+            prev.googleClientSecret != next.googleClientSecret ||
+            prev.googleRefreshToken != next.googleRefreshToken ||
+            prev.googleAccountEmail != next.googleAccountEmail ||
+            prev.googleNotesDriveSyncEnabled != next.googleNotesDriveSyncEnabled ||
+            prev.googleWorkspaceEnterpriseKeep != next.googleWorkspaceEnterpriseKeep ||
+            prev.spotifyClientId != next.spotifyClientId ||
+            prev.spotifyRefreshToken != next.spotifyRefreshToken ||
+            prev.spotifyAccountName != next.spotifyAccountName ||
+            prev.spotifyProductTier != next.spotifyProductTier
 
     fun hasPerDeviceSettingsDifference(prev: JarvisSettings, next: JarvisSettings): Boolean =
         prev.deviceName != next.deviceName ||

@@ -23,6 +23,10 @@ import com.jarvis.assistant.data.JarvisRepository
 import com.jarvis.assistant.data.SecureSettingsStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.device.InstalledAppsRepository
+import com.jarvis.assistant.integrations.GoogleDriveNotesSync
+import com.jarvis.assistant.integrations.GoogleWorkspaceClient
+import com.jarvis.assistant.integrations.OAuthLoopbackManager
+import com.jarvis.assistant.integrations.SpotifyClient
 import com.jarvis.assistant.link.JarvisPcLinkClient
 import com.jarvis.assistant.services.JarvisTileService
 import com.jarvis.assistant.services.JarvisWakeWordService
@@ -68,6 +72,32 @@ class JarvisAppContainer(context: Context) {
     val imageCanvasManager = ImageCanvasManager(appContext = appContext, settingsStore = settingsStore)
     val webAppWindowManager = WebAppWindowManager(appContext = appContext, settingsStore = settingsStore)
     val notesManager = NotesManager(store = repository, appContext = appContext, settingsStore = settingsStore)
+
+    // Google Workspace (Free Personal Suite + Drive Notes Sync) & Spotify PKCE Integrations (v6.7.0)
+    val oauthLoopbackManager = OAuthLoopbackManager(httpClient = sharedGeminiHttpClient)
+    val googleWorkspaceClient = GoogleWorkspaceClient(
+        settingsProvider = { settingsStore.current() },
+        httpClient = sharedGeminiHttpClient,
+        oauthManager = oauthLoopbackManager
+    )
+    val googleDriveNotesSync = GoogleDriveNotesSync(
+        googleClient = googleWorkspaceClient,
+        store = repository,
+        settingsProvider = { settingsStore.current() }
+    )
+    val spotifyClient = SpotifyClient(
+        settingsProvider = { settingsStore.current() },
+        onRefreshTokenRotated = { newRefreshToken ->
+            val prev = settingsStore.current()
+            settingsStore.update { it.copy(spotifyRefreshToken = newRefreshToken) }
+            val next = settingsStore.current()
+            if (::pcLinkClient.isInitialized) {
+                pcLinkClient.onLocalSettingsChanged(prev, next)
+            }
+        },
+        httpClient = sharedGeminiHttpClient,
+        oauthManager = oauthLoopbackManager
+    )
 
     lateinit var taskCoordinator: JarvisTaskCoordinator
         private set
@@ -130,7 +160,10 @@ class JarvisAppContainer(context: Context) {
                     ?.content
                     .orEmpty()
             }
-        }
+        },
+        googleWorkspaceClientProvider = { googleWorkspaceClient },
+        googleDriveNotesSyncProvider = { googleDriveNotesSync },
+        spotifyClientProvider = { spotifyClient }
     )
 
     private lateinit var orchestratorRef: JarvisOrchestrator
@@ -283,10 +316,14 @@ class JarvisAppContainer(context: Context) {
             }
         }
         pcLinkClient.onSettingsRemotelyApplied = {
-            JarvisWakeWordService.syncWithSettings(appContext, settingsStore.current())
+            val s = settingsStore.current()
+            if (!s.isGoogleWorkspaceConnected()) googleWorkspaceClient.invalidateToken()
+            if (!s.isSpotifyConnected()) spotifyClient.invalidateToken()
+            JarvisWakeWordService.syncWithSettings(appContext, s)
             JarvisHudWidgetProvider.requestUpdate(appContext)
         }
         repository.onSyncMutation = { pcLinkClient.pushSyncSnapshotAsync() }
+        repository.onNoteLocalMutation = { note -> googleDriveNotesSync.pushNoteAsync(note) }
         repository.onNotesRemotelyUpdated = { updatedNotes -> notesManager.onRemoteNotesSynced(updatedNotes) }
         repository.setActiveMeshId(settingsStore.current().meshId)
         notesManager.onQuickScreenCaptureRequested = { noteId ->

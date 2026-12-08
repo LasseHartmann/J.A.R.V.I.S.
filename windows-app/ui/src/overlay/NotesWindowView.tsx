@@ -13,6 +13,7 @@ import {
   Plus,
   Redo2,
   Star,
+  StickyNote,
   Undo2,
   X,
 } from "lucide-react";
@@ -414,6 +415,37 @@ export const NotesWindowView: React.FC = () => {
     }
   };
 
+  const handleExportKeep = async () => {
+    if (!activeNote || busy) return;
+    const text = `${activeNote.title}\n\n${activeNote.content_md || ""}`.trim();
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // backend endpoint also copies via Windows clip.exe
+    }
+    try {
+      const res = await fetch(`${BASE}/notes/${encodeURIComponent(activeNote.note_id)}/export-keep`, {
+        method: "POST",
+      });
+      const data = await res.json();
+      if (!data?.opened) {
+        if (window.jarvisDesktop?.openExternal) {
+          void window.jarvisDesktop.openExternal("https://keep.google.com/");
+        } else {
+          window.open("https://keep.google.com/", "_blank", "noopener,noreferrer");
+        }
+      }
+      showToast("Copied & opened Google Keep (Ctrl+V)");
+    } catch {
+      if (window.jarvisDesktop?.openExternal) {
+        void window.jarvisDesktop.openExternal("https://keep.google.com/");
+      } else {
+        window.open("https://keep.google.com/", "_blank", "noopener,noreferrer");
+      }
+      showToast("Copied & opened Google Keep (Ctrl+V)");
+    }
+  };
+
   const handleTogglePin = async () => {
     const nextPinned = !pinned;
     setPinned(nextPinned);
@@ -591,6 +623,16 @@ export const NotesWindowView: React.FC = () => {
             title="Copy Markdown"
           >
             {copied ? <Check size={12} /> : <Copy size={12} />}
+          </button>
+          <button
+            type="button"
+            className="ns-pill-btn"
+            onClick={() => void handleExportKeep()}
+            disabled={busy || !activeNote}
+            title="Copy note & open Google Keep (paste with Ctrl+V)"
+          >
+            <StickyNote size={11} />
+            <span>Keep</span>
           </button>
           <button
             type="button"

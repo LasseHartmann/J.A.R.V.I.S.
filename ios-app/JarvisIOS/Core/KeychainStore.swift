@@ -9,6 +9,9 @@ enum SecretKey: String, CaseIterable, Sendable {
     case alexaVoiceMonkeyToken = "alexa_voice_monkey_token"
     case meshSecret = "mesh_secret"
     case deviceId = "mesh_device_id"
+    case googleClientSecret = "google_client_secret"
+    case googleRefreshToken = "google_refresh_token"
+    case spotifyRefreshToken = "spotify_refresh_token"
 }
 
 /// Hardware-backed iOS/iPadOS Keychain secret storage + non-secret JSON settings persistence.

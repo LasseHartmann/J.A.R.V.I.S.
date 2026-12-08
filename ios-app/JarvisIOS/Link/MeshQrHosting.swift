@@ -464,6 +464,35 @@ final class OnDemandBootstrapHost: @unchecked Sendable {
            let k = joinerBundle["alexa_voice_monkey_token"] as? String, !k.isEmpty {
             keychain.setSecret(.alexaVoiceMonkeyToken, value: k)
         }
+        if keychain.getSecret(.googleClientSecret).isEmpty,
+           let k = joinerBundle["google_client_secret"] as? String, !k.isEmpty {
+            keychain.setSecret(.googleClientSecret, value: k)
+        }
+        if keychain.getSecret(.googleRefreshToken).isEmpty,
+           let k = joinerBundle["google_refresh_token"] as? String, !k.isEmpty {
+            keychain.setSecret(.googleRefreshToken, value: k)
+        }
+        if keychain.getSecret(.spotifyRefreshToken).isEmpty,
+           let k = joinerBundle["spotify_refresh_token"] as? String, !k.isEmpty {
+            keychain.setSecret(.spotifyRefreshToken, value: k)
+        }
+        _ = keychain.updateSettings { cfg in
+            if cfg.googleClientId.isEmpty, let v = joinerBundle["google_client_id"] as? String, !v.isEmpty {
+                cfg.googleClientId = v
+            }
+            if cfg.googleAccountEmail.isEmpty, let v = joinerBundle["google_account_email"] as? String, !v.isEmpty {
+                cfg.googleAccountEmail = v
+            }
+            if cfg.spotifyClientId.isEmpty, let v = joinerBundle["spotify_client_id"] as? String, !v.isEmpty {
+                cfg.spotifyClientId = v
+            }
+            if cfg.spotifyAccountName.isEmpty, let v = joinerBundle["spotify_account_name"] as? String, !v.isEmpty {
+                cfg.spotifyAccountName = v
+            }
+            if cfg.spotifyProductTier.isEmpty, let v = joinerBundle["spotify_product_tier"] as? String, !v.isEmpty {
+                cfg.spotifyProductTier = v
+            }
+        }
 
         // Merge incoming CRDT snapshot
         if let snap = joinerBundle["sync_snapshot"] as? [String: Any] {
@@ -492,7 +521,7 @@ final class OnDemandBootstrapHost: @unchecked Sendable {
                     lanUrls: lanUrls,
                     vpnUrls: vpnUrls,
                     online: true,
-                    appVersion: (joinerBundle["app_version"] as? String) ?? "6.3.0",
+                    appVersion: (joinerBundle["app_version"] as? String) ?? "6.7.0",
                     lastSeenMs: nowMs,
                     updatedAtMs: nowMs,
                     revoked: false

@@ -144,6 +144,7 @@ struct NotesWindowView: View {
     let theme: HudTheme
     let onQuickCapture: (String, String) -> Void
     let onOpenBrowser: () -> Void
+    var onExportToKeep: ((String) -> Void)? = nil
 
     @State private var isEditingRaw: Bool = false
     @State private var draftTitle: String = ""
@@ -506,6 +507,30 @@ struct NotesWindowView: View {
                 .buttonStyle(.plain)
             } else {
                 Button {
+                    if let handler = onExportToKeep {
+                        handler(note.noteId)
+                    } else {
+                        Task { @MainActor in
+                            _ = await GoogleToolsHelper.exportToGoogleKeepApp(title: note.title, body: note.contentMd)
+                            store.showStatusBanner("Copied for Google Keep")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "lightbulb.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text("Keep")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundStyle(Color(red: 0.98, green: 0.78, blue: 0.22))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(red: 0.98, green: 0.78, blue: 0.22).opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy and open in Google Keep")
+
+                Button {
                     _ = store.setPinned(noteId: note.noteId, pinned: !note.pinned)
                 } label: {
                     Image(systemName: note.pinned ? "pin.fill" : "pin")
@@ -842,6 +867,13 @@ struct NotesBrowserSheetView: View {
                                     Label(note.pinned ? "Unpin" : "Pin", systemImage: note.pinned ? "pin.slash" : "pin")
                                 }
                                 .tint(accent)
+
+                                Button {
+                                    orchestrator.exportNoteToGoogleKeep(noteId: note.noteId)
+                                } label: {
+                                    Label("Keep", systemImage: "lightbulb.fill")
+                                }
+                                .tint(Color(red: 0.96, green: 0.74, blue: 0.16))
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                 Button(role: .destructive) {
@@ -866,6 +898,9 @@ struct NotesBrowserSheetView: View {
                     onPopOutAndDismiss: {
                         _ = notesStore.openNote(noteId: noteId)
                         dismiss()
+                    },
+                    onExportToKeep: { targetId in
+                        orchestrator.exportNoteToGoogleKeep(noteId: targetId)
                     }
                 )
             }
@@ -879,9 +914,23 @@ struct NotesBrowserSheetView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .foregroundStyle(accent)
-                        .fontWeight(.semibold)
+                    HStack(spacing: 12) {
+                        if orchestrator.registry.isGoogleWorkspaceConnected {
+                            Button {
+                                Task { @MainActor in
+                                    await orchestrator.syncGoogleDriveNotesNow()
+                                }
+                            } label: {
+                                Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                                    .foregroundStyle(accent)
+                            }
+                            .disabled(orchestrator.isSyncingDriveNotes)
+                            .accessibilityLabel("Sync Notes with Google Drive")
+                        }
+                        Button("Done") { dismiss() }
+                            .foregroundStyle(accent)
+                            .fontWeight(.semibold)
+                    }
                 }
             }
             .onAppear {
@@ -984,6 +1033,7 @@ private struct NoteDetailEditorView: View {
     @ObservedObject var notesStore: NotesWindowStore
     let accent: Color
     let onPopOutAndDismiss: () -> Void
+    let onExportToKeep: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -1061,6 +1111,19 @@ private struct NoteDetailEditorView: View {
                                     .padding(.vertical, 7)
                                     .background(accent.opacity(0.15), in: Capsule())
                             }
+
+                            Button {
+                                saveChangesIfEditing()
+                                onExportToKeep(note.noteId)
+                            } label: {
+                                Label("Keep", systemImage: "lightbulb.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color(red: 0.98, green: 0.78, blue: 0.22))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(Color(red: 0.98, green: 0.78, blue: 0.22).opacity(0.16), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
 
                             Button {
                                 _ = notesStore.setPinned(noteId: note.noteId, pinned: !note.pinned)

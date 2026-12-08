@@ -11,6 +11,9 @@ import com.jarvis.assistant.assist.WebAppWindowManager
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.DeviceTelemetryMonitor
 import com.jarvis.assistant.device.InstalledAppsRepository
+import com.jarvis.assistant.integrations.GoogleDriveNotesSync
+import com.jarvis.assistant.integrations.GoogleWorkspaceClient
+import com.jarvis.assistant.integrations.SpotifyClient
 import com.jarvis.assistant.link.JarvisPcLinkClient
 
 interface ToolExecutor {
@@ -36,7 +39,10 @@ class ToolRegistry(
     imageCanvasManager: ImageCanvasManager? = null,
     webAppWindowManager: WebAppWindowManager? = null,
     notesManager: NotesManager? = null,
-    private val lastAssistantReplyProvider: () -> String = { "" }
+    private val lastAssistantReplyProvider: () -> String = { "" },
+    private val googleWorkspaceClientProvider: () -> GoogleWorkspaceClient = { GoogleWorkspaceClient(settingsProvider) },
+    private val googleDriveNotesSyncProvider: () -> GoogleDriveNotesSync? = { null },
+    private val spotifyClientProvider: () -> SpotifyClient = { SpotifyClient(settingsProvider) }
 ) : ToolExecutor {
 
     private val tools: Map<String, JarvisTool>
@@ -101,8 +107,16 @@ class ToolRegistry(
             OpenAppTool(appsRepo, prepareScreenForPilot),
             NavigateToTool(context, prepareScreenForPilot),
             SendWhatsAppTool(context, prepareScreenForPilot),
-            PlayMusicTool(context, prepareScreenForPilot),
-            SwitchSpotifyDeviceTool(context, prepareScreenForPilot),
+            PlayMusicTool(
+                context = context,
+                prepareScreenForPilot = prepareScreenForPilot,
+                spotifyClientProvider = { if (settingsProvider().isSpotifyConnected()) spotifyClientProvider() else null }
+            ),
+            SwitchSpotifyDeviceTool(
+                context = context,
+                prepareScreenForPilot = prepareScreenForPilot,
+                spotifyClientProvider = { if (settingsProvider().isSpotifyConnected()) spotifyClientProvider() else null }
+            ),
             OpenUrlTool(context, prepareScreenForPilot),
             WebSearchTool(context, prepareScreenForPilot),
             // Accessibility & Vision Screen Pilot
@@ -162,7 +176,20 @@ class ToolRegistry(
             ForgetMemoryTool(store),
             ListProtocolsTool(store),
             CreateProtocolTool(store),
-            DeleteProtocolTool(store)
+            DeleteProtocolTool(store),
+            // Google Workspace (Free Personal Suite + Drive Notes Sync + Keep Bridge, v6.7.0)
+            GoogleGmailTool(googleWorkspaceClientProvider),
+            GoogleCalendarTool(googleWorkspaceClientProvider),
+            GoogleDriveTool(googleWorkspaceClientProvider, googleDriveNotesSyncProvider),
+            GoogleDocsTool(googleWorkspaceClientProvider),
+            GoogleSheetsTool(googleWorkspaceClientProvider),
+            GoogleSlidesTool(googleWorkspaceClientProvider),
+            GoogleTasksTool(googleWorkspaceClientProvider),
+            GoogleContactsTool(googleWorkspaceClientProvider),
+            GoogleKeepTool(context, store, googleWorkspaceClientProvider, settingsProvider),
+            // Spotify Web API (PKCE Playback, Connect & Library, v6.7.0)
+            SpotifyControlTool(context, spotifyClientProvider),
+            SpotifyLibraryTool(spotifyClientProvider)
         )
         tools = list.associateBy { it.spec.name }
     }
@@ -175,6 +202,8 @@ class ToolRegistry(
         val hasMeshRemote = meshClient?.meshDevices?.value?.any { !it.isSelf && !it.revoked } == true
         val pcLinked = (settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()) ||
             meshClient?.meshDevices?.value?.any { !it.isSelf && !it.revoked && it.platform == "windows" } == true
+        val googleConnected = settings.isGoogleWorkspaceConnected()
+        val spotifyConnected = settings.isSpotifyConnected()
         return tools.values
             .filter { tool ->
                 when (tool.spec.name) {
@@ -184,6 +213,10 @@ class ToolRegistry(
                     "mesh_device_action", "mesh_intercom_announce", "mesh_handoff_media",
                     "mesh_remote_tool", "mesh_list_remote_tools", "mesh_remote_session" ->
                         meshClient != null && (hasMeshRemote || pcLinked)
+                    "google_gmail", "google_calendar", "google_drive", "google_docs",
+                    "google_sheets", "google_slides", "google_tasks", "google_contacts", "google_keep" ->
+                        googleConnected
+                    "spotify_control", "spotify_library" -> spotifyConnected
                     else -> true
                 }
             }

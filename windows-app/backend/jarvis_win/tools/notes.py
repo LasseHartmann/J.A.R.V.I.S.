@@ -402,12 +402,14 @@ class NotesManager:
         settings_store: Any,
         emit_ui: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         push_mesh_sync: Callable[[], Awaitable[None]] | None = None,
+        push_drive_sync: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
         has_image_canvases: Callable[[], bool] | None = None,
     ) -> None:
         self._db = db
         self._settings_store = settings_store
         self._emit_ui = emit_ui
         self._push_mesh_sync = push_mesh_sync
+        self._push_drive_sync = push_drive_sync
         self._has_image_canvases = has_image_canvases
         self._lock = threading.RLock()
 
@@ -429,6 +431,38 @@ class NotesManager:
         self._undo_stacks: dict[str, list[tuple[str, str, str, list[str]]]] = {}
         self._redo_stacks: dict[str, list[tuple[str, str, str, list[str]]]] = {}
         self._mirrored_files: dict[str, Path] = {}
+
+    def set_drive_sync_hook(
+        self, hook: Callable[[dict[str, Any]], Awaitable[Any]] | None
+    ) -> None:
+        self._push_drive_sync = hook
+
+    def _schedule_drive_push(self, note: dict[str, Any]) -> None:
+        hook = self._push_drive_sync
+        if hook is None:
+            return
+        cur = getattr(self._settings_store, "current", None)
+        if cur is None:
+            return
+        if not (
+            callable(getattr(cur, "is_google_workspace_connected", None))
+            and cur.is_google_workspace_connected()
+            and bool(getattr(cur, "google_notes_drive_sync_enabled", True))
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            note_copy = dict(note)
+
+            async def _run() -> None:
+                try:
+                    await hook(note_copy)
+                except Exception as exc:
+                    log.debug("Background Drive note push failed: %s", exc)
+
+            loop.create_task(_run())
+        except RuntimeError:
+            pass
 
     @staticmethod
     def smart_append(existing_md: str, addition: str, format_style: str = "bullets") -> str:
@@ -719,6 +753,7 @@ class NotesManager:
             if highlight:
                 self.last_highlight_note_id = note["note_id"]
         self.sync_note_to_mirror_dir(note)
+        self._schedule_drive_push(note)
         await self._broadcast_notes_updated(change_summary=summary, highlight=highlight, push_sync=True)
         return self._enrich_note(note) or note
 
@@ -771,6 +806,7 @@ class NotesManager:
             if highlight:
                 self.last_highlight_note_id = updated["note_id"]
         self.sync_note_to_mirror_dir(updated)
+        self._schedule_drive_push(updated)
         await self._broadcast_notes_updated(change_summary=summary, highlight=highlight, push_sync=True)
         return self._enrich_note(updated) or updated
 
@@ -784,6 +820,7 @@ class NotesManager:
         tombstone = dict(existing)
         tombstone["deleted"] = 1
         self.sync_note_to_mirror_dir(tombstone)
+        self._schedule_drive_push(tombstone)
         with self._lock:
             self._undo_stacks.pop(note_id, None)
             self._redo_stacks.pop(note_id, None)
@@ -837,6 +874,7 @@ class NotesManager:
             self.active_note_id = note_id
             self.last_change_summary = summary
         self.sync_note_to_mirror_dir(updated)
+        self._schedule_drive_push(updated)
         await self._broadcast_notes_updated(change_summary=summary, highlight=False, push_sync=True)
         return self._enrich_note(updated) or updated
 
@@ -879,6 +917,7 @@ class NotesManager:
             self.active_note_id = nid
             self.last_change_summary = summary
         self.sync_note_to_mirror_dir(restored)
+        self._schedule_drive_push(restored)
         await self._broadcast_notes_updated(change_summary=summary, highlight=True, push_sync=True)
         return True, self._enrich_note(restored), summary + "."
 
@@ -921,6 +960,7 @@ class NotesManager:
             self.active_note_id = nid
             self.last_change_summary = summary
         self.sync_note_to_mirror_dir(restored)
+        self._schedule_drive_push(restored)
         await self._broadcast_notes_updated(change_summary=summary, highlight=True, push_sync=True)
         return True, self._enrich_note(restored), summary + "."
 

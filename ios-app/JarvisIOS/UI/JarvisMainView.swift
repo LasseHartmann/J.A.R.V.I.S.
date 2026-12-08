@@ -77,6 +77,9 @@ struct JarvisMainView: View {
                 },
                 onOpenBrowser: {
                     showNotesBrowser = true
+                },
+                onExportToKeep: { noteId in
+                    orchestrator.exportNoteToGoogleKeep(noteId: noteId)
                 }
             )
 

@@ -1279,6 +1279,16 @@ class JarvisPcLinkClient(
                     if (s.customSystemNotes.isNotBlank()) put("custom_system_notes", s.customSystemNotes)
                     put("max_agent_steps", s.maxAgentSteps.coerceIn(2, 50))
                     put("cost_currency", s.costCurrency.code)
+                    if (s.googleClientId.isNotBlank()) put("google_client_id", s.googleClientId)
+                    if (s.googleClientSecret.isNotBlank()) put("google_client_secret", s.googleClientSecret)
+                    if (s.googleRefreshToken.isNotBlank()) put("google_refresh_token", s.googleRefreshToken)
+                    if (s.googleAccountEmail.isNotBlank()) put("google_account_email", s.googleAccountEmail)
+                    put("google_notes_drive_sync_enabled", s.googleNotesDriveSyncEnabled)
+                    put("google_workspace_enterprise_keep", s.googleWorkspaceEnterpriseKeep)
+                    if (s.spotifyClientId.isNotBlank()) put("spotify_client_id", s.spotifyClientId)
+                    if (s.spotifyRefreshToken.isNotBlank()) put("spotify_refresh_token", s.spotifyRefreshToken)
+                    if (s.spotifyAccountName.isNotBlank()) put("spotify_account_name", s.spotifyAccountName)
+                    if (s.spotifyProductTier.isNotBlank()) put("spotify_product_tier", s.spotifyProductTier)
                 }
                 put("sync_snapshot", repository.exportSyncSnapshot(meshId = parsed.meshId.ifBlank { s.meshId }))
             }
@@ -1435,6 +1445,44 @@ class JarvisPcLinkClient(
                     val rAlexaHook = remoteBundle.optString("alexa_webhook_url").trim()
                     if (rAlexaHook.isNotBlank() && next.alexaWebhookUrl.isBlank()) {
                         next = next.copy(alexaWebhookUrl = rAlexaHook)
+                    }
+                    val rGoogleCid = remoteBundle.optString("google_client_id").trim()
+                    if (rGoogleCid.isNotBlank() && next.googleClientId.isBlank()) {
+                        next = next.copy(googleClientId = rGoogleCid)
+                    }
+                    val rGoogleSecret = remoteBundle.optString("google_client_secret").trim()
+                    if (rGoogleSecret.isNotBlank() && next.googleClientSecret.isBlank()) {
+                        next = next.copy(googleClientSecret = rGoogleSecret)
+                    }
+                    val rGoogleRefresh = remoteBundle.optString("google_refresh_token").trim()
+                    if (rGoogleRefresh.isNotBlank() && next.googleRefreshToken.isBlank()) {
+                        next = next.copy(googleRefreshToken = rGoogleRefresh)
+                    }
+                    val rGoogleEmail = remoteBundle.optString("google_account_email").trim()
+                    if (rGoogleEmail.isNotBlank() && next.googleAccountEmail.isBlank()) {
+                        next = next.copy(googleAccountEmail = rGoogleEmail)
+                    }
+                    if (remoteBundle.has("google_notes_drive_sync_enabled") && !remoteBundle.isNull("google_notes_drive_sync_enabled")) {
+                        next = next.copy(googleNotesDriveSyncEnabled = remoteBundle.optBoolean("google_notes_drive_sync_enabled", next.googleNotesDriveSyncEnabled))
+                    }
+                    if (remoteBundle.has("google_workspace_enterprise_keep") && !remoteBundle.isNull("google_workspace_enterprise_keep")) {
+                        next = next.copy(googleWorkspaceEnterpriseKeep = remoteBundle.optBoolean("google_workspace_enterprise_keep", next.googleWorkspaceEnterpriseKeep))
+                    }
+                    val rSpotifyCid = remoteBundle.optString("spotify_client_id").trim()
+                    if (rSpotifyCid.isNotBlank() && next.spotifyClientId.isBlank()) {
+                        next = next.copy(spotifyClientId = rSpotifyCid)
+                    }
+                    val rSpotifyRefresh = remoteBundle.optString("spotify_refresh_token").trim()
+                    if (rSpotifyRefresh.isNotBlank() && next.spotifyRefreshToken.isBlank()) {
+                        next = next.copy(spotifyRefreshToken = rSpotifyRefresh)
+                    }
+                    val rSpotifyName = remoteBundle.optString("spotify_account_name").trim()
+                    if (rSpotifyName.isNotBlank() && next.spotifyAccountName.isBlank()) {
+                        next = next.copy(spotifyAccountName = rSpotifyName)
+                    }
+                    val rSpotifyTier = remoteBundle.optString("spotify_product_tier").trim()
+                    if (rSpotifyTier.isNotBlank() && next.spotifyProductTier.isBlank()) {
+                        next = next.copy(spotifyProductTier = rSpotifyTier)
                     }
                     val rVp = remoteBundle.optString("enrolled_voiceprints_json").trim()
                     if (rVp.isNotBlank() && next.enrolledVoiceprintsJson.isBlank()) {

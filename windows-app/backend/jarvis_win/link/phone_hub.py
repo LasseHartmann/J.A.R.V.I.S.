@@ -696,6 +696,10 @@ class PhoneLinkHub:
             or s.home_assistant_url.strip()
             or s.alexa_voice_monkey_token.strip()
             or s.alexa_webhook_url.strip()
+            or s.google_client_id.strip()
+            or s.google_refresh_token.strip()
+            or s.spotify_client_id.strip()
+            or s.spotify_refresh_token.strip()
             or s.mesh_global_config_updated_at_ms > 0
         )
         if not has_any_custom:
@@ -1480,6 +1484,16 @@ class PhoneLinkHub:
             "alexa_voice_monkey_token": "alexa_voice_monkey_token",
             "alexa_default_device": "alexa_default_device",
             "alexa_webhook_url": "alexa_webhook_url",
+            "google_client_id": "google_client_id",
+            "google_client_secret": "google_client_secret",
+            "google_refresh_token": "google_refresh_token",
+            "google_account_email": "google_account_email",
+            "google_notes_drive_sync_enabled": "google_notes_drive_sync_enabled",
+            "google_workspace_enterprise_keep": "google_workspace_enterprise_keep",
+            "spotify_client_id": "spotify_client_id",
+            "spotify_refresh_token": "spotify_refresh_token",
+            "spotify_account_name": "spotify_account_name",
+            "spotify_product_tier": "spotify_product_tier",
             "device_name": "paired_phone_name",
         }
         cur_before = self._settings_store.current
@@ -1491,6 +1505,8 @@ class PhoneLinkHub:
             or str(bundle.get("open_ai_api_key") or "").strip()
             or str(bundle.get("home_assistant_token") or "").strip()
             or str(bundle.get("alexa_voice_monkey_token") or "").strip()
+            or str(bundle.get("google_refresh_token") or "").strip()
+            or str(bundle.get("spotify_refresh_token") or "").strip()
         )
         imported_keys: list[str] = []
         imported_global = False
@@ -1585,6 +1601,24 @@ class PhoneLinkHub:
             pc_payload["alexa_default_device"] = cur.alexa_default_device
         if cur.alexa_webhook_url:
             pc_payload["alexa_webhook_url"] = cur.alexa_webhook_url
+        if cur.google_client_id:
+            pc_payload["google_client_id"] = cur.google_client_id
+        if cur.google_client_secret:
+            pc_payload["google_client_secret"] = cur.google_client_secret
+        if cur.google_refresh_token:
+            pc_payload["google_refresh_token"] = cur.google_refresh_token
+        if cur.google_account_email:
+            pc_payload["google_account_email"] = cur.google_account_email
+        pc_payload["google_notes_drive_sync_enabled"] = cur.google_notes_drive_sync_enabled
+        pc_payload["google_workspace_enterprise_keep"] = cur.google_workspace_enterprise_keep
+        if cur.spotify_client_id:
+            pc_payload["spotify_client_id"] = cur.spotify_client_id
+        if cur.spotify_refresh_token:
+            pc_payload["spotify_refresh_token"] = cur.spotify_refresh_token
+        if cur.spotify_account_name:
+            pc_payload["spotify_account_name"] = cur.spotify_account_name
+        if cur.spotify_product_tier:
+            pc_payload["spotify_product_tier"] = cur.spotify_product_tier
         pc_iv, pc_ct = encrypt_bootstrap_bundle(sess.ephemeral_key_bytes, pc_payload)
 
         # Clear single-use pairing key after successful bidirectional exchange
@@ -1641,7 +1675,13 @@ class PhoneLinkHub:
             "sync_snapshot": self._sync.export_snapshot(),
         }
         # Only upload our global settings if this node was actually configured (avoid overwriting host mesh with defaults)
-        if cur.mesh_global_config_updated_at_ms > 0 or cur.gemini_api_key.strip() or cur.open_ai_api_key.strip():
+        if (
+            cur.mesh_global_config_updated_at_ms > 0
+            or cur.gemini_api_key.strip()
+            or cur.open_ai_api_key.strip()
+            or cur.google_refresh_token.strip()
+            or cur.spotify_refresh_token.strip()
+        ):
             for key in GLOBAL_CONFIG_KEYS:
                 val = getattr(cur, key, "")
                 if val is not None and val != "":

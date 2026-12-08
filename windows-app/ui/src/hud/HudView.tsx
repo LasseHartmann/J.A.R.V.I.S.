@@ -4,6 +4,7 @@ import {
   Bell,
   Check,
   ChevronDown,
+  Cloud,
   Coins,
   Copy,
   Cpu,
@@ -13,13 +14,16 @@ import {
   Eye,
   FileText,
   FolderOpen,
+  HelpCircle,
   Home,
   Info,
   Laptop,
   Link2,
+  Mail,
   Mic,
   Minus,
   Monitor,
+  Music,
   Network,
   Pencil,
   Pin,
@@ -38,9 +42,11 @@ import {
   Sparkles,
   Square,
   Star,
+  StickyNote,
   Tablet,
   Trash2,
   Tv,
+  Unlink,
   Volume2,
   X,
   Zap,
@@ -53,6 +59,7 @@ import {
   AuditLogItem,
   CostCurrency,
   DeviceType,
+  IntegrationsStatusPayload,
   JarvisSettings,
   JarvisState,
   MemoryItem,
@@ -216,7 +223,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("6.3.0");
+  const [appVersion, setAppVersion] = useState("6.7.0");
   const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
   const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
   const [resettingTokens, setResettingTokens] = useState(false);
@@ -230,6 +237,15 @@ export const HudView: React.FC = () => {
   const [alexaTokenDraft, setAlexaTokenDraft] = useState("");
   const [alexaDeviceDraft, setAlexaDeviceDraft] = useState("");
   const [alexaWebhookDraft, setAlexaWebhookDraft] = useState("");
+  const [googleClientIdDraft, setGoogleClientIdDraft] = useState("");
+  const [googleClientSecretDraft, setGoogleClientSecretDraft] = useState("");
+  const [spotifyClientIdDraft, setSpotifyClientIdDraft] = useState("");
+  const [integrationsStatus, setIntegrationsStatus] = useState<IntegrationsStatusPayload | null>(null);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [googleSyncing, setGoogleSyncing] = useState(false);
+  const [spotifyBusy, setSpotifyBusy] = useState(false);
+  const [showGoogleGuide, setShowGoogleGuide] = useState(false);
+  const [showSpotifyGuide, setShowSpotifyGuide] = useState(false);
   const [hotkeyDraft, setHotkeyDraft] = useState("Alt+Space");
   const [autostartOn, setAutostartOn] = useState(false);
 
@@ -331,6 +347,11 @@ export const HudView: React.FC = () => {
       setHaUrlDraft(data.settings?.home_assistant_url || "");
       setAlexaDeviceDraft(data.settings?.alexa_default_device || "");
       setAlexaWebhookDraft(data.settings?.alexa_webhook_url || "");
+      setGoogleClientIdDraft(data.settings?.google_client_id || "");
+      setSpotifyClientIdDraft(data.settings?.spotify_client_id || "");
+      if (data.integrations_status?.google && data.integrations_status?.spotify) {
+        setIntegrationsStatus(data.integrations_status as IntegrationsStatusPayload);
+      }
       setHotkeyDraft(data.settings?.hotkey || "Alt+Space");
       if (window.jarvisDesktop?.getAutostart) {
         setAutostartOn(await window.jarvisDesktop.getAutostart());
@@ -502,6 +523,13 @@ export const HudView: React.FC = () => {
             if (msg.notes_state?.window_open && window.jarvisDesktop?.notesWindowOpenOrUpdate) {
               void window.jarvisDesktop.notesWindowOpenOrUpdate(msg.notes_state as NotesStatePayload);
             }
+            if (msg.integrations_status?.google && msg.integrations_status?.spotify) {
+              setIntegrationsStatus(msg.integrations_status as IntegrationsStatusPayload);
+            }
+          } else if (msg.type === "integrations_status") {
+            if (msg.google && msg.spotify) {
+              setIntegrationsStatus({ google: msg.google, spotify: msg.spotify });
+            }
           } else if (msg.type === "notes_updated") {
             if (Array.isArray(msg.notes)) {
               setNotes(msg.notes);
@@ -625,6 +653,12 @@ export const HudView: React.FC = () => {
             if (msg.settings?.notes_mirror_dir !== undefined) {
               setNotesMirrorDirDraft(msg.settings.notes_mirror_dir || "");
             }
+            if (msg.settings?.google_client_id !== undefined) {
+              setGoogleClientIdDraft(msg.settings.google_client_id || "");
+            }
+            if (msg.settings?.spotify_client_id !== undefined) {
+              setSpotifyClientIdDraft(msg.settings.spotify_client_id || "");
+            }
             if (msg.settings?.device_name) setSelfNameDraft(msg.settings.device_name);
             if (msg.settings?.device_type) setSelfTypeDraft(msg.settings.device_type);
             if (msg.settings?.max_agent_steps != null) {
@@ -672,6 +706,137 @@ export const HudView: React.FC = () => {
     const res = await api("/ui/settings", { method: "PATCH", body: JSON.stringify(patch) });
     if (res.settings) setSettings(res.settings);
     if (res.token_usage) setTokenUsage(res.token_usage);
+  };
+
+  const refreshIntegrationsStatus = useCallback(async () => {
+    try {
+      const res = await api<{ ok?: boolean } & Partial<IntegrationsStatusPayload>>("/api/integrations/status");
+      if (res.google && res.spotify) {
+        setIntegrationsStatus({ google: res.google, spotify: res.spotify });
+      }
+    } catch {
+      // ignore if backend starting
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === "ecosystem") {
+      void refreshIntegrationsStatus();
+    }
+  }, [tab, refreshIntegrationsStatus]);
+
+  useEffect(() => {
+    const waiting = Boolean(integrationsStatus?.google?.in_progress || integrationsStatus?.spotify?.in_progress);
+    if (!waiting) return;
+    const timer = window.setInterval(() => {
+      void refreshIntegrationsStatus();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [integrationsStatus?.google?.in_progress, integrationsStatus?.spotify?.in_progress, refreshIntegrationsStatus]);
+
+  const handleConnectGoogle = async () => {
+    if (googleBusy) return;
+    const cid = googleClientIdDraft.trim() || settings?.google_client_id || "";
+    if (!cid) {
+      showToast("Enter your Google OAuth Desktop Client ID first.");
+      return;
+    }
+    setGoogleBusy(true);
+    try {
+      const res = await api("/api/integrations/google/connect", {
+        method: "POST",
+        body: JSON.stringify({
+          client_id: cid,
+          client_secret: googleClientSecretDraft.trim() || undefined,
+          include_enterprise_keep: Boolean(settings?.google_workspace_enterprise_keep),
+        }),
+      });
+      if (res.settings) setSettings(res.settings);
+      if (res.google && res.spotify) {
+        setIntegrationsStatus({ google: res.google, spotify: res.spotify });
+      }
+      if (googleClientSecretDraft.trim()) setGoogleClientSecretDraft("");
+      showToast(res.message || (res.ok ? "Opened browser for Google sign-in..." : "Google connect failed."));
+    } catch {
+      showToast("Could not start Google Workspace OAuth flow.");
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleDisconnectGoogle = async () => {
+    if (googleBusy) return;
+    setGoogleBusy(true);
+    try {
+      const res = await api("/api/integrations/google/disconnect", { method: "POST" });
+      if (res.settings) setSettings(res.settings);
+      if (res.google && res.spotify) {
+        setIntegrationsStatus({ google: res.google, spotify: res.spotify });
+      }
+      showToast(res.message || "Disconnected Google Workspace.");
+    } catch {
+      showToast("Could not disconnect Google Workspace.");
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleSyncGoogleDriveNotes = async () => {
+    if (googleSyncing) return;
+    setGoogleSyncing(true);
+    try {
+      const res = await api<{ ok?: boolean; message?: string }>("/api/integrations/google/sync-notes", {
+        method: "POST",
+      });
+      showToast(res.message || (res.ok ? "Synced notes with Google Drive." : "Drive notes sync failed."));
+      if (res.ok) void refreshBootstrap();
+    } catch {
+      showToast("Google Drive notes sync failed.");
+    } finally {
+      setGoogleSyncing(false);
+    }
+  };
+
+  const handleConnectSpotify = async () => {
+    if (spotifyBusy) return;
+    const cid = spotifyClientIdDraft.trim() || settings?.spotify_client_id || "";
+    if (!cid) {
+      showToast("Enter your Spotify App Client ID first.");
+      return;
+    }
+    setSpotifyBusy(true);
+    try {
+      const res = await api("/api/integrations/spotify/connect", {
+        method: "POST",
+        body: JSON.stringify({ client_id: cid }),
+      });
+      if (res.settings) setSettings(res.settings);
+      if (res.google && res.spotify) {
+        setIntegrationsStatus({ google: res.google, spotify: res.spotify });
+      }
+      showToast(res.message || (res.ok ? "Opened browser for Spotify sign-in..." : "Spotify connect failed."));
+    } catch {
+      showToast("Could not start Spotify PKCE OAuth flow.");
+    } finally {
+      setSpotifyBusy(false);
+    }
+  };
+
+  const handleDisconnectSpotify = async () => {
+    if (spotifyBusy) return;
+    setSpotifyBusy(true);
+    try {
+      const res = await api("/api/integrations/spotify/disconnect", { method: "POST" });
+      if (res.settings) setSettings(res.settings);
+      if (res.google && res.spotify) {
+        setIntegrationsStatus({ google: res.google, spotify: res.spotify });
+      }
+      showToast(res.message || "Disconnected Spotify.");
+    } catch {
+      showToast("Could not disconnect Spotify.");
+    } finally {
+      setSpotifyBusy(false);
+    }
   };
 
   const handleMaxStepsChange = (nextVal: number) => {
@@ -2008,6 +2173,29 @@ export const HudView: React.FC = () => {
               }
             };
 
+            const handleExportHudNoteToKeep = async () => {
+              if (!selectedNote || noteBusy) return;
+              const text = `${selectedNote.title}\n\n${selectedNote.content_md || ""}`.trim();
+              try {
+                await navigator.clipboard.writeText(text);
+              } catch {
+                // backend copies via clip.exe as well
+              }
+              try {
+                const res = await api<{ ok?: boolean; opened?: boolean; message?: string }>(
+                  `/notes/${encodeURIComponent(selectedNote.note_id)}/export-keep`,
+                  { method: "POST" }
+                );
+                if (!res?.opened) {
+                  openExternalUrl("https://keep.google.com/");
+                }
+                showToast(res?.message || "Copied & opened Google Keep (press Ctrl+V).");
+              } catch {
+                openExternalUrl("https://keep.google.com/");
+                showToast("Copied & opened Google Keep (press Ctrl+V).");
+              }
+            };
+
             const handleTogglePinHudNote = async () => {
               if (!selectedNote || noteBusy) return;
               const nextPinned = !Boolean(selectedNote.pinned);
@@ -2045,6 +2233,16 @@ export const HudView: React.FC = () => {
                       <span className="mesh-chip">{notes.length} synced</span>
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {Boolean(settings?.is_google_workspace_connected) && (
+                        <button
+                          className="btn"
+                          disabled={googleSyncing}
+                          onClick={() => void handleSyncGoogleDriveNotes()}
+                          title="Sync Smart Notes bidirectionally with Google Drive folder 'J.A.R.V.I.S. Notes'"
+                        >
+                          <Cloud size={14} /> {googleSyncing ? "Syncing..." : "Sync Drive"}
+                        </button>
+                      )}
                       <button
                         className="btn"
                         disabled={noteBusy}
@@ -2163,6 +2361,14 @@ export const HudView: React.FC = () => {
                                 title={selectedNote.pinned ? "Unpin note" : "Pin note"}
                               >
                                 {selectedNote.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ padding: "5px 9px", fontSize: 11.5 }}
+                                onClick={() => void handleExportHudNoteToKeep()}
+                                title="Copy formatted note & open Google Keep (paste with Ctrl+V)"
+                              >
+                                <StickyNote size={13} /> Keep
                               </button>
                               <button
                                 className="btn"
@@ -2921,109 +3127,464 @@ export const HudView: React.FC = () => {
             </>
           )}
 
-          {tab === "ecosystem" && settings && (
-            <>
-              <section className="card">
-                <div className="card-header">
-                  <div className="card-title">Amazon Alexa (Voice Monkey / Webhook)</div>
-                  <span className={`badge ${settings.has_alexa ? "badge-ok" : "badge-off"}`}>
-                    {settings.has_alexa ? "CONFIGURED" : "NOT SET"}
-                  </span>
-                </div>
-                <div className="grid-2">
-                  <div className="field-col">
-                    <label className="field-label">Voice Monkey API Token</label>
-                    <input
-                      className="input"
-                      type="password"
-                      placeholder="Leave blank to keep stored token"
-                      value={alexaTokenDraft}
-                      onChange={(e) => setAlexaTokenDraft(e.target.value)}
-                    />
-                  </div>
-                  <div className="field-col">
-                    <label className="field-label">Default Echo / Monkey Device ID</label>
-                    <input
-                      className="input"
-                      placeholder="e.g. living-room-echo"
-                      value={alexaDeviceDraft}
-                      onChange={(e) => setAlexaDeviceDraft(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <div className="field-col">
-                  <label className="field-label">Custom Alexa Routine Webhook URL (optional)</label>
-                  <input
-                    className="input"
-                    placeholder="https://..."
-                    value={alexaWebhookDraft}
-                    onChange={(e) => setAlexaWebhookDraft(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <button
-                    className="btn btn-primary"
-                    onClick={async () => {
-                      const patch: Partial<JarvisSettings> = {
-                        alexa_default_device: alexaDeviceDraft.trim(),
-                        alexa_webhook_url: alexaWebhookDraft.trim(),
-                      };
-                      if (alexaTokenDraft.trim()) patch.alexa_voice_monkey_token = alexaTokenDraft.trim();
-                      await patchSettings(patch);
-                      setAlexaTokenDraft("");
-                      showToast("Alexa settings saved.");
-                    }}
-                  >
-                    Save Alexa Config
-                  </button>
-                </div>
-              </section>
+          {tab === "ecosystem" && settings && (() => {
+            const gConnected = Boolean(
+              integrationsStatus?.google?.connected ?? settings.is_google_workspace_connected
+            );
+            const gWaiting = Boolean(integrationsStatus?.google?.in_progress);
+            const gEmail = integrationsStatus?.google?.email || settings.google_account_email || "";
+            const gMsg = integrationsStatus?.google?.last_message || "";
 
-              <section className="card">
-                <div className="card-header">
-                  <div className="card-title">Home Assistant</div>
-                  <span className={`badge ${settings.has_home_assistant ? "badge-ok" : "badge-off"}`}>
-                    {settings.has_home_assistant ? "CONFIGURED" : "NOT SET"}
-                  </span>
-                </div>
-                <div className="grid-2">
-                  <div className="field-col">
-                    <label className="field-label">Home Assistant Base URL</label>
-                    <input
-                      className="input"
-                      placeholder="http://homeassistant.local:8123"
-                      value={haUrlDraft}
-                      onChange={(e) => setHaUrlDraft(e.target.value)}
+            const spConnected = Boolean(
+              integrationsStatus?.spotify?.connected ?? settings.is_spotify_connected
+            );
+            const spWaiting = Boolean(integrationsStatus?.spotify?.in_progress);
+            const spName = integrationsStatus?.spotify?.account_name || settings.spotify_account_name || "";
+            const spTier = (
+              integrationsStatus?.spotify?.product_tier ||
+              settings.spotify_product_tier ||
+              ""
+            ).toLowerCase();
+            const spRedirectUri =
+              integrationsStatus?.spotify?.redirect_uri ||
+              "http://127.0.0.1:48765/oauth/spotify/callback";
+            const spMsg = integrationsStatus?.spotify?.last_message || "";
+
+            return (
+              <>
+                {/* Google Workspace (Free) Card */}
+                <section className="card">
+                  <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <div className="card-title">
+                      <Mail size={16} color="var(--accent)" /> Google Workspace (Free)
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span
+                        className={`badge ${
+                          gConnected ? "badge-ok" : gWaiting ? "badge-warn" : "badge-off"
+                        }`}
+                      >
+                        {gConnected
+                          ? gEmail || "CONNECTED"
+                          : gWaiting
+                            ? "WAITING FOR BROWSER..."
+                            : "NOT CONNECTED"}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "4px 9px", fontSize: 11.5 }}
+                        onClick={() => setShowGoogleGuide((v) => !v)}
+                      >
+                        <HelpCircle size={12} /> {showGoogleGuide ? "Hide Setup Guide" : "Free Setup Guide"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    100% free personal Google integration: Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks,
+                    Contacts, automatic bidirectional <strong>Google Drive Notes Sync</strong> (folder{" "}
+                    <code>J.A.R.V.I.S. Notes</code>), and 1-tap Google Keep export. Syncs encrypted across your mesh.
+                  </div>
+
+                  {showGoogleGuide && (
+                    <div className="integration-guide">
+                      <div className="integration-guide-title">Free Google Workspace Setup (2 minutes · $0 forever)</div>
+                      <ol className="integration-guide-steps">
+                        <li>
+                          Open{" "}
+                          <button
+                            type="button"
+                            className="integration-link-btn"
+                            onClick={() => openExternalUrl("https://console.cloud.google.com/apis/library")}
+                          >
+                            Google Cloud Console
+                          </button>{" "}
+                          (free tier) and enable: <strong>Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks, People</strong> APIs.
+                        </li>
+                        <li>
+                          Under <strong>OAuth consent screen</strong> (Google Auth Platform → Audience), publish your app
+                          to <strong>In production</strong> (personal use, no verification needed) so refresh tokens{" "}
+                          <strong>never expire after 7 days</strong>.
+                        </li>
+                        <li>
+                          Create an OAuth Client ID of type <strong>Desktop app</strong> (zero redirect URI registration
+                          needed — J.A.R.V.I.S. binds <code>127.0.0.1</code> dynamically).
+                        </li>
+                        <li>
+                          Paste the Client ID (and Client Secret if shown) below and click{" "}
+                          <strong>Connect Google</strong>. Tokens encrypt via Windows DPAPI and sync automatically across
+                          your Android, iOS &amp; Windows mesh!
+                        </li>
+                      </ol>
+                    </div>
+                  )}
+
+                  <div className="grid-2">
+                    <div className="field-col">
+                      <label className="field-label">Google OAuth Desktop Client ID</label>
+                      <input
+                        className="input"
+                        placeholder="123456789-xxxx.apps.googleusercontent.com"
+                        value={googleClientIdDraft}
+                        onChange={(e) => setGoogleClientIdDraft(e.target.value)}
+                      />
+                    </div>
+                    <div className="field-col">
+                      <label className="field-label">
+                        Google Client Secret{" "}
+                        {settings.has_google_client_secret ? "(stored via DPAPI — leave blank to keep)" : "(if issued by Google)"}
+                      </label>
+                      <input
+                        className="input"
+                        type="password"
+                        placeholder={settings.has_google_client_secret ? "Leave blank to keep stored secret" : "GOCSPX-..."}
+                        value={googleClientSecretDraft}
+                        onChange={(e) => setGoogleClientSecretDraft(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={googleBusy}
+                      onClick={() => void handleConnectGoogle()}
+                    >
+                      <ExternalLink size={13} />{" "}
+                      {googleBusy
+                        ? "Launching..."
+                        : gConnected
+                          ? "Reconnect Google"
+                          : "Connect Google"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={googleBusy}
+                      onClick={async () => {
+                        const patch: Partial<JarvisSettings> = {
+                          google_client_id: googleClientIdDraft.trim(),
+                        };
+                        if (googleClientSecretDraft.trim()) {
+                          patch.google_client_secret = googleClientSecretDraft.trim();
+                        }
+                        await patchSettings(patch);
+                        setGoogleClientSecretDraft("");
+                        showToast("Google OAuth credentials saved & synced.");
+                      }}
+                    >
+                      Save Credentials
+                    </button>
+                    {gConnected && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={googleSyncing}
+                          onClick={() => void handleSyncGoogleDriveNotes()}
+                        >
+                          <Cloud size={13} /> {googleSyncing ? "Syncing Notes..." : "Sync Notes Now"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          disabled={googleBusy}
+                          onClick={() => void handleDisconnectGoogle()}
+                        >
+                          <Unlink size={13} /> Disconnect
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {gMsg && (
+                    <div style={{ fontSize: 12, color: gConnected ? "var(--success)" : "var(--text-secondary)" }}>
+                      {gMsg}
+                    </div>
+                  )}
+
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-label">Google Drive Notes Sync (Bidirectional · Free)</div>
+                      <div className="setting-desc">
+                        Automatically syncs J.A.R.V.I.S. Smart Notes with your Google Drive folder{" "}
+                        <code>J.A.R.V.I.S. Notes</code> (supports Markdown <code>.md</code>/<code>.txt</code> and native Google Docs via CRDT LWW merge).
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`toggle ${(settings.google_notes_drive_sync_enabled ?? true) ? "on" : ""}`}
+                      onClick={() =>
+                        void patchSettings({
+                          google_notes_drive_sync_enabled: !(settings.google_notes_drive_sync_enabled ?? true),
+                        })
+                      }
                     />
                   </div>
-                  <div className="field-col">
-                    <label className="field-label">Long-Lived Access Token</label>
-                    <input
-                      className="input"
-                      type="password"
-                      placeholder="Leave blank to keep stored token"
-                      value={haTokenDraft}
-                      onChange={(e) => setHaTokenDraft(e.target.value)}
+
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-label">Enterprise Google Keep API (Off by default)</div>
+                      <div className="setting-desc">
+                        Google restricts the official Keep REST API to paid Workspace Enterprise domains. Leave OFF for
+                        personal Gmail accounts (use automatic Drive Notes Sync + 1-tap Keep export instead).
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`toggle ${settings.google_workspace_enterprise_keep ? "on" : ""}`}
+                      onClick={() =>
+                        void patchSettings({
+                          google_workspace_enterprise_keep: !settings.google_workspace_enterprise_keep,
+                        })
+                      }
                     />
                   </div>
-                </div>
-                <div>
-                  <button
-                    className="btn btn-primary"
-                    onClick={async () => {
-                      const patch: Partial<JarvisSettings> = { home_assistant_url: haUrlDraft.trim() };
-                      if (haTokenDraft.trim()) patch.home_assistant_token = haTokenDraft.trim();
-                      await patchSettings(patch);
-                      setHaTokenDraft("");
-                      showToast("Home Assistant settings saved.");
-                    }}
-                  >
-                    Save Home Assistant
-                  </button>
-                </div>
-              </section>
-            </>
-          )}
+                </section>
+
+                {/* Spotify Card */}
+                <section className="card">
+                  <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <div className="card-title">
+                      <Music size={16} color="var(--accent)" /> Spotify (PKCE · Zero Secret)
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {spConnected && spTier && (
+                        <span className={`badge ${spTier === "premium" ? "badge-ok" : "badge-warn"}`}>
+                          {spTier.toUpperCase()}
+                        </span>
+                      )}
+                      <span
+                        className={`badge ${
+                          spConnected ? "badge-ok" : spWaiting ? "badge-warn" : "badge-off"
+                        }`}
+                      >
+                        {spConnected
+                          ? spName || "CONNECTED"
+                          : spWaiting
+                            ? "WAITING FOR BROWSER..."
+                            : "NOT CONNECTED"}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "4px 9px", fontSize: 11.5 }}
+                        onClick={() => setShowSpotifyGuide((v) => !v)}
+                      >
+                        <HelpCircle size={12} /> {showSpotifyGuide ? "Hide Setup Guide" : "Free Setup Guide"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    Search tracks, manage playlists &amp; Liked Songs, and control Spotify Connect playback across
+                    devices (automatically falls back to opening <code>open.spotify.com</code> on Free tier). Syncs
+                    encrypted across your mesh.
+                  </div>
+
+                  {showSpotifyGuide && (
+                    <div className="integration-guide">
+                      <div className="integration-guide-title">Free Spotify Setup (1 minute · No Client Secret needed)</div>
+                      <ol className="integration-guide-steps">
+                        <li>
+                          Open the{" "}
+                          <button
+                            type="button"
+                            className="integration-link-btn"
+                            onClick={() => openExternalUrl("https://developer.spotify.com/dashboard")}
+                          >
+                            Spotify Developer Dashboard
+                          </button>{" "}
+                          and click <strong>Create app</strong> (select <strong>Web API</strong>).
+                        </li>
+                        <li>
+                          Add this exact Redirect URI (Spotify requires <code>127.0.0.1</code> — never{" "}
+                          <code>localhost</code>): <code>{spRedirectUri}</code>
+                        </li>
+                        <li>
+                          Copy your <strong>Client ID</strong> (PKCE requires zero Client Secret), paste it below, and
+                          click <strong>Connect Spotify</strong>. Your token syncs automatically across your mesh!
+                        </li>
+                      </ol>
+                    </div>
+                  )}
+
+                  <div className="field-col">
+                    <label className="field-label">Spotify Redirect URI (copy into Spotify Dashboard)</label>
+                    <div className="integration-copy-row">
+                      <code className="integration-copy-code">{spRedirectUri}</code>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "5px 10px", fontSize: 11.5 }}
+                        onClick={() => {
+                          void navigator.clipboard.writeText(spRedirectUri);
+                          showToast("Copied Spotify Redirect URI!");
+                        }}
+                      >
+                        <Copy size={12} /> Copy URI
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="field-col">
+                    <label className="field-label">Spotify App Client ID</label>
+                    <input
+                      className="input"
+                      placeholder="32-character Spotify Client ID"
+                      value={spotifyClientIdDraft}
+                      onChange={(e) => setSpotifyClientIdDraft(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={spotifyBusy}
+                      onClick={() => void handleConnectSpotify()}
+                    >
+                      <ExternalLink size={13} />{" "}
+                      {spotifyBusy
+                        ? "Launching..."
+                        : spConnected
+                          ? "Reconnect Spotify"
+                          : "Connect Spotify"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={spotifyBusy}
+                      onClick={async () => {
+                        await patchSettings({ spotify_client_id: spotifyClientIdDraft.trim() });
+                        showToast("Spotify Client ID saved & synced.");
+                      }}
+                    >
+                      Save Client ID
+                    </button>
+                    {spConnected && (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={spotifyBusy}
+                        onClick={() => void handleDisconnectSpotify()}
+                      >
+                        <Unlink size={13} /> Disconnect
+                      </button>
+                    )}
+                  </div>
+
+                  {spMsg && (
+                    <div style={{ fontSize: 12, color: spConnected ? "var(--success)" : "var(--text-secondary)" }}>
+                      {spMsg}
+                    </div>
+                  )}
+                </section>
+
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">Amazon Alexa (Voice Monkey / Webhook)</div>
+                    <span className={`badge ${settings.has_alexa ? "badge-ok" : "badge-off"}`}>
+                      {settings.has_alexa ? "CONFIGURED" : "NOT SET"}
+                    </span>
+                  </div>
+                  <div className="grid-2">
+                    <div className="field-col">
+                      <label className="field-label">Voice Monkey API Token</label>
+                      <input
+                        className="input"
+                        type="password"
+                        placeholder="Leave blank to keep stored token"
+                        value={alexaTokenDraft}
+                        onChange={(e) => setAlexaTokenDraft(e.target.value)}
+                      />
+                    </div>
+                    <div className="field-col">
+                      <label className="field-label">Default Echo / Monkey Device ID</label>
+                      <input
+                        className="input"
+                        placeholder="e.g. living-room-echo"
+                        value={alexaDeviceDraft}
+                        onChange={(e) => setAlexaDeviceDraft(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field-col">
+                    <label className="field-label">Custom Alexa Routine Webhook URL (optional)</label>
+                    <input
+                      className="input"
+                      placeholder="https://..."
+                      value={alexaWebhookDraft}
+                      onChange={(e) => setAlexaWebhookDraft(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <button
+                      className="btn btn-primary"
+                      onClick={async () => {
+                        const patch: Partial<JarvisSettings> = {
+                          alexa_default_device: alexaDeviceDraft.trim(),
+                          alexa_webhook_url: alexaWebhookDraft.trim(),
+                        };
+                        if (alexaTokenDraft.trim()) patch.alexa_voice_monkey_token = alexaTokenDraft.trim();
+                        await patchSettings(patch);
+                        setAlexaTokenDraft("");
+                        showToast("Alexa settings saved.");
+                      }}
+                    >
+                      Save Alexa Config
+                    </button>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header">
+                    <div className="card-title">Home Assistant</div>
+                    <span className={`badge ${settings.has_home_assistant ? "badge-ok" : "badge-off"}`}>
+                      {settings.has_home_assistant ? "CONFIGURED" : "NOT SET"}
+                    </span>
+                  </div>
+                  <div className="grid-2">
+                    <div className="field-col">
+                      <label className="field-label">Home Assistant Base URL</label>
+                      <input
+                        className="input"
+                        placeholder="http://homeassistant.local:8123"
+                        value={haUrlDraft}
+                        onChange={(e) => setHaUrlDraft(e.target.value)}
+                      />
+                    </div>
+                    <div className="field-col">
+                      <label className="field-label">Long-Lived Access Token</label>
+                      <input
+                        className="input"
+                        type="password"
+                        placeholder="Leave blank to keep stored token"
+                        value={haTokenDraft}
+                        onChange={(e) => setHaTokenDraft(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <button
+                      className="btn btn-primary"
+                      onClick={async () => {
+                        const patch: Partial<JarvisSettings> = { home_assistant_url: haUrlDraft.trim() };
+                        if (haTokenDraft.trim()) patch.home_assistant_token = haTokenDraft.trim();
+                        await patchSettings(patch);
+                        setHaTokenDraft("");
+                        showToast("Home Assistant settings saved.");
+                      }}
+                    >
+                      Save Home Assistant
+                    </button>
+                  </div>
+                </section>
+              </>
+            );
+          })()}
 
           {tab === "routines" && (
             <>
@@ -3187,7 +3748,7 @@ export const HudView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
                   <span className="mesh-chip accent">
-                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 43}
+                    v{aboutInfo?.version || appVersion} · Build {aboutInfo?.build ?? 47}
                   </span>
                   <span className="mesh-chip">Windows Desktop Core</span>
                   <span className="mesh-chip">
@@ -3343,7 +3904,7 @@ export const HudView: React.FC = () => {
                   <div className="stat-tile">
                     <div className="stat-label">Version &amp; Build</div>
                     <div className="stat-value">
-                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 43})
+                      v{aboutInfo?.version || appVersion} (Build {aboutInfo?.build ?? 47})
                     </div>
                   </div>
                   <div className="stat-tile">

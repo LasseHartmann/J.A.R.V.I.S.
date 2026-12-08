@@ -370,6 +370,10 @@ final class JarvisOrchestrator: ObservableObject {
     @Published var activeRemoteTargetId: String? = nil
     @Published var activeRemoteTargetName: String = ""
     @Published var remoteProgressBanner: String = ""
+    @Published var isConnectingGoogle: Bool = false
+    @Published var isSyncingDriveNotes: Bool = false
+    @Published var isConnectingSpotify: Bool = false
+    @Published var googleDriveLastSyncSummary: String = ""
 
     private struct RemoteSessionEntry {
         var updatedAt: Date
@@ -427,6 +431,7 @@ final class JarvisOrchestrator: ObservableObject {
     private var isLiveTurnActive = false
     private var lastTokenSyncPushAt: Date = .distantPast
     private var pendingTokenSyncTask: Task<Void, Never>? = nil
+    private var lastAutoDriveSyncAt: Date = .distantPast
 
     static func makeDefaultTools(
         overlayStore: VisualOverlayStore,
@@ -486,6 +491,17 @@ final class JarvisOrchestrator: ObservableObject {
             ControlWebAppWindowTool(store: appStore),
             TakeNoteTool(notesStore: resolvedNotesStore),
             ManageNotesTool(notesStore: resolvedNotesStore),
+            GoogleGmailTool(),
+            GoogleCalendarTool(),
+            GoogleDriveTool(),
+            GoogleDocsTool(),
+            GoogleSheetsTool(),
+            GoogleSlidesTool(),
+            GoogleTasksTool(),
+            GoogleContactsTool(),
+            GoogleKeepTool(),
+            SpotifyControlTool(),
+            SpotifyLibraryTool(),
             MeshListDevicesTool(),
             MeshDeviceActionTool(),
             MeshRemoteTool(),
@@ -949,6 +965,143 @@ final class JarvisOrchestrator: ObservableObject {
         pcLink.publishLocalGlobalConfig(settings: settings)
     }
 
+    // MARK: - Google Workspace & Spotify UI Helpers (v6.7.0)
+
+    func connectGoogleWorkspace() async {
+        guard !isConnectingGoogle else { return }
+        let clientId = settings.googleClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clientId.isEmpty else {
+            showToast("Enter your Google OAuth Client ID first.")
+            return
+        }
+        isConnectingGoogle = true
+        defer { isConnectingGoogle = false }
+
+        do {
+            let res = try await OAuthManager.authorizeGoogle(
+                clientId: clientId,
+                clientSecret: keychain.getSecret(.googleClientSecret),
+                includeEnterpriseKeep: settings.googleWorkspaceEnterpriseKeep,
+                existingRefreshToken: keychain.getSecret(.googleRefreshToken)
+            )
+            keychain.setSecret(.googleRefreshToken, value: res.refreshToken)
+            await GoogleWorkspaceClient.shared.primeAccessToken(
+                res.accessToken,
+                expiresIn: res.expiresIn,
+                clientId: clientId,
+                refreshToken: res.refreshToken
+            )
+            updateSettings { cfg in
+                cfg.googleClientId = clientId
+                if !res.email.isEmpty {
+                    cfg.googleAccountEmail = res.email
+                }
+            }
+            notifyGlobalSecretUpdated()
+            let label = res.email.isEmpty ? "Google Workspace" : res.email
+            showToast("Connected \(label) and synced across your mesh.")
+            if settings.googleNotesDriveSyncEnabled {
+                await syncGoogleDriveNotesNow()
+            }
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func disconnectGoogleWorkspace() {
+        keychain.setSecret(.googleRefreshToken, value: "")
+        Task {
+            await GoogleWorkspaceClient.shared.invalidateToken()
+        }
+        updateSettings { cfg in
+            cfg.googleAccountEmail = ""
+        }
+        googleDriveLastSyncSummary = ""
+        showToast("Disconnected Google Workspace.")
+    }
+
+    func syncGoogleDriveNotesNow() async {
+        guard !isSyncingDriveNotes else { return }
+        guard registry.isGoogleWorkspaceConnected else {
+            showToast("Connect Google Workspace first to sync Drive Notes.")
+            return
+        }
+        isSyncingDriveNotes = true
+        defer { isSyncingDriveNotes = false }
+
+        let report = await GoogleDriveNotesSync.syncNow(
+            store: store,
+            keychain: keychain,
+            settings: settings
+        )
+        lastAutoDriveSyncAt = Date()
+        googleDriveLastSyncSummary = report.message
+        if report.downloaded > 0 {
+            notesWindowStore.reloadFromStore()
+        }
+        showToast(report.message)
+    }
+
+    func connectSpotify() async {
+        guard !isConnectingSpotify else { return }
+        let clientId = settings.spotifyClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clientId.isEmpty else {
+            showToast("Enter your Spotify Client ID first.")
+            return
+        }
+        isConnectingSpotify = true
+        defer { isConnectingSpotify = false }
+
+        do {
+            let res = try await OAuthManager.authorizeSpotify(
+                clientId: clientId,
+                existingRefreshToken: keychain.getSecret(.spotifyRefreshToken)
+            )
+            keychain.setSecret(.spotifyRefreshToken, value: res.refreshToken)
+            await SpotifyClient.shared.primeAccessToken(
+                res.accessToken,
+                expiresIn: res.expiresIn,
+                clientId: clientId,
+                refreshToken: res.refreshToken
+            )
+            updateSettings { cfg in
+                cfg.spotifyClientId = clientId
+                cfg.spotifyAccountName = res.accountName
+                cfg.spotifyProductTier = res.productTier
+            }
+            notifyGlobalSecretUpdated()
+            let acct = res.accountName.isEmpty ? "Spotify" : res.accountName
+            let tier = res.productTier.isEmpty ? "" : " (\(res.productTier.capitalized))"
+            showToast("Connected \(acct)\(tier) and synced across your mesh.")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func disconnectSpotify() {
+        keychain.setSecret(.spotifyRefreshToken, value: "")
+        Task {
+            await SpotifyClient.shared.invalidateToken()
+        }
+        updateSettings { cfg in
+            cfg.spotifyAccountName = ""
+            cfg.spotifyProductTier = ""
+        }
+        showToast("Disconnected Spotify.")
+    }
+
+    func exportNoteToGoogleKeep(noteId: String) {
+        guard let note = store.getNote(noteId: noteId) else {
+            showToast("Note not found.")
+            return
+        }
+        Task { @MainActor [weak self] in
+            let msg = await GoogleToolsHelper.exportToGoogleKeepApp(title: note.title, body: note.contentMd)
+            self?.notesWindowStore.showStatusBanner("Copied for Google Keep")
+            self?.showToast(msg)
+        }
+    }
+
     /// Device-local Master Power Switch (v6.2.1).
     /// Persists `settings.jarvisEnabled` locally ONLY (never synced over global mesh config).
     func setJarvisEnabled(_ enabled: Bool) {
@@ -1022,6 +1175,13 @@ final class JarvisOrchestrator: ObservableObject {
             || prev.maxAgentSteps != next.maxAgentSteps
             || prev.costCurrency != next.costCurrency
             || prev.notesAutoShowWindow != next.notesAutoShowWindow
+            || prev.googleClientId != next.googleClientId
+            || prev.googleAccountEmail != next.googleAccountEmail
+            || prev.googleNotesDriveSyncEnabled != next.googleNotesDriveSyncEnabled
+            || prev.googleWorkspaceEnterpriseKeep != next.googleWorkspaceEnterpriseKeep
+            || prev.spotifyClientId != next.spotifyClientId
+            || prev.spotifyAccountName != next.spotifyAccountName
+            || prev.spotifyProductTier != next.spotifyProductTier
 
         let selfProfileChanged = prev.deviceName != next.deviceName
             || prev.deviceType != next.deviceType
@@ -1096,6 +1256,30 @@ final class JarvisOrchestrator: ObservableObject {
         let linkRef = pcLink!
         Task {
             await linkRef.handleForegroundClipboardAutoSync()
+        }
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+           settings.googleNotesDriveSyncEnabled,
+           registry.isGoogleWorkspaceConnected,
+           !isSyncingDriveNotes,
+           Date().timeIntervalSince(lastAutoDriveSyncAt) > 300 {
+            lastAutoDriveSyncAt = Date()
+            let curSettings = settings
+            let storeRef = store
+            let kcRef = keychain
+            Task { [weak self] in
+                let report = await GoogleDriveNotesSync.syncNow(
+                    store: storeRef,
+                    keychain: kcRef,
+                    settings: curSettings
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.googleDriveLastSyncSummary = report.message
+                    if report.downloaded > 0 {
+                        self.notesWindowStore.reloadFromStore()
+                    }
+                }
+            }
         }
     }
 
@@ -1797,7 +1981,9 @@ final class JarvisOrchestrator: ObservableObject {
             selfDevice: selfDev,
             meshDevices: meshDevices,
             recentCrossDeviceTurns: crossDeviceContext,
-            forLiveAudio: true
+            forLiveAudio: true,
+            googleConnected: registry.isGoogleWorkspaceConnected,
+            spotifyConnected: registry.isSpotifyConnected
         )
 
         let turnSettings = settings
@@ -2367,7 +2553,9 @@ final class JarvisOrchestrator: ObservableObject {
             hasPendingSharedImage: pendingSharedImage != nil,
             selfDevice: selfDev,
             meshDevices: meshDevices,
-            recentCrossDeviceTurns: crossDeviceContext
+            recentCrossDeviceTurns: crossDeviceContext,
+            googleConnected: registry.isGoogleWorkspaceConnected,
+            spotifyConnected: registry.isSpotifyConnected
         )
         let specs = registry.activeSpecs()
         let turnSettings = settings

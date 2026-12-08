@@ -26,6 +26,7 @@ import com.jarvis.assistant.link.HostQrSession
 import com.jarvis.assistant.link.PcLinkState
 import com.jarvis.assistant.services.JarvisWakeWordService
 import com.jarvis.assistant.services.ReminderScheduler
+import com.jarvis.assistant.tools.GoogleKeepShareHelper
 import com.jarvis.assistant.voice.JarvisSpeechOptions
 import com.jarvis.assistant.voice.SpeakerVoiceprintEngine
 import com.jarvis.assistant.widget.JarvisHudWidgetProvider
@@ -110,6 +111,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     private val _updateCheckUi = MutableStateFlow(UpdateCheckUiState())
     val updateCheckUi: StateFlow<UpdateCheckUiState> = _updateCheckUi.asStateFlow()
+
+    private val _integrationsStatusMessage = MutableStateFlow("")
+    val integrationsStatusMessage: StateFlow<String> = _integrationsStatusMessage.asStateFlow()
+
+    private val _oauthInProgress = MutableStateFlow("")
+    val oauthInProgress: StateFlow<String> = _oauthInProgress.asStateFlow()
 
     private val updateHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -542,6 +549,139 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun openNoteFloatingWindow(noteId: String) {
         container.notesManager.openWindow(noteId = noteId)
+    }
+
+    fun exportNoteToGoogleKeep(noteId: String) {
+        val note = container.repository.getNote(noteId) ?: return
+        viewModelScope.launch {
+            val outcome = GoogleKeepShareHelper.exportNoteToKeep(getApplication(), note)
+            _integrationsStatusMessage.value = outcome.message
+        }
+    }
+
+    fun clearIntegrationsStatus() {
+        _integrationsStatusMessage.value = ""
+    }
+
+    fun connectGoogleWorkspace() {
+        if (_oauthInProgress.value.isNotBlank()) return
+        val s = container.settingsStore.current()
+        if (s.googleClientId.isBlank()) {
+            _integrationsStatusMessage.value = "Enter your Google OAuth Desktop Client ID first."
+            return
+        }
+        _oauthInProgress.value = "google"
+        _integrationsStatusMessage.value = "Opening Google sign-in in your browser..."
+        viewModelScope.launch {
+            try {
+                val res = container.oauthLoopbackManager.authorizeGoogleWorkspace(
+                    context = getApplication(),
+                    clientId = s.googleClientId,
+                    clientSecret = s.googleClientSecret,
+                    includeEnterpriseKeep = s.googleWorkspaceEnterpriseKeep
+                )
+                if (res.success) {
+                    container.googleWorkspaceClient.primeAccessToken(
+                        accessToken = res.accessToken,
+                        expiresInSec = res.expiresInSec,
+                        refreshToken = res.refreshToken
+                    )
+                    updateSettings {
+                        it.copy(
+                            googleRefreshToken = res.refreshToken,
+                            googleAccountEmail = res.email
+                        )
+                    }
+                    val emailLabel = res.email.ifBlank { "Google account" }
+                    _integrationsStatusMessage.value = "Connected Google Workspace ($emailLabel) & synced encrypted to Mesh."
+                    if (container.settingsStore.current().googleNotesDriveSyncEnabled) {
+                        val syncReport = container.googleDriveNotesSync.syncBidirectional()
+                        if (syncReport.success) {
+                            _integrationsStatusMessage.value = "Connected $emailLabel · ${syncReport.message}"
+                        }
+                    }
+                } else {
+                    _integrationsStatusMessage.value = res.error.ifBlank { "Google Workspace sign-in cancelled." }
+                }
+            } finally {
+                _oauthInProgress.value = ""
+            }
+        }
+    }
+
+    fun disconnectGoogleWorkspace() {
+        container.googleWorkspaceClient.invalidateToken()
+        updateSettings {
+            it.copy(
+                googleRefreshToken = "",
+                googleAccountEmail = ""
+            )
+        }
+        _integrationsStatusMessage.value = "Disconnected Google Workspace."
+    }
+
+    fun syncGoogleDriveNotesNow() {
+        if (!container.settingsStore.current().isGoogleWorkspaceConnected()) {
+            _integrationsStatusMessage.value = "Connect Google Workspace first to sync Drive notes."
+            return
+        }
+        _integrationsStatusMessage.value = "Syncing Smart Notes with Google Drive..."
+        viewModelScope.launch {
+            val report = container.googleDriveNotesSync.syncBidirectional()
+            _integrationsStatusMessage.value = report.message
+        }
+    }
+
+    fun connectSpotify() {
+        if (_oauthInProgress.value.isNotBlank()) return
+        val s = container.settingsStore.current()
+        if (s.spotifyClientId.isBlank()) {
+            _integrationsStatusMessage.value = "Enter your Spotify App Client ID first."
+            return
+        }
+        _oauthInProgress.value = "spotify"
+        _integrationsStatusMessage.value = "Opening Spotify sign-in in your browser..."
+        viewModelScope.launch {
+            try {
+                val res = container.oauthLoopbackManager.authorizeSpotify(
+                    context = getApplication(),
+                    clientId = s.spotifyClientId
+                )
+                if (res.success) {
+                    container.spotifyClient.primeAccessToken(
+                        accessToken = res.accessToken,
+                        expiresInSec = res.expiresInSec,
+                        refreshToken = res.refreshToken
+                    )
+                    updateSettings {
+                        it.copy(
+                            spotifyRefreshToken = res.refreshToken,
+                            spotifyAccountName = res.displayName,
+                            spotifyProductTier = res.productTier
+                        )
+                    }
+                    val tierSuffix = res.productTier.takeIf { it.isNotBlank() }?.let { " (${it.replaceFirstChar { c -> c.uppercase() }})" }.orEmpty()
+                    val nameLabel = res.displayName.ifBlank { "Spotify" }
+                    _integrationsStatusMessage.value = "Connected Spotify: $nameLabel$tierSuffix & synced encrypted to Mesh."
+                } else {
+                    _integrationsStatusMessage.value = res.error.ifBlank { "Spotify sign-in cancelled." }
+                }
+            } finally {
+                _oauthInProgress.value = ""
+            }
+        }
+    }
+
+    fun disconnectSpotify() {
+        container.spotifyClient.invalidateToken()
+        updateSettings {
+            it.copy(
+                spotifyRefreshToken = "",
+                spotifyAccountName = "",
+                spotifyProductTier = ""
+            )
+        }
+        _integrationsStatusMessage.value = "Disconnected Spotify."
     }
 
     fun deleteProtocol(id: Long) {

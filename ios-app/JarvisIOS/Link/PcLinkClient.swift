@@ -321,7 +321,7 @@ final class PcLinkClient: @unchecked Sendable {
         let lanUrls = hostPort.map { p in addrs.lanIps.map { "http://\($0):\(p)" } } ?? []
         let vpnUrls = hostPort.map { p in addrs.vpnIps.map { "http://\($0):\(p)" } } ?? []
         let nowMs = Self.nowMs()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.3.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.7.0"
         let plat = currentSelfPlatform()
         let existing = store.getMeshDevice(s.deviceId)
         let updatedTs: Int64
@@ -394,6 +394,15 @@ final class PcLinkClient: @unchecked Sendable {
         if let k = dict["alexa_voice_monkey_token"] as? String, !k.isEmpty {
             keychain.setSecret(.alexaVoiceMonkeyToken, value: k)
         }
+        if let k = dict["google_client_secret"] as? String, !k.isEmpty {
+            keychain.setSecret(.googleClientSecret, value: k)
+        }
+        if let k = dict["google_refresh_token"] as? String, !k.isEmpty {
+            keychain.setSecret(.googleRefreshToken, value: k)
+        }
+        if let k = dict["spotify_refresh_token"] as? String, !k.isEmpty {
+            keychain.setSecret(.spotifyRefreshToken, value: k)
+        }
 
         updateSettings { cfg in
             if let p = dict["provider"] as? String, let prov = AiProvider(rawValue: p) { cfg.provider = prov }
@@ -450,6 +459,23 @@ final class PcLinkClient: @unchecked Sendable {
             } else if let autoNotesStr = dict["notes_auto_show_window"] as? String {
                 cfg.notesAutoShowWindow = autoNotesStr == "1" || autoNotesStr.lowercased() == "true"
             }
+            if let v = dict["google_client_id"] as? String { cfg.googleClientId = v }
+            if let v = dict["google_account_email"] as? String { cfg.googleAccountEmail = v }
+            if dict["google_notes_drive_sync_enabled"] != nil {
+                cfg.googleNotesDriveSyncEnabled = Self.boolFromAny(
+                    dict["google_notes_drive_sync_enabled"],
+                    defaultValue: cfg.googleNotesDriveSyncEnabled
+                )
+            }
+            if dict["google_workspace_enterprise_keep"] != nil {
+                cfg.googleWorkspaceEnterpriseKeep = Self.boolFromAny(
+                    dict["google_workspace_enterprise_keep"],
+                    defaultValue: cfg.googleWorkspaceEnterpriseKeep
+                )
+            }
+            if let v = dict["spotify_client_id"] as? String { cfg.spotifyClientId = v }
+            if let v = dict["spotify_account_name"] as? String { cfg.spotifyAccountName = v }
+            if let v = dict["spotify_product_tier"] as? String { cfg.spotifyProductTier = v }
             cfg.meshGlobalConfigUpdatedAtMs = config.updatedAtMs
         }
     }
@@ -622,7 +648,7 @@ final class PcLinkClient: @unchecked Sendable {
                 "device_type": s.deviceType.rawValue,
                 "platform": currentSelfPlatform(),
                 "capabilities": MeshCapabilities.appleDefault,
-                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.3.0",
+                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.7.0",
                 "provider": s.provider.rawValue,
                 "gemini_model": s.geminiModel,
                 "thinking_level": s.thinkingLevel.rawValue,
@@ -644,6 +670,13 @@ final class PcLinkClient: @unchecked Sendable {
                 "max_agent_steps": JarvisSettings.clampAgentSteps(s.maxAgentSteps),
                 "cost_currency": s.costCurrency.rawValue,
                 "notes_auto_show_window": s.notesAutoShowWindow,
+                "google_client_id": s.googleClientId,
+                "google_account_email": s.googleAccountEmail,
+                "google_notes_drive_sync_enabled": s.googleNotesDriveSyncEnabled,
+                "google_workspace_enterprise_keep": s.googleWorkspaceEnterpriseKeep,
+                "spotify_client_id": s.spotifyClientId,
+                "spotify_account_name": s.spotifyAccountName,
+                "spotify_product_tier": s.spotifyProductTier,
                 "sync_snapshot": store.exportSyncSnapshot()
             ]
             let gem = keychain.getSecret(.geminiApiKey)
@@ -657,6 +690,12 @@ final class PcLinkClient: @unchecked Sendable {
             if !alexaTok.isEmpty { bundle["alexa_voice_monkey_token"] = alexaTok }
             if !s.alexaDefaultDevice.isEmpty { bundle["alexa_default_device"] = s.alexaDefaultDevice }
             if !s.alexaWebhookUrl.isEmpty { bundle["alexa_webhook_url"] = s.alexaWebhookUrl }
+            let googleSecret = keychain.getSecret(.googleClientSecret)
+            if !googleSecret.isEmpty { bundle["google_client_secret"] = googleSecret }
+            let googleRefresh = keychain.getSecret(.googleRefreshToken)
+            if !googleRefresh.isEmpty { bundle["google_refresh_token"] = googleRefresh }
+            let spotifyRefresh = keychain.getSecret(.spotifyRefreshToken)
+            if !spotifyRefresh.isEmpty { bundle["spotify_refresh_token"] = spotifyRefresh }
 
             do {
                 let enc = try CryptoBootstrap.encryptBundle(ephemeralKeyUrlSafeB64: parsed.ephemeralKeyB64, payload: bundle)
@@ -738,6 +777,21 @@ final class PcLinkClient: @unchecked Sendable {
                         keychain.setSecret(.alexaVoiceMonkeyToken, value: t)
                         importedFromHost += 1
                     }
+                    if keychain.getSecret(.googleClientSecret).isEmpty,
+                       let t = pcBundle["google_client_secret"] as? String, !t.isEmpty {
+                        keychain.setSecret(.googleClientSecret, value: t)
+                        importedFromHost += 1
+                    }
+                    if keychain.getSecret(.googleRefreshToken).isEmpty,
+                       let t = pcBundle["google_refresh_token"] as? String, !t.isEmpty {
+                        keychain.setSecret(.googleRefreshToken, value: t)
+                        importedFromHost += 1
+                    }
+                    if keychain.getSecret(.spotifyRefreshToken).isEmpty,
+                       let t = pcBundle["spotify_refresh_token"] as? String, !t.isEmpty {
+                        keychain.setSecret(.spotifyRefreshToken, value: t)
+                        importedFromHost += 1
+                    }
 
                     updateSettings { cfg in
                         if let p = pcBundle["provider"] as? String, let prov = AiProvider(rawValue: p) { cfg.provider = prov }
@@ -800,6 +854,33 @@ final class PcLinkClient: @unchecked Sendable {
                         if cfg.alexaWebhookUrl.isEmpty, let aw = pcBundle["alexa_webhook_url"] as? String, !aw.isEmpty {
                             cfg.alexaWebhookUrl = aw
                         }
+                        if cfg.googleClientId.isEmpty, let v = pcBundle["google_client_id"] as? String, !v.isEmpty {
+                            cfg.googleClientId = v
+                        }
+                        if cfg.googleAccountEmail.isEmpty, let v = pcBundle["google_account_email"] as? String, !v.isEmpty {
+                            cfg.googleAccountEmail = v
+                        }
+                        if pcBundle["google_notes_drive_sync_enabled"] != nil {
+                            cfg.googleNotesDriveSyncEnabled = Self.boolFromAny(
+                                pcBundle["google_notes_drive_sync_enabled"],
+                                defaultValue: cfg.googleNotesDriveSyncEnabled
+                            )
+                        }
+                        if pcBundle["google_workspace_enterprise_keep"] != nil {
+                            cfg.googleWorkspaceEnterpriseKeep = Self.boolFromAny(
+                                pcBundle["google_workspace_enterprise_keep"],
+                                defaultValue: cfg.googleWorkspaceEnterpriseKeep
+                            )
+                        }
+                        if cfg.spotifyClientId.isEmpty, let v = pcBundle["spotify_client_id"] as? String, !v.isEmpty {
+                            cfg.spotifyClientId = v
+                        }
+                        if cfg.spotifyAccountName.isEmpty, let v = pcBundle["spotify_account_name"] as? String, !v.isEmpty {
+                            cfg.spotifyAccountName = v
+                        }
+                        if cfg.spotifyProductTier.isEmpty, let v = pcBundle["spotify_product_tier"] as? String, !v.isEmpty {
+                            cfg.spotifyProductTier = v
+                        }
                     }
 
                     if let snap = pcBundle["sync_snapshot"] as? [String: Any] {
@@ -828,7 +909,7 @@ final class PcLinkClient: @unchecked Sendable {
                         lanUrls: lanList,
                         vpnUrls: vpnList,
                         online: true,
-                        appVersion: parsed.schemeVersion == "v2" ? "6.3.0" : "4.1.0",
+                        appVersion: parsed.schemeVersion == "v2" ? "6.7.0" : "4.1.0",
                         lastSeenMs: nowMs,
                         updatedAtMs: nowMs,
                         revoked: false
@@ -1708,7 +1789,7 @@ final class PcLinkClient: @unchecked Sendable {
     private func sendHelloAndHeartbeat(to sock: PeerSocket) async {
         let s = keychain.ensureSelfIdentity()
         let dev = await AppleDeviceTelemetry.snapshot()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.3.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.7.0"
         let plat = currentSelfPlatform()
         let toolNames = localToolNamesProvider?() ?? []
         let hello: [String: Any] = [
@@ -1730,7 +1811,7 @@ final class PcLinkClient: @unchecked Sendable {
         let s = settingsProvider()
         let dev = await AppleDeviceTelemetry.snapshot()
         let activeRems = store.listReminders(activeOnly: true).count
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.3.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.7.0"
         let plat = currentSelfPlatform()
         if !s.deviceId.isEmpty {
             store.updateMeshDeviceRuntimeStatus(

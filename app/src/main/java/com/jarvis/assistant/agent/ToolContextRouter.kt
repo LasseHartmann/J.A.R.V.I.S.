@@ -19,7 +19,9 @@ enum class ToolDomain {
     CALENDAR_REMINDERS,
     SMART_HOME_IR,
     MESH,
-    MEMORY_PROTOCOLS
+    MEMORY_PROTOCOLS,
+    GOOGLE_WORKSPACE,
+    SPOTIFY
 }
 
 /**
@@ -174,6 +176,23 @@ object ToolContextRouter {
             "list_protocols",
             "create_protocol",
             "delete_protocol"
+        ),
+        ToolDomain.GOOGLE_WORKSPACE to setOf(
+            "google_gmail",
+            "google_calendar",
+            "google_drive",
+            "google_docs",
+            "google_sheets",
+            "google_slides",
+            "google_tasks",
+            "google_contacts",
+            "google_keep"
+        ),
+        ToolDomain.SPOTIFY to setOf(
+            "spotify_control",
+            "spotify_library",
+            "play_music",
+            "switch_spotify_device"
         )
     )
 
@@ -250,6 +269,26 @@ object ToolContextRouter {
             "my favorite", "my favourite", "i prefer", "i like ", "my name is", "call me ",
             "merk dir", "merke dir", "erinnerst du dich", "vergiss", "protokoll", "protokolle",
             "ich mag ", "mein lieblings"
+        ),
+        ToolDomain.GOOGLE_WORKSPACE to listOf(
+            "gmail", "email", "e-mail", "emails", "e-mails", "inbox", "posteingang",
+            "my mail", "meine mail", "meine mails", "mail an", "send mail", "check mail",
+            "calendar", "kalender", "google calendar", "google kalender",
+            "google drive", "my drive", "in drive", "on drive", "auf drive", "drive file",
+            "drive folder", "drive notes", "sync notes", "notizen synchronisieren", "notizen sync",
+            "google doc", "google docs", "dokument", "google sheet", "google sheets", "spreadsheet",
+            "tabellenkalkulation", "google slides", "slides", "presentation", "präsentation", "praesentation",
+            "google tasks", "google task", "task list", "my tasks", "aufgabenliste", "meine aufgaben",
+            "google contacts", "google kontakte", "google keep", "in keep", "to keep", "zu keep",
+            "auf keep", "keep note", "keep notes", "keep-notiz", "workspace"
+        ),
+        ToolDomain.SPOTIFY to listOf(
+            "spotify", "playlist", "playlists", "queue", "warteschlange", "liked songs",
+            "lieblingssongs", "shuffle", "zufallswiedergabe", "repeat", "wiederholen",
+            "now playing", "what's playing", "whats playing", "what song", "was läuft", "was laeuft",
+            "welcher song", "welches lied", "top tracks", "top artists", "recently played",
+            "zuletzt gehört", "zuletzt gehoert", "album", "artist", "künstler", "kuenstler",
+            "song", "track", "music", "musik"
         ),
         ToolDomain.SCREEN_PILOT to listOf(
             "screen", "tap", "click", "press", "scroll", "swipe", "type ", "enter ", "button",

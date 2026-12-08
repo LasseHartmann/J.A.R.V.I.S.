@@ -154,7 +154,9 @@ class JarvisOrchestrator(
             recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
             forLiveAudio = true,
             activeRemoteTarget = activeRemoteTargetProvider(),
-            compactForLive = true
+            compactForLive = true,
+            googleWorkspaceConnected = settings.isGoogleWorkspaceConnected(),
+            spotifyConnected = settings.isSpotifyConnected()
         )
     }
 
@@ -339,7 +341,9 @@ class JarvisOrchestrator(
                 meshDevices = meshDevicesProvider(),
                 recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
                 forLiveAudio = false,
-                activeRemoteTarget = activeRemoteTargetProvider()
+                activeRemoteTarget = activeRemoteTargetProvider(),
+                googleWorkspaceConnected = settings.isGoogleWorkspaceConnected(),
+                spotifyConnected = settings.isSpotifyConnected()
             )
 
             val messages = mutableListOf<LlmMessage>()
@@ -633,7 +637,9 @@ class JarvisOrchestrator(
                 meshDevices = meshDevicesProvider(),
                 recentCrossDeviceTurns = recentCrossDeviceTurnsProvider(),
                 activeRemoteTarget = activeRemote,
-                activeDomains = toolRouting.activeDomains
+                activeDomains = toolRouting.activeDomains,
+                googleWorkspaceConnected = settings.isGoogleWorkspaceConnected(),
+                spotifyConnected = settings.isSpotifyConnected()
             )
             val messages = mutableListOf<LlmMessage>()
             if (isRemoteDirective) {

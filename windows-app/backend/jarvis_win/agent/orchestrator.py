@@ -30,7 +30,7 @@ from ..audio.sound_cues import StarkCue, StarkSoundEffects
 from ..audio.tts_dsp import GeminiTtsClient, SentenceChunker, SpeechStreamSession
 from ..config import JarvisWinSettings, SettingsStore
 from ..db import JarvisDatabase
-from ..tools.base import ToolContext, ToolResult
+from ..tools.base import RiskLevel, ToolContext, ToolResult, ToolSpec
 from ..tools.registry import ToolRegistry
 from ..tools.windows_uia import set_abort_event
 from .gemini_client import GeminiClient, LlmMessage, OpenAICompatibleClient
@@ -62,6 +62,69 @@ _REMOTE_SESSION_TTL_SEC = 300.0
 _REMOTE_SESSION_MAX_MSGS = 16
 _PARKED_CONFIRM_TTL_SEC = 60.0
 _REMOTE_CONTROL_TTL_SEC = 600.0
+
+SENSITIVE_INTEGRATION_ACTIONS: dict[str, frozenset[str]] = {
+    "google_gmail": frozenset({"send", "reply", "trash"}),
+    "google_calendar": frozenset({"delete_event"}),
+    "google_drive": frozenset({"trash_file"}),
+    "google_tasks": frozenset({"delete_task"}),
+    "google_keep": frozenset({"delete"}),
+}
+
+
+def filter_active_tool_specs(
+    all_specs: list[ToolSpec],
+    settings: JarvisWinSettings,
+    *,
+    phone_linked: bool = False,
+) -> list[ToolSpec]:
+    """
+    Dynamically filters tool declarations exposed to the LLM so disconnected integrations
+    (unlinked phone, Google Workspace, Spotify) incur ZERO token overhead.
+    """
+    google_connected = bool(settings.is_google_workspace_connected())
+    spotify_connected = bool(settings.is_spotify_connected())
+    filtered: list[ToolSpec] = []
+    for sp in all_specs:
+        name = sp.name
+        if not phone_linked and name.startswith("phone_"):
+            continue
+        if not google_connected and name.startswith("google_"):
+            continue
+        if not spotify_connected and name.startswith("spotify_"):
+            continue
+        filtered.append(sp)
+    return filtered
+
+
+def assess_tool_safety(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    safety_mode: str = "AUTONOMOUS",
+    tool: Any = None,
+) -> tuple[RiskLevel, bool, str]:
+    """
+    Evaluates effective risk tier and confirmation requirement for a tool call,
+    enforcing SENSITIVE confirmation rails for destructive/outbound Google Workspace actions.
+    """
+    args_dict = dict(arguments or {})
+    sens_actions = SENSITIVE_INTEGRATION_ACTIONS.get(tool_name)
+    act = str(args_dict.get("action") or "").strip().lower()
+    if sens_actions is not None and act in sens_actions:
+        if tool is not None:
+            _needs, summary = tool.requires_confirmation(args_dict, safety_mode)
+            summary = summary or f"execute sensitive {tool_name} action '{act}'"
+        else:
+            summary = f"execute sensitive {tool_name} action '{act}'"
+        return RiskLevel.SENSITIVE, True, summary
+    if tool is not None:
+        needs_confirm, summary = tool.requires_confirmation(args_dict, safety_mode)
+        eff_risk = tool.spec.risk_level
+        if needs_confirm and eff_risk == RiskLevel.SAFE and (safety_mode or "AUTONOMOUS").upper() != "STRICT":
+            eff_risk = RiskLevel.SENSITIVE
+        return eff_risk, needs_confirm, summary
+    return RiskLevel.SAFE, False, ""
 
 
 def _trim_history_cleanly(messages: list[LlmMessage], max_len: int = 16) -> list[LlmMessage]:
@@ -445,7 +508,9 @@ class JarvisOrchestrator:
             return ToolResult.fail(f"Unknown tool '{tool_name}'.")
 
         args_dict = dict(arguments or {})
-        needs_confirm, confirm_summary = tool.requires_confirmation(args_dict, s.safety_mode)
+        eff_risk, needs_confirm, confirm_summary = assess_tool_safety(
+            tool_name, args_dict, safety_mode=s.safety_mode, tool=tool
+        )
         if needs_confirm:
             if live_caller:
                 cid, msg = await self._park_remote_confirmation(
@@ -477,7 +542,7 @@ class JarvisOrchestrator:
                 self._db.log_audit(
                     tool_name,
                     json.dumps(args_dict, ensure_ascii=False),
-                    tool.spec.risk_level.value,
+                    eff_risk.value,
                     approved=False,
                     success=False,
                     summary="Cancelled by user.",
@@ -506,7 +571,7 @@ class JarvisOrchestrator:
         self._db.log_audit(
             tool_name,
             json.dumps(args_dict, ensure_ascii=False),
-            tool.spec.risk_level.value,
+            eff_risk.value,
             approved=True,
             success=result.success,
             summary=result.output[:300],
@@ -858,7 +923,9 @@ class JarvisOrchestrator:
         if tool is None:
             return ToolResult.fail(f"Unknown tool '{tool_name}'.")
 
-        needs_confirm, confirm_summary = tool.requires_confirmation(arguments, s.safety_mode)
+        eff_risk, needs_confirm, confirm_summary = assess_tool_safety(
+            tool_name, arguments, safety_mode=s.safety_mode, tool=tool
+        )
         approved = True
         if needs_confirm:
             if self._from_phone_relay and self._remote_live_caller:
@@ -890,7 +957,7 @@ class JarvisOrchestrator:
             self._db.log_audit(
                 tool_name,
                 json.dumps(arguments, ensure_ascii=False),
-                tool.spec.risk_level.value,
+                eff_risk.value,
                 approved=False,
                 success=False,
                 summary="Cancelled by user.",
@@ -908,7 +975,7 @@ class JarvisOrchestrator:
         self._db.log_audit(
             tool_name,
             json.dumps(arguments, ensure_ascii=False),
-            tool.spec.risk_level.value,
+            eff_risk.value,
             approved=True,
             success=result.success,
             summary=result.output[:300],
@@ -963,7 +1030,7 @@ class JarvisOrchestrator:
                 f"(in which case call mesh_remote_session(action='stop'))."
             )
         all_specs = self._registry.specs()
-        eligible_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
+        eligible_specs = filter_active_tool_specs(all_specs, s, phone_linked=phone_linked)
         live_tools = select_live_tools(eligible_specs)
         tool_ctx = ToolContext(
             settings_store=self._settings_store,
@@ -1347,7 +1414,7 @@ class JarvisOrchestrator:
             cross_device_history=cross_device_ctx,
         )
         all_specs = self._registry.specs()
-        tool_specs = all_specs if phone_linked else [sp for sp in all_specs if not sp.name.startswith("phone_")]
+        tool_specs = filter_active_tool_specs(all_specs, s, phone_linked=phone_linked)
 
         final_reply = ""
         speech_session: SpeechStreamSession | None = None

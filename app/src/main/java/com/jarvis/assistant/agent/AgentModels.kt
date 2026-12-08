@@ -552,8 +552,23 @@ data class JarvisSettings(
     val hyperIslandSuppressFloatingPill: Boolean = true,
     val hyperIslandReplaceOverlays: Boolean = true,
     val jarvisBallHomeScreenOnly: Boolean = true,
-    val meshGlobalConfigUpdatedAtMs: Long = 0L
+    val meshGlobalConfigUpdatedAtMs: Long = 0L,
+    // Google Workspace (Free Personal + Optional Enterprise Keep) & Spotify Web API (v6.7.0)
+    val googleClientId: String = "",
+    val googleClientSecret: String = "",
+    val googleRefreshToken: String = "",
+    val googleAccountEmail: String = "",
+    val googleNotesDriveSyncEnabled: Boolean = true,
+    val googleWorkspaceEnterpriseKeep: Boolean = false,
+    val spotifyClientId: String = "",
+    val spotifyRefreshToken: String = "",
+    val spotifyAccountName: String = "",
+    val spotifyProductTier: String = ""
 ) {
+    fun isGoogleWorkspaceConnected(): Boolean = googleClientId.isNotBlank() && googleRefreshToken.isNotBlank()
+
+    fun isSpotifyConnected(): Boolean = spotifyClientId.isNotBlank() && spotifyRefreshToken.isNotBlank()
+
     fun effectiveMeshToken(): String = pcBridgeToken.trim().ifBlank { meshSecret.trim() }
 
     fun effectiveDeviceName(): String = deviceName.trim().ifBlank { "Android Device" }

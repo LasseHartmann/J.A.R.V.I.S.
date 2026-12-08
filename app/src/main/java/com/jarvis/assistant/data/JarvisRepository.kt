@@ -79,6 +79,8 @@ interface JarvisStore {
     ): List<JarvisNote> = emptyList()
     fun searchNotes(query: String, includeArchived: Boolean = false): List<JarvisNote> = emptyList()
     fun deleteNote(noteId: String, triggerSync: Boolean = true): Boolean = false
+    fun listAllNotesIncludingDeleted(): List<JarvisNote> = listNotes(includeArchived = true)
+    fun upsertNoteFromExternalSync(note: JarvisNote): JarvisNote = upsertNote(note, triggerSync = true)
 }
 
 class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore {
@@ -101,6 +103,9 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
 
     @Volatile
     var onNotesRemotelyUpdated: ((List<JarvisNote>) -> Unit)? = null
+
+    @Volatile
+    var onNoteLocalMutation: ((JarvisNote) -> Unit)? = null
 
     private val _messages = MutableStateFlow(loadRecentMessages())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
@@ -621,7 +626,41 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
         }
         if (triggerSync) {
             onSyncMutation?.invoke()
+            onNoteLocalMutation?.invoke(saved)
         }
+        return saved
+    }
+
+    override fun listAllNotesIncludingDeleted(): List<JarvisNote> = synchronized(lock) {
+        loadAllNotesIncludingDeletedLocked()
+    }
+
+    override fun upsertNoteFromExternalSync(note: JarvisNote): JarvisNote {
+        val now = System.currentTimeMillis()
+        val saved = synchronized(lock) {
+            val cleanId = note.noteId.trim().ifBlank { "note_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}" }
+            val existing = loadNoteByIdLocked(cleanId, includeDeleted = true)
+            val updatedMs = note.updatedAtMs.takeIf { it > 0L } ?: now
+            val createdMs = when {
+                existing != null && existing.createdAtMs > 0L -> minOf(existing.createdAtMs, note.createdAtMs.takeIf { it > 0L } ?: updatedMs)
+                note.createdAtMs > 0L -> note.createdAtMs
+                else -> updatedMs
+            }
+            val normalized = note.copy(
+                noteId = cleanId,
+                title = note.title.trim().ifBlank { "Untitled Note" },
+                notebook = note.notebook.trim().ifBlank { "Inbox" },
+                tags = JarvisNote.normalizeTagsList(note.tags),
+                sourceContext = note.sourceContext.trim().ifBlank { "google_drive" },
+                createdAtMs = createdMs,
+                updatedAtMs = updatedMs
+            )
+            writeNoteLocked(normalized)
+            _notes.value = loadVisibleNotes()
+            normalized
+        }
+        onSyncMutation?.invoke()
+        onNotesRemotelyUpdated?.invoke(listOf(saved))
         return saved
     }
 
@@ -672,23 +711,24 @@ class JarvisRepository(private val dbHelper: JarvisDatabaseHelper) : JarvisStore
     override fun deleteNote(noteId: String, triggerSync: Boolean): Boolean {
         val cleanId = noteId.trim()
         if (cleanId.isBlank()) return false
-        val deleted = synchronized(lock) {
+        val tombstone: JarvisNote? = synchronized(lock) {
             val existing = loadNoteByIdLocked(cleanId, includeDeleted = true) ?: return false
             if (existing.deleted) return false
             val now = maxOf(System.currentTimeMillis(), existing.updatedAtMs + 1L)
-            val tombstone = existing.copy(
+            val deletedNote = existing.copy(
                 deleted = true,
                 pinned = false,
                 updatedAtMs = now
             )
-            writeNoteLocked(tombstone)
+            writeNoteLocked(deletedNote)
             _notes.value = loadVisibleNotes()
-            true
+            deletedNote
         }
-        if (deleted && triggerSync) {
+        if (tombstone != null && triggerSync) {
             onSyncMutation?.invoke()
+            onNoteLocalMutation?.invoke(tombstone)
         }
-        return deleted
+        return tombstone != null
     }
 
     private fun rankNotesByQuery(notes: List<JarvisNote>, query: String): List<JarvisNote> {

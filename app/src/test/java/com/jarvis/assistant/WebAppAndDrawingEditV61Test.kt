@@ -532,8 +532,8 @@ class WebAppAndDrawingEditV61Test {
         assertTrue(a11ySrc.contains("webAppWindowManager?.detachWindowHost("))
         assertTrue(regSrc.contains("OpenWebAppWindowTool("))
         assertTrue(regSrc.contains("ControlWebAppWindowTool("))
-        assertTrue(gradleSrc.contains("\"6.6.0\""))
-        assertTrue(gradleSrc.contains("?: 46"))
+        assertTrue(gradleSrc.contains("\"6.7.0\""))
+        assertTrue(gradleSrc.contains("?: 47"))
     }
 
     private fun newJvmImageCanvasManager(): ImageCanvasManager = ImageCanvasManager(

@@ -101,6 +101,16 @@ GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "alexa_webhook_url",
     "custom_system_notes",
     "notes_auto_show_window",
+    "google_client_id",
+    "google_client_secret",
+    "google_refresh_token",
+    "google_account_email",
+    "google_notes_drive_sync_enabled",
+    "google_workspace_enterprise_keep",
+    "spotify_client_id",
+    "spotify_refresh_token",
+    "spotify_account_name",
+    "spotify_product_tier",
 )
 
 PER_DEVICE_SETTING_KEYS: tuple[str, ...] = (
@@ -122,6 +132,9 @@ SECRET_FIELDS = (
     "pc_bridge_token",
     "mesh_secret",
     "enrolled_voiceprints_json",
+    "google_client_secret",
+    "google_refresh_token",
+    "spotify_refresh_token",
 )
 
 
@@ -331,7 +344,23 @@ class JarvisWinSettings:
     alexa_webhook_url: str = ""
     notes_auto_show_window: bool = True
     notes_mirror_dir: str = ""
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_refresh_token: str = ""
+    google_account_email: str = ""
+    google_notes_drive_sync_enabled: bool = True
+    google_workspace_enterprise_keep: bool = False
+    spotify_client_id: str = ""
+    spotify_refresh_token: str = ""
+    spotify_account_name: str = ""
+    spotify_product_tier: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def is_google_workspace_connected(self) -> bool:
+        return bool(self.google_client_id.strip() and self.google_refresh_token.strip())
+
+    def is_spotify_connected(self) -> bool:
+        return bool(self.spotify_client_id.strip() and self.spotify_refresh_token.strip())
 
     def resolve_voice_for_language(self, language: str | None = None) -> str:
         fallback = (self.voice_profile or "CHARON").strip().upper() or "CHARON"
@@ -381,6 +410,14 @@ class JarvisWinSettings:
         d["has_open_ai_key"] = bool(self.open_ai_api_key.strip())
         d["has_home_assistant"] = bool(self.home_assistant_url.strip() and self.home_assistant_token.strip())
         d["has_alexa"] = bool(self.alexa_voice_monkey_token.strip() or self.alexa_webhook_url.strip())
+        d["has_google_client_secret"] = bool(self.google_client_secret.strip())
+        d["has_google_refresh_token"] = bool(self.google_refresh_token.strip())
+        d["is_google_workspace_connected"] = self.is_google_workspace_connected()
+        d["has_spotify_refresh_token"] = bool(self.spotify_refresh_token.strip())
+        d["is_spotify_connected"] = self.is_spotify_connected()
+        d["google_client_secret"] = ""
+        d["google_refresh_token"] = ""
+        d["spotify_refresh_token"] = ""
         d["has_mesh_secret"] = bool(self.mesh_secret.strip())
         d["mesh_secret"] = ""  # Never expose raw mesh secret in general UI state
         d["enrolled_voiceprint_count"] = self.enrolled_voiceprint_count()
@@ -448,9 +485,26 @@ class SettingsStore:
                 if k == "thinking_level":
                     norm = str(v).strip().upper()
                     v = norm if norm in THINKING_LEVELS else "MINIMAL"
-                elif k in ("jarvis_enabled", "auto_escalate_strong_model", "live_voice_mode_enabled", "notes_auto_show_window"):
+                elif k in (
+                    "jarvis_enabled",
+                    "auto_escalate_strong_model",
+                    "live_voice_mode_enabled",
+                    "notes_auto_show_window",
+                    "google_notes_drive_sync_enabled",
+                    "google_workspace_enterprise_keep",
+                ):
                     v = bool(v)
-                elif k == "notes_mirror_dir":
+                elif k in (
+                    "notes_mirror_dir",
+                    "google_client_id",
+                    "google_client_secret",
+                    "google_refresh_token",
+                    "google_account_email",
+                    "spotify_client_id",
+                    "spotify_refresh_token",
+                    "spotify_account_name",
+                    "spotify_product_tier",
+                ):
                     v = str(v).strip()
                 elif k == "live_voice_model":
                     v = str(v).strip() or "gemini-4-live"
@@ -506,3 +560,6 @@ class SettingsStore:
         tmp = self._path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self._path)
+
+
+JarvisSettings = JarvisWinSettings

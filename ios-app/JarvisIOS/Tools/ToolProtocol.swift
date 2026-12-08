@@ -81,6 +81,7 @@ final class ToolRuntimeContext: @unchecked Sendable {
 protocol JarvisTool: Sendable {
     var spec: ToolSpec { get }
     func confirmationSummary(args: [String: Any]) -> String
+    func requiresConfirmation(args: [String: Any], safetyMode: SafetyMode) -> (Bool, String)
     func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput
 }
 
@@ -128,6 +129,18 @@ final class ToolRegistry: @unchecked Sendable {
         return hasToken && hasUrlOrMesh
     }
 
+    var isGoogleWorkspaceConnected: Bool {
+        let s = settingsProvider()
+        return !s.googleClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !keychain.getSecret(.googleRefreshToken).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isSpotifyConnected: Bool {
+        let s = settingsProvider()
+        return !s.spotifyClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !keychain.getSecret(.spotifyRefreshToken).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var totalToolCount: Int {
         order.count
     }
@@ -138,8 +151,12 @@ final class ToolRegistry: @unchecked Sendable {
 
     func activeSpecs() -> [ToolSpec] {
         let linked = isPcLinked
+        let googleReady = isGoogleWorkspaceConnected
+        let spotifyReady = isSpotifyConnected
         return order.compactMap { (name: String) -> ToolSpec? in
             if name == "pc_bridge_action" && !linked { return nil }
+            if name.hasPrefix("google_") && !googleReady { return nil }
+            if name.hasPrefix("spotify_") && !spotifyReady { return nil }
             return tools[name]?.spec
         }
     }

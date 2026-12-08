@@ -210,7 +210,17 @@ class SecureSettingsStore(context: Context) {
             hyperIslandSuppressFloatingPill = prefs.getBoolean(KEY_HYPER_ISLAND_SUPPRESS_PILL, true),
             hyperIslandReplaceOverlays = prefs.getBoolean(KEY_HYPER_ISLAND_REPLACE_OVERLAYS, true),
             jarvisBallHomeScreenOnly = prefs.getBoolean(KEY_JARVIS_BALL_HOME_ONLY, true),
-            meshGlobalConfigUpdatedAtMs = prefs.getLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, 0L)
+            meshGlobalConfigUpdatedAtMs = prefs.getLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, 0L),
+            googleClientId = prefs.getString(KEY_GOOGLE_CLIENT_ID, "") ?: "",
+            googleClientSecret = decryptSecret(prefs.getString(KEY_GOOGLE_CLIENT_SECRET, "") ?: ""),
+            googleRefreshToken = decryptSecret(prefs.getString(KEY_GOOGLE_REFRESH_TOKEN, "") ?: ""),
+            googleAccountEmail = prefs.getString(KEY_GOOGLE_ACCOUNT_EMAIL, "") ?: "",
+            googleNotesDriveSyncEnabled = prefs.getBoolean(KEY_GOOGLE_NOTES_DRIVE_SYNC_ENABLED, true),
+            googleWorkspaceEnterpriseKeep = prefs.getBoolean(KEY_GOOGLE_WORKSPACE_ENTERPRISE_KEEP, false),
+            spotifyClientId = prefs.getString(KEY_SPOTIFY_CLIENT_ID, "") ?: "",
+            spotifyRefreshToken = decryptSecret(prefs.getString(KEY_SPOTIFY_REFRESH_TOKEN, "") ?: ""),
+            spotifyAccountName = prefs.getString(KEY_SPOTIFY_ACCOUNT_NAME, "") ?: "",
+            spotifyProductTier = prefs.getString(KEY_SPOTIFY_PRODUCT_TIER, "") ?: ""
         )
     }
 
@@ -282,6 +292,16 @@ class SecureSettingsStore(context: Context) {
             .putBoolean(KEY_HYPER_ISLAND_REPLACE_OVERLAYS, s.hyperIslandReplaceOverlays)
             .putBoolean(KEY_JARVIS_BALL_HOME_ONLY, s.jarvisBallHomeScreenOnly)
             .putLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, s.meshGlobalConfigUpdatedAtMs)
+            .putString(KEY_GOOGLE_CLIENT_ID, s.googleClientId.trim())
+            .putString(KEY_GOOGLE_CLIENT_SECRET, encryptSecret(s.googleClientSecret.trim()))
+            .putString(KEY_GOOGLE_REFRESH_TOKEN, encryptSecret(s.googleRefreshToken.trim()))
+            .putString(KEY_GOOGLE_ACCOUNT_EMAIL, s.googleAccountEmail.trim())
+            .putBoolean(KEY_GOOGLE_NOTES_DRIVE_SYNC_ENABLED, s.googleNotesDriveSyncEnabled)
+            .putBoolean(KEY_GOOGLE_WORKSPACE_ENTERPRISE_KEEP, s.googleWorkspaceEnterpriseKeep)
+            .putString(KEY_SPOTIFY_CLIENT_ID, s.spotifyClientId.trim())
+            .putString(KEY_SPOTIFY_REFRESH_TOKEN, encryptSecret(s.spotifyRefreshToken.trim()))
+            .putString(KEY_SPOTIFY_ACCOUNT_NAME, s.spotifyAccountName.trim())
+            .putString(KEY_SPOTIFY_PRODUCT_TIER, s.spotifyProductTier.trim())
             .apply()
     }
 
@@ -409,5 +429,15 @@ class SecureSettingsStore(context: Context) {
         const val KEY_HYPER_ISLAND_REPLACE_OVERLAYS = "hyper_island_replace_overlays"
         const val KEY_JARVIS_BALL_HOME_ONLY = "jarvis_ball_home_screen_only"
         private const val KEY_MESH_GLOBAL_CONFIG_UPDATED_AT = "mesh_global_config_updated_at_ms"
+        private const val KEY_GOOGLE_CLIENT_ID = "google_client_id"
+        private const val KEY_GOOGLE_CLIENT_SECRET = "google_client_secret"
+        private const val KEY_GOOGLE_REFRESH_TOKEN = "google_refresh_token"
+        private const val KEY_GOOGLE_ACCOUNT_EMAIL = "google_account_email"
+        private const val KEY_GOOGLE_NOTES_DRIVE_SYNC_ENABLED = "google_notes_drive_sync_enabled"
+        private const val KEY_GOOGLE_WORKSPACE_ENTERPRISE_KEEP = "google_workspace_enterprise_keep"
+        private const val KEY_SPOTIFY_CLIENT_ID = "spotify_client_id"
+        private const val KEY_SPOTIFY_REFRESH_TOKEN = "spotify_refresh_token"
+        private const val KEY_SPOTIFY_ACCOUNT_NAME = "spotify_account_name"
+        private const val KEY_SPOTIFY_PRODUCT_TIER = "spotify_product_tier"
     }
 }

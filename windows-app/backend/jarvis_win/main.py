@@ -53,14 +53,25 @@ from .link.arbitration import WakeArbitrator, WakeClaim
 from .link.phone_hub import PhoneLinkHub, detect_lan_ipv4
 from .link.sync_engine import SyncEngine
 from .tools.ecosystem import ecosystem_tools
+from .tools.google_workspace import (
+    KEEP_WEB_URL,
+    GoogleDriveNotesSync,
+    GoogleWorkspaceClient,
+    GoogleWorkspaceError,
+    _copy_text_to_clipboard_sync,
+    _open_url_in_browser,
+    google_workspace_tools,
+)
 from .tools.image_canvas import ImageCanvasManager, image_canvas_tools, parse_operations_payload
 from .tools.notes import NotesManager, notes_tools
+from .tools.oauth_loopback import OAuthFlowManager
 from .tools.phone_relay import (
     get_active_browser_url_sync,
     get_windows_clipboard_sync,
     phone_relay_tools,
 )
 from .tools.registry import ToolRegistry
+from .tools.spotify import SpotifyClient, spotify_tools
 from .tools.telemetry import (
     PcGetTelemetryTool,
     collect_telemetry,
@@ -350,6 +361,18 @@ class NotesWindowBoundsRequest(BaseModel):
     broadcast: bool = False
 
 
+class GoogleConnectRequest(BaseModel):
+    client_id: str | None = None
+    client_secret: str | None = None
+    include_enterprise_keep: bool | None = None
+    await_completion: bool = False
+
+
+class SpotifyConnectRequest(BaseModel):
+    client_id: str | None = None
+    await_completion: bool = False
+
+
 class JarvisRuntime:
     def __init__(self, settings_store: SettingsStore | None = None, db: JarvisDatabase | None = None) -> None:
         self.settings_store = settings_store or SettingsStore()
@@ -374,6 +397,21 @@ class JarvisRuntime:
             push_mesh_sync=self._push_notes_sync,
             has_image_canvases=lambda: bool(self.image_canvas_manager.list_sessions()),
         )
+        self.google_client = GoogleWorkspaceClient(
+            self.settings_store,
+            on_token_rotated=self._on_integration_secret_rotated,
+        )
+        self.drive_notes_sync = GoogleDriveNotesSync(
+            self.google_client,
+            self.db,
+            self.settings_store,
+            notes_manager=self.notes_manager,
+        )
+        self.notes_manager.set_drive_sync_hook(self.drive_notes_sync.push_note)
+        self.spotify_client = SpotifyClient(
+            self.settings_store,
+            on_token_rotated=self._on_integration_secret_rotated,
+        )
 
         self.registry = ToolRegistry()
         self.registry.register_many(core_windows_tools())
@@ -390,6 +428,8 @@ class JarvisRuntime:
         self.registry.register(ModifyDrawingTool(self.visual_manager, self.image_canvas_manager))
         self.registry.register_many(web_app_tools(self.web_app_manager))
         self.registry.register_many(notes_tools(self.notes_manager))
+        self.registry.register_many(google_workspace_tools(self.google_client, self.drive_notes_sync))
+        self.registry.register_many(spotify_tools(self.spotify_client))
 
         self.phone_hub = PhoneLinkHub(
             settings_store=self.settings_store,
@@ -438,6 +478,13 @@ class JarvisRuntime:
         self.orchestrator.image_canvas_manager = self.image_canvas_manager
         self.orchestrator.web_app_manager = self.web_app_manager
         self.orchestrator.notes_manager = self.notes_manager
+        self.oauth_manager = OAuthFlowManager(
+            self.settings_store,
+            phone_hub=self.phone_hub,
+            emit_ui=self.broadcast_ui,
+            on_google_connected=self._on_google_workspace_connected,
+            on_spotify_connected=self._on_spotify_connected,
+        )
 
         self._telemetry_task: asyncio.Task | None = None
         self._clipboard_task: asyncio.Task | None = None
@@ -501,6 +548,29 @@ class JarvisRuntime:
             await self.phone_hub.push_sync_snapshot()
         except Exception:
             pass
+
+    async def _on_integration_secret_rotated(self) -> None:
+        if getattr(self, "phone_hub", None) is None:
+            return
+        try:
+            await self.phone_hub.publish_local_global_config(broadcast=True)
+        except Exception:
+            pass
+
+    async def _on_google_workspace_connected(self) -> None:
+        self.google_client.clear_token_cache()
+        self.drive_notes_sync.clear_cache()
+        if self.settings_store.current.google_notes_drive_sync_enabled:
+            async def _initial_sync() -> None:
+                try:
+                    await self.drive_notes_sync.sync_all()
+                except Exception as exc:
+                    log.debug("Initial Google Drive notes sync skipped/failed: %s", exc)
+
+            asyncio.create_task(_initial_sync())
+
+    async def _on_spotify_connected(self) -> None:
+        self.spotify_client.clear_token_cache()
 
     async def _delayed_token_sync(self, delay: float) -> None:
         try:
@@ -951,6 +1021,7 @@ class JarvisRuntime:
         self.visual_manager.stop()
         self.image_canvas_manager.stop()
         self.web_app_manager.stop()
+        self.oauth_manager.stop_all()
         self.orchestrator.stop_background_tasks()
         self.cancel_monitor.stop()
         self.wake_service.stop()
@@ -1169,6 +1240,7 @@ def create_app(
                     "web_app_presets": runtime.web_app_manager.preset_catalog(),
                     "notes": runtime.db.list_notes(),
                     "notes_state": runtime.notes_manager.get_state_payload(),
+                    "integrations_status": runtime.oauth_manager.get_status(),
                     "token_usage": runtime.db.get_mesh_token_summary(cur_init.mesh_id, cur_init.cost_currency),
                 },
                 ensure_ascii=False,
@@ -1240,6 +1312,7 @@ def create_app(
             "web_app_presets": runtime.web_app_manager.preset_catalog(),
             "notes": runtime.db.list_notes(),
             "notes_state": runtime.notes_manager.get_state_payload(),
+            "integrations_status": runtime.oauth_manager.get_status(),
             "token_usage": runtime.db.get_mesh_token_summary(cur.mesh_id, cur.cost_currency),
         }
 
@@ -1426,9 +1499,18 @@ def create_app(
             await runtime.phone_hub.publish_local_global_config(broadcast=True)
         if "notes_mirror_dir" in patch and updated.notes_mirror_dir:
             await asyncio.to_thread(runtime.notes_manager.sync_all_to_mirror_dir)
+        google_keys_touched = any(k.startswith("google_") for k in patch.keys())
+        spotify_keys_touched = any(k.startswith("spotify_") for k in patch.keys())
+        if google_keys_touched:
+            runtime.google_client.clear_token_cache()
+            runtime.drive_notes_sync.clear_cache()
+        if spotify_keys_touched:
+            runtime.spotify_client.clear_token_cache()
 
         pub = updated.public_dict()
         await runtime.broadcast_ui({"type": "settings", "settings": pub})
+        if google_keys_touched or spotify_keys_touched:
+            await runtime.broadcast_ui({"type": "integrations_status", **runtime.oauth_manager.get_status()})
         resp_body: dict[str, Any] = {"ok": True, "settings": pub}
         if "cost_currency" in patch:
             summary = runtime.db.get_mesh_token_summary(updated.mesh_id, updated.cost_currency)
@@ -1966,6 +2048,27 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, "path": str(saved), "note": note}
 
+    @app.post("/notes/{note_id}/export-keep")
+    async def notes_export_keep(note_id: str, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        note = runtime.db.get_note(note_id)
+        if note is None:
+            raise HTTPException(status_code=404, detail=f"Note '{note_id}' not found.")
+        title = str(note.get("title") or "J.A.R.V.I.S. Note")
+        body = str(note.get("content_md") or "").strip()
+        formatted = f"{title}\n\n{body}".strip()
+        copied = await asyncio.to_thread(_copy_text_to_clipboard_sync, formatted)
+        opened = await asyncio.to_thread(_open_url_in_browser, KEEP_WEB_URL)
+        return {
+            "ok": True,
+            "title": title,
+            "formatted_text": formatted,
+            "copied": copied,
+            "opened": opened,
+            "url": KEEP_WEB_URL,
+            "message": f"Copied '{title}' & opened Google Keep (press Ctrl+V to paste).",
+        }
+
     @app.post("/notes/{note_id}/open-window")
     async def notes_open_window(
         note_id: str, request: Request, body: NoteOpenWindowRequest | None = None
@@ -2265,6 +2368,104 @@ def create_app(
         if ok:
             await runtime.phone_hub.push_sync_snapshot()
         return {"ok": ok}
+
+    # --- Google Workspace & Spotify Integrations Endpoints (v6.7.0) ---
+
+    @app.get("/api/integrations/status")
+    async def integrations_status(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        return {"ok": True, **runtime.oauth_manager.get_status()}
+
+    @app.post("/api/integrations/google/connect")
+    async def integrations_google_connect(
+        request: Request, body: GoogleConnectRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        res = await runtime.oauth_manager.start_google_connect(
+            client_id=body.client_id if body else None,
+            client_secret=body.client_secret if body else None,
+            include_enterprise_keep=body.include_enterprise_keep if body else None,
+            await_completion=bool(body.await_completion) if body else False,
+        )
+        return {
+            **res,
+            "settings": runtime.settings_store.current.public_dict(),
+            **runtime.oauth_manager.get_status(),
+        }
+
+    @app.post("/api/integrations/google/disconnect")
+    async def integrations_google_disconnect(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        runtime.oauth_manager.cancel_flow("google")
+        runtime.google_client.clear_token_cache()
+        runtime.drive_notes_sync.clear_cache()
+        updated = runtime.settings_store.update(
+            {
+                "google_refresh_token": "",
+                "google_account_email": "",
+            }
+        )
+        await runtime.phone_hub.publish_local_global_config(broadcast=True)
+        pub = updated.public_dict()
+        status_payload = runtime.oauth_manager.get_status()
+        await runtime.broadcast_ui({"type": "settings", "settings": pub})
+        await runtime.broadcast_ui({"type": "integrations_status", **status_payload})
+        return {
+            "ok": True,
+            "message": "Disconnected Google Workspace.",
+            "settings": pub,
+            **status_payload,
+        }
+
+    @app.post("/api/integrations/google/sync-notes")
+    async def integrations_google_sync_notes(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        try:
+            res = await runtime.drive_notes_sync.sync_all()
+            return res
+        except GoogleWorkspaceError as exc:
+            return {"ok": False, "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "message": f"Google Drive notes sync failed: {exc}"}
+
+    @app.post("/api/integrations/spotify/connect")
+    async def integrations_spotify_connect(
+        request: Request, body: SpotifyConnectRequest | None = None
+    ) -> dict[str, Any]:
+        _require_localhost(request)
+        res = await runtime.oauth_manager.start_spotify_connect(
+            client_id=body.client_id if body else None,
+            await_completion=bool(body.await_completion) if body else False,
+        )
+        return {
+            **res,
+            "settings": runtime.settings_store.current.public_dict(),
+            **runtime.oauth_manager.get_status(),
+        }
+
+    @app.post("/api/integrations/spotify/disconnect")
+    async def integrations_spotify_disconnect(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        runtime.oauth_manager.cancel_flow("spotify")
+        runtime.spotify_client.clear_token_cache()
+        updated = runtime.settings_store.update(
+            {
+                "spotify_refresh_token": "",
+                "spotify_account_name": "",
+                "spotify_product_tier": "",
+            }
+        )
+        await runtime.phone_hub.publish_local_global_config(broadcast=True)
+        pub = updated.public_dict()
+        status_payload = runtime.oauth_manager.get_status()
+        await runtime.broadcast_ui({"type": "settings", "settings": pub})
+        await runtime.broadcast_ui({"type": "integrations_status", **status_payload})
+        return {
+            "ok": True,
+            "message": "Disconnected Spotify.",
+            "settings": pub,
+            **status_payload,
+        }
 
     @app.delete("/ui/audit")
     async def ui_clear_audit(request: Request) -> dict[str, Any]:

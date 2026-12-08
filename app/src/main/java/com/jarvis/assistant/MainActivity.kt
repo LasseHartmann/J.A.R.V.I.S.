@@ -1,5 +1,6 @@
 package com.jarvis.assistant
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -32,6 +33,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        handleOAuthIntent(intent)
 
         setContent {
             val settings by viewModel.settings.collectAsState()
@@ -52,6 +54,8 @@ class MainActivity : ComponentActivity() {
             val updateCheckUi by viewModel.updateCheckUi.collectAsState()
             val meshTokenUsage by viewModel.meshTokenUsage.collectAsState()
             val isHyperIslandPrimary by viewModel.isHyperIslandPrimary.collectAsState()
+            val integrationsStatusMessage by viewModel.integrationsStatusMessage.collectAsState()
+            val oauthInProgress by viewModel.oauthInProgress.collectAsState()
 
             StarkTheme(finish = settings.hudColorTheme) {
                 Scaffold(
@@ -78,6 +82,8 @@ class MainActivity : ComponentActivity() {
                         updateCheckUi = updateCheckUi,
                         meshTokenUsage = meshTokenUsage,
                         isHyperIslandPrimary = isHyperIslandPrimary,
+                        integrationsStatusMessage = integrationsStatusMessage,
+                        oauthInProgress = oauthInProgress,
                         onUpdateSettings = viewModel::updateSettings,
                         onSetJarvisEnabled = viewModel::setJarvisEnabled,
                         onChangeCurrency = viewModel::setCostCurrency,
@@ -105,6 +111,13 @@ class MainActivity : ComponentActivity() {
                         onToggleNotePin = viewModel::toggleNotePin,
                         onDeleteNote = viewModel::deleteNote,
                         onOpenNoteFloatingWindow = viewModel::openNoteFloatingWindow,
+                        onExportNoteToKeep = viewModel::exportNoteToGoogleKeep,
+                        onConnectGoogleWorkspace = viewModel::connectGoogleWorkspace,
+                        onDisconnectGoogleWorkspace = viewModel::disconnectGoogleWorkspace,
+                        onSyncGoogleDriveNotes = viewModel::syncGoogleDriveNotesNow,
+                        onConnectSpotify = viewModel::connectSpotify,
+                        onDisconnectSpotify = viewModel::disconnectSpotify,
+                        onClearIntegrationsStatus = viewModel::clearIntegrationsStatus,
                         onDeleteProtocol = viewModel::deleteProtocol,
                         onCancelReminder = viewModel::cancelReminder,
                         onClearAuditLogs = viewModel::clearAuditLogs,
@@ -113,6 +126,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOAuthIntent(intent)
+    }
+
+    private fun handleOAuthIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        (application as? JarvisApplication)?.container?.oauthLoopbackManager?.deliverDeepLinkCallback(uri)
     }
 
     override fun onResume() {

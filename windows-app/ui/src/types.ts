@@ -204,11 +204,56 @@ export interface JarvisSettings {
   alexa_webhook_url: string;
   notes_auto_show_window?: boolean;
   notes_mirror_dir?: string;
+  google_client_id?: string;
+  google_client_secret?: string;
+  google_refresh_token?: string;
+  google_account_email?: string;
+  google_notes_drive_sync_enabled?: boolean;
+  google_workspace_enterprise_keep?: boolean;
+  spotify_client_id?: string;
+  spotify_refresh_token?: string;
+  spotify_account_name?: string;
+  spotify_product_tier?: string;
   has_gemini_key: boolean;
   has_open_ai_key?: boolean;
   has_home_assistant: boolean;
   has_alexa: boolean;
+  has_google_client_secret?: boolean;
+  has_google_refresh_token?: boolean;
+  is_google_workspace_connected?: boolean;
+  has_spotify_refresh_token?: boolean;
+  is_spotify_connected?: boolean;
   enrolled_voiceprint_count: number;
+}
+
+export interface GoogleIntegrationStatus {
+  connected: boolean;
+  email: string;
+  has_client_id: boolean;
+  has_client_secret: boolean;
+  notes_drive_sync_enabled: boolean;
+  enterprise_keep_enabled: boolean;
+  in_progress: boolean;
+  status: string;
+  last_message: string;
+  updated_at_ms?: number;
+}
+
+export interface SpotifyIntegrationStatus {
+  connected: boolean;
+  account_name: string;
+  product_tier: string;
+  has_client_id: boolean;
+  redirect_uri: string;
+  in_progress: boolean;
+  status: string;
+  last_message: string;
+  updated_at_ms?: number;
+}
+
+export interface IntegrationsStatusPayload {
+  google: GoogleIntegrationStatus;
+  spotify: SpotifyIntegrationStatus;
 }
 
 export interface AboutInfo {

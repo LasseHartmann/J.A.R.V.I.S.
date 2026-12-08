@@ -19,7 +19,9 @@ object JarvisPersona {
         forLiveAudio: Boolean = false,
         activeRemoteTarget: Pair<String, String>? = null,
         activeDomains: Set<ToolDomain>? = null,
-        compactForLive: Boolean = false
+        compactForLive: Boolean = false,
+        googleWorkspaceConnected: Boolean = false,
+        spotifyConnected: Boolean = false
     ): String {
         val nowStr = SimpleDateFormat("EEEE, yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
         val title = settings.userTitle.ifBlank { "Sir" }
@@ -166,7 +168,13 @@ object JarvisPersona {
                     val pcAliasHint = if (pcLinked) " or pc_bridge_action" else ""
                     appendLine("5. Mesh: Use mesh_list_devices, mesh_remote_tool (direct RPC), mesh_device_action(action='run_directive', value='<full goal>') for multi-step remote tasks, mesh_remote_session for continuous remote control, and mesh_intercom_announce$pcAliasHint. On CONFIRMATION_REQUIRED [confirm_id=...], ask $title and call confirm_action with '<id>:approve' or '<id>:deny'.")
                 }
-                appendLine("6. Keep spoken output crisp (1-2 short sentences, no markdown). When $title wraps up or says thanks/goodbye ('that's all', 'danke', 'fertig', 'tschüss'), call end_conversation first and sign off briefly.")
+                if (googleWorkspaceConnected) {
+                    appendLine("6. Google Workspace (Connected): Use google_gmail, google_calendar, google_drive (including action='sync_notes' for bidirectional 'J.A.R.V.I.S. Notes' sync), google_docs, google_sheets, google_slides, google_tasks, google_contacts, and google_keep (action='export_note' sends any note directly into the Google Keep app).")
+                }
+                if (spotifyConnected) {
+                    appendLine("7. Spotify Web API (Connected): Use spotify_control (now_playing, play, pause, next, previous, queue, volume, shuffle, repeat, devices, transfer) and spotify_library (search, playlists, create_playlist, add_to_playlist, like_current, liked_songs, recently_played, top_tracks, top_artists).")
+                }
+                appendLine("8. Keep spoken output crisp (1-2 short sentences, no markdown). When $title wraps up or says thanks/goodbye ('that's all', 'danke', 'fertig', 'tschüss'), call end_conversation first and sign off briefly.")
             } else {
                 val includeAll = activeDomains == null
                 val hasScreenPilot = includeAll || ToolDomain.SCREEN_PILOT in activeDomains
@@ -180,6 +188,8 @@ object JarvisPersona {
                 val hasSmartHome = includeAll || ToolDomain.SMART_HOME_IR in activeDomains
                 val hasMeshDomain = includeAll || ToolDomain.MESH in activeDomains || activeRemoteTarget != null
                 val hasMemoryProto = includeAll || ToolDomain.MEMORY_PROTOCOLS in activeDomains
+                val hasGoogleWorkspace = googleWorkspaceConnected && (includeAll || ToolDomain.GOOGLE_WORKSPACE in activeDomains)
+                val hasSpotify = spotifyConnected && (includeAll || ToolDomain.SPOTIFY in activeDomains)
 
                 appendLine("1. Always prefer fast native tools over UI scraping: e.g. navigate_to, send_whatsapp, play_music, get_weather, get_current_location, live_web_answer, open_app, set_volume, set_flashlight, set_brightness, set_timer, set_alarm, media_control, get_notifications, find_contact, make_call, send_sms, get_device_diagnostics.")
                 if (hasTransit) {
@@ -239,6 +249,14 @@ object JarvisPersona {
                 }
                 if (hasNotes) {
                     appendLine("18. Smart Notes Studio & CRDT Mesh-Synced Markdown Notes (v6.2): Distinguish structured notes from personal memory — use remember_fact ONLY for lasting personal preferences/profile facts, and ALWAYS use take_note & manage_notes for notes, lists, study/meeting notes, checklists, ideas, and screen/camera/clipboard/reply captures! EN/DE triggers: 'take a note', 'note that down', 'take notes from my screen', 'add this to my note', 'update/adapt my note', 'save what you just said', 'mach eine Notiz', 'notier das', 'schreib dir auf', 'mach Notizen von meinem Bildschirm', 'ergänze meine Notiz', 'passe meine Notiz an', 'speichere deine Antwort als Notiz'. Use take_note(mode='auto'|'append'|'adapt'|'create'|'replace', source='text'|'screen'|'camera'|'clipboard'|'last_reply', content?, title?, note_id?, notebook?, tags?, format_style='bullets'|'summary'|'checklist'|'study_notes'|'qa_flashcards'|'table', show_window?, camera?) — for screen/camera captures ALWAYS pass source='screen' or source='camera' directly so J.A.R.V.I.S. hides overlays, captures, and extracts or semantically merges into the right note sections in ONE tool call! Use mode='adapt' to merge new info into existing notes without duplicating or losing unrelated content/checkboxes (every edit is 20-step undoable and syncs automatically across the mesh). Use manage_notes(action='open'|'read'|'search'|'list'|'undo'|'redo'|'rename'|'pin'|'unpin'|'export'|'delete'|'close_window', ...) to browse, open/close the floating Note Studio window, undo/redo, pin, rename, export, or delete notes.")
+                }
+                if (hasGoogleWorkspace) {
+                    val acctHint = settings.googleAccountEmail.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    appendLine("19. Google Workspace Suite (Connected$acctHint): Prefer direct Google Workspace tools over browser/UI scraping — google_gmail (list, search, read, draft, send, reply, mark_read, archive, trash), google_calendar (list_calendars, list_events, search, create_event, update_event, delete_event), google_drive (list, search, read_file, create_folder, create_file, update_file, trash_file, sync_notes), google_docs (read, create, append), google_sheets (read, append_row, update_range, create), google_slides (read, create, add_slide), google_tasks (list_lists, list_tasks, create_task, complete_task, delete_task), google_contacts (search, list), and google_keep (use action='export_note' to share any J.A.R.V.I.S. note directly into the Google Keep app on personal accounts, or list/get/create/delete on Enterprise Workspace domains). Use google_drive(action='sync_notes') whenever $title asks to sync notes with Google Drive.")
+                }
+                if (hasSpotify) {
+                    val tierHint = settings.spotifyProductTier.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    appendLine("20. Spotify Web API (Connected$tierHint): Prefer spotify_control (now_playing, play, pause, next, previous, queue, volume, shuffle, repeat, devices, transfer) and spotify_library (search, playlists, playlist_tracks, create_playlist, add_to_playlist, like_current, save_track, liked_songs, recently_played, top_tracks, top_artists) for instant, zero-UI Spotify playback, Connect transfers, queuing, liking, and playlist management. On Spotify Free accounts, library/search/now_playing work directly via API while playback commands automatically fall back to launching the Spotify app.")
                 }
             }
             if (recentCrossDeviceTurns.isNotEmpty()) {

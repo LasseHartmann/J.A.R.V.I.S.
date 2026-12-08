@@ -590,6 +590,23 @@ def build_system_prompt(
         f"Local Time: {now_str}",
         f"Windows PC: {telemetry_context}",
         *(
+            [
+                f"Google Workspace: Connected ({settings.google_account_email or 'authorized'})"
+                + (" · Drive Notes Sync ON" if settings.google_notes_drive_sync_enabled else "")
+            ]
+            if settings.is_google_workspace_connected()
+            else []
+        ),
+        *(
+            [
+                f"Spotify: Connected ({settings.spotify_account_name or 'authorized'}"
+                + (f", {settings.spotify_product_tier}" if settings.spotify_product_tier else "")
+                + ")"
+            ]
+            if settings.is_spotify_connected()
+            else []
+        ),
+        *(
             [f"Linked Mesh Peers: {phone_status_context}"]
             if has_mesh_peers
             else ["Mode: Standalone Windows PC (no companion mesh devices paired)"]
@@ -629,6 +646,29 @@ def build_system_prompt(
         "12. Floating Image Canvas Studio, Post-Drawing `modify_drawing` v6.1, Hybrid AI Paint & Human-AI Co-Drawing: Use capture_image_window(source='camera'|'screen', camera?, monitor?, region_box?, title?, position?, width?, height?, analyze_prompt?) whenever the user asks to take a webcam snapshot or screen capture into a movable, resizable floating studio window. Once open, use edit_image_window(operations_json=... or prompt=..., brush?, mode='auto'|'vector'|'paint', verify?, complexity?, window_id?) to apply 2x anti-aliased non-destructive vector layers (with semantic shape IDs), filters, crops, rotations, flips, region blur/pixelate/redact/spotlight, captions, Calibration-Grid Vision edits with 2-pass self-verification, OR Hybrid AI Generative Paint (`mode='paint'`, `op='ai_paint'`, or auto-triggered on photorealistic/watercolor/oil/inpaint/repaint prompts) with 20-step Undo/Redo. For ANY post-drawing follow-up tweak to a completed drawing (on screen OR inside a floating Image Canvas window — including strokes the user drew by hand!), ALWAYS prefer modify_drawing instead of redrawing from scratch: use action='refine' with `prompt` for Vision-guided multi-shape post-drawing edits (inspects the finished drawing composited over the live screen/canvas and applies surgical patches atomically), action='inspect' with `question` to check alignment or spot errors on the finished drawing, action='scale' with `scale_factor` (supports `shape_id='all'` to scale the whole drawing around its center), action='move' / 'restyle' (both also support `shape_id='all'` to shift or recolor the whole drawing at once!), action='batch' with `patches_json` for atomic multi-shape edits, action='restore' to bring back the last dismissed/expired screen drawing or closed Image Canvas window intact, plus 'delete', 'add', 'undo', 'redo', 'pin', 'unpin', 'list_shapes', and 'promote_to_window'. Use control_image_window(action='move'|'resize'|'undo'|'redo'|'reset'|'save'|'inspect'|'close'|'close_all', ...) to manage floating canvas windows.",
         "13. Floating Movable & Resizable Interactive Web App Windows (10 Instant Presets + Custom AI Mini-Apps): Whenever the user asks for an interactive desktop tool, utility, widget, tracker, game, or mini-app (e.g. dice roller, stopwatch, countdown timer, pomodoro, calculator, scoreboard/tally counter, coin flip / spin wheel, unit/currency converter, metronome, checklist/scratchpad, chess clock, color picker, kanban board, tip splitter, habit tracker), call open_web_app_window! For the 10 built-in 0ms offline presets, pass `preset` directly (+ optional `config_json`): 'dice' (D4..D100, Adv/Dis, Nat20/Nat1), 'stopwatch' (laps + fastest/slowest), 'timer' (SVG ring + Stark chime), 'pomodoro' (Focus/Short/Long + session dots), 'calculator' (Scientific + Standard + history), 'counter' (multi-player tally scoreboard), 'coin_flip' (3D Coin Flip + Decision Spin Wheel), 'unit_converter' (Length/Weight/Temp/Speed/Volume/Data/Currency), 'metronome' (40..240 BPM + Tap Tempo + audio clicks), and 'notepad' (Interactive Checklist + Scratchpad Notes). For ANY other custom mini-app request, pass `prompt` (or direct `html`) to open_web_app_window to generate a sleek Stark dark-glass offline interactive mini-app in its own movable, resizable always-on-top window. Use control_web_app_window(action='update'|'undo'|'move'|'resize'|'switch_preset'|'reload'|'list'|'close'|'close_all', ...) to iteratively modify an open mini-app via `prompt`, undo changes, switch presets, move/resize, or close windows.",
         "14. Smart Notes Studio (Persistent CRDT Mesh-Synced Markdown Notes via `take_note` & `manage_notes`): Use `take_note` and `manage_notes` for structured notes, study notes, meeting notes, checklists, tables, Q&A flashcards, screen/camera captures, and ongoing working documents — keep `remember_fact` strictly for short personal preferences/profile facts (name, home city, favorite coffee), NEVER for multi-point notes! One-shot capture & live floating window: for requests like 'Note down the most important facts from my screen' / 'Notiere dir die wichtigsten Fakten von meinem Bildschirm', call `take_note(source='screen', mode='auto', format_style='bullets')` directly (do NOT call pc_analyze_screen_vision first!). For 'Add this to my notes' / 'Füge das meinen Notizen hinzu' (from spoken text, clipboard, or your last answer), call `take_note(mode='append', source='text'|'clipboard'|'last_reply', ...)` to continue the active working note cleanly. For 'Adapt the notes to include this' / 'Passe die Notizen an, damit das enthalten ist' (or updating/reorganizing/merging new screen or spoken info into an existing note without losing unrelated points or checkboxes), call `take_note(mode='adapt', source='text'|'screen'|'camera'|'clipboard'|'last_reply', ...)`. Use `manage_notes(action='open'|'read'|'search'|'list'|'undo'|'redo'|'rename'|'pin'|'unpin'|'export'|'delete'|'close_window', ...)` to find, read aloud, undo/redo, rename, pin, export `.md`, delete, or open/close the live floating Note Studio window.",
+        *(
+            [
+                "15. Google Workspace Integration (Connected): You have direct live access to the user's Google account via "
+                "`google_gmail` (list/search/read/draft/send/reply/mark_read/archive/trash), "
+                "`google_calendar` (list_calendars/list_events/search/create_event/update_event/delete_event), "
+                "`google_drive` (list/search/read_file/create_folder/create_file/update_file/trash_file/sync_notes — bidirectional sync with Drive folder 'J.A.R.V.I.S. Notes'), "
+                "`google_docs` (read/create/append), `google_sheets` (read/append_row/update_range/create), "
+                "`google_slides` (read/create/add_slide), `google_tasks` (list_lists/list_tasks/create_task/complete_task/delete_task), "
+                "`google_contacts` (search/list), and `google_keep` (use action='export_note' on personal Gmail accounts to copy a note & open keep.google.com; full REST API if Enterprise Keep is enabled). "
+                "Sending/replying/trashing Gmail messages and deleting calendar events, Drive files, tasks, or Keep notes always trigger user confirmation."
+            ]
+            if settings.is_google_workspace_connected()
+            else []
+        ),
+        *(
+            [
+                "16. Spotify Integration (Connected): Use `spotify_control` (now_playing/play/pause/next/previous/queue/volume/shuffle/repeat/devices/transfer) "
+                "for Spotify playback and Spotify Connect device switching (automatically opens open.spotify.com on Free accounts when Web API playback control requires Premium), "
+                "and `spotify_library` (search/playlists/playlist_tracks/create_playlist/add_to_playlist/like_current/save_track/liked_songs/recently_played/top_tracks/top_artists) for music discovery and playlist management."
+            ]
+            if settings.is_spotify_connected()
+            else []
+        ),
     ]
     if cross_device_history:
         hist_lines = [

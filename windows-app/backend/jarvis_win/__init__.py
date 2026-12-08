@@ -1,7 +1,7 @@
 """J.A.R.V.I.S. for Windows — Local AI Core & Unified N-Device Mesh Sidecar."""
 
-__version__ = "6.3.0"
-APP_BUILD = 43
+__version__ = "6.7.0"
+APP_BUILD = 47
 BUILD_NUMBER = APP_BUILD
 APP_NAME = "J.A.R.V.I.S."
 APP_ACRONYM = "Just A Really Versatile Intelligent System"

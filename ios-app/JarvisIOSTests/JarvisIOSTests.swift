@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.3.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.3.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.3.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5336,9 +5336,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(enabledAfterOn)
         XCTAssertTrue(keychain.loadSettings().jarvisEnabled)
 
-        // 4. Semver & MeshDeviceRecord default appVersion 6.3.0
+        // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.3.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5688,10 +5688,291 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(canvasPrompt.contains("NEVER emit delay_ms"))
         XCTAssertTrue(canvasPrompt.contains("OMIT redundant default"))
 
-        // 5. Version 6.3.0 (Build 43) semver & MeshDeviceRecord default
+        // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.3.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
+    }
+
+    // MARK: - v6.7.0 (Build 47) Google Workspace + Drive Notes Sync + Spotify PKCE Tests
+
+    func testV670PkceOAuthScopesRedirectAndCallbackVerification() throws {
+        // 1. RFC 7636 PKCE verifier bounds & S256 Appendix B known-answer vector
+        let verifier = PKCEHelper.generateCodeVerifier()
+        XCTAssertGreaterThanOrEqual(verifier.count, 43)
+        XCTAssertLessThanOrEqual(verifier.count, 128)
+        XCTAssertFalse(verifier.contains("+"))
+        XCTAssertFalse(verifier.contains("/"))
+        XCTAssertFalse(verifier.contains("="))
+
+        let rfcVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        XCTAssertEqual(
+            PKCEHelper.computeS256Challenge(rfcVerifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        )
+
+        // 2. Google redirect URI auto-derivation (iOS native client vs custom-scheme Desktop/Web client)
+        let iosRedirect = PKCEHelper.resolveGoogleRedirect(
+            clientId: "123456789-abcdef.apps.googleusercontent.com",
+            hasClientSecret: false
+        )
+        XCTAssertEqual(iosRedirect.callbackScheme, "com.googleusercontent.apps.123456789-abcdef")
+        XCTAssertEqual(iosRedirect.redirectUri, "com.googleusercontent.apps.123456789-abcdef:/oauth2redirect")
+
+        let customRedirect = PKCEHelper.resolveGoogleRedirect(
+            clientId: "123456789-abcdef.apps.googleusercontent.com",
+            hasClientSecret: true
+        )
+        XCTAssertEqual(customRedirect.callbackScheme, "jarvis")
+        XCTAssertEqual(customRedirect.redirectUri, "jarvis://oauth/google")
+
+        // 3. Google personal free scopes vs Enterprise Keep scope gating
+        let personalScopes = OAuthManager.googleScopes(includeEnterpriseKeep: false)
+        XCTAssertTrue(personalScopes.contains("https://www.googleapis.com/auth/gmail.modify"))
+        XCTAssertTrue(personalScopes.contains("https://www.googleapis.com/auth/drive"))
+        XCTAssertTrue(personalScopes.contains("https://www.googleapis.com/auth/calendar"))
+        XCTAssertFalse(personalScopes.contains("https://www.googleapis.com/auth/keep"))
+
+        let enterpriseScopes = OAuthManager.googleScopes(includeEnterpriseKeep: true)
+        XCTAssertTrue(enterpriseScopes.contains("https://www.googleapis.com/auth/keep"))
+
+        // 4. Spotify PKCE authorize URL & OAuth callback state verification
+        let state = PKCEHelper.generateState()
+        let spotifyUrl = try XCTUnwrap(
+            OAuthManager.buildSpotifyAuthorizeURL(
+                clientId: "sp_test_client_123",
+                codeChallenge: PKCEHelper.computeS256Challenge(verifier),
+                state: state
+            )
+        )
+        XCTAssertTrue(spotifyUrl.absoluteString.contains("code_challenge_method=S256"))
+        XCTAssertTrue(spotifyUrl.absoluteString.contains("user-modify-playback-state"))
+        XCTAssertEqual(OAuthManager.spotifyRedirectUri, "jarvis://oauth/spotify")
+
+        let goodCb = try XCTUnwrap(URL(string: "jarvis://oauth/spotify?code=auth_code_99&state=\(state)"))
+        XCTAssertEqual(try OAuthManager.extractAuthorizationCode(from: goodCb, expectedState: state), "auth_code_99")
+
+        let badStateCb = try XCTUnwrap(URL(string: "jarvis://oauth/spotify?code=auth_code_99&state=wrong_state"))
+        XCTAssertThrowsError(try OAuthManager.extractAuthorizationCode(from: badStateCb, expectedState: state))
+    }
+
+    func testV670GoogleDriveNotesMarkdownFrontmatterRoundtripAndParsing() {
+        let original = JarvisNote(
+            noteId: "note_sync_42",
+            title: "Project \"Atlas\" Roadmap",
+            notebook: "Engineering",
+            tags: ["roadmap", "v6.7"],
+            contentMd: "## Milestones\n- [ ] Ship Google Workspace\n- [x] Ship Spotify PKCE",
+            pinned: true,
+            archived: false,
+            deleted: false,
+            sourceContext: "voice",
+            createdAtMs: 1_764_900_000_000,
+            updatedAtMs: 1_764_900_123_456
+        )
+
+        let serialized = GoogleDriveNotesSync.serializeNoteToMarkdown(original)
+        XCTAssertTrue(serialized.hasPrefix("---\n"))
+        XCTAssertTrue(serialized.contains("note_id: note_sync_42"))
+        XCTAssertTrue(serialized.contains("notebook: \"Engineering\""))
+        XCTAssertTrue(serialized.contains("pinned: true"))
+        XCTAssertTrue(serialized.contains("updated_at_ms: 1764900123456"))
+
+        let parsed = GoogleDriveNotesSync.parseMarkdownNote(serialized)
+        XCTAssertEqual(parsed.noteId, "note_sync_42")
+        XCTAssertEqual(parsed.title, "Project \"Atlas\" Roadmap")
+        XCTAssertEqual(parsed.notebook, "Engineering")
+        XCTAssertEqual(parsed.tags, ["roadmap", "v6.7"])
+        XCTAssertTrue(parsed.pinned)
+        XCTAssertEqual(parsed.updatedAtMs, 1_764_900_123_456)
+        XCTAssertEqual(parsed.contentMd, original.contentMd)
+
+        // Plain Markdown / Google Doc export without frontmatter
+        let plainDoc = GoogleDriveNotesSync.parseMarkdownNote(
+            "# Grocery Run\n- Apples\n- Oats",
+            fallbackNoteId: "gdrive_abc123",
+            fallbackTitle: "Grocery Run",
+            fallbackUpdatedAtMs: 1_764_950_000_000
+        )
+        XCTAssertEqual(plainDoc.noteId, "gdrive_abc123")
+        XCTAssertEqual(plainDoc.title, "Grocery Run")
+        XCTAssertEqual(plainDoc.notebook, "Inbox")
+        XCTAssertEqual(plainDoc.updatedAtMs, 1_764_950_000_000)
+        XCTAssertTrue(plainDoc.contentMd.contains("- Apples"))
+
+        // Filename sanitization
+        XCTAssertEqual(
+            GoogleDriveNotesSync.sanitizeDriveFilename(title: "Q4 / Plan: Draft*", noteId: "note_1"),
+            "Q4 Plan Draft.md"
+        )
+    }
+
+    func testV670MeshConfigWireKeysDynamicToolGatingSafetyAndPersona() async throws {
+        // 1. Backward-compatible JarvisSettings decode missing v6.7.0 keys
+        let legacyJson = Data("{\"userTitle\":\"Chief\"}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertEqual(decodedLegacy.googleClientId, "")
+        XCTAssertEqual(decodedLegacy.googleAccountEmail, "")
+        XCTAssertTrue(decodedLegacy.googleNotesDriveSyncEnabled)
+        XCTAssertFalse(decodedLegacy.googleWorkspaceEnterpriseKeep)
+        XCTAssertEqual(decodedLegacy.spotifyClientId, "")
+        XCTAssertEqual(decodedLegacy.spotifyAccountName, "")
+        XCTAssertEqual(decodedLegacy.spotifyProductTier, "")
+
+        // 2. Exact 10 wire keys in encrypted mesh_global_config roundtrip & PcLinkClient apply
+        let suiteA = "com.jarvis.tests.v670a.\(UUID().uuidString)"
+        let suiteB = "com.jarvis.tests.v670b.\(UUID().uuidString)"
+        let udA = try XCTUnwrap(UserDefaults(suiteName: suiteA))
+        let udB = try XCTUnwrap(UserDefaults(suiteName: suiteB))
+        defer {
+            udA.removePersistentDomain(forName: suiteA)
+            udB.removePersistentDomain(forName: suiteB)
+        }
+        let kcA = KeychainStore(defaults: udA, serviceName: "com.jarvis.tests.v670svca.\(UUID().uuidString)")
+        let kcB = KeychainStore(defaults: udB, serviceName: "com.jarvis.tests.v670svcb.\(UUID().uuidString)")
+        let meshSecret = KeychainStore.randomBase64Url(byteCount: 32)
+
+        kcA.setSecret(.googleClientSecret, value: "g_sec_xyz")
+        kcA.setSecret(.googleRefreshToken, value: "g_ref_xyz")
+        kcA.setSecret(.spotifyRefreshToken, value: "sp_ref_xyz")
+        var settingsA = JarvisSettings()
+        settingsA.googleClientId = "gid_123.apps.googleusercontent.com"
+        settingsA.googleAccountEmail = "user@example.com"
+        settingsA.googleNotesDriveSyncEnabled = false
+        settingsA.googleWorkspaceEnterpriseKeep = true
+        settingsA.spotifyClientId = "sp_cid_456"
+        settingsA.spotifyAccountName = "AudioListener"
+        settingsA.spotifyProductTier = "premium"
+
+        let plaintext = CryptoBootstrap.buildGlobalConfigPlaintext(settings: settingsA, keychain: kcA)
+        XCTAssertEqual(plaintext["google_client_id"] as? String, "gid_123.apps.googleusercontent.com")
+        XCTAssertEqual(plaintext["google_client_secret"] as? String, "g_sec_xyz")
+        XCTAssertEqual(plaintext["google_refresh_token"] as? String, "g_ref_xyz")
+        XCTAssertEqual(plaintext["google_account_email"] as? String, "user@example.com")
+        XCTAssertEqual(plaintext["google_notes_drive_sync_enabled"] as? Bool, false)
+        XCTAssertEqual(plaintext["google_workspace_enterprise_keep"] as? Bool, true)
+        XCTAssertEqual(plaintext["spotify_client_id"] as? String, "sp_cid_456")
+        XCTAssertEqual(plaintext["spotify_refresh_token"] as? String, "sp_ref_xyz")
+        XCTAssertEqual(plaintext["spotify_account_name"] as? String, "AudioListener")
+        XCTAssertEqual(plaintext["spotify_product_tier"] as? String, "premium")
+
+        let enc = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: meshSecret,
+            settings: settingsA,
+            keychain: kcA,
+            updatedAtMs: 9_000
+        )
+        kcB.setSecret(.meshSecret, value: meshSecret)
+        let tmpStore = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v670_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpStore) }
+        let storeB = JarvisStore(fileURL: tmpStore)
+        let linkB = PcLinkClient(keychain: kcB, store: storeB, soundFX: StarkSoundEffects { false })
+        linkB.applyRemoteGlobalConfig(enc)
+
+        let syncedB = kcB.loadSettings()
+        XCTAssertEqual(syncedB.googleClientId, "gid_123.apps.googleusercontent.com")
+        XCTAssertEqual(syncedB.googleAccountEmail, "user@example.com")
+        XCTAssertFalse(syncedB.googleNotesDriveSyncEnabled)
+        XCTAssertTrue(syncedB.googleWorkspaceEnterpriseKeep)
+        XCTAssertEqual(syncedB.spotifyClientId, "sp_cid_456")
+        XCTAssertEqual(syncedB.spotifyAccountName, "AudioListener")
+        XCTAssertEqual(syncedB.spotifyProductTier, "premium")
+        XCTAssertEqual(kcB.getSecret(.googleClientSecret), "g_sec_xyz")
+        XCTAssertEqual(kcB.getSecret(.googleRefreshToken), "g_ref_xyz")
+        XCTAssertEqual(kcB.getSecret(.spotifyRefreshToken), "sp_ref_xyz")
+
+        // 3. Dynamic ToolRegistry gating for all 11 tools
+        let overlayStore = await VisualOverlayStore()
+        let tools = await JarvisOrchestrator.makeDefaultTools(overlayStore: overlayStore, store: storeB)
+        let suiteReg = "com.jarvis.tests.v670reg.\(UUID().uuidString)"
+        let udReg = try XCTUnwrap(UserDefaults(suiteName: suiteReg))
+        defer { udReg.removePersistentDomain(forName: suiteReg) }
+        let kcReg = KeychainStore(defaults: udReg, serviceName: "com.jarvis.tests.v670regsvc.\(UUID().uuidString)")
+        let registry = ToolRegistry(list: tools, keychain: kcReg) { kcReg.loadSettings() }
+
+        let disconnectedNames = Set(registry.activeSpecs().map(\.name))
+        XCTAssertFalse(disconnectedNames.contains("google_gmail"))
+        XCTAssertFalse(disconnectedNames.contains("google_keep"))
+        XCTAssertFalse(disconnectedNames.contains("spotify_control"))
+        XCTAssertFalse(disconnectedNames.contains("spotify_library"))
+
+        _ = kcReg.updateSettings { $0.googleClientId = "gid_live" }
+        kcReg.setSecret(.googleRefreshToken, value: "g_tok")
+        let googleNames = Set(registry.activeSpecs().map(\.name))
+        for expected in ["google_gmail", "google_calendar", "google_drive", "google_docs", "google_sheets", "google_slides", "google_tasks", "google_contacts", "google_keep"] {
+            XCTAssertTrue(googleNames.contains(expected), "Missing gated Google tool: \(expected)")
+        }
+        XCTAssertFalse(googleNames.contains("spotify_control"))
+
+        _ = kcReg.updateSettings { $0.spotifyClientId = "sp_live" }
+        kcReg.setSecret(.spotifyRefreshToken, value: "sp_tok")
+        let allConnectedNames = Set(registry.activeSpecs().map(\.name))
+        XCTAssertTrue(allConnectedNames.contains("spotify_control"))
+        XCTAssertTrue(allConnectedNames.contains("spotify_library"))
+
+        // 4. Per-action dynamic safety confirmation dispatch via existential `any JarvisTool`
+        let gmailTool = try XCTUnwrap(registry.tool(named: "google_gmail"))
+        XCTAssertFalse(gmailTool.requiresConfirmation(args: ["action": "list"], safetyMode: .balanced).0)
+        XCTAssertTrue(gmailTool.requiresConfirmation(args: ["action": "send", "to": "a@b.com"], safetyMode: .balanced).0)
+        XCTAssertTrue(gmailTool.requiresConfirmation(args: ["action": "reply", "message_id": "m1"], safetyMode: .balanced).0)
+        XCTAssertTrue(gmailTool.requiresConfirmation(args: ["action": "trash", "message_id": "m1"], safetyMode: .balanced).0)
+        XCTAssertFalse(gmailTool.requiresConfirmation(args: ["action": "send"], safetyMode: .autonomous).0)
+
+        let calTool = try XCTUnwrap(registry.tool(named: "google_calendar"))
+        XCTAssertFalse(calTool.requiresConfirmation(args: ["action": "list_events"], safetyMode: .balanced).0)
+        XCTAssertTrue(calTool.requiresConfirmation(args: ["action": "delete_event", "event_id": "e1"], safetyMode: .balanced).0)
+
+        let driveTool = try XCTUnwrap(registry.tool(named: "google_drive"))
+        XCTAssertFalse(driveTool.requiresConfirmation(args: ["action": "sync_notes"], safetyMode: .balanced).0)
+        XCTAssertTrue(driveTool.requiresConfirmation(args: ["action": "trash_file", "file_id": "f1"], safetyMode: .balanced).0)
+
+        let tasksTool = try XCTUnwrap(registry.tool(named: "google_tasks"))
+        XCTAssertFalse(tasksTool.requiresConfirmation(args: ["action": "list_tasks"], safetyMode: .balanced).0)
+        XCTAssertTrue(tasksTool.requiresConfirmation(args: ["action": "delete_task", "task_id": "t1"], safetyMode: .balanced).0)
+
+        let keepTool = try XCTUnwrap(registry.tool(named: "google_keep"))
+        XCTAssertFalse(keepTool.requiresConfirmation(args: ["action": "export_note"], safetyMode: .balanced).0)
+        XCTAssertTrue(keepTool.requiresConfirmation(args: ["action": "delete", "note_id": "notes/1"], safetyMode: .balanced).0)
+
+        // 5. Spotify 403 PREMIUM_REQUIRED detection & deep-link fallback resolution
+        let premResp = HttpApiResponse(
+            status: 403,
+            data: Data("{\"error\":{\"status\":403,\"message\":\"Player command failed: Premium required\",\"reason\":\"PREMIUM_REQUIRED\"}}".utf8)
+        )
+        XCTAssertTrue(SpotifyClient.isPremiumRequired(premResp))
+        let trackUrls = SpotifyClient.resolveFallbackUrls(uri: "spotify:track:4cOdK2wGLETKBW3PvgPWqT", query: nil)
+        XCTAssertEqual(trackUrls.native?.absoluteString, "spotify:track:4cOdK2wGLETKBW3PvgPWqT")
+        XCTAssertEqual(trackUrls.web?.absoluteString, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+
+        // 6. Persona doctrine injection & v6.7.0 semver
+        let offPrompt = JarvisPersona.buildSystemPrompt(
+            settings: settingsA,
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            googleConnected: false,
+            spotifyConnected: false
+        )
+        XCTAssertFalse(offPrompt.contains("google_gmail"))
+        XCTAssertFalse(offPrompt.contains("spotify_control"))
+
+        let onPrompt = JarvisPersona.buildSystemPrompt(
+            settings: settingsA,
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            googleConnected: true,
+            spotifyConnected: true
+        )
+        XCTAssertTrue(onPrompt.contains("google_gmail"))
+        XCTAssertTrue(onPrompt.contains("google_drive"))
+        XCTAssertTrue(onPrompt.contains("spotify_control"))
+        XCTAssertTrue(onPrompt.contains("spotify_library"))
+
+        let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.7.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
     }
 }

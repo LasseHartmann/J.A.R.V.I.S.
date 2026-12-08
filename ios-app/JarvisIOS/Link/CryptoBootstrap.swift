@@ -146,7 +146,17 @@ enum CryptoBootstrap {
             "custom_system_notes": settings.customSystemNotes,
             "max_agent_steps": JarvisSettings.clampAgentSteps(settings.maxAgentSteps),
             "cost_currency": settings.costCurrency.rawValue,
-            "notes_auto_show_window": settings.notesAutoShowWindow
+            "notes_auto_show_window": settings.notesAutoShowWindow,
+            "google_client_id": settings.googleClientId,
+            "google_client_secret": keychain.getSecret(.googleClientSecret),
+            "google_refresh_token": keychain.getSecret(.googleRefreshToken),
+            "google_account_email": settings.googleAccountEmail,
+            "google_notes_drive_sync_enabled": settings.googleNotesDriveSyncEnabled,
+            "google_workspace_enterprise_keep": settings.googleWorkspaceEnterpriseKeep,
+            "spotify_client_id": settings.spotifyClientId,
+            "spotify_refresh_token": keychain.getSecret(.spotifyRefreshToken),
+            "spotify_account_name": settings.spotifyAccountName,
+            "spotify_product_tier": settings.spotifyProductTier
         ]
     }
 

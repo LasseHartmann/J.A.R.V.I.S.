@@ -100,6 +100,7 @@ import com.jarvis.assistant.agent.WakeWordModel
 import com.jarvis.assistant.assist.NoteMarkdownBlock
 import com.jarvis.assistant.assist.NotesManager
 import com.jarvis.assistant.device.DeviceTelemetry
+import com.jarvis.assistant.integrations.OAuthLoopbackManager
 import com.jarvis.assistant.tools.ManageNotesTool
 import com.jarvis.assistant.device.DeviceSetupHelper
 import com.jarvis.assistant.device.OemBackgroundKind
@@ -154,6 +155,8 @@ fun JarvisSheetHost(
     registeredToolsCount: Int = 0,
     updateCheckUi: UpdateCheckUiState = UpdateCheckUiState(),
     meshTokenUsage: MeshTokenUsageSummary = MeshTokenUsageSummary(),
+    integrationsStatusMessage: String = "",
+    oauthInProgress: String = "",
     accent: Color,
     onDismiss: () -> Unit,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
@@ -180,6 +183,13 @@ fun JarvisSheetHost(
     onToggleNotePin: (String) -> Unit = {},
     onDeleteNote: (String) -> Unit = {},
     onOpenNoteFloatingWindow: (String) -> Unit = {},
+    onExportNoteToKeep: (String) -> Unit = {},
+    onConnectGoogleWorkspace: () -> Unit = {},
+    onDisconnectGoogleWorkspace: () -> Unit = {},
+    onSyncGoogleDriveNotes: () -> Unit = {},
+    onConnectSpotify: () -> Unit = {},
+    onDisconnectSpotify: () -> Unit = {},
+    onClearIntegrationsStatus: () -> Unit = {},
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
     onClearAuditLogs: () -> Unit
@@ -253,8 +263,16 @@ fun JarvisSheetHost(
                 ActiveSettingsSheet.ECOSYSTEM -> EcosystemSheetContent(
                     settings = settings,
                     pcLinkState = pcLinkState,
+                    integrationsStatusMessage = integrationsStatusMessage,
+                    oauthInProgress = oauthInProgress,
                     accent = accent,
                     onUpdateSettings = onUpdateSettings,
+                    onConnectGoogleWorkspace = onConnectGoogleWorkspace,
+                    onDisconnectGoogleWorkspace = onDisconnectGoogleWorkspace,
+                    onSyncGoogleDriveNotes = onSyncGoogleDriveNotes,
+                    onConnectSpotify = onConnectSpotify,
+                    onDisconnectSpotify = onDisconnectSpotify,
+                    onClearIntegrationsStatus = onClearIntegrationsStatus,
                     onPairPcQr = onPairPcQr,
                     onReconnectPc = onReconnectPc,
                     onDone = onDismiss
@@ -277,6 +295,8 @@ fun JarvisSheetHost(
                     onToggleCheckbox = onToggleNoteCheckbox,
                     onTogglePin = onToggleNotePin,
                     onDeleteNote = onDeleteNote,
+                    onExportToKeep = onExportNoteToKeep,
+                    onSyncDriveNotes = onSyncGoogleDriveNotes,
                     onPopOutWindow = { noteId ->
                         onOpenNoteFloatingWindow(noteId)
                         onDismiss()
@@ -2046,13 +2066,25 @@ private fun MeshAddDeviceQrSheetContent(
 private fun EcosystemSheetContent(
     settings: JarvisSettings,
     pcLinkState: PcLinkState,
+    integrationsStatusMessage: String = "",
+    oauthInProgress: String = "",
     accent: Color,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onConnectGoogleWorkspace: () -> Unit = {},
+    onDisconnectGoogleWorkspace: () -> Unit = {},
+    onSyncGoogleDriveNotes: () -> Unit = {},
+    onConnectSpotify: () -> Unit = {},
+    onDisconnectSpotify: () -> Unit = {},
+    onClearIntegrationsStatus: () -> Unit = {},
     onPairPcQr: (String, Boolean) -> Unit,
     onReconnectPc: () -> Unit,
     onDone: () -> Unit
 ) {
     val context = LocalContext.current
+    var revealGoogleSecret by remember { mutableStateOf(false) }
+    var showGoogleGuide by remember { mutableStateOf(false) }
+    var showSpotifyGuide by remember { mutableStateOf(false) }
+    var copyFeedback by remember { mutableStateOf("") }
     var revealHa by remember { mutableStateOf(false) }
     var revealAlexa by remember { mutableStateOf(false) }
     var revealPc by remember { mutableStateOf(false) }
@@ -2071,13 +2103,341 @@ private fun EcosystemSheetContent(
 
     val hasIrBlaster = remember(context) { DeviceSetupHelper.hasIrBlaster(context) }
     val pcConfigured = settings.pcBridgeUrl.isNotBlank() && settings.pcBridgeToken.isNotBlank()
+    val googleConnected = settings.isGoogleWorkspaceConnected()
+    val spotifyConnected = settings.isSpotifyConnected()
 
     SheetHeading(
         "Ecosystem & integrations",
-        if (hasIrBlaster) "Optional Windows PC link, Amazon Alexa, Home Assistant, and IR hardware."
-        else "Optional Windows PC link, Amazon Alexa, and Home Assistant. Jarvis works fully standalone."
+        if (hasIrBlaster) "Free Google Workspace, Spotify PKCE, Windows PC link, Alexa, Home Assistant, and IR hardware."
+        else "Free Google Workspace, Spotify PKCE, Windows PC link, Alexa, and Home Assistant."
     )
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(14.dp))
+
+    if (integrationsStatusMessage.isNotBlank() || copyFeedback.isNotBlank()) {
+        val bannerText = copyFeedback.ifBlank { integrationsStatusMessage }
+        Surface(
+            color = accent.copy(alpha = 0.14f),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.6.dp, accent.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+            ) {
+                Text(
+                    text = bannerText,
+                    fontSize = 12.5.sp,
+                    color = JarvisPalette.TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        copyFeedback = ""
+                        onClearIntegrationsStatus()
+                    },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                ) {
+                    Text("Dismiss", fontSize = 11.5.sp, color = accent)
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. GOOGLE WORKSPACE (FREE PERSONAL + OPTIONAL ENTERPRISE KEEP)
+    // -------------------------------------------------------------------------
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Google Workspace (Free)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+        Text(
+            text = if (googleConnected) {
+                "CONNECTED · ${settings.googleAccountEmail.ifBlank { "Google" }}"
+            } else {
+                "NOT CONNECTED"
+            },
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (googleConnected) JarvisPalette.Success else JarvisPalette.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = "Full free personal Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks, Contacts & bidirectional Drive Notes Sync. Auto-syncs encrypted across your J.A.R.V.I.S. Mesh.",
+                fontSize = 12.5.sp,
+                color = JarvisPalette.TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            MinimalTextField(
+                value = settings.googleClientId,
+                onValueChange = { v -> onUpdateSettings { it.copy(googleClientId = v) } },
+                label = "Google OAuth Desktop Client ID",
+                placeholder = "1234567890-xxxx.apps.googleusercontent.com"
+            )
+            Spacer(Modifier.height(10.dp))
+            MinimalTextField(
+                value = settings.googleClientSecret,
+                onValueChange = { v -> onUpdateSettings { it.copy(googleClientSecret = v) } },
+                label = "Google Client Secret (Desktop App)",
+                placeholder = "GOCSPX-... (optional for pure PKCE)",
+                secret = !revealGoogleSecret,
+                trailing = {
+                    IconButton(onClick = { revealGoogleSecret = !revealGoogleSecret }) {
+                        Icon(
+                            if (revealGoogleSecret) JarvisIcons.EyeOff else JarvisIcons.Eye,
+                            contentDescription = "Toggle visibility",
+                            tint = JarvisPalette.TextSecondary
+                        )
+                    }
+                }
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onConnectGoogleWorkspace,
+                    enabled = oauthInProgress.isBlank() && settings.googleClientId.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                ) {
+                    Text(
+                        text = when {
+                            oauthInProgress == "google" -> "Authorizing Google..."
+                            googleConnected -> "Reconnect Google"
+                            else -> "Connect Google"
+                        },
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.5.sp
+                    )
+                }
+                if (googleConnected) {
+                    TextButton(onClick = onDisconnectGoogleWorkspace) {
+                        Text("Disconnect", color = JarvisPalette.TextSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            SheetDivider()
+            SheetToggleRow(
+                title = "Google Drive Notes Sync",
+                subtitle = "Bidirectional Markdown & Google Docs sync with 'J.A.R.V.I.S. Notes'",
+                checked = settings.googleNotesDriveSyncEnabled,
+                accent = accent,
+                onCheckedChange = { enabled ->
+                    onUpdateSettings { it.copy(googleNotesDriveSyncEnabled = enabled) }
+                }
+            )
+            if (googleConnected) {
+                OutlinedButton(
+                    onClick = onSyncGoogleDriveNotes,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.8.dp, accent.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth().height(40.dp)
+                ) {
+                    Text("Sync Notes Now", color = accent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            SheetDivider()
+            SheetToggleRow(
+                title = "Enterprise Google Keep API",
+                subtitle = "Workspace Enterprise domains only. Personal @gmail.com accounts use Google Drive sync + 1-tap Keep share.",
+                checked = settings.googleWorkspaceEnterpriseKeep,
+                accent = accent,
+                onCheckedChange = { enabled ->
+                    onUpdateSettings { it.copy(googleWorkspaceEnterpriseKeep = enabled) }
+                }
+            )
+            TextButton(
+                onClick = { showGoogleGuide = !showGoogleGuide },
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (showGoogleGuide) "Hide Free Setup Guide ▲" else "Free Setup Guide ▼",
+                    color = accent,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            if (showGoogleGuide) {
+                Surface(
+                    color = JarvisPalette.Obsidian.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.6.dp, JarvisPalette.HairlineStrong),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(
+                            text = "1. Open Google Cloud Console (free) -> Enable Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks & People APIs.",
+                            fontSize = 11.5.sp,
+                            color = JarvisPalette.TextSecondary
+                        )
+                        Text(
+                            text = "2. Create OAuth 2.0 Client ID -> Application type: Desktop app. Loopback redirect http://127.0.0.1:<port>/oauth/google/callback works automatically with zero redirect config.",
+                            fontSize = 11.5.sp,
+                            color = JarvisPalette.TextSecondary
+                        )
+                        Text(
+                            text = "3. Under OAuth Consent Screen -> Audience, publish to 'In production' (Personal use) so refresh tokens never expire after 7 days.",
+                            fontSize = 11.5.sp,
+                            color = JarvisPalette.TextSecondary
+                        )
+                        Text(
+                            text = "4. Connect once here — J.A.R.V.I.S. syncs your encrypted credentials automatically to all paired Mesh devices.",
+                            fontSize = 11.5.sp,
+                            color = JarvisPalette.TextTertiary
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(18.dp))
+
+    // -------------------------------------------------------------------------
+    // 2. SPOTIFY WEB API (ZERO-SECRET PKCE)
+    // -------------------------------------------------------------------------
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Spotify Web API (PKCE)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
+        val tierBadge = settings.spotifyProductTier.trim().uppercase().takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+        Text(
+            text = if (spotifyConnected) {
+                "CONNECTED · ${settings.spotifyAccountName.ifBlank { "Spotify" }}$tierBadge"
+            } else {
+                "NOT CONNECTED"
+            },
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (spotifyConnected) JarvisPalette.Success else JarvisPalette.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+    SheetGroupBox {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = "Zero-secret PKCE OAuth for instant playback, Connect device transfers, queue, playlists & liked songs. Free accounts get full library/search + instant native app playback fallback.",
+                fontSize = 12.5.sp,
+                color = JarvisPalette.TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            MinimalTextField(
+                value = settings.spotifyClientId,
+                onValueChange = { v -> onUpdateSettings { it.copy(spotifyClientId = v) } },
+                label = "Spotify App Client ID (no secret needed)",
+                placeholder = "Paste Client ID from developer.spotify.com"
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = onConnectSpotify,
+                    enabled = oauthInProgress.isBlank() && settings.spotifyClientId.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0A0C)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                ) {
+                    Text(
+                        text = when {
+                            oauthInProgress == "spotify" -> "Authorizing Spotify..."
+                            spotifyConnected -> "Reconnect Spotify"
+                            else -> "Connect Spotify"
+                        },
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.5.sp
+                    )
+                }
+                if (spotifyConnected) {
+                    TextButton(onClick = onDisconnectSpotify) {
+                        Text("Disconnect", color = JarvisPalette.TextSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            TextButton(
+                onClick = { showSpotifyGuide = !showSpotifyGuide },
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (showSpotifyGuide) "Hide Free Setup Guide ▲" else "Free Setup Guide & Redirect URI ▼",
+                    color = accent,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            if (showSpotifyGuide) {
+                Surface(
+                    color = JarvisPalette.Obsidian.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.6.dp, JarvisPalette.HairlineStrong),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "1. Open developer.spotify.com/dashboard -> Create free app (Web API) and copy its Client ID (zero secret needed).",
+                            fontSize = 11.5.sp,
+                            color = JarvisPalette.TextSecondary
+                        )
+                        Text(
+                            text = "2. Add this exact Redirect URI (strictly 127.0.0.1, never localhost):",
+                            fontSize = 11.5.sp,
+                            color = JarvisPalette.TextSecondary
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = OAuthLoopbackManager.SPOTIFY_LOOPBACK_REDIRECT_URI,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = accent,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(
+                                        ClipData.newPlainText(
+                                            "Spotify Redirect URI",
+                                            OAuthLoopbackManager.SPOTIFY_LOOPBACK_REDIRECT_URI
+                                        )
+                                    )
+                                    copyFeedback = "Copied Spotify Redirect URI to clipboard."
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(0.7.dp, accent.copy(alpha = 0.55f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Copy URI", color = accent, fontSize = 11.5.sp)
+                            }
+                        }
+                        Text(
+                            text = "Optional Android fallback URI: ${OAuthLoopbackManager.SPOTIFY_CUSTOM_REDIRECT_URI}. Tokens sync encrypted across your J.A.R.V.I.S. Mesh.",
+                            fontSize = 11.sp,
+                            color = JarvisPalette.TextTertiary
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(18.dp))
 
     // J.A.R.V.I.S. for Windows 1-Scan QR Link Card (Optional)
     Row(
@@ -2621,6 +2981,8 @@ private fun NotesSheetContent(
     onToggleCheckbox: (String, Int) -> Unit,
     onTogglePin: (String) -> Unit,
     onDeleteNote: (String) -> Unit,
+    onExportToKeep: (String) -> Unit = {},
+    onSyncDriveNotes: () -> Unit = {},
     onPopOutWindow: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -2861,10 +3223,10 @@ private fun NotesSheetContent(
 
             Spacer(Modifier.height(8.dp))
 
-            // Compact secondary actions: Pin, Share .md, Copy, Delete
+            // Compact secondary actions: Pin, Keep, Share .md, Copy, Delete
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 PresetChip(
                     label = if (openNote.pinned) "Unpin" else "Pin",
@@ -2874,7 +3236,17 @@ private fun NotesSheetContent(
                     onClick = { onTogglePin(openNote.noteId) }
                 )
                 PresetChip(
-                    label = "Share .md",
+                    label = "Keep",
+                    selected = false,
+                    accent = accent,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onExportToKeep(openNote.noteId)
+                        statusNotice = "Sent '${openNote.title}' to Google Keep."
+                    }
+                )
+                PresetChip(
+                    label = "Share",
                     selected = false,
                     accent = accent,
                     modifier = Modifier.weight(1f),
@@ -3090,7 +3462,7 @@ private fun NotesSheetContent(
 
     Spacer(Modifier.height(12.dp))
 
-    // Auto-show Floating Note Window setting toggle
+    // Auto-show Floating Note Window setting toggle (+ Google Drive Sync quick row when connected)
     SheetGroupBox {
         SheetToggleRow(
             title = "Auto-show Floating Note Window",
@@ -3101,6 +3473,36 @@ private fun NotesSheetContent(
                 onUpdateSettings { it.copy(notesAutoShowWindow = enabled) }
             }
         )
+        if (settings.isGoogleWorkspaceConnected()) {
+            SheetDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Google Drive Sync", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextPrimary)
+                    Text(
+                        text = "Folder 'J.A.R.V.I.S. Notes' · ${if (settings.googleNotesDriveSyncEnabled) "Auto-sync on" else "Manual"}",
+                        fontSize = 11.5.sp,
+                        color = JarvisPalette.TextSecondary
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        onSyncDriveNotes()
+                        statusNotice = "Syncing with Google Drive..."
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.7.dp, accent.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Sync Drive", color = accent, fontSize = 12.sp)
+                }
+            }
+        }
     }
 
     Spacer(Modifier.height(12.dp))

@@ -831,6 +831,16 @@ class ManageNotesTool(
                 ToolExecutionOutput(true, "Exported '${target.title}' (${exportedMd.length} chars)$copyNote.", data)
             }
 
+            "export_keep" -> {
+                val target = resolveNote(noteId, title, query, fallbackLatest = true)
+                    ?: return ToolExecutionOutput(false, "No matching note found to send to Google Keep.")
+                val outcome = GoogleKeepShareHelper.exportNoteToKeep(context, target)
+                val data = noteToSummaryJson(target)
+                    .put("action", "export_keep")
+                    .put("method", outcome.method)
+                ToolExecutionOutput(outcome.success, outcome.message, data)
+            }
+
             "delete" -> {
                 val target = resolveNote(noteId, title, query, fallbackLatest = false)
                     ?: return ToolExecutionOutput(false, "No matching note found to delete.")
