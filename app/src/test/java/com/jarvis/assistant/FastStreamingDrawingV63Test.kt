@@ -492,10 +492,10 @@ class FastStreamingDrawingV63Test {
         assertTrue(engineSrc.contains("fun overlayCalibrationGridOnBitmap("))
         assertTrue(engineSrc.contains("fun encodeVisionJpegWithGrid("))
 
-        // Version bump 6.8.2 / build 51 in app/build.gradle.kts
+        // Version bump 6.8.3 / build 52 in app/build.gradle.kts
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.2\""))
-        assertTrue(gradleSrc.contains("?: 51"))
+        assertTrue(gradleSrc.contains("\"6.8.3\""))
+        assertTrue(gradleSrc.contains("?: 52"))
     }
 
     @Test
@@ -634,6 +634,104 @@ class FastStreamingDrawingV63Test {
         assertEquals(30L, GeminiLlmClient.DEFAULT_READ_TIMEOUT_SEC)
         assertEquals(45L, GeminiLlmClient.DEEP_THINK_READ_TIMEOUT_SEC)
         assertEquals(20L, GeminiLlmClient.HTTP2_PING_INTERVAL_SEC)
+    }
+
+    @Test
+    fun v683DualSourceScreenAndCameraVisionVerified() = runTest {
+        val settings = JarvisSettings(provider = AiProvider.GEMINI, geminiApiKey = "test-key")
+        val fakeScreen = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22)
+        val fakeCamera = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x33, 0x44)
+
+        // 1. look_with_camera defaults to include_screen=true and scans BOTH Phone Screen + Rear Camera in 1 pass
+        var capturedSources: List<String> = emptyList()
+        val dualCamTool = com.jarvis.assistant.tools.LookWithCameraTool(
+            context = null,
+            settingsProvider = { settings },
+            screenCaptureOverride = { fakeScreen to "screen ok" },
+            cameraCaptureOverride = { fakeCamera to "camera ok" },
+            visionAnalyzerOverride = { images, _, sys ->
+                capturedSources = images.map { it.first }
+                assertTrue(sys.contains("Dual-Source Visual Core"))
+                "That is a Maine Coon cat shown on your screen, Sir."
+            }
+        )
+        val dualRes = dualCamTool.execute(JSONObject().put("question", "What breed is this cat?"))
+        assertTrue(dualRes.success)
+        assertEquals(listOf("Phone Screen", "Rear Camera"), capturedSources)
+        assertTrue(dualRes.message.contains("Maine Coon"))
+
+        // 2. look_with_camera(include_screen=false) scans rear camera only
+        var camOnlySources: List<String> = emptyList()
+        val camOnlyTool = com.jarvis.assistant.tools.LookWithCameraTool(
+            context = null,
+            settingsProvider = { settings },
+            screenCaptureOverride = { fakeScreen to "screen ok" },
+            cameraCaptureOverride = { fakeCamera to "camera ok" },
+            visionAnalyzerOverride = { images, _, _ ->
+                camOnlySources = images.map { it.first }
+                "Camera view only."
+            }
+        )
+        val camOnlyRes = camOnlyTool.execute(
+            JSONObject().put("question", "What is on my desk?").put("include_screen", false)
+        )
+        assertTrue(camOnlyRes.success)
+        assertEquals(listOf("Rear Camera"), camOnlySources)
+
+        // 3. Graceful fallback: camera fails -> still answers seamlessly from Phone Screen
+        val screenFallbackTool = com.jarvis.assistant.tools.LookWithCameraTool(
+            context = null,
+            settingsProvider = { settings },
+            screenCaptureOverride = { fakeScreen to "screen ok" },
+            cameraCaptureOverride = { null to "Camera busy" },
+            visionAnalyzerOverride = { images, _, _ ->
+                assertEquals(listOf("Phone Screen"), images.map { it.first })
+                "Ragdoll cat on screen."
+            }
+        )
+        val screenFallbackRes = screenFallbackTool.execute(JSONObject().put("question", "What breed is this cat?"))
+        assertTrue(screenFallbackRes.success)
+        assertTrue(screenFallbackRes.message.contains("Ragdoll"))
+
+        // 4. analyze_screen_vision defaults to screen-only, and scans BOTH when include_camera=true
+        var screenToolSources: List<String> = emptyList()
+        val screenTool = com.jarvis.assistant.tools.AnalyzeScreenVisionTool(
+            settingsProvider = { settings },
+            screenCaptureOverride = { fakeScreen to "screen ok" },
+            cameraCaptureOverride = { fakeCamera to "camera ok" },
+            visionAnalyzerOverride = { images, _, _ ->
+                screenToolSources = images.map { it.first }
+                "Analyzed."
+            }
+        )
+        assertTrue(screenTool.execute(JSONObject().put("question", "Read this page")).success)
+        assertEquals(listOf("Phone Screen"), screenToolSources)
+        assertTrue(screenTool.execute(JSONObject().put("question", "What breed is this cat?").put("include_camera", true)).success)
+        assertEquals(listOf("Phone Screen", "Rear Camera"), screenToolSources)
+
+        // 5. ToolContextRouter includes SCREEN_PILOT (look_with_camera + analyze_screen_vision) for demonstrative visual questions
+        val catalog = (com.jarvis.assistant.agent.ToolContextRouter.CORE_TOOL_NAMES +
+            com.jarvis.assistant.agent.ToolContextRouter.DOMAIN_TOOLS.values.flatten()).map { name ->
+            com.jarvis.assistant.tools.ToolSpec(name, "Tool $name")
+        }
+        val visualQuestions = listOf(
+            "What breed is this cat?",
+            "What car is this?",
+            "What is this?",
+            "Who is this?",
+            "Welche Rasse hat diese Katze?",
+            "Was ist das?"
+        )
+        for (q in visualQuestions) {
+            val routed = com.jarvis.assistant.agent.ToolContextRouter.selectToolsForTurn(q, catalog)
+            assertTrue("Expected look_with_camera for '$q'", routed.selectedTools.any { it.name == "look_with_camera" })
+            assertTrue("Expected analyze_screen_vision for '$q'", routed.selectedTools.any { it.name == "analyze_screen_vision" })
+        }
+        // General knowledge & weather stay lean
+        val weatherRoute = com.jarvis.assistant.agent.ToolContextRouter.selectToolsForTurn("What's the weather like today?", catalog)
+        assertFalse(weatherRoute.selectedTools.any { it.name == "look_with_camera" })
+        val triviaRoute = com.jarvis.assistant.agent.ToolContextRouter.selectToolsForTurn("What is the capital of France?", catalog)
+        assertFalse(triviaRoute.selectedTools.any { it.name == "look_with_camera" })
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 3_000L, condition: () -> Boolean) {

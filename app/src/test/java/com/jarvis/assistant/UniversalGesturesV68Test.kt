@@ -518,10 +518,10 @@ class UniversalGesturesV68Test {
         assertEquals("Dragging", AmbientPillStateResolver.humanizeActionLabel("Live • drag_and_drop"))
         assertEquals("Gesturing", AmbientPillStateResolver.humanizeActionLabel("Step 1 • touch_gesture"))
 
-        // Wiring & version 6.8.2 / build 51
+        // Wiring & version 6.8.3 / build 52
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.2\""))
-        assertTrue(gradleSrc.contains("?: 51"))
+        assertTrue(gradleSrc.contains("\"6.8.3\""))
+        assertTrue(gradleSrc.contains("?: 52"))
 
         val regSrc = File("src/main/java/com/jarvis/assistant/tools/ToolRegistry.kt").readText()
         assertTrue(regSrc.contains("DragAndDropTool(settingsProvider, prepareScreenForPilot)"))

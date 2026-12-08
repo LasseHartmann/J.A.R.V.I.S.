@@ -192,16 +192,30 @@ class GeminiLlmClient(
     }
 
     /**
-     * Multimodal vision call (JPEG inlineData -> Gemini 4) for Screen Vision and Camera Peek.
+     * Multimodal vision call (single JPEG inlineData -> Gemini 4) for Screen Vision and Camera Peek.
      */
     suspend fun analyzeImage(
         jpegBytes: ByteArray,
         prompt: String,
         systemInstruction: String = "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the image."
+    ): String = analyzeImages(
+        imagesJpeg = listOf("" to jpegBytes),
+        prompt = prompt,
+        systemInstruction = systemInstruction
+    )
+
+    /**
+     * Multi-image multimodal vision call (v6.8.3 Dual-Source Vision):
+     * Sends one or more labeled JPEG images (e.g. "Phone Screen" + "Rear Camera") in a SINGLE
+     * Gemini Vision request using the warm shared HTTP/2 singleton + coroutine cancellation.
+     */
+    suspend fun analyzeImages(
+        imagesJpeg: List<Pair<String, ByteArray>>,
+        prompt: String,
+        systemInstruction: String = "You are J.A.R.V.I.S. visual analysis module. Answer accurately and concisely based strictly on the provided images."
     ): String = withContext(Dispatchers.IO) {
         val cleanModel = model.trim().removePrefix("models/").ifBlank { AiProvider.GEMINI.defaultModel }
         val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent?key=${apiKey.trim()}"
-        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
 
         val lower = cleanModel.lowercase()
         val resolvedThinking = resolveThinkingLevel(lower)
@@ -213,7 +227,13 @@ class GeminiLlmClient(
         }
 
         val parts = JSONArray()
-            .put(
+        for ((label, jpeg) in imagesJpeg) {
+            if (jpeg.isEmpty()) continue
+            if (label.isNotBlank()) {
+                parts.put(JSONObject().put("text", "Image source: $label"))
+            }
+            val b64 = java.util.Base64.getEncoder().encodeToString(jpeg)
+            parts.put(
                 JSONObject().put(
                     "inlineData",
                     JSONObject()
@@ -221,7 +241,8 @@ class GeminiLlmClient(
                         .put("data", b64)
                 )
             )
-            .put(JSONObject().put("text", prompt))
+        }
+        parts.put(JSONObject().put("text", prompt))
 
         val root = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))

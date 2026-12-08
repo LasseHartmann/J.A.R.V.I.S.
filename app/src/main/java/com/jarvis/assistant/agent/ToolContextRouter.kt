@@ -337,6 +337,16 @@ object ToolContextRouter {
         "wetter", "temperatur", "nachrichten", "danke", "thanks", "hello", "hi ", "hey", "hallo"
     )
 
+    private val visualDemonstrativeRegex = Regex(
+        "\\b(?:this|that|these|those|here|dies|diese|dieser|dieses|das hier|hier)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val visualIdentifyQuestionRegex = Regex(
+        "(?:\\b(?:what|which|who)\\s+(?:breed|species|kind|type|model|make|brand|car|cat|dog|pet|animal|bird|plant|flower|tree|bug|insect|spider|mushroom|fruit|food|dish|drink|logo|font|building|landmark|shoe|watch|person|actor|actress|celebrity|character|place|country|flag|color|colour|language|symbol|sign|text|song|game|movie|anime|painting|artwork|object|thing)\\b|\\b(?:what\\s+is|what's|whats|who\\s+is|who's|whos|what\\s+are|what\\s+does)\\s+(?:this|that|these|those)\\b|\\b(?:was\\s+ist|wer\\s+ist|was\\s+sind|was\\s+steht|was\\s+f[uü]r\\s+ein(?:e|en|er|es)?)\\s+(?:das|dies|diese|dieser|dieses|hier)\\b|\\b(?:welche(?:r|s)?\\s+(?:rasse|art|marke|modell|pflanze|tier|katze|hund|auto|blume|vogel|stadt|person|sprache|schrift))\\b|\\b(?:identify|recognize|erkenn(?:st|e)?)\\s+(?:this|that|the|das|dies)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+
     fun detectDomains(
         userInput: String,
         recentHistory: List<ChatMessage> = emptyList(),
@@ -367,6 +377,13 @@ object ToolContextRouter {
         if (ToolDomain.GOOGLE_WORKSPACE in matched &&
             workspaceScreenCues.any { cue -> containsWorkspaceScreenCue(lower, cue) }
         ) {
+            matched.add(ToolDomain.SCREEN_PILOT)
+        }
+
+        // 2c. Demonstrative visual-identification questions ("What breed is this cat?", "What car is this?",
+        //     "What is this?", "Who is this?", "Welche Rasse ist diese Katze?", "Was ist das?")
+        //     always include SCREEN_PILOT so BOTH look_with_camera(include_screen=true) and analyze_screen_vision are available!
+        if (ToolDomain.SCREEN_PILOT !in matched && isVisualIdentificationQuestion(lower)) {
             matched.add(ToolDomain.SCREEN_PILOT)
         }
 
@@ -464,6 +481,20 @@ object ToolContextRouter {
         } else {
             slice.trimEnd() + "…"
         }
+    }
+
+    private fun isVisualIdentificationQuestion(lower: String): Boolean {
+        if (visualIdentifyQuestionRegex.containsMatchIn(lower)) return true
+        if (visualDemonstrativeRegex.containsMatchIn(lower) &&
+            (lower.contains("breed") || lower.contains("species") || lower.contains("rasse") ||
+                lower.contains("what is this") || lower.contains("what's this") || lower.contains("whats this") ||
+                lower.contains("who is this") || lower.contains("who's this") || lower.contains("was ist das") ||
+                lower.contains("wer ist das") || lower.contains("what kind of") || lower.contains("was für eine") ||
+                lower.contains("was fuer eine"))
+        ) {
+            return true
+        }
+        return false
     }
 
     private fun isPurelyConversational(lower: String): Boolean {

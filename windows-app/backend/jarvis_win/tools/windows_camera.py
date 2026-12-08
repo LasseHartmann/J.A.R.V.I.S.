@@ -195,38 +195,82 @@ class PcLookWithCameraTool(JarvisTool):
     spec = ToolSpec(
         name="pc_look_with_camera",
         description=(
-            "Captures a photo from one or ALL available cameras on this Windows PC (integrated webcam, external USB webcams, virtual cameras) "
-            "and analyzes what it sees using Gemini 4 Vision. Pass camera='all' to inspect all connected PC cameras at once."
+            "Captures a photo from connected Windows camera(s) AND ALSO scans the desktop screen(s) in parallel "
+            "(include_screen=true default) with Gemini 4 Vision — ideal for 'what breed is this cat?', 'what car is this?', "
+            "'what is this?', or any real-world/on-screen visual identification. Set include_screen=false for camera-only. "
+            "Pass camera='all' to inspect all connected PC cameras at once."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam("question", "string", "What to look at, identify, read, or describe from the camera.", required=True),
+            ToolParam("question", "string", "What to look at, identify, read, or describe from the camera and/or screen.", required=True),
             ToolParam(
                 "camera",
                 "string",
                 "Camera index ('0', '1', '2'), camera name substring (e.g. 'usb', 'webcam'), or 'all' to view every camera simultaneously. Defaults to 'all'.",
             ),
+            ToolParam(
+                "include_screen",
+                "boolean",
+                "When true (default), ALSO captures connected Windows monitor(s) (with Privacy Shield) in parallel so subjects shown on screen are identified just as seamlessly as objects in front of the webcam. Set false for camera-only.",
+            ),
         ],
     )
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        question = str(args.get("question") or "Describe what you see through the camera.").strip()
+        question = str(args.get("question") or "Describe what is visible on the screen or through the camera.").strip()
         cam_sel = args.get("camera")
+        raw_inc = args.get("include_screen", True)
+        include_screen = raw_inc if isinstance(raw_inc, bool) else str(raw_inc).strip().lower() not in ("false", "0", "no")
         if not ctx.settings_store.current.gemini_api_key.strip():
             return ToolResult.fail("Gemini API key is required for Camera Vision.")
 
-        captures = await asyncio.to_thread(capture_camera_jpegs_sync, cam_sel if cam_sel is not None else "all")
-        if not captures:
-            return ToolResult.fail(
-                "No accessible Windows camera could capture a frame. Ensure no other app exclusively locks it and Windows Camera access is allowed."
-            )
-        labels = ", ".join(lbl for lbl, _ in captures)
-        analysis = await ctx.gemini_factory().analyze_images(
-            images=captures,
-            prompt=f"Captured from: {labels}. User question: {question}",
-            system_instruction="You are J.A.R.V.I.S. camera vision module. Describe what the camera sees concisely and accurately.",
+        async def _capture_screen_safe() -> list[tuple[str, bytes]]:
+            if not include_screen:
+                return []
+            try:
+                from .windows_vision import (
+                    capture_monitors_jpeg_sync,
+                    get_foreground_window_title,
+                    is_window_privacy_protected,
+                )
+
+                active_title = await asyncio.to_thread(get_foreground_window_title)
+                if is_window_privacy_protected(active_title):
+                    return []
+                return await asyncio.to_thread(capture_monitors_jpeg_sync, "all")
+            except Exception:
+                return []
+
+        cam_captures, screen_captures = await asyncio.gather(
+            asyncio.to_thread(capture_camera_jpegs_sync, cam_sel if cam_sel is not None else "all"),
+            _capture_screen_safe(),
         )
-        return ToolResult.ok(analysis, data={"cameras_captured": [lbl for lbl, _ in captures]})
+        all_captures: list[tuple[str, bytes]] = list(screen_captures) + list(cam_captures)
+        if not all_captures:
+            return ToolResult.fail(
+                "No accessible Windows camera or desktop screen could capture a frame. Ensure no other app exclusively locks the camera and permissions are allowed."
+            )
+        labels = ", ".join(lbl for lbl, _ in all_captures)
+        is_dual = bool(screen_captures and cam_captures)
+        sys_inst = (
+            "You are J.A.R.V.I.S. Dual-Source Visual Core. You have BOTH the user's Windows desktop screen(s) AND their webcam view(s). "
+            "Inspect ALL images and determine which view actually shows what the user is asking about (e.g. a photo/video on screen vs. a real-world object in front of the webcam — ignore irrelevant blank walls or UI). "
+            "Answer concisely and accurately in plain text."
+            if is_dual
+            else "You are J.A.R.V.I.S. visual analysis module. Describe what is shown concisely and accurately."
+        )
+        analysis = await ctx.gemini_factory().analyze_images(
+            images=all_captures,
+            prompt=f"Captured from: {labels}. User question: {question}",
+            system_instruction=sys_inst,
+        )
+        return ToolResult.ok(
+            analysis,
+            data={
+                "cameras_captured": [lbl for lbl, _ in cam_captures],
+                "monitors_captured": [lbl for lbl, _ in screen_captures],
+            },
+        )
 
 
 def camera_tools() -> list[JarvisTool]:

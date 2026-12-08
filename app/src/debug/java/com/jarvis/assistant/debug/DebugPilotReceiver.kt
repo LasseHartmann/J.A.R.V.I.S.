@@ -408,6 +408,25 @@ class DebugPilotReceiver : BroadcastReceiver() {
                         }
                     }
 
+                    "bench_dual_vision" -> {
+                        val app = context.applicationContext as? JarvisApplication
+                        val question = intent.getStringExtra("question") ?: "What is shown on the screen or in front of the camera?"
+                        if (app != null) {
+                            val t0 = System.currentTimeMillis()
+                            val res = app.container.toolRegistry.execute(
+                                com.jarvis.assistant.agent.ToolCall(
+                                    id = "dbg_dual_vis",
+                                    name = "look_with_camera",
+                                    arguments = org.json.JSONObject()
+                                        .put("question", question)
+                                        .put("include_screen", true)
+                                )
+                            )
+                            val elapsed = System.currentTimeMillis() - t0
+                            Log.i(TAG, "BENCH_DUAL_VISION: ok=${res.success} elapsedMs=$elapsed out=${res.output.take(300).replace('\n', ' ')}")
+                        }
+                    }
+
                     "clear_draw" -> {
                         val app = context.applicationContext as? JarvisApplication
                         if (app != null) {

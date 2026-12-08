@@ -547,6 +547,11 @@ class PcAnalyzeScreenVisionTool(JarvisTool):
                 "Which monitor to inspect: 'all' (default — captures every connected screen separately in high detail), "
                 "'left', 'right', 'primary', 'secondary', or '1'/'2'.",
             ),
+            ToolParam(
+                "include_camera",
+                "boolean",
+                "Optional. Set true to ALSO snap connected Windows webcam(s) in parallel alongside the screen(s) so both are checked in one pass (default false).",
+            ),
         ],
     )
 
@@ -554,6 +559,8 @@ class PcAnalyzeScreenVisionTool(JarvisTool):
         question = str(args.get("question") or "Describe what is currently visible across all screens.").strip()
         raw_mon = args.get("monitor")
         monitor = "all" if raw_mon is None or str(raw_mon).strip() == "" else raw_mon
+        raw_cam = args.get("include_camera", False)
+        include_camera = raw_cam if isinstance(raw_cam, bool) else str(raw_cam).strip().lower() in ("true", "1", "yes")
 
         active_title = await asyncio.to_thread(get_foreground_window_title)
         if is_window_privacy_protected(active_title):
@@ -565,21 +572,41 @@ class PcAnalyzeScreenVisionTool(JarvisTool):
         if not ctx.settings_store.current.gemini_api_key.strip():
             return ToolResult.fail("Gemini API key is required for Desktop Screen Vision.")
 
-        captures = await asyncio.to_thread(capture_monitors_jpeg_sync, monitor)
-        if not captures:
+        async def _capture_cams_safe() -> list[tuple[str, bytes]]:
+            if not include_camera:
+                return []
+            try:
+                from .windows_camera import capture_camera_jpegs_sync
+
+                return await asyncio.to_thread(capture_camera_jpegs_sync, "all")
+            except Exception:
+                return []
+
+        captures, cam_captures = await asyncio.gather(
+            asyncio.to_thread(capture_monitors_jpeg_sync, monitor),
+            _capture_cams_safe(),
+        )
+        all_captures = list(captures) + list(cam_captures)
+        if not all_captures:
             if not await asyncio.to_thread(is_desktop_interactive):
                 return ToolResult.fail(
                     "Cannot capture display because the Windows desktop is locked or J.A.R.V.I.S. "
                     "was started in a non-interactive session. Unlock your PC or relaunch J.A.R.V.I.S. from the Start Menu."
                 )
             return ToolResult.fail("Could not capture desktop screen.")
-        labels = ", ".join(lbl for lbl, _ in captures)
+        labels = ", ".join(lbl for lbl, _ in all_captures)
         gemini = ctx.gemini_factory()
         analysis = await gemini.analyze_images(
-            images=captures,
+            images=all_captures,
             prompt=(
-                f"Captured screens: {labels}. Active foreground window title: '{active_title}'. "
+                f"Captured views: {labels}. Active foreground window title: '{active_title}'. "
                 f"User question: {question}"
             ),
         )
-        return ToolResult.ok(analysis, data={"monitors_captured": [lbl for lbl, _ in captures]})
+        return ToolResult.ok(
+            analysis,
+            data={
+                "monitors_captured": [lbl for lbl, _ in captures],
+                "cameras_captured": [lbl for lbl, _ in cam_captures],
+            },
+        )

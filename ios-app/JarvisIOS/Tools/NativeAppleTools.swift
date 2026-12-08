@@ -522,25 +522,45 @@ struct ClipboardWriteTool: JarvisTool {
 struct LookWithCameraTool: JarvisTool {
     let spec = ToolSpec(
         name: "look_with_camera",
-        description: "Captures a photo using the device's rear or front camera and analyzes it with Gemini 4 Vision.",
+        description: "Captures a photo using the device's rear or front camera AND also inspects any loaded shared screenshot/photo in parallel (include_shared_image=true default) with Gemini 4 Vision — ideal for 'what breed is this cat?', 'what car is this?', or any visual identification.",
         riskLevel: .safe,
         params: [
             ToolParamSpec("question", "string", "What to inspect, read, solve, or describe.", required: true),
-            ToolParamSpec("lens", "string", "Camera lens ('back' or 'front'). Defaults to 'back'.", enumValues: ["back", "front"])
+            ToolParamSpec("lens", "string", "Camera lens ('back' or 'front'). Defaults to 'back'.", enumValues: ["back", "front"]),
+            ToolParamSpec("include_shared_image", "boolean", "When true (default), also attaches any loaded shared screenshot/photo alongside the camera so both views are checked in one pass. Pass false for camera-only.")
         ]
     )
 
     func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
-        let q = ((args["question"] as? String) ?? "Describe what the camera sees.").trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = ((args["question"] as? String) ?? "Describe what is visible.").trimmingCharacters(in: .whitespacesAndNewlines)
         let lens = ((args["lens"] as? String) ?? "back").lowercased()
-        guard let jpeg = await CameraCaptureHelper.captureJPEG(lens: lens) else {
+        let includeShared = (args["include_shared_image"] as? Bool) ?? true
+        let sharedJpeg = includeShared ? ctx.sharedImageProvider() : nil
+        let camJpeg = await CameraCaptureHelper.captureJPEG(lens: lens)
+
+        var images: [(label: String, jpegData: Data)] = []
+        if let s = sharedJpeg, !s.isEmpty {
+            images.append(("Shared Screen / Photo", s))
+        }
+        if let c = camJpeg, !c.isEmpty {
+            images.append(("Device \(lens) Camera", c))
+        }
+        guard !images.isEmpty else {
             return .fail("Could not capture camera frame. Ensure Camera permission is allowed.")
         }
+
+        let isDual = images.count > 1
+        let sys = isDual
+            ? "You are J.A.R.V.I.S. Dual-Source Visual Core. Inspect both the Shared Screen/Photo and the Camera frame, identify which view shows what the user is asking about (ignoring irrelevant blank surfaces or UI), and answer concisely in plain text."
+            : "You are J.A.R.V.I.S. camera vision. Answer concisely and accurately in plain text."
+        let prompt = isDual
+            ? "User question: \(q)\nInspect both the Shared Screen/Photo and the Device \(lens) Camera photo and answer directly from whichever view shows the subject."
+            : "Captured from \(images[0].label). Question: \(q)"
         do {
-            let answer = try await ctx.geminiFactory().analyzeImage(
-                jpegData: jpeg,
-                prompt: "Captured from device \(lens) camera. Question: \(q)",
-                systemInstruction: "You are J.A.R.V.I.S. camera vision. Answer concisely and accurately in plain text."
+            let answer = try await ctx.geminiFactory().analyzeImages(
+                images: images,
+                prompt: prompt,
+                systemInstruction: sys
             )
             return .ok(answer)
         } catch {
@@ -552,21 +572,39 @@ struct LookWithCameraTool: JarvisTool {
 struct AnalyzeSharedImageTool: JarvisTool {
     let spec = ToolSpec(
         name: "analyze_shared_image",
-        description: "Analyzes the latest screenshot, photo, or document page shared into J.A.R.V.I.S. via Share/Open-In or Apple Shortcut.",
+        description: "Analyzes the latest screenshot, photo, or document page shared into J.A.R.V.I.S. via Share/Open-In or Apple Shortcut (and optionally scans the camera in parallel when include_camera=true).",
         riskLevel: .safe,
-        params: [ToolParamSpec("question", "string", "What to analyze, summarize, translate, or explain.", required: true)]
+        params: [
+            ToolParamSpec("question", "string", "What to analyze, summarize, translate, or explain.", required: true),
+            ToolParamSpec("include_camera", "boolean", "Optional. Set true to also capture the rear camera in parallel alongside the shared screenshot/photo (default false).")
+        ]
     )
 
     func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
-        guard let jpeg = ctx.sharedImageProvider() else {
+        let includeCamera = (args["include_camera"] as? Bool) ?? false
+        let sharedJpeg = ctx.sharedImageProvider()
+        let camJpeg = includeCamera ? await CameraCaptureHelper.captureJPEG(lens: "back") : nil
+
+        var images: [(label: String, jpegData: Data)] = []
+        if let s = sharedJpeg, !s.isEmpty {
+            images.append(("Shared Screen / Photo", s))
+        }
+        if let c = camJpeg, !c.isEmpty {
+            images.append(("Rear Camera", c))
+        }
+        guard !images.isEmpty else {
             return .fail("No shared image or screenshot is loaded yet. Tap the image icon or use the Screenshot Shortcut.")
         }
         let q = ((args["question"] as? String) ?? "Describe and explain this image.").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isDual = images.count > 1
+        let sys = isDual
+            ? "You are J.A.R.V.I.S. Dual-Source Visual Core. Inspect both the Shared Screen/Photo and Rear Camera, and answer directly from whichever view shows the subject in concise plain text."
+            : "You are J.A.R.V.I.S. visual analysis core. Respond clearly and concisely in plain text."
         do {
-            let answer = try await ctx.geminiFactory().analyzeImage(
-                jpegData: jpeg,
+            let answer = try await ctx.geminiFactory().analyzeImages(
+                images: images,
                 prompt: q,
-                systemInstruction: "You are J.A.R.V.I.S. visual analysis core. Respond clearly and concisely in plain text."
+                systemInstruction: sys
             )
             return .ok(answer)
         } catch {

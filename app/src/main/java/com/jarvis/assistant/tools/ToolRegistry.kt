@@ -62,9 +62,9 @@ class ToolRegistry(
             SetDndTool(context),
             MediaControlTool(context),
             OpenSystemPanelTool(context),
-            // Multimodal Vision (Screen & Rear Camera) & Tier 2 Deep Specialist
-            AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot),
-            LookWithCameraTool(context, settingsProvider),
+            // Multimodal Vision (Dual-Source Screen & Rear Camera) & Tier 2 Deep Specialist
+            AnalyzeScreenVisionTool(settingsProvider, prepareScreenForPilot, context),
+            LookWithCameraTool(context, settingsProvider, prepareScreenForPilot),
             DeepThinkSpecialistTool(context, settingsProvider, prepareScreenForPilot),
             // Preset-Free Screen Marker, On-Screen Text Boxes, Surgical Editing & Holographic Projection (v5.6.0 - v6.1.0)
             DrawOnScreenTool(resolvedVisualOverlayManager, settingsProvider, prepareScreenForPilot),

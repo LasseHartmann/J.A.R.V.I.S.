@@ -611,8 +611,8 @@ class GoogleWorkspaceSpotifyV67Test {
     @Test
     fun version671Build48ManifestAndIntegrationWiringAreIntact() {
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.2\""))
-        assertTrue(gradleSrc.contains("?: 51"))
+        assertTrue(gradleSrc.contains("\"6.8.3\""))
+        assertTrue(gradleSrc.contains("?: 52"))
 
         val manifestSrc = File("src/main/AndroidManifest.xml").readText()
         assertTrue(manifestSrc.contains("android:scheme=\"jarvis\""))

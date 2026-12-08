@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5338,7 +5338,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5690,7 +5690,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
@@ -5971,7 +5971,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(onPrompt.contains("spotify_library"))
 
         let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
     }
@@ -6201,7 +6201,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver 6.7.1 checks
         let devRec = MeshDeviceRecord(deviceId: "d671", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.1"))
     }
@@ -6686,9 +6686,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(prompt.contains("sandbox"))
 
         let devRec = MeshDeviceRecord(deviceId: "d680", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.2")
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.2", currentVersion: "6.8.1"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.2", currentVersion: "6.8.2"))
+        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.3", currentVersion: "6.8.2"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.3", currentVersion: "6.8.3"))
     }
 
     func testV681LiveEmptyTurnAndFastDrawHydrogenRouting() {

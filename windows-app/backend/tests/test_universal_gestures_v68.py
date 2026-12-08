@@ -56,10 +56,49 @@ def _make_ctx(tmp_path: Path, vision_reply: str = "") -> ToolContext:
 
 
 def test_v680_version_and_package_json() -> None:
-    assert __version__ == "6.8.2"
+    assert __version__ == "6.8.3"
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.8.2"
+    assert pkg["version"] == "6.8.3"
+
+
+@pytest.mark.asyncio
+async def test_v683_dual_source_screen_and_camera_vision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvis_win.tools import windows_camera, windows_vision
+    from jarvis_win.tools.windows_camera import PcLookWithCameraTool
+
+    seen_labels: list[str] = []
+
+    class _FakeDualGemini:
+        async def analyze_images(self, images, prompt, system_instruction=None):
+            seen_labels.extend(lbl for lbl, _ in images)
+            return "That is a British Shorthair cat on Monitor 1, Sir."
+
+    store = SettingsStore(tmp_path / "dual_vis.json")
+    store.update({"gemini_api_key": "test-key"})
+    ctx = ToolContext(
+        settings_store=store,
+        db=JarvisDatabase(tmp_path / "dual_vis.db"),
+        gemini_factory=lambda *a, **kw: _FakeDualGemini(),
+        phone_hub=None,
+    )
+    monkeypatch.setattr(windows_camera, "capture_camera_jpegs_sync", lambda *a, **kw: [("Camera 0", b"\xff\xd8cam")])
+    monkeypatch.setattr(windows_vision, "get_foreground_window_title", lambda: "Chrome - Cat Photo")
+    monkeypatch.setattr(windows_vision, "capture_monitors_jpeg_sync", lambda *a, **kw: [("Monitor 1", b"\xff\xd8scr")])
+
+    tool = PcLookWithCameraTool()
+    res = await tool.execute({"question": "What breed is this cat?"}, ctx)
+    assert res.success
+    assert "British Shorthair" in res.output
+    assert seen_labels == ["Monitor 1", "Camera 0"]
+    assert res.data["monitors_captured"] == ["Monitor 1"]
+    assert res.data["cameras_captured"] == ["Camera 0"]
+
+    # Explicit include_screen=False stays camera-only
+    seen_labels.clear()
+    res_cam_only = await tool.execute({"question": "What is on my desk?", "include_screen": False}, ctx)
+    assert res_cam_only.success
+    assert seen_labels == ["Camera 0"]
 
 
 def test_v682_zero_hop_draw_reflex() -> None:

@@ -686,6 +686,15 @@ final class GeminiClient: @unchecked Sendable {
     }
 
     func analyzeImage(jpegData: Data, prompt: String, systemInstruction: String? = nil) async throws -> String {
+        try await analyzeImages(images: [("", jpegData)], prompt: prompt, systemInstruction: systemInstruction)
+    }
+
+    /// Multi-image Gemini Vision analysis (v6.8.3 Dual-Source Vision: e.g. Shared Screen/Photo + Camera in 1 pass).
+    func analyzeImages(
+        images: [(label: String, jpegData: Data)],
+        prompt: String,
+        systemInstruction: String? = nil
+    ) async throws -> String {
         guard !apiKey.isEmpty else {
             return "Gemini API key is required for Vision analysis."
         }
@@ -693,13 +702,20 @@ final class GeminiClient: @unchecked Sendable {
             string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
         ) else { return "Invalid Vision URL." }
 
+        var parts: [[String: Any]] = []
+        for (label, jpeg) in images where !jpeg.isEmpty {
+            let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedLabel.isEmpty {
+                parts.append(["text": "Image source: \(trimmedLabel)"])
+            }
+            parts.append(["inlineData": ["mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]])
+        }
+        parts.append(["text": prompt])
+
         var payload: [String: Any] = [
             "contents": [[
                 "role": "user",
-                "parts": [
-                    ["inlineData": ["mimeType": "image/jpeg", "data": jpegData.base64EncodedString()]],
-                    ["text": prompt]
-                ]
+                "parts": parts
             ]],
             "generationConfig": buildGenerationConfig(temperature: 0.25, maxOutputTokens: 2048)
         ]
