@@ -492,10 +492,10 @@ class FastStreamingDrawingV63Test {
         assertTrue(engineSrc.contains("fun overlayCalibrationGridOnBitmap("))
         assertTrue(engineSrc.contains("fun encodeVisionJpegWithGrid("))
 
-        // Version bump 6.8.1 / build 50 in app/build.gradle.kts
+        // Version bump 6.8.2 / build 51 in app/build.gradle.kts
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.1\""))
-        assertTrue(gradleSrc.contains("?: 50"))
+        assertTrue(gradleSrc.contains("\"6.8.2\""))
+        assertTrue(gradleSrc.contains("?: 51"))
     }
 
     @Test
@@ -528,7 +528,7 @@ class FastStreamingDrawingV63Test {
 
         // 3. Fast drawing resolution constants & snappy stroke reveal duration
         assertEquals(768, DrawOnScreenTool.FAST_DRAW_VISION_DIMENSION)
-        assertEquals(68, DrawOnScreenTool.FAST_DRAW_JPEG_QUALITY)
+        assertEquals(65, DrawOnScreenTool.FAST_DRAW_JPEG_QUALITY)
         assertEquals(320f, com.jarvis.assistant.assist.JarvisAnnotationCanvasView.STROKE_REVEAL_DURATION_MS, 0.01f)
 
         // 4. Compacted draw_on_screen spec (135 chars for Gemini Live) preserves Vision prompt+inspect_screen guidance!
@@ -580,6 +580,60 @@ class FastStreamingDrawingV63Test {
                 stopRequested = true
             )
         )
+    }
+
+    @Test
+    fun v682ZeroHopDrawReflexToolRoutingAndCancellableHttp2Verified() {
+        // 1. Instant 0-LLM-hop Screen-Draw Reflex catches natural phrasing without ever calling deep_think_specialist
+        val carHat = com.jarvis.assistant.agent.LocalCommandRouter.match("Give the car a top hat")
+        assertNotNull("Expected 0-hop draw reflex for 'Give the car a top hat'", carHat)
+        assertEquals("draw_on_screen", carHat!!.toolCalls.single().name)
+        assertEquals("Give the car a top hat", carHat.toolCalls.single().arguments.getString("prompt"))
+        assertTrue(carHat.toolCalls.single().arguments.getBoolean("inspect_screen"))
+
+        // STT slip normalization ("chop hat" -> "top hat")
+        val chopHat = com.jarvis.assistant.agent.LocalCommandRouter.match("Give the car a chop hat")
+        assertNotNull(chopHat)
+        assertEquals("draw_on_screen", chopHat!!.toolCalls.single().name)
+        assertEquals("Give the car a top hat", chopHat.toolCalls.single().arguments.getString("prompt"))
+
+        // Multi-accessory draw with "and" still hits 0-hop reflex
+        val multi = com.jarvis.assistant.agent.LocalCommandRouter.match("Draw him a mustache, a top hat, and a monocle")
+        assertNotNull(multi)
+        assertEquals("draw_on_screen", multi!!.toolCalls.single().name)
+
+        // German & put-on & circle reflexes
+        assertEquals("draw_on_screen", com.jarvis.assistant.agent.LocalCommandRouter.match("Put sunglasses on the cat")?.toolCalls?.single()?.name)
+        assertEquals("draw_on_screen", com.jarvis.assistant.agent.LocalCommandRouter.match("The sketch a Top Hat onto the car")?.toolCalls?.single()?.name)
+        assertEquals("draw_on_screen", com.jarvis.assistant.agent.LocalCommandRouter.match("Gib dem Auto einen Zylinder")?.toolCalls?.single()?.name)
+        assertEquals("draw_on_screen", com.jarvis.assistant.agent.LocalCommandRouter.match("Circle the button")?.toolCalls?.single()?.name)
+
+        // Guards: NEVER hijack idioms, multi-app chains, remote PC, or workspace commands
+        assertNull(com.jarvis.assistant.agent.LocalCommandRouter.match("Draw a conclusion from this"))
+        assertNull(com.jarvis.assistant.agent.LocalCommandRouter.match("Draw a hat and open WhatsApp"))
+        assertNull(com.jarvis.assistant.agent.LocalCommandRouter.match("Draw a top hat on my PC"))
+        assertNull(com.jarvis.assistant.agent.LocalCommandRouter.match("Put this into Google Docs"))
+        assertNull(com.jarvis.assistant.agent.LocalCommandRouter.match("Circle back tomorrow"))
+
+        // 2. ToolContextRouter NEVER strips draw_on_screen on natural OR ambiguous creative drawing commands
+        val catalog = (com.jarvis.assistant.agent.ToolContextRouter.CORE_TOOL_NAMES +
+            com.jarvis.assistant.agent.ToolContextRouter.DOMAIN_TOOLS.values.flatten()).map { name ->
+            com.jarvis.assistant.tools.ToolSpec(name, "Tool $name")
+        }
+        val topHatRoute = com.jarvis.assistant.agent.ToolContextRouter.selectToolsForTurn("Give the car a top hat", catalog)
+        assertTrue(topHatRoute.selectedTools.any { it.name == "draw_on_screen" })
+
+        val creativeRoute = com.jarvis.assistant.agent.ToolContextRouter.selectToolsForTurn("Give the dog a unicorn horn", catalog)
+        assertTrue(creativeRoute.selectedTools.any { it.name == "draw_on_screen" })
+
+        // Weather stays lean without draw_on_screen
+        val weatherRoute = com.jarvis.assistant.agent.ToolContextRouter.selectToolsForTurn("What's the weather like today?", catalog)
+        assertFalse(weatherRoute.selectedTools.any { it.name == "draw_on_screen" })
+
+        // 3. Sane HTTP/2 keep-alive ping & non-90s read timeouts
+        assertEquals(30L, GeminiLlmClient.DEFAULT_READ_TIMEOUT_SEC)
+        assertEquals(45L, GeminiLlmClient.DEEP_THINK_READ_TIMEOUT_SEC)
+        assertEquals(20L, GeminiLlmClient.HTTP2_PING_INTERVAL_SEC)
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 3_000L, condition: () -> Boolean) {

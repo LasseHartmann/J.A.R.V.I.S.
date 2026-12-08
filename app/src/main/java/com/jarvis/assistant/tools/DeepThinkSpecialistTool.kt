@@ -26,7 +26,7 @@ class DeepThinkSpecialistTool(
 
     override val spec = ToolSpec(
         name = "deep_think_specialist",
-        description = "READ-ONLY reasoning & visual analysis specialist (cannot tap, type, fill forms, or draw on screen). Escalate a complex reasoning, coding, debugging, math/science, formal proof, multi-step planning, or detailed visual analysis task to the multi-tier specialist core via ModelRouter (Gemini 4 Neon DEEP or Gemini 4 Carbon FRONTIER, MEDIUM thinking). Optionally attaches the current phone screen and/or rear camera photo. For worksheets or forms on screen, use this tool ONLY to read and solve the questions, then fill editable fields via locate_and_tap/type_text or write answers onto static PDF/image worksheets via draw_on_screen.",
+        description = "READ-ONLY deep reasoning, coding, debugging, math/science, and formal proof specialist (NEVER use for drawing, sketching, putting hats/mustaches/accessories on screen, or editing images — always call draw_on_screen directly instead). Escalates complex non-drawing reasoning via ModelRouter (Gemini 4 Neon DEEP or Gemini 4 Carbon FRONTIER). Optionally attaches the current phone screen and/or rear camera photo. For static worksheets, use ONLY to solve hard questions, then write answers via draw_on_screen.",
         params = listOf(
             ToolParam(
                 name = "task",
@@ -79,8 +79,7 @@ class DeepThinkSpecialistTool(
             val a11y = JarvisAccessibilityService.instance
             if (a11y != null) {
                 prepareScreenForPilot()
-                delay(120L)
-                val (jpeg, msg) = a11y.captureScreenJpeg()
+                val (jpeg, msg) = a11y.captureScreenJpeg(maxDimension = 1024, quality = 74)
                 if (jpeg != null && jpeg.isNotEmpty()) {
                     images.add("Current phone screenshot" to jpeg)
                 } else {

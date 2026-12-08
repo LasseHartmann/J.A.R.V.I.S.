@@ -31,6 +31,12 @@ object LocalCommandRouter {
         // Built-in offline protocols work in both English & German
         matchBuiltInProtocolOffline(lower, de)?.let { return it }
 
+        // Instant 0-LLM-hop Screen-Draw Reflex (v6.8.2): routes unmistakable on-screen drawing/accessory
+        // requests ("Give the car a top hat", "Sketch a mustache and monocle on him", "Circle the button")
+        // directly to draw_on_screen at t=0ms — skipping Step-1 & Step-3 LLM round-trips (~2-3s saved)
+        // and preventing any accidental fallback to deep_think_specialist.
+        matchDirectDrawCommand(text, lower, de)?.let { return it }
+
         // Do not intercept multi-clause, remote-device, or ecosystem requests — escalate to Gemini 4
         if (lower.contains(" and ") ||
             lower.contains(" then ") ||
@@ -543,6 +549,67 @@ object LocalCommandRouter {
         }
 
         return null
+    }
+
+    private fun matchDirectDrawCommand(rawText: String, lower: String, de: Boolean): LocalCommandPlan? {
+        if (lower.length < 6 || lower.length > 160) return null
+        if (lower.contains("?") || isRemoteOrEcosystemCommand(lower)) return null
+
+        // Never hijack chained multi-tool commands, Google Workspace/Spotify/Notes/Image-Canvas edits,
+        // or modify/erase/clear drawing requests (those have dedicated handlers/tools).
+        val forbiddenCues = listOf(
+            " then ", " dann ", " and open ", " and send ", " and play ", " and save ", " and set ",
+            " and call ", " and message ", " and write ", " and email ", " and add to ",
+            " und öffne ", " und oeffne ", " und schick ", " und spiel ", " und speicher ",
+            "google docs", "google doc", "to docs", "into docs", "my docs", "a docs",
+            "google keep", "google sheets", "google slides", "google drive", "gmail", "spotify",
+            "whatsapp", "calendar", "reminder", "note ", "notes", "notiz", "image window", "canvas",
+            "clear", "erase", "delete", "undo", "redo", "restore", "move ", "bigger", "smaller", "resize",
+            "lösch", "loesch", "radier", "rückgängig", "wiederherstell", "verschieb", "größer", "kleiner",
+            "draw a conclusion", "draw conclusions", "draw cards", "draw attention", "draw a breath",
+            "draw up ", "circle back", "highlight of", "highlights"
+        )
+        if (forbiddenCues.any { lower.contains(it) }) return null
+
+        val explicitDrawVerb = Regex(
+            "^(?:please\\s+|can you\\s+|could you\\s+|the\\s+)?(?:draw|sketch|doodle|zeichne|skizziere|male)\\b"
+        ).containsMatchIn(lower)
+
+        val accessoryWords = "(?:top\\s*hat|chop\\s*hat|hat|mustache|moustache|monocle|sunglasses|glasses|crown|beard|bowtie|bow\\s*tie|cape|wings|halo|horns|googly\\s*eyes|eyes|smiley|smile|eyebrows|scarf|tie|helmet|party\\s*hat|santa\\s*hat|cowboy\\s*hat|zylinder|hut|schnurrbart|monokel|sonnenbrille|brille|krone|bart|fliege|flügel|fluegel|heiligenschein|hörner|hoerner|schal|helm)"
+        val giveAccessory = Regex(
+            "^(?:please\\s+|can you\\s+|could you\\s+)?(?:give|gib)\\s+(?:the\\s+\\w+(?:\\s+\\w+)?|him|her|it|that\\s+\\w+|this\\s+\\w+|dem\\s+\\w+|der\\s+\\w+|ihm|ihr)\\s+(?:a\\s+|an\\s+|some\\s+|einen\\s+|eine\\s+|ein\\s+)?$accessoryWords\\b"
+        ).containsMatchIn(lower)
+
+        val putAccessoryOn = Regex(
+            "^(?:please\\s+|can you\\s+|could you\\s+)?(?:put|add|place|setz(?:e)?)\\s+(?:a\\s+|an\\s+|some\\s+|einen\\s+|eine\\s+|ein\\s+)?$accessoryWords\\s+(?:on|onto|over|auf)\\b"
+        ).containsMatchIn(lower)
+
+        val markOnScreen = Regex(
+            "^(?:please\\s+|can you\\s+|could you\\s+)?(?:circle|underline|highlight|umkreise|unterstreiche|markiere)\\s+(?:the|this|that|him|her|it|den|die|das)\\b"
+        ).containsMatchIn(lower)
+
+        if (!explicitDrawVerb && !giveAccessory && !putAccessoryOn && !markOnScreen) {
+            return null
+        }
+
+        // Normalize minor STT slip "chop hat" -> "top hat" so the Vision artist draws the intended object!
+        val cleanPrompt = rawText.trim()
+            .replace(Regex("^(?:hey jarvis|ok jarvis|okay jarvis|hallo jarvis|jarvis)[,!.?\\s]+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\bchop\\s+hat\\b", RegexOption.IGNORE_CASE), "top hat")
+            .trim()
+            .ifBlank { rawText.trim() }
+
+        val args = JSONObject()
+            .put("prompt", cleanPrompt)
+            .put("inspect_screen", true)
+
+        return single("draw_on_screen", args) { res, title ->
+            if (res.success) {
+                if (de) "Erledigt, $title." else "Done, $title."
+            } else {
+                res.output
+            }
+        }
     }
 
     private fun matchBuiltInProtocolOffline(lower: String, de: Boolean): LocalCommandPlan? {

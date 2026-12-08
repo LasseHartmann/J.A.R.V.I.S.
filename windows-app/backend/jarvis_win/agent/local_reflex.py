@@ -207,6 +207,93 @@ def _format_battery_reply(lang: str, title: str) -> str:
     return f"Battery is at {pct} percent{chg}, {title}."
 
 
+_DRAW_FORBIDDEN_CUES = (
+    " then ", " dann ", " and open ", " and send ", " and play ", " and save ", " and set ",
+    " and call ", " and message ", " and write ", " and email ", " and add to ",
+    " und öffne ", " und oeffne ", " und schick ", " und spiel ", " und speicher ",
+    "google docs", "google doc", "to docs", "into docs", "my docs", "a docs",
+    "google keep", "google sheets", "google slides", "google drive", "gmail", "spotify",
+    "whatsapp", "calendar", "reminder", "note ", "notes", "notiz", "image window", "canvas",
+    "clear", "erase", "delete", "undo", "redo", "restore", "move ", "bigger", "smaller", "resize",
+    "lösch", "loesch", "radier", "rückgängig", "wiederherstell", "verschieb", "größer", "kleiner",
+    "draw a conclusion", "draw conclusions", "draw cards", "draw attention", "draw a breath",
+    "draw up ", "circle back", "highlight of", "highlights",
+)
+_DRAW_ACCESSORY_RE_PART = (
+    r"(?:top\s*hat|chop\s*hat|hat|mustache|moustache|monocle|sunglasses|glasses|crown|beard|"
+    r"bowtie|bow\s*tie|cape|wings|halo|horns|googly\s*eyes|eyes|smiley|smile|eyebrows|scarf|tie|"
+    r"helmet|party\s*hat|santa\s*hat|cowboy\s*hat|zylinder|hut|schnurrbart|monokel|sonnenbrille|"
+    r"brille|krone|bart|fliege|flügel|fluegel|heiligenschein|hörner|hoerner|schal|helm)"
+)
+_DIRECT_DRAW_VERB_RE = re.compile(
+    r"^(?:please\s+|can you\s+|could you\s+|the\s+)?(?:draw|sketch|doodle|zeichne|skizziere|male)\b",
+    re.IGNORECASE,
+)
+_DIRECT_DRAW_GIVE_RE = re.compile(
+    rf"^(?:please\s+|can you\s+|could you\s+)?(?:give|gib)\s+"
+    rf"(?:the\s+\w+(?:\s+\w+)?|him|her|it|that\s+\w+|this\s+\w+|dem\s+\w+|der\s+\w+|ihm|ihr)\s+"
+    rf"(?:a\s+|an\s+|some\s+|einen\s+|eine\s+|ein\s+)?{_DRAW_ACCESSORY_RE_PART}\b",
+    re.IGNORECASE,
+)
+_DIRECT_DRAW_PUT_RE = re.compile(
+    rf"^(?:please\s+|can you\s+|could you\s+)?(?:put|add|place|setz(?:e)?)\s+"
+    rf"(?:a\s+|an\s+|some\s+|einen\s+|eine\s+|ein\s+)?{_DRAW_ACCESSORY_RE_PART}\s+(?:on|onto|over|auf)\b",
+    re.IGNORECASE,
+)
+_DIRECT_DRAW_MARK_RE = re.compile(
+    r"^(?:please\s+|can you\s+|could you\s+)?(?:circle|underline|highlight|umkreise|unterstreiche|markiere)\s+"
+    r"(?:the|this|that|him|her|it|den|die|das)\b",
+    re.IGNORECASE,
+)
+_DIRECT_DRAW_REMOTE_RE = re.compile(
+    r"\b(?:on my phone|on phone|on my ipad|on ipad|on tablet|auf meinem handy|am handy|auf dem ipad|all devices|mesh)\b",
+    re.IGNORECASE,
+)
+_DIRECT_DRAW_DE_RE = re.compile(
+    r"\b(?:zeichne|skizziere|male|gib|dem|der|ihm|ihr|einen|eine|zylinder|hut|schnurrbart|monokel|sonnenbrille|krone|umkreise|unterstreiche|markiere|auf)\b",
+    re.IGNORECASE,
+)
+
+
+def _match_direct_draw_reflex(
+    raw_text: str,
+    norm: str,
+    title: str,
+    language_mode: str,
+) -> LocalReflexMatch | None:
+    low = norm.lower()
+    if len(low) < 6 or len(low) > 160 or "?" in raw_text:
+        return None
+    if _DIRECT_DRAW_REMOTE_RE.search(low):
+        return None
+    if any(cue in low for cue in _DRAW_FORBIDDEN_CUES):
+        return None
+    if not (
+        _DIRECT_DRAW_VERB_RE.search(low)
+        or _DIRECT_DRAW_GIVE_RE.search(low)
+        or _DIRECT_DRAW_PUT_RE.search(low)
+        or _DIRECT_DRAW_MARK_RE.search(low)
+    ):
+        return None
+    clean_prompt = re.sub(
+        r"^(?:hey jarvis|ok jarvis|okay jarvis|hallo jarvis|jarvis)[,!.?\s]+",
+        "",
+        raw_text.strip(),
+        flags=re.IGNORECASE,
+    )
+    clean_prompt = re.sub(r"\bchop\s+hat\b", "top hat", clean_prompt, flags=re.IGNORECASE).strip() or raw_text.strip()
+    detected = "de" if _DIRECT_DRAW_DE_RE.search(low) else "en"
+    lang = _resolve_reply_lang(detected, language_mode)
+    reply = f"Erledigt, {title}." if lang == "de" else f"Done, {title}."
+    return LocalReflexMatch(
+        intent="draw_on_screen",
+        language=lang,
+        tool_name="draw_on_screen",
+        tool_args={"prompt": clean_prompt, "inspect_screen": True},
+        reply=reply,
+    )
+
+
 def match_local_reflex(
     text: str,
     user_title: str = "Sir",
@@ -216,15 +303,21 @@ def match_local_reflex(
     Matches unambiguous Tier 0 EN/DE commands without invoking any cloud LLM.
     Returns None if the prompt is compound, cross-device, or requires LLM reasoning.
     """
-    if not text or len(text) > 120:
+    if not text or len(text) > 160:
         return None
     norm = _normalize_reflex_input(text)
-    if not norm or len(norm) > 90:
+    if not norm:
+        return None
+    title = (user_title or "Sir").strip() or "Sir"
+
+    draw_hit = _match_direct_draw_reflex(text, norm, title, language_mode)
+    if draw_hit is not None:
+        return draw_hit
+
+    if len(norm) > 90:
         return None
     if _COMPOUND_OR_REMOTE_RE.search(norm):
         return None
-
-    title = (user_title or "Sir").strip() or "Sir"
 
     # 1. Volume set X%
     m_de_vol = _DE_VOL_SET_RE.match(norm)

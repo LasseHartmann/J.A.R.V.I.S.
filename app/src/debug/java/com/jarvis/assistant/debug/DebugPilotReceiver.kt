@@ -389,6 +389,25 @@ class DebugPilotReceiver : BroadcastReceiver() {
                         }
                     }
 
+                    "bench_e2e_draw" -> {
+                        val app = context.applicationContext as? JarvisApplication
+                        val spoken = intent.getStringExtra("prompt") ?: "Give the car a top hat"
+                        if (app != null) {
+                            app.container.prewarmGeminiConnectionAsync()
+                            val t0 = System.currentTimeMillis()
+                            val outcome = app.container.orchestrator.processUserInput(
+                                rawInput = spoken,
+                                recentHistory = emptyList()
+                            )
+                            val elapsed = System.currentTimeMillis() - t0
+                            val toolsUsed = outcome.traces.joinToString(",") { "${it.toolName}(ok=${it.success},${it.durationMs}ms)" }
+                            Log.i(
+                                TAG,
+                                "BENCH_E2E_DRAW: elapsedMs=$elapsed tools=[$toolsUsed] reply=${outcome.reply.take(180).replace('\n', ' ')}"
+                            )
+                        }
+                    }
+
                     "clear_draw" -> {
                         val app = context.applicationContext as? JarvisApplication
                         if (app != null) {

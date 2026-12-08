@@ -6,6 +6,8 @@ import com.jarvis.assistant.services.UiNodeSnapshot
 import com.jarvis.assistant.tools.ToolExecutor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -471,6 +473,7 @@ class JarvisOrchestrator(
             transition(JarvisState.IDLE, "Cancelled")
             throw ce
         } catch (err: Throwable) {
+            currentCoroutineContext().ensureActive()
             transition(JarvisState.IDLE, err.message ?: "Execution error")
             return OrchestratorOutcome(
                 reply = if (lockedLang == SpokenLanguage.GERMAN) "Systemfehler aufgetreten, ${settings.userTitle}: ${err.message ?: "Unbekannter Fehler"}" else "I encountered a systems fault, ${settings.userTitle}: ${err.message ?: "Unknown error"}",
@@ -823,6 +826,7 @@ class JarvisOrchestrator(
             transition(JarvisState.IDLE, "Cancelled")
             throw ce
         } catch (err: Throwable) {
+            currentCoroutineContext().ensureActive()
             transition(JarvisState.IDLE, err.message ?: "Execution error")
             val errReply = if (userLang == SpokenLanguage.GERMAN) {
                 "Systemfehler aufgetreten, ${settings.userTitle}: ${err.message ?: "Unbekannter Fehler"}"

@@ -56,10 +56,33 @@ def _make_ctx(tmp_path: Path, vision_reply: str = "") -> ToolContext:
 
 
 def test_v680_version_and_package_json() -> None:
-    assert __version__ == "6.8.1"
+    assert __version__ == "6.8.2"
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.8.1"
+    assert pkg["version"] == "6.8.2"
+
+
+def test_v682_zero_hop_draw_reflex() -> None:
+    from jarvis_win.agent.local_reflex import match_local_reflex
+
+    hit = match_local_reflex("Give the car a top hat")
+    assert hit is not None
+    assert hit.tool_name == "draw_on_screen"
+    assert hit.tool_args["prompt"] == "Give the car a top hat"
+    assert hit.tool_args["inspect_screen"] is True
+
+    chop = match_local_reflex("Give the car a chop hat")
+    assert chop is not None and chop.tool_args["prompt"] == "Give the car a top hat"
+
+    multi = match_local_reflex("Draw him a mustache, a top hat, and a monocle")
+    assert multi is not None and multi.tool_name == "draw_on_screen"
+
+    de_hit = match_local_reflex("Gib dem Auto einen Zylinder")
+    assert de_hit is not None and de_hit.tool_name == "draw_on_screen" and de_hit.language == "de"
+
+    assert match_local_reflex("Draw a conclusion from this") is None
+    assert match_local_reflex("Put this into Google Docs") is None
+    assert match_local_reflex("Draw a hat on my phone") is None
 
 
 def test_v681_live_empty_turn_guard_and_fast_draw_hydrogen_routing() -> None:

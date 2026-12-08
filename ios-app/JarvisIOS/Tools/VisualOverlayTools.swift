@@ -4439,7 +4439,7 @@ struct DrawOnScreenTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "draw_on_screen",
-        description: "Draws live studio screen-marker strokes (marker, highlighter, pen, neon, pencil, airbrush, calligraphy, eraser) directly over the J.A.R.V.I.S. workspace or a shared photo/screenshot. Pass 'shapes_json' for instant 0ms vector/freehand strokes (freehand|line|arrow|rect|circle|text|textbox|svg_path|callout|polygon|star|bracket|badge_icon with optional semantic id, opacity, rotation, fill_gradient, shadow, arrow_head, and multi-target Vision grounding), OR pass 'prompt' for Calibration-Grid Vision Artist mode with automatic 2-Pass visual self-verification.",
+        description: "Draw/sketch directly over the workspace or a shared photo/screenshot: pass 'prompt' (with inspect_screen=true) for Calibration-Grid Vision Artist drawing, OR pass 'shapes_json' for instant 0ms vector/freehand strokes (marker, highlighter, pen, neon, pencil, airbrush, calligraphy, eraser; freehand|line|arrow|rect|circle|text|textbox|svg_path|callout|polygon|star|bracket|badge_icon with optional semantic id, opacity, rotation, fill_gradient, shadow, arrow_head, multi-target Vision grounding, and automatic 2-Pass visual self-verification).",
         riskLevel: .safe,
         params: [
             ToolParamSpec("prompt", "string", "Natural-language drawing instruction for the Vision Scene Marker Artist (e.g. 'Circle the lighthouse and draw a marker arrow to the storm cloud')."),

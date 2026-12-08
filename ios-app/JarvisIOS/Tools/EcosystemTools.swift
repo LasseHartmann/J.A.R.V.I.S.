@@ -628,7 +628,7 @@ struct DismissReminderTool: JarvisTool {
 struct DeepThinkSpecialistTool: JarvisTool {
     let spec = ToolSpec(
         name: "deep_think_specialist",
-        description: "READ-ONLY deep reasoning specialist: escalates complex coding, debugging, math, formal proofs, multi-step planning, or detailed camera/shared image visual analysis via automatic multi-tier routing to Gemini 4 Neon (DEEP) or Gemini 4 Carbon (FRONTIER). IMPORTANT: This tool is strictly READ-ONLY — it CANNOT tap, type, fill forms, or draw on screen. For worksheets or forms on screen, use it ONLY to read and solve the questions, then write the solved answers onto static images/worksheets via draw_on_screen or execute concrete actions via the appropriate tools.",
+        description: "READ-ONLY deep reasoning, coding, debugging, math, and formal proof specialist (NEVER use for drawing, sketching, putting hats/mustaches/accessories on screen, or editing images — always call draw_on_screen directly instead). Escalates complex non-drawing reasoning via automatic multi-tier routing to Gemini 4 Neon (DEEP) or Gemini 4 Carbon (FRONTIER). For static worksheets, use ONLY to solve hard questions, then write answers via draw_on_screen.",
         riskLevel: .safe,
         params: [
             ToolParamSpec("task", "string", "Detailed problem, code snippet, debugging question, proof, or analysis task.", required: true),

@@ -203,11 +203,14 @@ object ToolContextRouter {
 
     private val domainKeywords: Map<ToolDomain, List<String>> = mapOf(
         ToolDomain.DRAWING to listOf(
-            "draw", "sketch", "circle", "underline", "highlight", "arrow", "annotate", "annotation",
+            "draw", "sketch", "doodle", "circle", "underline", "highlight", "arrow", "annotate", "annotation",
             "marker", "highlighter", "calligraphy", "airbrush", "text box", "textbox", "sticky",
             "worksheet", "project ", "projection", "hologram", "overlay", "whiteboard",
+            "top hat", "chop hat", "mustache", "moustache", "monocle", "sunglasses", "glasses", "crown",
+            "beard", "bowtie", "bow tie", "hat on", "googly eyes",
             "erase", "redraw", "restore drawing", "undo drawing", "clear screen", "clear drawing",
             "zeichn", "skizz", "umkreis", "unterstreich", "markier", "pfeil", "textfeld",
+            "zylinder", "schnurrbart", "monokel", "sonnenbrille", "krone", "hut auf", "male ",
             "arbeitsblatt", "projizier", "hologramm", "zeichnung", "radier", "lösch die zeichnung",
             "loesch die zeichnung", "wiederherstell"
         ),
@@ -379,10 +382,12 @@ object ToolContextRouter {
         }
 
         // 4. Safety fallback for ambiguous imperative commands with zero domain matches
-        //    that are NOT pure conversational/factual questions: include SCREEN_PILOT so
-        //    on-screen actions still succeed on the first turn without shipping all 82 schemas.
+        //    that are NOT pure conversational/factual questions: include SCREEN_PILOT + DRAWING so
+        //    both on-screen actions AND creative drawing phrasing ("give the car a top hat")
+        //    succeed on the first turn without falling back to slow deep_think_specialist!
         if (matched.isEmpty() && lower.isNotBlank() && !isPurelyConversational(lower)) {
             matched.add(ToolDomain.SCREEN_PILOT)
+            matched.add(ToolDomain.DRAWING)
         }
 
         return matched

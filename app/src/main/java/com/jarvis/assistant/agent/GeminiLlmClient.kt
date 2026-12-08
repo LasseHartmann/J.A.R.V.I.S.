@@ -3,7 +3,9 @@ package com.jarvis.assistant.agent
 import android.util.Base64
 import android.util.Log
 import com.jarvis.assistant.tools.ToolSpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -12,9 +14,12 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.EOFException
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -25,6 +30,47 @@ class GeminiLlmClient(
     private val thinkingLevel: String? = null,
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) : LlmClient {
+
+    /**
+     * Executes an OkHttp [Request] with immediate coroutine-cancellation propagation (calling
+     * `call.cancel()` the instant the enclosing Job is cancelled so zombie blocking reads never
+     * outlive a superseded turn) and automatic eviction of black-holed mobile NAT HTTP/2 sockets
+     * on `SocketTimeoutException` / `EOFException`.
+     */
+    private suspend inline fun <T> executeCancellable(
+        request: Request,
+        readTimeoutSec: Long? = null,
+        block: (Response) -> T
+    ): T {
+        val effectiveClient = if (readTimeoutSec != null && httpClient === sharedDefaultHttpClient) {
+            httpClient.newBuilder()
+                .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+                .build()
+        } else {
+            httpClient
+        }
+        val call = effectiveClient.newCall(request)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { call.cancel() }
+            }
+        }
+        return try {
+            call.execute().use { response ->
+                block(response)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (err is SocketTimeoutException || err is EOFException) {
+                runCatching { effectiveClient.connectionPool.evictAll() }
+            }
+            throw err
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
 
     override suspend fun complete(
         systemPrompt: String,
@@ -40,7 +86,7 @@ class GeminiLlmClient(
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        executeCancellable(request) { response ->
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${response.code}" }
@@ -70,7 +116,7 @@ class GeminiLlmClient(
                 .build()
 
             var shouldRetry = false
-            val result = httpClient.newCall(request).execute().use { response ->
+            val result = executeCancellable(request) { response ->
                 if (!response.isSuccessful) {
                     val bodyStr = response.body?.string().orEmpty()
                     val lowErr = bodyStr.lowercase()
@@ -84,14 +130,14 @@ class GeminiLlmClient(
                                 genCfg.remove("thinkingConfig")
                             }
                             shouldRetry = true
-                            return@use null
+                            return@executeCancellable null
                         }
                     }
                     val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${response.code}" }
                     throw IOException("Gemini API error (${response.code}): $errMsg")
                 }
                 val source = response.body?.source()
-                    ?: return@use LlmResponse(text = "No response returned by Gemini.")
+                    ?: return@executeCancellable LlmResponse(text = "No response returned by Gemini.")
 
                 val acc = StreamAccumulator()
                 var firstTokenLogged = false
@@ -136,7 +182,7 @@ class GeminiLlmClient(
                         genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", ThinkingLevel.LOW.apiValue))
                     }
                     shouldRetry = true
-                    return@use null
+                    return@executeCancellable null
                 }
                 built
             }
@@ -187,7 +233,7 @@ class GeminiLlmClient(
             .post(root.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        executeCancellable(req) { resp ->
             val bodyStr = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
@@ -232,7 +278,7 @@ class GeminiLlmClient(
                 .build()
 
             var shouldRetry = false
-            val streamResult = httpClient.newCall(req).execute().use { resp ->
+            val streamResult = executeCancellable(req) { resp ->
                 if (!resp.isSuccessful) {
                     val bodyStr = resp.body?.string().orEmpty()
                     val lowErr = bodyStr.lowercase()
@@ -246,14 +292,14 @@ class GeminiLlmClient(
                                 genCfg.remove("thinkingConfig")
                             }
                             shouldRetry = true
-                            return@use null
+                            return@executeCancellable null
                         }
                     }
                     val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
                     throw IOException("Gemini Vision stream error (${resp.code}): $errMsg")
                 }
 
-                val source = resp.body?.source() ?: return@use ""
+                val source = resp.body?.source() ?: return@executeCancellable ""
                 val acc = StreamAccumulator()
                 var firstTokenLogged = false
                 while (true) {
@@ -366,7 +412,7 @@ class GeminiLlmClient(
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            val text = httpClient.newCall(req).execute().use { resp ->
+            val text = executeCancellable(req, readTimeoutSec = DEEP_THINK_READ_TIMEOUT_SEC) { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
@@ -380,11 +426,11 @@ class GeminiLlmClient(
                 val parsed = parseResponseBody(bodyStr)
                 val blockReason = root?.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
                 if (!hasCandidates && blockReason.isNotBlank()) {
-                    return@use parsed.text
+                    return@executeCancellable parsed.text
                 }
                 val nonThoughtText = if (hasCandidates) parsed.text.trim() else ""
                 if (nonThoughtText.isNotBlank()) {
-                    return@use nonThoughtText
+                    return@executeCancellable nonThoughtText
                 }
                 Log.w(
                     TAG,
@@ -451,7 +497,7 @@ class GeminiLlmClient(
                 .post(payloadStr.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             try {
-                val attemptResult = httpClient.newCall(req).execute().use { resp ->
+                val attemptResult = executeCancellable(req, readTimeoutSec = DEEP_THINK_READ_TIMEOUT_SEC) { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
@@ -460,7 +506,7 @@ class GeminiLlmClient(
                         if (cachedWorkingImageEditModel == candidate && (resp.code == 404 || resp.code == 400)) {
                             cachedWorkingImageEditModel = null
                         }
-                        return@use null
+                        return@executeCancellable null
                     }
                     TokenUsageTracker.emitFromGeminiResponse(candidate, bodyStr, baseUrl)
                     val (editedBytes, _, note) = parseImageEditResponse(bodyStr)
@@ -610,7 +656,7 @@ class GeminiLlmClient(
             .post(root.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        executeCancellable(req) { resp ->
             val bodyStr = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
@@ -1151,12 +1197,17 @@ class GeminiLlmClient(
             }
         }
 
+        const val DEFAULT_READ_TIMEOUT_SEC = 30L
+        const val DEEP_THINK_READ_TIMEOUT_SEC = 45L
+        const val HTTP2_PING_INTERVAL_SEC = 20L
+
         private val sharedDefaultHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(90, TimeUnit.SECONDS)
-                .writeTimeout(20, TimeUnit.SECONDS)
+                .connectionPool(ConnectionPool(6, 90, TimeUnit.SECONDS))
+                .pingInterval(HTTP2_PING_INTERVAL_SEC, TimeUnit.SECONDS)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(DEFAULT_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
         }

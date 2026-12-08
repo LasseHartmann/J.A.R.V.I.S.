@@ -703,7 +703,9 @@ class DeepThinkSpecialistTool(JarvisTool):
     spec = ToolSpec(
         name="deep_think_specialist",
         description=(
-            "READ-ONLY deep reasoning & visual analysis specialist (cannot click, type, fill forms, or draw on screen). "
+            "READ-ONLY deep reasoning, coding, debugging, math/science, and formal proof specialist "
+            "(NEVER use for drawing, sketching, putting hats/mustaches/accessories on screen, or editing images — "
+            "always call draw_on_screen directly instead). "
             "Auto-switches between Gemini 4 Neon (MEDIUM) and Gemini 4 Carbon (MEDIUM). Use to solve difficult questions, "
             "coding, math/science, or to READ & SOLVE all questions on a visible worksheet/form (include_screen=true) — "
             "then YOU must immediately fill editable fields using pc_locate_and_click/pc_type_text OR place crisp answers onto "

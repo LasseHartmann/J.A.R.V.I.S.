@@ -683,7 +683,7 @@ class DrawOnScreenTool(
                 appendLine("Read exact integer 0..1000 coordinates straight off the temporary calibration grid so every stroke aligns with real objects/text/blanks. Never draw the grid.")
             }
             if (decision.tier == ModelTier.FAST) {
-                appendLine("Keep everyday sketches/marks crisp and concise (typically 3-10 clean shapes, <= 12 points per freehand curve) so strokes render fast and accurately.")
+                appendLine("Quick sketch mode: use 3-8 bold clean shapes (<= 10 points per freehand curve) so strokes stream fast and accurately.")
             }
             appendLine("Emit compact single-line JSON with \"title\" BEFORE \"shapes\":[...]. Integer 0..1000 coordinates ONLY (no decimals). Omit redundant defaults (smooth:true, opacity:1, rotation:0, fill:false, dashed:false, shadow:false, delay_ms).")
         }
@@ -764,7 +764,7 @@ class DrawOnScreenTool(
                         jpegBytes = visionJpeg ?: ByteArray(0),
                         prompt = artistPrompt,
                         systemInstruction = artistSystem,
-                        maxOutputTokens = 8192,
+                        maxOutputTokens = if (decision.tier == ModelTier.FAST) 4096 else 8192,
                         responseMimeType = "application/json",
                         onTextDelta = { delta -> handleStreamDelta(delta) }
                     )
@@ -978,7 +978,7 @@ class DrawOnScreenTool(
         const val DEFAULT_DRAW_DURATION_SEC = 60f
         const val STREAM_FRAME_COALESCE_MS = 45L
         const val FAST_DRAW_VISION_DIMENSION = 768
-        const val FAST_DRAW_JPEG_QUALITY = 68
+        const val FAST_DRAW_JPEG_QUALITY = 65
 
         internal val VISION_ARTIST_SYSTEM_PROMPT = """
             You are J.A.R.V.I.S. Vision Screen Marker Artist (v6.3 Streaming Drawing Studio).

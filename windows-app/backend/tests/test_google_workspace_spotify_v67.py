@@ -92,13 +92,13 @@ EXPECTED_V67_GLOBAL_KEYS = (
 
 
 def test_version_671_and_package_json() -> None:
-    assert __version__ == "6.8.1"
-    assert APP_BUILD == 50
-    assert BUILD_NUMBER == 50
+    assert __version__ == "6.8.2"
+    assert APP_BUILD == 51
+    assert BUILD_NUMBER == 51
 
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.8.1"
+    assert pkg["version"] == "6.8.2"
 
 
 def test_settings_dpapi_secrets_and_global_config_keys(tmp_path: Path) -> None:
