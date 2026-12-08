@@ -902,7 +902,7 @@ class GeminiLiveClient(
         const val MIC_SAMPLE_RATE_HZ = 16_000
         const val OUTPUT_DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
-        const val MAX_LIVE_TOOLS = 40
+        const val MAX_LIVE_TOOLS = 51
         const val TRAILING_SILENCE_END_MS = 480L
         const val NATIVE_VAD_SILENCE_DURATION_MS = 450
         private const val HANDSHAKE_TIMEOUT_MS = 2_800L
@@ -959,7 +959,18 @@ class GeminiLiveClient(
             "mesh_remote_tool",
             "mesh_list_remote_tools",
             "mesh_remote_session",
-            "mesh_intercom_announce"
+            "mesh_intercom_announce",
+            "google_docs",
+            "google_drive",
+            "google_gmail",
+            "google_calendar",
+            "google_sheets",
+            "google_slides",
+            "google_tasks",
+            "google_contacts",
+            "google_keep",
+            "spotify_control",
+            "spotify_library"
         )
 
         val CURATED_LIVE_TOOL_NAMES: List<String> get() = CURATED_LIVE_TOOL_PRIORITY
@@ -975,8 +986,8 @@ class GeminiLiveClient(
         fun buildWebSocketUrl(apiKey: String): String = "$WS_BASE_URL?key=${apiKey.trim()}"
 
         /**
-         * Curates <= 22 highest-priority core, mesh, and Tier 2 (`deep_think_specialist`) tools
-         * so Gemini Live keeps sub-second function-calling latency.
+         * Curates <= MAX_LIVE_TOOLS highest-priority core, mesh, Google Workspace, Spotify,
+         * and Tier 2 (`deep_think_specialist`) tools so Gemini Live keeps low function-calling latency.
          */
         fun selectLiveTools(
             allSpecs: List<ToolSpec>,

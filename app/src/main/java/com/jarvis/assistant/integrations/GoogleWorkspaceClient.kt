@@ -1,5 +1,6 @@
 package com.jarvis.assistant.integrations
 
+import android.util.Log
 import com.jarvis.assistant.agent.JarvisSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -22,6 +23,12 @@ data class GoogleApiResult<T>(
     val value: T? = null,
     val httpCode: Int = 0,
     val error: String = ""
+)
+
+data class ServiceHealthItem(
+    val service: String,
+    val ok: Boolean,
+    val detail: String
 )
 
 data class DriveFileEntry(
@@ -146,10 +153,12 @@ class GoogleWorkspaceClient(
                     GoogleApiResult(success = true, value = raw, httpCode = resp.code)
                 } else {
                     val msg = extractGoogleError(raw, resp.code)
+                    Log.w(TAG, "HTTP ${resp.code} ${method.uppercase()} ${url.substringBefore('?')} -> $msg")
                     GoogleApiResult(success = false, value = raw, httpCode = resp.code, error = msg)
                 }
             }
         }.getOrElse { err ->
+            Log.w(TAG, "Network error ${method.uppercase()} ${url.substringBefore('?')}: ${err.message ?: "unknown"}")
             GoogleApiResult(success = false, error = "Google API network error: ${err.message ?: "unknown"}")
         }
     }
@@ -380,16 +389,17 @@ class GoogleWorkspaceClient(
         calendarId: String = "primary",
         summary: String,
         startIso: String,
-        endIso: String,
+        endIso: String = "",
         description: String = "",
         location: String = "",
         attendees: List<String> = emptyList()
     ): GoogleApiResult<JSONObject> {
         val cal = calendarId.trim().ifBlank { "primary" }
+        val resolvedEndIso = endIso.trim().ifBlank { computeDefaultEndIso(startIso) }
         val body = JSONObject()
             .put("summary", summary.trim())
             .put("start", buildCalendarTimeObject(startIso))
-            .put("end", buildCalendarTimeObject(endIso))
+            .put("end", buildCalendarTimeObject(resolvedEndIso))
         if (description.isNotBlank()) body.put("description", description.trim())
         if (location.isNotBlank()) body.put("location", location.trim())
         if (attendees.isNotEmpty()) {
@@ -556,6 +566,50 @@ class GoogleWorkspaceClient(
     suspend fun driveTrashFile(fileId: String): GoogleApiResult<JSONObject> =
         executeJson("PATCH", "$DRIVE_BASE/files/${enc(fileId.trim())}", JSONObject().put("trashed", true))
 
+    /**
+     * Finds the best matching non-trashed Google Drive file of [mimeType] for natural title/name lookup.
+     * Prefers exact case-insensitive title match, then substring match, ordered by `modifiedTime desc`.
+     */
+    suspend fun driveFindFirstByNameAndMime(
+        nameQuery: String,
+        mimeType: String
+    ): GoogleApiResult<DriveFileEntry?> {
+        val cleanQuery = nameQuery.trim()
+        if (cleanQuery.isBlank()) return GoogleApiResult(true, null)
+        val escapedMime = escapeDriveQuery(mimeType.trim())
+        val escapedName = escapeDriveQuery(cleanQuery)
+        val directRes = driveListFiles(
+            query = "mimeType = '$escapedMime' and name contains '$escapedName'",
+            maxResults = 20,
+            includeTrashed = false
+        )
+        if (!directRes.success) {
+            return GoogleApiResult(false, httpCode = directRes.httpCode, error = directRes.error)
+        }
+        val directFiles = directRes.value.orEmpty()
+        if (directFiles.isNotEmpty()) {
+            val best = directFiles.firstOrNull { it.name.equals(cleanQuery, ignoreCase = true) }
+                ?: directFiles.firstOrNull { it.name.contains(cleanQuery, ignoreCase = true) }
+                ?: directFiles.first()
+            return GoogleApiResult(true, best, directRes.httpCode)
+        }
+
+        // Fallback: inspect recent files of that MIME type for fuzzy spoken title matches
+        val recentRes = driveListFiles(
+            query = "mimeType = '$escapedMime'",
+            maxResults = 25,
+            includeTrashed = false
+        )
+        if (!recentRes.success) {
+            return GoogleApiResult(false, httpCode = recentRes.httpCode, error = recentRes.error)
+        }
+        val recent = recentRes.value.orEmpty()
+        val match = recent.firstOrNull { it.name.equals(cleanQuery, ignoreCase = true) }
+            ?: recent.firstOrNull { it.name.contains(cleanQuery, ignoreCase = true) }
+            ?: recent.firstOrNull { it.name.length >= 3 && cleanQuery.contains(it.name, ignoreCase = true) }
+        return GoogleApiResult(true, match, recentRes.httpCode)
+    }
+
     // =========================================================================
     // 4. GOOGLE DOCS
     // =========================================================================
@@ -573,9 +627,11 @@ class GoogleWorkspaceClient(
     }
 
     suspend fun docsCreateDocument(title: String, initialContent: String = ""): GoogleApiResult<JSONObject> {
-        val createRes = executeJson("POST", "$DOCS_BASE/documents", JSONObject().put("title", title.trim().ifBlank { "Untitled Document" }))
+        val cleanTitle = title.trim().ifBlank { "Untitled Document" }
+        val createRes = executeJson("POST", "$DOCS_BASE/documents", JSONObject().put("title", cleanTitle))
         if (!createRes.success || createRes.value == null) return createRes
         val docId = createRes.value.optString("documentId", "")
+        val actualTitle = createRes.value.optString("title", cleanTitle).ifBlank { cleanTitle }
         if (docId.isNotBlank() && initialContent.isNotBlank()) {
             val batch = JSONObject().put(
                 "requests",
@@ -588,21 +644,30 @@ class GoogleWorkspaceClient(
                     )
                 )
             )
-            executeJson("POST", "$DOCS_BASE/documents/${enc(docId)}:batchUpdate", batch)
+            val insertRes = executeJson("POST", "$DOCS_BASE/documents/${enc(docId)}:batchUpdate", batch)
+            if (!insertRes.success) {
+                return GoogleApiResult(
+                    success = false,
+                    httpCode = insertRes.httpCode,
+                    error = "Created doc '$actualTitle' (id=$docId) but failed to insert text: ${insertRes.error}"
+                )
+            }
         }
         return GoogleApiResult(
             true,
             JSONObject()
                 .put("document_id", docId)
-                .put("title", createRes.value.optString("title", title))
+                .put("title", actualTitle)
                 .put("url", if (docId.isNotBlank()) "https://docs.google.com/document/d/$docId/edit" else ""),
             createRes.httpCode
         )
     }
 
     suspend fun docsAppendText(documentId: String, text: String): GoogleApiResult<JSONObject> {
-        val getRes = executeJson("GET", "$DOCS_BASE/documents/${enc(documentId.trim())}")
+        val cleanId = documentId.trim()
+        val getRes = executeJson("GET", "$DOCS_BASE/documents/${enc(cleanId)}")
         if (!getRes.success || getRes.value == null) return getRes
+        val docTitle = getRes.value.optString("title", "Untitled")
         val contentArr = getRes.value.optJSONObject("body")?.optJSONArray("content")
         val endIndex = if (contentArr != null && contentArr.length() > 0) {
             (contentArr.optJSONObject(contentArr.length() - 1)?.optInt("endIndex", 2) ?: 2) - 1
@@ -620,7 +685,16 @@ class GoogleWorkspaceClient(
                 )
             )
         )
-        return executeJson("POST", "$DOCS_BASE/documents/${enc(documentId.trim())}:batchUpdate", batch)
+        val batchRes = executeJson("POST", "$DOCS_BASE/documents/${enc(cleanId)}:batchUpdate", batch)
+        if (!batchRes.success) return batchRes
+        return GoogleApiResult(
+            true,
+            JSONObject()
+                .put("document_id", cleanId)
+                .put("title", docTitle)
+                .put("url", "https://docs.google.com/document/d/$cleanId/edit"),
+            batchRes.httpCode
+        )
     }
 
     // =========================================================================
@@ -637,7 +711,7 @@ class GoogleWorkspaceClient(
         range: String,
         values: List<String>
     ): GoogleApiResult<JSONObject> {
-        val r = range.trim().ifBlank { "Sheet1!A1" }
+        val r = range.trim().ifBlank { "A1" }
         val payload = JSONObject()
             .put("majorDimension", "ROWS")
             .put("values", JSONArray().put(JSONArray(values)))
@@ -650,7 +724,7 @@ class GoogleWorkspaceClient(
         range: String,
         rows: List<List<String>>
     ): GoogleApiResult<JSONObject> {
-        val r = range.trim().ifBlank { "Sheet1!A1" }
+        val r = range.trim().ifBlank { "A1" }
         val rowsArr = JSONArray()
         rows.forEach { row -> rowsArr.put(JSONArray(row)) }
         val payload = JSONObject()
@@ -883,6 +957,159 @@ class GoogleWorkspaceClient(
     }
 
     // =========================================================================
+    // 10. LIVE NON-DESTRUCTIVE HEALTH CHECK
+    // =========================================================================
+
+    /**
+     * Safely verifies live read-only connectivity across all 9 Google Workspace services
+     * without creating any dummy files in the user's Drive.
+     */
+    suspend fun runFullHealthCheck(): List<ServiceHealthItem> {
+        if (!settingsProvider().isGoogleWorkspaceConnected()) {
+            return listOf(ServiceHealthItem("Workspace", false, "Not connected"))
+        }
+        val results = mutableListOf<ServiceHealthItem>()
+
+        val tokRes = getValidAccessToken(forceRefresh = true)
+        if (tokRes.isFailure) {
+            results.add(
+                ServiceHealthItem(
+                    "OAuth Token",
+                    false,
+                    tokRes.exceptionOrNull()?.message ?: "Token refresh failed"
+                )
+            )
+            return results
+        }
+        results.add(ServiceHealthItem("OAuth Token", true, "Refreshed OK"))
+
+        val gmailRes = gmailListMessages(maxResults = 1)
+        results.add(
+            ServiceHealthItem(
+                "Gmail",
+                gmailRes.success,
+                if (gmailRes.success) "OK (${gmailRes.value?.length() ?: 0} msg)" else gmailRes.error
+            )
+        )
+
+        val calRes = calendarListCalendars()
+        results.add(
+            ServiceHealthItem(
+                "Calendar",
+                calRes.success,
+                if (calRes.success) "OK (${calRes.value?.length() ?: 0} calendars)" else calRes.error
+            )
+        )
+
+        val driveRes = driveListFiles(maxResults = 1)
+        results.add(
+            ServiceHealthItem(
+                "Drive",
+                driveRes.success,
+                if (driveRes.success) "OK (${driveRes.value?.size ?: 0} files)" else driveRes.error
+            )
+        )
+
+        results.add(
+            probeDocumentApi(
+                serviceLabel = "Docs",
+                apiName = "Google Docs",
+                mimeType = MIME_GOOGLE_DOC,
+                probeUrl = "$DOCS_BASE/documents/jarvis_health_probe",
+                liveReader = { id -> docsReadDocument(id) }
+            )
+        )
+
+        results.add(
+            probeDocumentApi(
+                serviceLabel = "Sheets",
+                apiName = "Google Sheets",
+                mimeType = MIME_GOOGLE_SHEET,
+                probeUrl = "$SHEETS_BASE/spreadsheets/jarvis_health_probe",
+                liveReader = { id -> sheetsReadRange(id, "A1:B2") }
+            )
+        )
+
+        results.add(
+            probeDocumentApi(
+                serviceLabel = "Slides",
+                apiName = "Google Slides",
+                mimeType = MIME_GOOGLE_SLIDES,
+                probeUrl = "$SLIDES_BASE/presentations/jarvis_health_probe",
+                liveReader = { id -> slidesReadPresentation(id) }
+            )
+        )
+
+        val tasksRes = tasksListLists()
+        results.add(
+            ServiceHealthItem(
+                "Tasks",
+                tasksRes.success,
+                if (tasksRes.success) "OK (${tasksRes.value?.length() ?: 0} lists)" else tasksRes.error
+            )
+        )
+
+        val contactsRes = contactsList(maxResults = 1)
+        results.add(
+            ServiceHealthItem(
+                "Contacts",
+                contactsRes.success,
+                if (contactsRes.success) "OK (${contactsRes.value?.length() ?: 0} contacts)" else contactsRes.error
+            )
+        )
+
+        return results
+    }
+
+    private suspend fun probeDocumentApi(
+        serviceLabel: String,
+        apiName: String,
+        mimeType: String,
+        probeUrl: String,
+        liveReader: suspend (String) -> GoogleApiResult<*>
+    ): ServiceHealthItem {
+        val existing = driveListFiles(
+            query = "mimeType = '${escapeDriveQuery(mimeType)}'",
+            maxResults = 1,
+            includeTrashed = false
+        ).value?.firstOrNull()
+
+        if (existing != null) {
+            val readRes = liveReader(existing.id)
+            return if (readRes.success) {
+                ServiceHealthItem(serviceLabel, true, "OK (verified live read)")
+            } else {
+                ServiceHealthItem(serviceLabel, false, interpretServiceProbeError(apiName, readRes.httpCode, readRes.error))
+            }
+        }
+
+        // Zero existing files of this type: HTTP 404 proves API is enabled & reachable without creating dummy files!
+        val probeRes = executeJson("GET", probeUrl)
+        return when {
+            probeRes.success || probeRes.httpCode == 404 ->
+                ServiceHealthItem(serviceLabel, true, "OK (API enabled, 0 files yet)")
+            else ->
+                ServiceHealthItem(serviceLabel, false, interpretServiceProbeError(apiName, probeRes.httpCode, probeRes.error))
+        }
+    }
+
+    private fun interpretServiceProbeError(apiName: String, httpCode: Int, error: String): String {
+        val low = error.lowercase()
+        val isDisabled = httpCode == 403 && (
+            low.contains("service_disabled") ||
+                low.contains("accessnotconfigured") ||
+                low.contains("has not been used") ||
+                low.contains("is disabled") ||
+                low.contains("not enabled")
+            )
+        return if (isDisabled) {
+            "$apiName API is not enabled in Google Cloud Console"
+        } else {
+            error.ifBlank { "HTTP $httpCode" }
+        }
+    }
+
+    // =========================================================================
     // HELPERS
     // =========================================================================
 
@@ -953,6 +1180,7 @@ class GoogleWorkspaceClient(
     }
 
     companion object {
+        private const val TAG = "GoogleWorkspaceClient"
         private const val REFRESH_MARGIN_MS = 60_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -983,13 +1211,40 @@ class GoogleWorkspaceClient(
             return if (clean.startsWith("notes/")) clean else "notes/$clean"
         }
 
-        fun buildCalendarTimeObject(iso: String): JSONObject {
+        fun buildCalendarTimeObject(
+            iso: String,
+            defaultTimeZoneId: String = java.util.TimeZone.getDefault().id
+        ): JSONObject {
             val trimmed = iso.trim()
-            return if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(trimmed)) {
-                JSONObject().put("date", trimmed)
-            } else {
-                JSONObject().put("dateTime", trimmed)
+            if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(trimmed)) {
+                return JSONObject().put("date", trimmed)
             }
+            val obj = JSONObject().put("dateTime", trimmed)
+            val hasOffset = trimmed.endsWith("Z", ignoreCase = true) ||
+                Regex("[+-]\\d{2}:\\d{2}$").containsMatchIn(trimmed)
+            if (!hasOffset && defaultTimeZoneId.isNotBlank()) {
+                obj.put("timeZone", defaultTimeZoneId)
+            }
+            return obj
+        }
+
+        fun computeDefaultEndIso(startIso: String): String {
+            val trimmed = startIso.trim()
+            if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(trimmed)) {
+                return runCatching {
+                    java.time.LocalDate.parse(trimmed).plusDays(1).toString()
+                }.getOrDefault(trimmed)
+            }
+            runCatching {
+                return java.time.OffsetDateTime.parse(trimmed).plusHours(1).toString()
+            }
+            runCatching {
+                return java.time.Instant.parse(trimmed).plusSeconds(3_600L).toString()
+            }
+            runCatching {
+                return java.time.LocalDateTime.parse(trimmed).plusHours(1).toString()
+            }
+            return trimmed
         }
 
         fun parseRfc3339ToEpochMs(iso: String): Long {

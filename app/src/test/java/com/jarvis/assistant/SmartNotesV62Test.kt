@@ -503,7 +503,7 @@ class SmartNotesV62Test {
             ToolSpec("manage_notes", "Manage notes"),
             ToolSpec("open_web_app_window", "Open web app"),
             ToolSpec("control_web_app_window", "Control web app")
-        ) + (1..44).map { ToolSpec("filler_$it", "Filler $it") }
+        ) + (1..55).map { ToolSpec("filler_$it", "Filler $it") }
         val selected = GeminiLiveClient.selectLiveTools(specs).map { it.name }
         assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selected.size)
         assertTrue("take_note" in selected)
@@ -545,8 +545,8 @@ class SmartNotesV62Test {
         assertTrue(regSrc.contains("ManageNotesTool("))
         assertTrue(sheetsSrc.contains("private fun NotesSheetContent("))
         assertTrue(sheetsSrc.contains("Pop Out Floating Window"))
-        assertTrue(gradleSrc.contains("\"6.7.0\""))
-        assertTrue(gradleSrc.contains("?: 47"))
+        assertTrue(gradleSrc.contains("\"6.7.1\""))
+        assertTrue(gradleSrc.contains("?: 48"))
     }
 
     // -------------------------------------------------------------------------

@@ -5,13 +5,19 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.jarvis.assistant.agent.GeminiLlmClient
 import com.jarvis.assistant.agent.JarvisNote
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.ModelRouter
 import com.jarvis.assistant.agent.RiskLevel
+import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.data.JarvisStore
 import com.jarvis.assistant.device.InstalledAppsRepository
 import com.jarvis.assistant.integrations.GoogleDriveNotesSync
 import com.jarvis.assistant.integrations.GoogleWorkspaceClient
+import com.jarvis.assistant.services.JarvisAccessibilityService
+import com.jarvis.assistant.services.ScreenTreeSerializer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -173,8 +179,12 @@ class GoogleGmailTool(
             }
 
             "read" -> {
-                if (messageId.isBlank()) return ToolExecutionOutput(false, "Provide 'message_id' to read an email.")
-                val res = client.gmailReadMessage(messageId)
+                val resolvedId = resolveMessageId(client, messageId, query, args.optString("subject", ""))
+                    ?: return ToolExecutionOutput(
+                        false,
+                        if (query.isNotBlank()) "No Gmail message matched '$query'." else "Provide 'message_id' or 'query' to read an email."
+                    )
+                val res = client.gmailReadMessage(resolvedId)
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
                 val m = res.value
                 val text = buildString {
@@ -227,36 +237,66 @@ class GoogleGmailTool(
 
             "reply" -> {
                 val body = args.optString("body", "").trim()
-                if (messageId.isBlank()) return ToolExecutionOutput(false, "Provide 'message_id' to reply to.")
                 if (body.isBlank()) return ToolExecutionOutput(false, "Provide reply 'body' text.")
-                val res = client.gmailReplyMessage(messageId = messageId, body = body)
+                val resolvedId = resolveMessageId(client, messageId, query, args.optString("subject", ""))
+                    ?: return ToolExecutionOutput(
+                        false,
+                        if (query.isNotBlank()) "No Gmail message matched '$query'." else "Provide 'message_id' or 'query' to reply to."
+                    )
+                val res = client.gmailReplyMessage(messageId = resolvedId, body = body)
                 if (!res.success) return ToolExecutionOutput(false, res.error)
                 ToolExecutionOutput(true, "Sent Gmail reply.", res.value)
             }
 
             "mark_read" -> {
-                if (messageId.isBlank()) return ToolExecutionOutput(false, "Provide 'message_id' to mark as read.")
-                val res = client.gmailModifyLabels(messageId, removeLabels = listOf("UNREAD"))
+                val resolvedId = resolveMessageId(client, messageId, query, args.optString("subject", ""))
+                    ?: return ToolExecutionOutput(
+                        false,
+                        if (query.isNotBlank()) "No Gmail message matched '$query'." else "Provide 'message_id' or 'query' to mark as read."
+                    )
+                val res = client.gmailModifyLabels(resolvedId, removeLabels = listOf("UNREAD"))
                 if (!res.success) return ToolExecutionOutput(false, res.error)
                 ToolExecutionOutput(true, "Marked Gmail message as read.", res.value)
             }
 
             "archive" -> {
-                if (messageId.isBlank()) return ToolExecutionOutput(false, "Provide 'message_id' to archive.")
-                val res = client.gmailModifyLabels(messageId, removeLabels = listOf("INBOX"))
+                val resolvedId = resolveMessageId(client, messageId, query, args.optString("subject", ""))
+                    ?: return ToolExecutionOutput(
+                        false,
+                        if (query.isNotBlank()) "No Gmail message matched '$query'." else "Provide 'message_id' or 'query' to archive."
+                    )
+                val res = client.gmailModifyLabels(resolvedId, removeLabels = listOf("INBOX"))
                 if (!res.success) return ToolExecutionOutput(false, res.error)
                 ToolExecutionOutput(true, "Archived Gmail message.", res.value)
             }
 
             "trash" -> {
-                if (messageId.isBlank()) return ToolExecutionOutput(false, "Provide 'message_id' to move to Trash.")
-                val res = client.gmailTrashMessage(messageId)
+                val resolvedId = resolveMessageId(client, messageId, query, args.optString("subject", ""))
+                    ?: return ToolExecutionOutput(
+                        false,
+                        if (query.isNotBlank()) "No Gmail message matched '$query'." else "Provide 'message_id' or 'query' to move to Trash."
+                    )
+                val res = client.gmailTrashMessage(resolvedId)
                 if (!res.success) return ToolExecutionOutput(false, res.error)
                 ToolExecutionOutput(true, "Moved Gmail message to Trash.", res.value)
             }
 
             else -> ToolExecutionOutput(false, "Unknown google_gmail action '$action'.")
         }
+    }
+
+    private suspend fun resolveMessageId(
+        client: GoogleWorkspaceClient,
+        explicitId: String,
+        query: String,
+        subjectFallback: String
+    ): String? {
+        if (explicitId.isNotBlank()) return explicitId
+        val lookup = query.trim().ifBlank { subjectFallback.trim() }
+        if (lookup.isBlank()) return null
+        val searchRes = client.gmailListMessages(query = lookup, maxResults = 1)
+        val first = searchRes.value?.optJSONObject(0) ?: return null
+        return first.optString("id", "").trim().takeIf { it.isNotBlank() }
     }
 }
 
@@ -349,8 +389,8 @@ class GoogleCalendarTool(
                 val summary = args.optString("summary", "").trim()
                 val startIso = args.optString("start_iso", "").trim()
                 val endIso = args.optString("end_iso", "").trim()
-                if (summary.isBlank() || startIso.isBlank() || endIso.isBlank()) {
-                    return ToolExecutionOutput(false, "Provide 'summary', 'start_iso', and 'end_iso' to create an event.")
+                if (summary.isBlank() || startIso.isBlank()) {
+                    return ToolExecutionOutput(false, "Provide 'summary' and 'start_iso' to create an event (end_iso defaults to +1 hour).")
                 }
                 val attendees = args.optString("attendees", "")
                     .split(',', ';')
@@ -377,8 +417,13 @@ class GoogleCalendarTool(
             }
 
             "update_event" -> {
-                val eventId = args.optString("event_id", "").trim()
-                if (eventId.isBlank()) return ToolExecutionOutput(false, "Provide 'event_id' to update an event.")
+                val rawEventId = args.optString("event_id", "").trim()
+                val lookup = args.optString("query", "").trim().ifBlank { args.optString("summary", "").trim() }
+                val eventId = resolveCalendarEventId(client, calendarId, rawEventId, lookup)
+                    ?: return ToolExecutionOutput(
+                        false,
+                        if (lookup.isNotBlank()) "No Google Calendar event matched '$lookup'." else "Provide 'event_id' or 'query'/'summary' to update an event."
+                    )
                 val res = client.calendarUpdateEvent(
                     calendarId = calendarId,
                     eventId = eventId,
@@ -393,8 +438,13 @@ class GoogleCalendarTool(
             }
 
             "delete_event" -> {
-                val eventId = args.optString("event_id", "").trim()
-                if (eventId.isBlank()) return ToolExecutionOutput(false, "Provide 'event_id' to delete an event.")
+                val rawEventId = args.optString("event_id", "").trim()
+                val lookup = args.optString("query", "").trim().ifBlank { args.optString("summary", "").trim() }
+                val eventId = resolveCalendarEventId(client, calendarId, rawEventId, lookup)
+                    ?: return ToolExecutionOutput(
+                        false,
+                        if (lookup.isNotBlank()) "No Google Calendar event matched '$lookup'." else "Provide 'event_id' or 'query'/'summary' to delete an event."
+                    )
                 val res = client.calendarDeleteEvent(calendarId = calendarId, eventId = eventId)
                 if (!res.success) return ToolExecutionOutput(false, res.error)
                 ToolExecutionOutput(true, "Deleted Google Calendar event '$eventId'.")
@@ -402,6 +452,29 @@ class GoogleCalendarTool(
 
             else -> ToolExecutionOutput(false, "Unknown google_calendar action '$action'.")
         }
+    }
+
+    private suspend fun resolveCalendarEventId(
+        client: GoogleWorkspaceClient,
+        calendarId: String,
+        explicitId: String,
+        lookup: String
+    ): String? {
+        if (explicitId.isNotBlank()) return explicitId
+        if (lookup.isBlank()) return null
+        val res = client.calendarListEvents(calendarId = calendarId, query = lookup, maxResults = 5)
+        val events = res.value ?: return null
+        var fallbackId: String? = null
+        for (i in 0 until events.length()) {
+            val e = events.optJSONObject(i) ?: continue
+            val id = e.optString("id", "").trim()
+            if (id.isBlank()) continue
+            if (fallbackId == null) fallbackId = id
+            if (e.optString("summary", "").equals(lookup, ignoreCase = true)) {
+                return id
+            }
+        }
+        return fallbackId
     }
 }
 
@@ -568,16 +641,25 @@ class GoogleDriveTool(
 // =============================================================================
 
 class GoogleDocsTool(
-    private val clientProvider: () -> GoogleWorkspaceClient
+    private val clientProvider: () -> GoogleWorkspaceClient,
+    private val context: Context? = null,
+    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
+    private val prepareScreenForPilot: suspend () -> Unit = {},
+    private val screenCaptureOverride: (suspend () -> Pair<ByteArray?, String>)? = null,
+    private val screenTextFallbackOverride: (suspend () -> String)? = null,
+    private val clipboardReaderOverride: (suspend () -> String)? = null,
+    private val llmVisionOverride: (suspend (task: String, jpeg: ByteArray) -> String)? = null
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "google_docs",
-        description = "Read, create, or append text to Google Docs documents.",
+        description = "List, read, create, or append text to Google Docs documents directly via API. Supports natural 'title' lookup (auto-creates on append if not found) and one-shot source='screen' or 'clipboard' capture.",
         params = listOf(
-            ToolParam("action", "string", "Docs action to perform.", required = true, enumValues = listOf("read", "create", "append")),
-            ToolParam("document_id", "string", "Google Doc ID for read or append.", required = false),
-            ToolParam("title", "string", "Title for creating a new Google Doc.", required = false),
-            ToolParam("content", "string", "Text content for create or append.", required = false)
+            ToolParam("action", "string", "Docs action to perform.", required = true, enumValues = listOf("list", "read", "create", "append")),
+            ToolParam("document_id", "string", "Optional Google Doc ID for read or append (omit to look up or auto-create by title).", required = false),
+            ToolParam("title", "string", "Google Doc title for create, or natural title lookup for read/append.", required = false),
+            ToolParam("content", "string", "Text content for create or append (or optional focus instruction when source='screen').", required = false),
+            ToolParam("source", "string", "Where to gather content from: 'text' (default), 'screen' (captures screen & extracts text in 1 call), or 'clipboard'.", required = false, enumValues = listOf("text", "screen", "clipboard")),
+            ToolParam("max_results", "integer", "Max documents to list for action='list' (default 15).", required = false)
         ),
         defaultRisk = RiskLevel.SAFE
     )
@@ -586,11 +668,53 @@ class GoogleDocsTool(
         val client = clientProvider()
         val action = args.optString("action", "").trim().lowercase()
         val docId = args.optString("document_id", "").trim()
+        val titleArg = args.optString("title", "").trim()
+        val contentArg = args.optString("content", "").trim()
+        val source = args.optString("source", "text").trim().lowercase().ifBlank { "text" }
 
         return when (action) {
+            "list" -> {
+                val maxResults = args.optInt("max_results", 15).coerceIn(1, 50)
+                val res = client.driveListFiles(
+                    query = "mimeType = '${GoogleWorkspaceClient.MIME_GOOGLE_DOC}'",
+                    maxResults = maxResults
+                )
+                if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
+                val docs = res.value
+                val arr = JSONArray()
+                docs.forEach { d ->
+                    arr.put(
+                        JSONObject()
+                            .put("document_id", d.id)
+                            .put("title", d.name)
+                            .put("modified_time", d.modifiedTimeIso)
+                            .put("url", d.webViewLink.ifBlank { "https://docs.google.com/document/d/${d.id}/edit" })
+                    )
+                }
+                if (docs.isEmpty()) {
+                    return ToolExecutionOutput(true, "No Google Docs found in your Drive yet.", JSONObject().put("documents", arr))
+                }
+                val summary = buildString {
+                    appendLine("Google Docs (${docs.size}):")
+                    docs.forEach { d -> appendLine("- ${d.name} (id=${d.id})") }
+                }.trim()
+                ToolExecutionOutput(true, summary, JSONObject().put("count", docs.size).put("documents", arr))
+            }
+
             "read" -> {
-                if (docId.isBlank()) return ToolExecutionOutput(false, "Provide 'document_id' to read a Google Doc.")
-                val res = client.docsReadDocument(docId)
+                var targetId = docId
+                if (targetId.isBlank() && titleArg.isNotBlank()) {
+                    val found = client.driveFindFirstByNameAndMime(titleArg, GoogleWorkspaceClient.MIME_GOOGLE_DOC)
+                    if (!found.success) return ToolExecutionOutput(false, found.error)
+                    targetId = found.value?.id.orEmpty()
+                    if (targetId.isBlank()) {
+                        return ToolExecutionOutput(false, "No Google Doc found matching '$titleArg'.")
+                    }
+                }
+                if (targetId.isBlank()) {
+                    return ToolExecutionOutput(false, "Provide 'document_id' or 'title' to read a Google Doc.")
+                }
+                val res = client.docsReadDocument(targetId)
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
                 val title = res.value.optString("title", "Untitled")
                 val text = res.value.optString("text", "")
@@ -598,27 +722,213 @@ class GoogleDocsTool(
             }
 
             "create" -> {
-                val title = args.optString("title", "").trim().ifBlank { "Untitled Document" }
-                val res = client.docsCreateDocument(title = title, initialContent = args.optString("content", ""))
+                val resolvedContent = resolveContentFromSource(source, contentArg)
+                if (resolvedContent.isFailure) {
+                    return ToolExecutionOutput(false, resolvedContent.exceptionOrNull()?.message ?: "Failed to gather content.")
+                }
+                val finalContent = resolvedContent.getOrDefault("")
+                val title = titleArg.ifBlank { inferDocTitleFromContent(finalContent) }
+                val res = client.docsCreateDocument(title = title, initialContent = finalContent)
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
+                val createdTitle = res.value.optString("title", title)
                 ToolExecutionOutput(
                     true,
-                    "Created Google Doc '$title' (id=${res.value.optString("document_id")}).",
+                    "Created Google Doc '$createdTitle' (id=${res.value.optString("document_id")}).",
                     res.value
                 )
             }
 
             "append" -> {
-                val content = args.optString("content", "")
-                if (docId.isBlank() || content.isBlank()) {
-                    return ToolExecutionOutput(false, "Provide 'document_id' and 'content' to append to a Google Doc.")
+                val resolvedContent = resolveContentFromSource(source, contentArg)
+                if (resolvedContent.isFailure) {
+                    return ToolExecutionOutput(false, resolvedContent.exceptionOrNull()?.message ?: "Failed to gather content.")
                 }
-                val res = client.docsAppendText(docId, content)
-                if (!res.success) return ToolExecutionOutput(false, res.error)
-                ToolExecutionOutput(true, "Appended text to Google Doc '$docId'.", JSONObject().put("document_id", docId))
+                val finalContent = resolvedContent.getOrDefault("").trim()
+                if (finalContent.isBlank()) {
+                    return ToolExecutionOutput(false, "Provide 'content' (or set source='screen'|'clipboard') to add to a Google Doc.")
+                }
+
+                // 1. Explicit document_id
+                if (docId.isNotBlank()) {
+                    val res = client.docsAppendText(docId, finalContent)
+                    if (!res.success) return ToolExecutionOutput(false, res.error)
+                    val title = res.value?.optString("title").orEmpty().ifBlank { docId }
+                    return ToolExecutionOutput(
+                        true,
+                        "Appended text to Google Doc '$title'.",
+                        res.value ?: JSONObject().put("document_id", docId)
+                    )
+                }
+
+                // 2. Title lookup -> append if found, else auto-create new doc with that title
+                if (titleArg.isNotBlank()) {
+                    val found = client.driveFindFirstByNameAndMime(titleArg, GoogleWorkspaceClient.MIME_GOOGLE_DOC)
+                    if (!found.success) return ToolExecutionOutput(false, found.error)
+                    val existing = found.value
+                    return if (existing != null) {
+                        val res = client.docsAppendText(existing.id, finalContent)
+                        if (!res.success) return ToolExecutionOutput(false, res.error)
+                        ToolExecutionOutput(
+                            true,
+                            "Appended text to Google Doc '${existing.name}'.",
+                            res.value ?: JSONObject()
+                                .put("document_id", existing.id)
+                                .put("title", existing.name)
+                                .put("url", "https://docs.google.com/document/d/${existing.id}/edit")
+                        )
+                    } else {
+                        val createRes = client.docsCreateDocument(title = titleArg, initialContent = finalContent)
+                        if (!createRes.success || createRes.value == null) return ToolExecutionOutput(false, createRes.error)
+                        ToolExecutionOutput(
+                            true,
+                            "Created Google Doc '$titleArg' and added your text.",
+                            createRes.value.put("auto_created", true)
+                        )
+                    }
+                }
+
+                // 3. Neither document_id nor title -> auto-create cleanly titled doc from content snippet
+                val autoTitle = inferDocTitleFromContent(finalContent)
+                val createRes = client.docsCreateDocument(title = autoTitle, initialContent = finalContent)
+                if (!createRes.success || createRes.value == null) return ToolExecutionOutput(false, createRes.error)
+                ToolExecutionOutput(
+                    true,
+                    "Created Google Doc '$autoTitle' and added your text.",
+                    createRes.value.put("auto_created", true)
+                )
             }
 
             else -> ToolExecutionOutput(false, "Unknown google_docs action '$action'.")
+        }
+    }
+
+    private suspend fun resolveContentFromSource(source: String, contentArg: String): Result<String> {
+        return when (source) {
+            "text", "" -> Result.success(contentArg)
+
+            "clipboard" -> {
+                val clipText = readClipboardText()
+                if (clipText.isBlank()) {
+                    Result.failure(IllegalStateException("Clipboard is empty (or Android blocked background clipboard access). Copy text first or pass content directly."))
+                } else {
+                    val combined = if (contentArg.isNotBlank()) "$contentArg\n\n$clipText" else clipText
+                    Result.success(combined)
+                }
+            }
+
+            "screen" -> extractScreenContentForDocs(focusHint = contentArg)
+
+            else -> Result.failure(IllegalStateException("Unknown source '$source'. Use 'text', 'screen', or 'clipboard'."))
+        }
+    }
+
+    private suspend fun extractScreenContentForDocs(focusHint: String): Result<String> {
+        prepareScreenForPilot()
+        val settings = settingsProvider()
+        val (jpeg, captureMsg) = if (screenCaptureOverride != null) {
+            screenCaptureOverride.invoke()
+        } else {
+            val a11y = JarvisAccessibilityService.instance
+            if (a11y == null) {
+                null to "Accessibility service offline"
+            } else {
+                a11y.captureScreenJpeg(maxDimension = 1280, quality = 82)
+            }
+        }
+
+        if (jpeg != null && jpeg.isNotEmpty() && (llmVisionOverride != null || settings.geminiApiKey.isNotBlank())) {
+            val task = buildString {
+                appendLine("Extract the highlighted, selected, or main visible text/content from this Android screen so it can be inserted directly into a Google Doc.")
+                if (focusHint.isNotBlank()) {
+                    appendLine("User focus instruction: $focusHint")
+                }
+                appendLine("Return ONLY the clean extracted text (preserving paragraphs, headings, or bullet lists). Do NOT add conversational intro or outro.")
+            }
+            val extracted = try {
+                if (llmVisionOverride != null) {
+                    llmVisionOverride.invoke(task, jpeg).trim()
+                } else {
+                    val decision = ModelRouter.route(
+                        text = focusHint.ifBlank { "extract screen text for google docs" },
+                        settings = settings,
+                        taskKind = TaskKind.DRAW,
+                        requestedComplexity = "simple"
+                    )
+                    GeminiLlmClient(
+                        apiKey = settings.geminiApiKey,
+                        model = decision.model,
+                        thinkingLevel = decision.thinkingLevel
+                    ).deepThink(
+                        task = task,
+                        imagesJpeg = listOf("Current Android screen" to jpeg),
+                        systemInstruction = "You extract clean plain text from screenshots for insertion into Google Docs. Output ONLY the extracted text with zero commentary.",
+                        maxOutputTokens = 4096,
+                        temperature = 0.15
+                    ).trim()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                ""
+            }
+            if (extracted.isNotBlank()) {
+                return Result.success(extracted)
+            }
+        }
+
+        // Fallback to Accessibility screen text tree when screenshot or Vision is unavailable
+        val fallbackText = if (screenTextFallbackOverride != null) {
+            screenTextFallbackOverride.invoke().trim()
+        } else {
+            val snap = JarvisAccessibilityService.instance?.captureScreenSnapshotAsync()
+            if (snap != null && !snap.isSensitiveApp) {
+                val visibleLines = snap.nodes
+                    .filter { !it.isPassword }
+                    .mapNotNull { node -> node.text.trim().ifBlank { node.contentDescription.trim() }.takeIf { it.isNotBlank() } }
+                    .distinct()
+                if (visibleLines.isNotEmpty()) {
+                    visibleLines.joinToString("\n").take(6_000)
+                } else {
+                    ScreenTreeSerializer.formatForLlm(snap, maxNodes = 40)
+                }
+            } else ""
+        }
+        return if (fallbackText.isNotBlank()) {
+            Result.success(fallbackText)
+        } else {
+            Result.failure(
+                IllegalStateException(
+                    "Could not capture screen text ($captureMsg). Ensure J.A.R.V.I.S. Accessibility Service is enabled or pass 'content' directly."
+                )
+            )
+        }
+    }
+
+    private suspend fun readClipboardText(): String {
+        if (clipboardReaderOverride != null) {
+            return clipboardReaderOverride.invoke().trim()
+        }
+        val ctx = context ?: return ""
+        return withContext(Dispatchers.Main) {
+            runCatching {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0).coerceToText(ctx)?.toString()?.trim().orEmpty()
+                } else ""
+            }.getOrDefault("")
+        }
+    }
+
+    companion object {
+        fun inferDocTitleFromContent(content: String): String {
+            val firstLine = content.lines()
+                .map { it.trim().removePrefix("#").removePrefix("- [ ]").removePrefix("- [x]").removePrefix("-").removePrefix("*").trim() }
+                .firstOrNull { it.isNotBlank() }
+                .orEmpty()
+            if (firstLine.isBlank()) return "J.A.R.V.I.S. Document"
+            val snippet = firstLine.split(Regex("\\s+")).take(5).joinToString(" ").take(42).trimEnd('.', ',', ';', ':')
+            return if (snippet.isNotBlank()) "J.A.R.V.I.S. — $snippet" else "J.A.R.V.I.S. Document"
         }
     }
 }
@@ -632,13 +942,13 @@ class GoogleSheetsTool(
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "google_sheets",
-        description = "Read ranges, append rows, update cells, or create Google Sheets spreadsheets.",
+        description = "Read ranges, append rows, update cells, or create Google Sheets spreadsheets. Supports natural 'title' lookup without requiring spreadsheet_id.",
         params = listOf(
             ToolParam("action", "string", "Sheets action to perform.", required = true, enumValues = listOf("read", "append_row", "update_range", "create")),
-            ToolParam("spreadsheet_id", "string", "Google Spreadsheet ID.", required = false),
-            ToolParam("range", "string", "A1 notation range (e.g. 'Sheet1!A1:D20').", required = false),
+            ToolParam("spreadsheet_id", "string", "Optional Google Spreadsheet ID (omit to look up by 'title').", required = false),
+            ToolParam("range", "string", "Locale-safe A1 range (defaults to 'A1' for writes and 'A1:Z50' for reads; optionally prefix tab name like 'Budget!A1:D20').", required = false),
             ToolParam("values_json", "string", "JSON array of cell values for append_row ([\"a\",\"b\"]) or 2D array for update_range ([[\"a\",\"b\"]]).", required = false),
-            ToolParam("title", "string", "Spreadsheet title for action='create'.", required = false),
+            ToolParam("title", "string", "Spreadsheet title for create OR natural lookup by name.", required = false),
             ToolParam("sheet_title", "string", "Optional first tab title for action='create'.", required = false)
         ),
         defaultRisk = RiskLevel.SAFE
@@ -647,20 +957,32 @@ class GoogleSheetsTool(
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
         val client = clientProvider()
         val action = args.optString("action", "").trim().lowercase()
-        val sheetId = args.optString("spreadsheet_id", "").trim()
-        val range = args.optString("range", "A1:Z50").trim().ifBlank { "A1:Z50" }
+        val rawSheetId = args.optString("spreadsheet_id", "").trim()
+        val titleArg = args.optString("title", "").trim()
+        val rawRange = args.optString("range", "").trim()
+
+        suspend fun resolveSpreadsheetId(): Pair<String?, String?> {
+            if (rawSheetId.isNotBlank()) return rawSheetId to null
+            if (titleArg.isBlank()) return null to "Provide 'spreadsheet_id' or 'title'."
+            val found = client.driveFindFirstByNameAndMime(titleArg, GoogleWorkspaceClient.MIME_GOOGLE_SHEET)
+            if (!found.success) return null to found.error
+            val match = found.value ?: return null to "No Google Sheet found matching '$titleArg'."
+            return match.id to null
+        }
 
         return when (action) {
             "read" -> {
-                if (sheetId.isBlank()) return ToolExecutionOutput(false, "Provide 'spreadsheet_id' to read a sheet.")
-                val res = client.sheetsReadRange(sheetId, range)
+                val (sheetId, err) = resolveSpreadsheetId()
+                if (sheetId.isNullOrBlank()) return ToolExecutionOutput(false, err ?: "Provide 'spreadsheet_id' or 'title' to read a sheet.")
+                val readRange = rawRange.ifBlank { DEFAULT_READ_RANGE }
+                val res = client.sheetsReadRange(sheetId, readRange)
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
                 val rows = res.value.optJSONArray("values") ?: JSONArray()
                 if (rows.length() == 0) {
-                    return ToolExecutionOutput(true, "Range '$range' is empty.", res.value)
+                    return ToolExecutionOutput(true, "Range '$readRange' is empty.", res.value)
                 }
                 val rendered = buildString {
-                    appendLine("Sheet range ${res.value.optString("range", range)} (${rows.length()} rows):")
+                    appendLine("Sheet range ${res.value.optString("range", readRange)} (${rows.length()} rows):")
                     for (r in 0 until minOf(rows.length(), 40)) {
                         val row = rows.optJSONArray(r) ?: continue
                         val cols = (0 until row.length()).map { c -> row.optString(c, "") }
@@ -671,25 +993,29 @@ class GoogleSheetsTool(
             }
 
             "append_row" -> {
-                if (sheetId.isBlank()) return ToolExecutionOutput(false, "Provide 'spreadsheet_id' to append a row.")
+                val (sheetId, err) = resolveSpreadsheetId()
+                if (sheetId.isNullOrBlank()) return ToolExecutionOutput(false, err ?: "Provide 'spreadsheet_id' or 'title' to append a row.")
                 val vals = parseRowValues(args.optString("values_json", ""))
                 if (vals.isEmpty()) return ToolExecutionOutput(false, "Provide 'values_json' (JSON array or comma-separated values) to append.")
-                val res = client.sheetsAppendRow(sheetId, range, vals)
+                val writeRange = rawRange.ifBlank { DEFAULT_WRITE_RANGE }
+                val res = client.sheetsAppendRow(sheetId, writeRange, vals)
                 if (!res.success) return ToolExecutionOutput(false, res.error)
                 ToolExecutionOutput(true, "Appended row (${vals.size} cells) to Google Sheet.", res.value)
             }
 
             "update_range" -> {
-                if (sheetId.isBlank()) return ToolExecutionOutput(false, "Provide 'spreadsheet_id' to update a range.")
+                val (sheetId, err) = resolveSpreadsheetId()
+                if (sheetId.isNullOrBlank()) return ToolExecutionOutput(false, err ?: "Provide 'spreadsheet_id' or 'title' to update a range.")
                 val matrix = parseMatrixValues(args.optString("values_json", ""))
                 if (matrix.isEmpty()) return ToolExecutionOutput(false, "Provide 'values_json' as a 2D JSON array (e.g. [[\"A\",\"B\"]]).")
-                val res = client.sheetsUpdateRange(sheetId, range, matrix)
+                val writeRange = rawRange.ifBlank { DEFAULT_WRITE_RANGE }
+                val res = client.sheetsUpdateRange(sheetId, writeRange, matrix)
                 if (!res.success) return ToolExecutionOutput(false, res.error)
-                ToolExecutionOutput(true, "Updated range '$range' (${matrix.size} row(s)).", res.value)
+                ToolExecutionOutput(true, "Updated range '$writeRange' (${matrix.size} row(s)).", res.value)
             }
 
             "create" -> {
-                val title = args.optString("title", "").trim().ifBlank { "Untitled Spreadsheet" }
+                val title = titleArg.ifBlank { "Untitled Spreadsheet" }
                 val res = client.sheetsCreateSpreadsheet(title, args.optString("sheet_title", ""))
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
                 val createdId = res.value.optString("spreadsheetId")
@@ -703,6 +1029,11 @@ class GoogleSheetsTool(
 
             else -> ToolExecutionOutput(false, "Unknown google_sheets action '$action'.")
         }
+    }
+
+    companion object {
+        const val DEFAULT_WRITE_RANGE = "A1"
+        const val DEFAULT_READ_RANGE = "A1:Z50"
     }
 
     private fun parseRowValues(raw: String): List<String> {
@@ -743,11 +1074,12 @@ class GoogleSlidesTool(
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "google_slides",
-        description = "Read, create, or add slides to Google Slides presentations.",
+        description = "Read, create, or add slides to Google Slides presentations. Supports natural 'presentation_title'/'title' lookup without requiring presentation_id.",
         params = listOf(
             ToolParam("action", "string", "Slides action to perform.", required = true, enumValues = listOf("read", "create", "add_slide")),
-            ToolParam("presentation_id", "string", "Google Slides presentation ID for read or add_slide.", required = false),
-            ToolParam("title", "string", "Presentation title (create) or slide title (add_slide).", required = false),
+            ToolParam("presentation_id", "string", "Optional Google Slides presentation ID for read or add_slide.", required = false),
+            ToolParam("presentation_title", "string", "Optional presentation title to look up by name for read or add_slide.", required = false),
+            ToolParam("title", "string", "Presentation title (create/read lookup) or slide title (add_slide).", required = false),
             ToolParam("body", "string", "Slide body text for action='add_slide'.", required = false)
         ),
         defaultRisk = RiskLevel.SAFE
@@ -756,11 +1088,25 @@ class GoogleSlidesTool(
     override suspend fun execute(args: JSONObject): ToolExecutionOutput {
         val client = clientProvider()
         val action = args.optString("action", "").trim().lowercase()
-        val presId = args.optString("presentation_id", "").trim()
+        val rawPresId = args.optString("presentation_id", "").trim()
+        val presTitleArg = args.optString("presentation_title", "").trim()
+        val titleArg = args.optString("title", "").trim()
+        val bodyArg = args.optString("body", "").trim()
+
+        suspend fun resolvePresentationId(): Pair<String?, String?> {
+            if (rawPresId.isNotBlank()) return rawPresId to null
+            val lookup = presTitleArg.ifBlank { titleArg }
+            if (lookup.isBlank()) return null to "Provide 'presentation_id' or 'presentation_title'/'title'."
+            val found = client.driveFindFirstByNameAndMime(lookup, GoogleWorkspaceClient.MIME_GOOGLE_SLIDES)
+            if (!found.success) return null to found.error
+            val match = found.value ?: return null to "No Google Slides presentation found matching '$lookup'."
+            return match.id to null
+        }
 
         return when (action) {
             "read" -> {
-                if (presId.isBlank()) return ToolExecutionOutput(false, "Provide 'presentation_id' to read a presentation.")
+                val (presId, err) = resolvePresentationId()
+                if (presId.isNullOrBlank()) return ToolExecutionOutput(false, err ?: "Provide 'presentation_id' or 'title' to read a presentation.")
                 val res = client.slidesReadPresentation(presId)
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
                 val obj = res.value
@@ -776,7 +1122,7 @@ class GoogleSlidesTool(
             }
 
             "create" -> {
-                val title = args.optString("title", "").trim().ifBlank { "Untitled Presentation" }
+                val title = titleArg.ifBlank { presTitleArg }.ifBlank { "Untitled Presentation" }
                 val res = client.slidesCreatePresentation(title)
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
                 val id = res.value.optString("presentationId")
@@ -791,11 +1137,17 @@ class GoogleSlidesTool(
             }
 
             "add_slide" -> {
-                if (presId.isBlank()) return ToolExecutionOutput(false, "Provide 'presentation_id' to add a slide.")
+                val (presId, err) = resolvePresentationId()
+                if (presId.isNullOrBlank()) return ToolExecutionOutput(false, err ?: "Provide 'presentation_id' or 'presentation_title' to add a slide.")
+                val slideTitle = if (rawPresId.isNotBlank() || presTitleArg.isNotBlank()) {
+                    titleArg
+                } else {
+                    if (bodyArg.isBlank()) titleArg else ""
+                }
                 val res = client.slidesAddSlide(
                     presentationId = presId,
-                    title = args.optString("title", ""),
-                    body = args.optString("body", "")
+                    title = slideTitle,
+                    body = bodyArg
                 )
                 if (!res.success) return ToolExecutionOutput(false, res.error)
                 ToolExecutionOutput(true, "Added new slide to presentation '$presId'.", res.value)
@@ -889,23 +1241,66 @@ class GoogleTasksTool(
             }
 
             "complete_task" -> {
-                val taskId = args.optString("task_id", "").trim()
-                if (taskId.isBlank()) return ToolExecutionOutput(false, "Provide 'task_id' to mark complete.")
+                val rawTaskId = args.optString("task_id", "").trim()
+                val titleLookup = args.optString("title", "").trim()
+                val (taskId, matchedTitle) = resolveTaskId(client, listId, rawTaskId, titleLookup, includeCompleted = false)
+                if (taskId.isNullOrBlank()) {
+                    return ToolExecutionOutput(
+                        false,
+                        if (titleLookup.isNotBlank()) "No open Google Task matched '$titleLookup'." else "Provide 'task_id' or 'title' to mark complete."
+                    )
+                }
                 val res = client.tasksCompleteTask(taskListId = listId, taskId = taskId)
                 if (!res.success) return ToolExecutionOutput(false, res.error)
-                ToolExecutionOutput(true, "Completed Google Task '$taskId'.", res.value)
+                val label = matchedTitle.ifBlank { taskId }
+                ToolExecutionOutput(true, "Completed Google Task '$label'.", res.value)
             }
 
             "delete_task" -> {
-                val taskId = args.optString("task_id", "").trim()
-                if (taskId.isBlank()) return ToolExecutionOutput(false, "Provide 'task_id' to delete.")
+                val rawTaskId = args.optString("task_id", "").trim()
+                val titleLookup = args.optString("title", "").trim()
+                val (taskId, matchedTitle) = resolveTaskId(client, listId, rawTaskId, titleLookup, includeCompleted = true)
+                if (taskId.isNullOrBlank()) {
+                    return ToolExecutionOutput(
+                        false,
+                        if (titleLookup.isNotBlank()) "No Google Task matched '$titleLookup'." else "Provide 'task_id' or 'title' to delete."
+                    )
+                }
                 val res = client.tasksDeleteTask(taskListId = listId, taskId = taskId)
                 if (!res.success) return ToolExecutionOutput(false, res.error)
-                ToolExecutionOutput(true, "Deleted Google Task '$taskId'.")
+                val label = matchedTitle.ifBlank { taskId }
+                ToolExecutionOutput(true, "Deleted Google Task '$label'.")
             }
 
             else -> ToolExecutionOutput(false, "Unknown google_tasks action '$action'.")
         }
+    }
+
+    private suspend fun resolveTaskId(
+        client: GoogleWorkspaceClient,
+        taskListId: String,
+        explicitId: String,
+        titleLookup: String,
+        includeCompleted: Boolean
+    ): Pair<String?, String> {
+        if (explicitId.isNotBlank()) return explicitId to titleLookup
+        if (titleLookup.isBlank()) return null to ""
+        val listRes = client.tasksListTasks(taskListId = taskListId, showCompleted = includeCompleted, maxResults = 50)
+        val items = listRes.value ?: return null to ""
+        var partialMatch: Pair<String, String>? = null
+        for (i in 0 until items.length()) {
+            val t = items.optJSONObject(i) ?: continue
+            val id = t.optString("id", "").trim()
+            val tTitle = t.optString("title", "").trim()
+            if (id.isBlank()) continue
+            if (tTitle.equals(titleLookup, ignoreCase = true)) {
+                return id to tTitle
+            }
+            if (partialMatch == null && tTitle.contains(titleLookup, ignoreCase = true)) {
+                partialMatch = id to tTitle
+            }
+        }
+        return partialMatch?.let { it.first to it.second } ?: (null to "")
     }
 }
 

@@ -1,5 +1,6 @@
 package com.jarvis.assistant.integrations
 
+import android.util.Log
 import com.jarvis.assistant.agent.JarvisSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -155,10 +156,13 @@ class SpotifyClient(
                     val parsed = if (raw.isBlank()) JSONObject() else runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
                     SpotifyApiResult(success = true, value = parsed, httpCode = resp.code)
                 } else {
-                    parseSpotifyError(raw, resp.code)
+                    val err = parseSpotifyError(raw, resp.code)
+                    Log.w(TAG, "HTTP ${resp.code} ${method.uppercase()} ${url.substringBefore('?')} -> ${err.error}")
+                    err
                 }
             }
         }.getOrElse { err ->
+            Log.w(TAG, "Network error ${method.uppercase()} ${url.substringBefore('?')}: ${err.message ?: "unknown"}")
             SpotifyApiResult(success = false, error = "Spotify API network error: ${err.message ?: "unknown"}")
         }
     }
@@ -300,36 +304,62 @@ class SpotifyClient(
     suspend fun getPlaylists(limit: Int = 20): SpotifyApiResult<JSONObject> =
         executeJson("GET", "/v1/me/playlists?limit=${limit.coerceIn(1, 50)}")
 
-    suspend fun getPlaylistTracks(playlistId: String, limit: Int = 25): SpotifyApiResult<JSONObject> =
-        executeJson("GET", "/v1/playlists/${enc(playlistId.trim())}/tracks?limit=${limit.coerceIn(1, 50)}")
+    suspend fun getPlaylistTracks(playlistId: String, limit: Int = 25): SpotifyApiResult<JSONObject> {
+        val cap = limit.coerceIn(1, 50)
+        val encId = enc(playlistId.trim())
+        val primary = executeJson("GET", "/v1/playlists/$encId/items?limit=$cap")
+        if (primary.success || primary.httpCode !in setOf(404, 405)) {
+            return primary
+        }
+        return executeJson("GET", "/v1/playlists/$encId/tracks?limit=$cap")
+    }
 
     suspend fun createPlaylist(
         name: String,
         description: String = "",
         isPublic: Boolean = false
     ): SpotifyApiResult<JSONObject> {
-        val userId = cachedUserId.ifBlank {
-            val me = getMe()
-            if (!me.success || me.value == null) return me
-            me.value.optString("id", "").trim()
-        }
-        if (userId.isBlank()) {
-            return SpotifyApiResult(false, error = "Could not resolve Spotify user ID to create playlist.")
-        }
         val body = JSONObject()
             .put("name", name.trim().ifBlank { "J.A.R.V.I.S. Playlist" })
             .put("description", description.trim())
             .put("public", isPublic)
+        val primary = executeJson("POST", "/v1/me/playlists", body)
+        if (primary.success || primary.httpCode !in setOf(404, 405)) {
+            return primary
+        }
+        val userId = cachedUserId.ifBlank {
+            val me = getMe()
+            if (!me.success || me.value == null) return primary
+            me.value.optString("id", "").trim()
+        }
+        if (userId.isBlank()) {
+            return primary
+        }
         return executeJson("POST", "/v1/users/${enc(userId)}/playlists", body)
     }
 
     suspend fun addTracksToPlaylist(playlistId: String, uris: List<String>): SpotifyApiResult<JSONObject> {
+        val encId = enc(playlistId.trim())
         val body = JSONObject().put("uris", JSONArray(uris))
-        return executeJson("POST", "/v1/playlists/${enc(playlistId.trim())}/tracks", body)
+        val primary = executeJson("POST", "/v1/playlists/$encId/items", body)
+        if (primary.success || primary.httpCode !in setOf(404, 405)) {
+            return primary
+        }
+        return executeJson("POST", "/v1/playlists/$encId/tracks", body)
     }
 
     suspend fun saveTracks(trackIds: List<String>): SpotifyApiResult<JSONObject> {
-        val body = JSONObject().put("ids", JSONArray(trackIds))
+        val normalizedUris = trackIds.mapNotNull { normalizeTrackUri(it) }
+        if (normalizedUris.isEmpty()) {
+            return SpotifyApiResult(false, error = "No valid Spotify track IDs provided.")
+        }
+        val encodedUris = enc(normalizedUris.joinToString(","))
+        val primary = executeJson("PUT", "/v1/me/library?uris=$encodedUris")
+        if (primary.success || primary.httpCode !in setOf(400, 404, 405)) {
+            return primary
+        }
+        val bareIds = normalizedUris.map { it.substringAfterLast(':') }
+        val body = JSONObject().put("ids", JSONArray(bareIds))
         return executeJson("PUT", "/v1/me/tracks", body)
     }
 
@@ -368,10 +398,94 @@ class SpotifyClient(
         return active to devices
     }
 
+    /**
+     * Safely verifies live read-only Spotify Web API connectivity across OAuth, Profile,
+     * Playback State, Connect Devices, Playlists, and Search.
+     */
+    suspend fun runFullHealthCheck(): List<ServiceHealthItem> {
+        if (!isConnected()) {
+            return listOf(ServiceHealthItem("Spotify", false, "Not connected"))
+        }
+        val results = mutableListOf<ServiceHealthItem>()
+
+        val tokRes = getValidAccessToken(forceRefresh = true)
+        if (tokRes.isFailure) {
+            results.add(
+                ServiceHealthItem(
+                    "Spotify OAuth Token",
+                    false,
+                    tokRes.exceptionOrNull()?.message ?: "Token refresh failed"
+                )
+            )
+            return results
+        }
+        results.add(ServiceHealthItem("Spotify OAuth Token", true, "Refreshed OK"))
+
+        val meRes = getMe()
+        results.add(
+            ServiceHealthItem(
+                "Spotify Profile (/v1/me)",
+                meRes.success,
+                if (meRes.success) "OK (HTTP ${meRes.httpCode})" else meRes.error
+            )
+        )
+
+        val playerRes = getPlaybackState()
+        results.add(
+            ServiceHealthItem(
+                "Spotify Playback State (/v1/me/player)",
+                playerRes.success,
+                if (playerRes.success) "OK (HTTP ${playerRes.httpCode})" else playerRes.error
+            )
+        )
+
+        val devicesRes = getDevices()
+        results.add(
+            ServiceHealthItem(
+                "Spotify Connect Devices (/v1/me/player/devices)",
+                devicesRes.success,
+                if (devicesRes.success) "OK (${devicesRes.value?.size ?: 0} devices)" else devicesRes.error
+            )
+        )
+
+        val playlistsRes = getPlaylists(limit = 1)
+        results.add(
+            ServiceHealthItem(
+                "Spotify Playlists (/v1/me/playlists)",
+                playlistsRes.success,
+                if (playlistsRes.success) {
+                    val cnt = playlistsRes.value?.optJSONArray("items")?.length() ?: 0
+                    "OK ($cnt returned)"
+                } else playlistsRes.error
+            )
+        )
+
+        val searchRes = search(query = "test", types = "track", limit = 1)
+        results.add(
+            ServiceHealthItem(
+                "Spotify Search (/v1/search)",
+                searchRes.success,
+                if (searchRes.success) "OK (HTTP ${searchRes.httpCode})" else searchRes.error
+            )
+        )
+
+        return results
+    }
+
     companion object {
+        private const val TAG = "SpotifyClient"
         private const val REFRESH_MARGIN_MS = 60_000L
         const val API_BASE = "https://api.spotify.com"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun normalizeTrackUri(rawIdOrUri: String): String? {
+            val trimmed = rawIdOrUri.trim()
+            return when {
+                trimmed.isBlank() -> null
+                trimmed.startsWith("spotify:") -> trimmed
+                else -> "spotify:track:$trimmed"
+            }
+        }
 
         fun enc(value: String): String =
             URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("+", "%20")

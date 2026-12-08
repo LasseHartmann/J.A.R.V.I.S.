@@ -2376,6 +2376,41 @@ def create_app(
         _require_localhost(request)
         return {"ok": True, **runtime.oauth_manager.get_status()}
 
+    @app.post("/api/integrations/test")
+    async def integrations_test(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        g_res, sp_res = await asyncio.gather(
+            runtime.google_client.run_full_health_check(),
+            runtime.spotify_client.run_full_health_check(),
+        )
+        checks: list[dict[str, Any]] = []
+        checks.extend(g_res.get("checks") or [])
+        checks.extend(sp_res.get("checks") or [])
+
+        connected_any = bool(g_res.get("connected") or sp_res.get("connected"))
+        active_checks = [c for c in checks if c.get("status") != "skipped"]
+        passed = sum(1 for c in active_checks if c.get("ok"))
+        total = len(active_checks)
+        if not connected_any:
+            ok = False
+            summary = "Neither Google Workspace nor Spotify is connected yet."
+        else:
+            ok = total > 0 and passed == total
+            parts: list[str] = []
+            if g_res.get("connected"):
+                parts.append(str(g_res.get("summary") or "Google checked"))
+            if sp_res.get("connected"):
+                parts.append(str(sp_res.get("summary") or "Spotify checked"))
+            summary = f"{passed}/{total} live checks passed (" + " · ".join(parts) + ")."
+
+        return {
+            "ok": ok,
+            "summary": summary,
+            "checks": checks,
+            "google": g_res,
+            "spotify": sp_res,
+        }
+
     @app.post("/api/integrations/google/connect")
     async def integrations_google_connect(
         request: Request, body: GoogleConnectRequest | None = None

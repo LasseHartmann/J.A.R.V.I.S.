@@ -271,16 +271,18 @@ object ToolContextRouter {
             "ich mag ", "mein lieblings"
         ),
         ToolDomain.GOOGLE_WORKSPACE to listOf(
-            "gmail", "email", "e-mail", "emails", "e-mails", "inbox", "posteingang",
+            "gmail", "email", "e-mail", "emails", "e-mails", "mail", "inbox", "posteingang",
             "my mail", "meine mail", "meine mails", "mail an", "send mail", "check mail",
             "calendar", "kalender", "google calendar", "google kalender",
             "google drive", "my drive", "in drive", "on drive", "auf drive", "drive file",
-            "drive folder", "drive notes", "sync notes", "notizen synchronisieren", "notizen sync",
-            "google doc", "google docs", "dokument", "google sheet", "google sheets", "spreadsheet",
-            "tabellenkalkulation", "google slides", "slides", "presentation", "präsentation", "praesentation",
-            "google tasks", "google task", "task list", "my tasks", "aufgabenliste", "meine aufgaben",
+            "drive folder", "drive notes", "drive", "sync notes", "notizen synchronisieren", "notizen sync",
+            "google doc", "google docs", "docs", "my doc", "a doc", "document", "dokument",
+            "google sheet", "google sheets", "sheet", "sheets", "spreadsheet", "tabelle",
+            "tabellenkalkulation", "google slides", "slides", "slide", "presentation", "präsentation", "praesentation",
+            "google tasks", "google task", "task list", "my tasks", "tasks", "task",
+            "aufgabenliste", "meine aufgaben", "aufgabe", "aufgaben",
             "google contacts", "google kontakte", "google keep", "in keep", "to keep", "zu keep",
-            "auf keep", "keep note", "keep notes", "keep-notiz", "workspace"
+            "auf keep", "keep note", "keep notes", "keep-notiz", "keep", "workspace"
         ),
         ToolDomain.SPOTIFY to listOf(
             "spotify", "playlist", "playlists", "queue", "warteschlange", "liked songs",
@@ -302,6 +304,10 @@ object ToolContextRouter {
             "was ist auf", "helligkeit", "nicht stören", "nicht stoeren", "stumm", "lautlos",
             "wlan", "einstellungen", "zurück", "zurueck"
         )
+    )
+
+    private val workspaceScreenCues = listOf(
+        "this", "screen", "highlighted", "selected", "das", "hier", "bildschirm", "markiert"
     )
 
     private val followUpCues = listOf(
@@ -343,6 +349,14 @@ object ToolContextRouter {
             if (keywords.any { kw -> lower.contains(kw) }) {
                 matched.add(domain)
             }
+        }
+
+        // 2b. When GOOGLE_WORKSPACE is matched and the utterance references on-screen/highlighted content,
+        //     also include SCREEN_PILOT so analyze_screen_vision / read_screen / clipboard are immediately available.
+        if (ToolDomain.GOOGLE_WORKSPACE in matched &&
+            workspaceScreenCues.any { cue -> containsWorkspaceScreenCue(lower, cue) }
+        ) {
+            matched.add(ToolDomain.SCREEN_PILOT)
         }
 
         // 3. Follow-up continuity: if the user refers to "it"/"that"/"bigger"/"close" etc.,
@@ -450,5 +464,12 @@ object ToolContextRouter {
             return Regex("(^|\\b)${Regex.escape(token)}(\\b|$)").containsMatchIn(text)
         }
         return text.contains(token)
+    }
+
+    private fun containsWorkspaceScreenCue(text: String, cue: String): Boolean {
+        if (cue.length <= 4) {
+            return Regex("(^|\\b)${Regex.escape(cue)}(\\b|$)").containsMatchIn(text)
+        }
+        return text.contains(cue)
     }
 }

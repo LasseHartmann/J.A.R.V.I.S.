@@ -522,7 +522,7 @@ class DrawingStudioV6Test {
             ToolSpec("draw_on_screen", "Draw"),
             ToolSpec("modify_drawing", "Modify"),
             ToolSpec("edit_image_window", "Edit image")
-        ) + (1..44).map { ToolSpec("filler_$it", "Filler $it") }
+        ) + (1..55).map { ToolSpec("filler_$it", "Filler $it") }
         val selected = GeminiLiveClient.selectLiveTools(specs).map { it.name }
         assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selected.size)
         assertTrue("modify_drawing" in selected)
@@ -549,8 +549,8 @@ class DrawingStudioV6Test {
 
         assertTrue(regSrc.contains("ModifyDrawingTool("))
         assertTrue(appSrc.contains("visualOverlayManager.onPromoteToWindowRequested"))
-        assertTrue(gradleSrc.contains("\"6.7.0\""))
-        assertTrue(gradleSrc.contains("?: 47"))
+        assertTrue(gradleSrc.contains("\"6.7.1\""))
+        assertTrue(gradleSrc.contains("?: 48"))
     }
 
     private fun newJvmImageCanvasManager(): ImageCanvasManager = ImageCanvasManager(

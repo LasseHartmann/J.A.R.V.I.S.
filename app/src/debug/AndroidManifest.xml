@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <application>
         <!-- Debug-only ADB verification receiver (strictly excluded from release APKs) -->
         <receiver
@@ -7,6 +8,15 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.jarvis.assistant.DEBUG_PILOT" />
+            </intent-filter>
+        </receiver>
+        <!-- Debug-only export of JarvisIslandActionReceiver for ADB live integration health checks -->
+        <receiver
+            android:name=".services.JarvisIslandActionReceiver"
+            android:exported="true"
+            tools:replace="android:exported">
+            <intent-filter>
+                <action android:name="com.jarvis.assistant.ACTION_TEST_INTEGRATIONS" />
             </intent-filter>
         </receiver>
     </application>

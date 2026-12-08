@@ -20,10 +20,22 @@ enum GoogleApiError: LocalizedError, Sendable {
     }
 }
 
+/// Standardized per-service diagnostics result returned by Google Workspace & Spotify health checks.
+struct IntegrationHealthCheck: Sendable, Equatable, Identifiable {
+    let service: String
+    let ok: Bool
+    let detail: String
+
+    var id: String { service }
+}
+
 /// Swift 6 `actor`-isolated Google Workspace REST client with automatic refresh-token exchange,
 /// in-memory access-token caching, and automatic single-retry on HTTP 401.
 actor GoogleWorkspaceClient {
     static let shared = GoogleWorkspaceClient()
+    private static let driveFilesBase = "https://www.googleapis.com/drive/v3/files"
+    private static let docsBase = "https://docs.googleapis.com/v1/documents"
+    private static let sheetsBase = "https://sheets.googleapis.com/v4/spreadsheets"
 
     private var cachedAccessToken: String = ""
     private var tokenExpiresAt: Date = .distantPast
@@ -115,6 +127,373 @@ actor GoogleWorkspaceClient {
         let (data, resp) = try await URLSession.shared.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         return HttpApiResponse(status: status, data: data)
+    }
+
+    // MARK: - v6.7.1 Shared Smart Lookup, Verified Docs Write, Locale-Safe Sheets & Calendar Helpers
+
+    /// Finds the best-matching non-trashed Google Drive item by name (and optional MIME type),
+    /// preferring exact case-insensitive matches over substring matches ordered by most recently modified.
+    func driveFindFirstByNameAndMime(
+        nameQuery: String,
+        mimeType: String? = nil,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> (id: String, name: String)? {
+        let cleanQuery = nameQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuery.isEmpty else { return nil }
+
+        var clauses: [String] = [
+            "trashed = false",
+            "name contains '\(GoogleToolsHelper.escapeDriveQuery(cleanQuery))'"
+        ]
+        if let rawMime = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines), !rawMime.isEmpty {
+            clauses.append("mimeType = '\(GoogleToolsHelper.escapeDriveQuery(rawMime))'")
+        }
+        let driveQ = clauses.joined(separator: " and ")
+        let urlStr = "\(Self.driveFilesBase)?q=\(GoogleToolsHelper.urlQueryEncode(driveQ))&fields=files(id,name)&orderBy=modifiedTime%20desc&pageSize=10"
+        let resp = try await send(method: "GET", urlString: urlStr, body: nil, contentType: nil, keychain: keychain, settings: settings)
+        guard (200...299).contains(resp.status) else {
+            throw GoogleApiError.apiError(resp.status, resp.googleErrorMessage())
+        }
+        let files = (resp.jsonDict()?["files"] as? [[String: Any]]) ?? []
+        let targetLower = cleanQuery.lowercased()
+        if let exact = files.first(where: { (($0["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetLower }),
+           let id = exact["id"] as? String, !id.isEmpty {
+            return (id: id, name: (exact["name"] as? String) ?? cleanQuery)
+        }
+        if let first = files.first, let id = first["id"] as? String, !id.isEmpty {
+            return (id: id, name: (first["name"] as? String) ?? cleanQuery)
+        }
+        return nil
+    }
+
+    /// Creates a Google Doc and, when `initialText` is non-empty, verifies the follow-up `:batchUpdate`
+    /// actually succeeded rather than silently ignoring write errors.
+    func docsCreateDocument(
+        title: String,
+        initialText: String = "",
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> (documentId: String, title: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let createPayload: [String: String] = ["title": cleanTitle]
+        let body = try JSONSerialization.data(withJSONObject: createPayload)
+        let resp = try await send(
+            method: "POST",
+            urlString: Self.docsBase,
+            body: body,
+            contentType: "application/json",
+            keychain: keychain,
+            settings: settings
+        )
+        guard (200...299).contains(resp.status),
+              let dict = resp.jsonDict(),
+              let docId = dict["documentId"] as? String,
+              !docId.isEmpty else {
+            throw GoogleApiError.apiError(resp.status, resp.googleErrorMessage())
+        }
+        let resolvedTitle = (dict["title"] as? String) ?? cleanTitle
+
+        if !initialText.isEmpty {
+            let locDict: [String: Int] = ["index": 1]
+            let insertSpec: [String: Any] = [
+                "location": locDict,
+                "text": initialText
+            ]
+            let reqItem: [String: Any] = ["insertText": insertSpec]
+            let reqBody: [String: Any] = ["requests": [reqItem]]
+            let batchData = try JSONSerialization.data(withJSONObject: reqBody)
+            let batchResp = try await send(
+                method: "POST",
+                urlString: "\(Self.docsBase)/\(GoogleToolsHelper.urlPathSegment(docId)):batchUpdate",
+                body: batchData,
+                contentType: "application/json",
+                keychain: keychain,
+                settings: settings
+            )
+            guard (200...299).contains(batchResp.status) else {
+                throw GoogleApiError.apiError(
+                    batchResp.status,
+                    "Created Google Doc '\(resolvedTitle)' (\(docId)) but inserting text failed: \(batchResp.googleErrorMessage())"
+                )
+            }
+        }
+        return (documentId: docId, title: resolvedTitle)
+    }
+
+    /// Resolves blank/missing Sheets A1 range to a locale-agnostic range (`"A1"` by default)
+    /// so non-English sheets (e.g. German `"Tabellenblatt1"`, French `"Feuille 1"`) never fail on `"Sheet1!A1"`.
+    static func resolveSheetsRange(_ rawRange: String?, defaultRange: String = "A1") -> String {
+        let trimmed = (rawRange ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultRange : trimmed
+    }
+
+    /// If a caller passed an English-assumed `"Sheet1!..."` range and Sheets rejects it on a non-English locale,
+    /// strips the `"Sheet1!"` prefix to fall back cleanly to bare locale-agnostic A1 notation.
+    static func stripEnglishDefaultSheetPrefix(_ range: String) -> String? {
+        let trimmed = range.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let stripped: String
+        if lower.hasPrefix("sheet1!") {
+            stripped = String(trimmed.dropFirst("sheet1!".count))
+        } else if lower.hasPrefix("'sheet1'!") {
+            stripped = String(trimmed.dropFirst("'sheet1'!".count))
+        } else {
+            return nil
+        }
+        let clean = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "A1" : clean
+    }
+
+    /// Appends rows to a Google Sheet using locale-agnostic default range `"A1"` (with automatic
+    /// fallback if an English `"Sheet1!"` tab name is rejected on a localized spreadsheet).
+    func sheetsAppendRow(
+        spreadsheetId: String,
+        range: String = "",
+        valuesBody: Data,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> (response: HttpApiResponse, usedRange: String) {
+        let initialRange = Self.resolveSheetsRange(range, defaultRange: "A1")
+        let encId = GoogleToolsHelper.urlPathSegment(spreadsheetId)
+        let url = "\(Self.sheetsBase)/\(encId)/values/\(GoogleToolsHelper.urlPathSegment(initialRange)):append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS"
+        let resp = try await send(method: "POST", urlString: url, body: valuesBody, contentType: "application/json", keychain: keychain, settings: settings)
+        if resp.status == 400, let fallbackRange = Self.stripEnglishDefaultSheetPrefix(initialRange) {
+            let retryUrl = "\(Self.sheetsBase)/\(encId)/values/\(GoogleToolsHelper.urlPathSegment(fallbackRange)):append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS"
+            let retryResp = try await send(method: "POST", urlString: retryUrl, body: valuesBody, contentType: "application/json", keychain: keychain, settings: settings)
+            return (retryResp, fallbackRange)
+        }
+        return (resp, initialRange)
+    }
+
+    /// Updates a range in a Google Sheet using locale-agnostic default range `"A1"` (with automatic
+    /// fallback if an English `"Sheet1!"` tab name is rejected on a localized spreadsheet).
+    func sheetsUpdateRange(
+        spreadsheetId: String,
+        range: String = "",
+        valuesBody: Data,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> (response: HttpApiResponse, usedRange: String) {
+        let initialRange = Self.resolveSheetsRange(range, defaultRange: "A1")
+        let encId = GoogleToolsHelper.urlPathSegment(spreadsheetId)
+        let url = "\(Self.sheetsBase)/\(encId)/values/\(GoogleToolsHelper.urlPathSegment(initialRange))?valueInputOption=USER_ENTERED"
+        let resp = try await send(method: "PUT", urlString: url, body: valuesBody, contentType: "application/json", keychain: keychain, settings: settings)
+        if resp.status == 400, let fallbackRange = Self.stripEnglishDefaultSheetPrefix(initialRange) {
+            let retryUrl = "\(Self.sheetsBase)/\(encId)/values/\(GoogleToolsHelper.urlPathSegment(fallbackRange))?valueInputOption=USER_ENTERED"
+            let retryResp = try await send(method: "PUT", urlString: retryUrl, body: valuesBody, contentType: "application/json", keychain: keychain, settings: settings)
+            return (retryResp, fallbackRange)
+        }
+        return (resp, initialRange)
+    }
+
+    /// Returns `true` when `raw` is an all-day ISO date (`YYYY-MM-DD`).
+    static func isAllDayDateString(_ raw: String) -> Bool {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil
+    }
+
+    /// Returns `true` when `raw` carries an explicit RFC3339 timezone designator (`Z` or `±HH:MM` / `±HHMM`).
+    static func hasExplicitTimeZoneOffset(_ raw: String) -> Bool {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.range(of: #"(?:[Zz]|[+-]\d{2}:?\d{2})$"#, options: .regularExpression) != nil
+    }
+
+    /// Builds a Google Calendar v3 `start`/`end` object:
+    /// - All-day `YYYY-MM-DD` -> `{"date": "YYYY-MM-DD"}`
+    /// - Timestamp with `Z` or `±HH:MM` -> `{"dateTime": "..."}`
+    /// - Naive local timestamp lacking offset -> `{"dateTime": "...", "timeZone": timeZoneId}`
+    static func buildCalendarTimeObject(
+        _ rawIso: String,
+        timeZoneId: String = TimeZone.current.identifier
+    ) -> [String: String]? {
+        let clean = rawIso.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+
+        if isAllDayDateString(clean) {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = "yyyy-MM-dd"
+            guard df.date(from: clean) != nil else { return nil }
+            return ["date": clean]
+        }
+
+        var normalized = clean
+        if let spaceIdx = normalized.firstIndex(of: " "),
+           normalized.distance(from: normalized.startIndex, to: spaceIdx) == 10 {
+            normalized.replaceSubrange(spaceIdx...spaceIdx, with: "T")
+        }
+
+        if hasExplicitTimeZoneOffset(normalized) {
+            if normalized.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?:[Zz]|[+-]\d{2}:?\d{2})$"#, options: .regularExpression) != nil {
+                let prefix16 = String(normalized.prefix(16))
+                let tzPart = String(normalized.dropFirst(16))
+                normalized = "\(prefix16):00\(tzPart)"
+            }
+            if normalized.range(of: #"[+-]\d{4}$"#, options: .regularExpression) != nil {
+                let idx = normalized.index(normalized.endIndex, offsetBy: -2)
+                normalized.insert(":", at: idx)
+            }
+            guard GoogleToolsHelper.parseIsoDate(normalized) != nil else { return nil }
+            return ["dateTime": normalized]
+        }
+
+        if normalized.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$"#, options: .regularExpression) != nil {
+            normalized += ":00"
+        }
+        guard GoogleToolsHelper.parseIsoDate(normalized) != nil else { return nil }
+        let resolvedTz = timeZoneId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? TimeZone.current.identifier
+            : timeZoneId
+        return ["dateTime": normalized, "timeZone": resolvedTz]
+    }
+
+    /// Builds paired Calendar `start` & `end` objects, defaulting omitted `endIso` to
+    /// `startIso + durationMinutes` (default +1 hour) or `+1 day` for all-day `YYYY-MM-DD`.
+    static func buildCalendarEventTimes(
+        startIso: String,
+        endIso: String = "",
+        durationMinutes: Int = 60,
+        timeZoneId: String = TimeZone.current.identifier
+    ) -> (start: [String: String], end: [String: String])? {
+        guard let startObj = buildCalendarTimeObject(startIso, timeZoneId: timeZoneId) else {
+            return nil
+        }
+        let cleanEnd = endIso.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanEnd.isEmpty, let explicitEnd = buildCalendarTimeObject(cleanEnd, timeZoneId: timeZoneId) {
+            return (startObj, explicitEnd)
+        }
+
+        if let startDateStr = startObj["date"] {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = "yyyy-MM-dd"
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+            guard let baseDate = df.date(from: startDateStr),
+                  let nextDay = cal.date(byAdding: .day, value: 1, to: baseDate) else {
+                return nil
+            }
+            return (startObj, ["date": df.string(from: nextDay)])
+        }
+
+        let clampedMins = max(5, min(1440, durationMinutes))
+        guard let startDtStr = startObj["dateTime"] else { return nil }
+
+        if let tzId = startObj["timeZone"] {
+            let tz = TimeZone(identifier: tzId) ?? TimeZone.current
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = tz
+            df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+            let parsed: Date?
+            if let d = df.date(from: startDtStr) {
+                parsed = d
+            } else {
+                df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS"
+                parsed = df.date(from: startDtStr)
+            }
+            guard let baseDate = parsed else { return nil }
+            let endDate = baseDate.addingTimeInterval(Double(clampedMins) * 60.0)
+            df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+            return (startObj, ["dateTime": df.string(from: endDate), "timeZone": tzId])
+        } else {
+            guard let baseDate = GoogleToolsHelper.parseIsoDate(startDtStr) else { return nil }
+            let endDate = baseDate.addingTimeInterval(Double(clampedMins) * 60.0)
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            if startDtStr.hasSuffix("Z") || startDtStr.hasSuffix("z") {
+                iso.timeZone = TimeZone(secondsFromGMT: 0)
+            } else if let offsetSec = parseTrailingOffsetSeconds(startDtStr),
+                      let fixedTz = TimeZone(secondsFromGMT: offsetSec) {
+                iso.timeZone = fixedTz
+            } else {
+                iso.timeZone = TimeZone.current
+            }
+            return (startObj, ["dateTime": iso.string(from: endDate)])
+        }
+    }
+
+    private static func parseTrailingOffsetSeconds(_ iso: String) -> Int? {
+        guard iso.count >= 6 else { return nil }
+        let suffix = String(iso.suffix(6))
+        guard let signChar = suffix.first, signChar == "+" || signChar == "-" else { return nil }
+        let parts = suffix.dropFirst().split(separator: ":")
+        guard parts.count == 2,
+              let hours = Int(parts[0]),
+              let minutes = Int(parts[1]) else {
+            return nil
+        }
+        let sign = signChar == "-" ? -1 : 1
+        return sign * (hours * 3600 + minutes * 60)
+    }
+
+    /// Evaluates a Google Workspace API health probe status (treating HTTP 404 as healthy for
+    /// Docs/Sheets/Slides nonexistent-ID probes since HTTP 403 indicates disabled API or missing scope).
+    static func evaluateHealthProbeStatus(
+        status: Int,
+        errorMessage: String,
+        accept404AsEnabled: Bool
+    ) -> (ok: Bool, detail: String) {
+        if (200...299).contains(status) {
+            return (true, "Ready")
+        }
+        if accept404AsEnabled && status == 404 {
+            return (true, "API enabled & authorized")
+        }
+        let msg = errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (false, msg.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(msg)")
+    }
+
+    /// Runs a full live diagnostic probe across OAuth Token, Gmail, Calendar, Drive, Docs,
+    /// Sheets, Slides, Tasks, and Contacts (never logging tokens or secrets).
+    func runFullHealthCheck(
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async -> [IntegrationHealthCheck] {
+        var checks: [IntegrationHealthCheck] = []
+        do {
+            _ = try await validAccessToken(keychain: keychain, settings: settings)
+            checks.append(IntegrationHealthCheck(service: "Google OAuth Token", ok: true, detail: "Access token valid"))
+        } catch {
+            checks.append(IntegrationHealthCheck(service: "Google OAuth Token", ok: false, detail: error.localizedDescription))
+            return checks
+        }
+
+        let probes: [(service: String, url: String, accept404: Bool)] = [
+            ("Gmail", "https://gmail.googleapis.com/gmail/v1/users/me/profile", false),
+            ("Google Calendar", "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=1", false),
+            ("Google Drive", "\(Self.driveFilesBase)?pageSize=1&fields=files(id)", false),
+            ("Google Docs", "\(Self.docsBase)/__jarvis_health_probe__", true),
+            ("Google Sheets", "\(Self.sheetsBase)/__jarvis_health_probe__", true),
+            ("Google Slides", "https://slides.googleapis.com/v1/presentations/__jarvis_health_probe__", true),
+            ("Google Tasks", "https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=1", false),
+            ("Google Contacts", "https://people.googleapis.com/v1/people/me/connections?personFields=names&pageSize=1", false)
+        ]
+
+        for probe in probes {
+            do {
+                let resp = try await send(
+                    method: "GET",
+                    urlString: probe.url,
+                    body: nil,
+                    contentType: nil,
+                    keychain: keychain,
+                    settings: settings
+                )
+                let eval = Self.evaluateHealthProbeStatus(
+                    status: resp.status,
+                    errorMessage: resp.googleErrorMessage(),
+                    accept404AsEnabled: probe.accept404
+                )
+                checks.append(IntegrationHealthCheck(service: probe.service, ok: eval.ok, detail: eval.detail))
+            } catch {
+                checks.append(IntegrationHealthCheck(service: probe.service, ok: false, detail: error.localizedDescription))
+            }
+        }
+        return checks
     }
 }
 
@@ -773,7 +1152,28 @@ enum GoogleToolsHelper {
     )
 
     static func str(_ args: [String: Any], _ key: String, fallback: String = "") -> String {
-        ((args[key] as? String) ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = ((args[key] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? fallback : raw
+    }
+
+    /// Derives a clean, short document title snippet from arbitrary text content.
+    static func inferTitleSnippet(from content: String, fallback: String = "Untitled Document") -> String {
+        let firstLine = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let stripped = firstLine
+            .replacingOccurrences(of: #"^[#*\-•>\d.\)\s]+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return fallback }
+        if stripped.count <= 48 { return stripped }
+        let prefix = String(stripped.prefix(48))
+        if let lastSpace = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: lastSpace) >= 16 {
+            return String(prefix[..<lastSpace]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func int(_ args: [String: Any], _ key: String, fallback: Int) -> Int {
@@ -940,12 +1340,12 @@ struct GoogleGmailTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "google_gmail",
-        description: "Reads, searches, drafts, sends, replies to, marks read, archives, or trashes emails in Gmail.",
+        description: "Reads, searches, drafts, sends, replies to, marks read, archives, or trashes emails in Gmail. Supports auto-resolving message_id from 'query' for read/reply/mark_read/archive/trash.",
         riskLevel: .sensitive,
         params: [
             ToolParamSpec("action", "string", "Gmail operation to perform.", required: true, enumValues: ["list", "search", "read", "send", "reply", "draft", "mark_read", "archive", "trash"]),
-            ToolParamSpec("query", "string", "Gmail search query (e.g. 'is:unread', 'from:alice', 'subject:receipt')."),
-            ToolParamSpec("message_id", "string", "Gmail message ID for read, reply, mark_read, archive, or trash."),
+            ToolParamSpec("query", "string", "Gmail search query (e.g. 'is:unread', 'from:alice', 'subject:receipt'). Also auto-resolves message_id if omitted."),
+            ToolParamSpec("message_id", "string", "Gmail message ID (optional when 'query' is provided)."),
             ToolParamSpec("to", "string", "Recipient email address(es) for send or draft."),
             ToolParamSpec("cc", "string", "Optional CC recipient address(es)."),
             ToolParamSpec("subject", "string", "Email subject line."),
@@ -956,15 +1356,18 @@ struct GoogleGmailTool: JarvisTool {
 
     func confirmationSummary(args: [String: Any]) -> String {
         let action = GoogleToolsHelper.str(args, "action").lowercased()
+        let msgId = GoogleToolsHelper.str(args, "message_id")
+        let query = GoogleToolsHelper.str(args, "query")
+        let targetDesc = !msgId.isEmpty ? "message \(msgId)" : (!query.isEmpty ? "email matching '\(query)'" : "selected email")
         switch action {
         case "send":
             let to = GoogleToolsHelper.str(args, "to")
             let subj = GoogleToolsHelper.str(args, "subject")
             return "send Gmail to \(to.isEmpty ? "recipient" : to)\(subj.isEmpty ? "" : " ('\(subj)')")"
         case "reply":
-            return "reply to Gmail message \(GoogleToolsHelper.str(args, "message_id"))"
+            return "reply to Gmail \(targetDesc)"
         case "trash":
-            return "move Gmail message \(GoogleToolsHelper.str(args, "message_id")) to Trash"
+            return "move Gmail \(targetDesc) to Trash"
         default:
             return "run Gmail action '\(action)'"
         }
@@ -1019,8 +1422,8 @@ struct GoogleGmailTool: JarvisTool {
                 return .ok(lines.joined(separator: "\n"))
 
             case "read":
-                let msgId = GoogleToolsHelper.str(args, "message_id")
-                guard !msgId.isEmpty else { return .fail("Provide 'message_id' to read a Gmail message.") }
+                let msgId = try await resolveMessageId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                guard !msgId.isEmpty else { return .fail("Provide 'message_id' or a matching 'query' to read a Gmail message.") }
                 let url = "\(Self.base)/messages/\(GoogleToolsHelper.urlPathSegment(msgId))?format=full"
                 let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status), let dict = resp.jsonDict() else {
@@ -1046,7 +1449,8 @@ struct GoogleGmailTool: JarvisTool {
                 let rawMime = Self.buildRawMime(to: to, cc: cc, subject: subject, body: bodyText, inReplyTo: nil)
                 let encodedRaw = PKCEHelper.base64UrlEncode(Data(rawMime.utf8))
                 if action == "draft" {
-                    let payload: [String: Any] = ["message": ["raw": encodedRaw]]
+                    let msgObj: [String: String] = ["raw": encodedRaw]
+                    let payload: [String: Any] = ["message": msgObj]
                     let data = try JSONSerialization.data(withJSONObject: payload)
                     let resp = try await client.send(method: "POST", urlString: "\(Self.base)/drafts", body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                     guard (200...299).contains(resp.status) else {
@@ -1055,7 +1459,7 @@ struct GoogleGmailTool: JarvisTool {
                     let draftId = (resp.jsonDict()?["id"] as? String) ?? ""
                     return .ok("Saved Gmail draft to \(to) (Subject: '\(subject)', draft_id: \(draftId)).")
                 } else {
-                    let payload: [String: Any] = ["raw": encodedRaw]
+                    let payload: [String: String] = ["raw": encodedRaw]
                     let data = try JSONSerialization.data(withJSONObject: payload)
                     let resp = try await client.send(method: "POST", urlString: "\(Self.base)/messages/send", body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                     guard (200...299).contains(resp.status) else {
@@ -1065,10 +1469,10 @@ struct GoogleGmailTool: JarvisTool {
                 }
 
             case "reply":
-                let msgId = GoogleToolsHelper.str(args, "message_id")
+                let msgId = try await resolveMessageId(args: args, client: client, keychain: ctx.keychain, settings: settings)
                 let bodyText = GoogleToolsHelper.str(args, "body")
                 guard !msgId.isEmpty, !bodyText.isEmpty else {
-                    return .fail("Provide 'message_id' and 'body' to reply.")
+                    return .fail("Provide 'message_id' (or matching 'query') and 'body' to reply.")
                 }
                 let metaUrl = "\(Self.base)/messages/\(GoogleToolsHelper.urlPathSegment(msgId))?format=metadata&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=Subject&metadataHeaders=Message-ID"
                 let metaResp = try await client.send(method: "GET", urlString: metaUrl, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
@@ -1085,7 +1489,7 @@ struct GoogleGmailTool: JarvisTool {
                 let rfcMsgId = Self.headerValue("Message-ID", in: headers)
 
                 let rawMime = Self.buildRawMime(to: targetTo, cc: GoogleToolsHelper.str(args, "cc"), subject: replySubj, body: bodyText, inReplyTo: rfcMsgId)
-                var payload: [String: Any] = ["raw": PKCEHelper.base64UrlEncode(Data(rawMime.utf8))]
+                var payload: [String: String] = ["raw": PKCEHelper.base64UrlEncode(Data(rawMime.utf8))]
                 if !threadId.isEmpty { payload["threadId"] = threadId }
                 let data = try JSONSerialization.data(withJSONObject: payload)
                 let resp = try await client.send(method: "POST", urlString: "\(Self.base)/messages/send", body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
@@ -1095,9 +1499,10 @@ struct GoogleGmailTool: JarvisTool {
                 return .ok("Replied to \(targetTo) on '\(replySubj)'.")
 
             case "mark_read":
-                let msgId = GoogleToolsHelper.str(args, "message_id")
-                guard !msgId.isEmpty else { return .fail("Provide 'message_id' to mark read.") }
-                let data = try JSONSerialization.data(withJSONObject: ["removeLabelIds": ["UNREAD"]])
+                let msgId = try await resolveMessageId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                guard !msgId.isEmpty else { return .fail("Provide 'message_id' or a matching 'query' to mark read.") }
+                let modPayload: [String: [String]] = ["removeLabelIds": ["UNREAD"]]
+                let data = try JSONSerialization.data(withJSONObject: modPayload)
                 let resp = try await client.send(method: "POST", urlString: "\(Self.base)/messages/\(GoogleToolsHelper.urlPathSegment(msgId))/modify", body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not mark message read: \(resp.googleErrorMessage())")
@@ -1105,9 +1510,10 @@ struct GoogleGmailTool: JarvisTool {
                 return .ok("Marked Gmail message \(msgId) as read.")
 
             case "archive":
-                let msgId = GoogleToolsHelper.str(args, "message_id")
-                guard !msgId.isEmpty else { return .fail("Provide 'message_id' to archive.") }
-                let data = try JSONSerialization.data(withJSONObject: ["removeLabelIds": ["INBOX"]])
+                let msgId = try await resolveMessageId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                guard !msgId.isEmpty else { return .fail("Provide 'message_id' or a matching 'query' to archive.") }
+                let modPayload: [String: [String]] = ["removeLabelIds": ["INBOX"]]
+                let data = try JSONSerialization.data(withJSONObject: modPayload)
                 let resp = try await client.send(method: "POST", urlString: "\(Self.base)/messages/\(GoogleToolsHelper.urlPathSegment(msgId))/modify", body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not archive message: \(resp.googleErrorMessage())")
@@ -1115,8 +1521,8 @@ struct GoogleGmailTool: JarvisTool {
                 return .ok("Archived Gmail message \(msgId).")
 
             case "trash":
-                let msgId = GoogleToolsHelper.str(args, "message_id")
-                guard !msgId.isEmpty else { return .fail("Provide 'message_id' to trash.") }
+                let msgId = try await resolveMessageId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                guard !msgId.isEmpty else { return .fail("Provide 'message_id' or a matching 'query' to trash.") }
                 let resp = try await client.send(method: "POST", urlString: "\(Self.base)/messages/\(GoogleToolsHelper.urlPathSegment(msgId))/trash", body: Data("{}".utf8), contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not move message to Trash: \(resp.googleErrorMessage())")
@@ -1129,6 +1535,30 @@ struct GoogleGmailTool: JarvisTool {
         } catch {
             return .fail(error.localizedDescription)
         }
+    }
+
+    private func resolveMessageId(
+        args: [String: Any],
+        client: GoogleWorkspaceClient,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> String {
+        let explicit = GoogleToolsHelper.str(args, "message_id")
+        if !explicit.isEmpty { return explicit }
+        var searchQuery = GoogleToolsHelper.str(args, "query")
+        if searchQuery.isEmpty {
+            let subj = GoogleToolsHelper.str(args, "subject")
+            if !subj.isEmpty { searchQuery = "subject:\(subj)" }
+        }
+        guard !searchQuery.isEmpty else { return "" }
+        let url = "\(Self.base)/messages?maxResults=1&q=\(GoogleToolsHelper.urlQueryEncode(searchQuery))"
+        let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: keychain, settings: settings)
+        guard (200...299).contains(resp.status),
+              let list = resp.jsonDict()?["messages"] as? [[String: Any]],
+              let firstId = list.first?["id"] as? String else {
+            return ""
+        }
+        return firstId
     }
 
     private static func headerValue(_ name: String, in headers: [[String: Any]]) -> String {
@@ -1168,27 +1598,32 @@ struct GoogleCalendarTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "google_calendar",
-        description: "Lists, creates, updates, or deletes events in Google Calendar, lists calendars, and checks free/busy availability.",
+        description: "Lists, creates, updates, or deletes events in Google Calendar, lists calendars, and checks free/busy availability. Supports auto-resolving event_id from 'query'/'summary' for update_event/delete_event and timezone-safe / all-day ISO dates.",
         riskLevel: .sensitive,
         params: [
             ToolParamSpec("action", "string", "Calendar operation to perform.", required: true, enumValues: ["list_events", "create_event", "update_event", "delete_event", "list_calendars", "freebusy"]),
             ToolParamSpec("calendar_id", "string", "Google Calendar ID (default 'primary')."),
-            ToolParamSpec("event_id", "string", "Event ID for update_event or delete_event."),
+            ToolParamSpec("event_id", "string", "Event ID for update_event or delete_event (optional when 'query' or 'summary' is provided)."),
             ToolParamSpec("title", "string", "Event title/summary."),
-            ToolParamSpec("start_iso", "string", "Start date/time in ISO-8601 (e.g. '2026-12-10T14:00:00')."),
-            ToolParamSpec("end_iso", "string", "Optional end date/time in ISO-8601."),
+            ToolParamSpec("summary", "string", "Alias for event title/summary (also auto-resolves event_id for update_event/delete_event)."),
+            ToolParamSpec("start_iso", "string", "Start date/time in ISO-8601 (e.g. '2026-12-10T14:00:00' or all-day '2026-12-10')."),
+            ToolParamSpec("end_iso", "string", "Optional end date/time in ISO-8601 (defaults to +1 hour, or +1 day for all-day YYYY-MM-DD)."),
             ToolParamSpec("duration_minutes", "integer", "Duration in minutes when end_iso is omitted (default 60)."),
             ToolParamSpec("days_ahead", "integer", "Days ahead to query for list_events or freebusy (1-30, default 7)."),
             ToolParamSpec("description", "string", "Event notes/description."),
             ToolParamSpec("location", "string", "Event location or meeting URL."),
             ToolParamSpec("attendees", "string", "Comma-separated attendee email addresses."),
-            ToolParamSpec("query", "string", "Optional search filter for list_events.")
+            ToolParamSpec("query", "string", "Search filter for list_events or auto-resolving event_id for update_event/delete_event.")
         ]
     )
 
     func confirmationSummary(args: [String: Any]) -> String {
         let evId = GoogleToolsHelper.str(args, "event_id")
-        return "delete Google Calendar event '\(evId.isEmpty ? "selected event" : evId)'"
+        let query = GoogleToolsHelper.str(args, "query")
+        let summary = GoogleToolsHelper.str(args, "summary")
+        let title = GoogleToolsHelper.str(args, "title")
+        let label = !evId.isEmpty ? evId : (!query.isEmpty ? query : (!summary.isEmpty ? summary : title))
+        return "delete Google Calendar event '\(label.isEmpty ? "selected event" : label)'"
     }
 
     func requiresConfirmation(args: [String: Any], safetyMode: SafetyMode) -> (Bool, String) {
@@ -1253,18 +1688,21 @@ struct GoogleCalendarTool: JarvisTool {
                 let titleArg = GoogleToolsHelper.str(args, "title")
                 let summary = titleArg.isEmpty ? GoogleToolsHelper.str(args, "summary") : titleArg
                 let startRaw = GoogleToolsHelper.str(args, "start_iso")
-                guard !summary.isEmpty, let startDate = GoogleToolsHelper.parseIsoDate(startRaw) else {
+                let endRaw = GoogleToolsHelper.str(args, "end_iso")
+                let durMins = max(5, min(1440, GoogleToolsHelper.int(args, "duration_minutes", fallback: 60)))
+                guard !summary.isEmpty,
+                      let times = GoogleWorkspaceClient.buildCalendarEventTimes(
+                          startIso: startRaw,
+                          endIso: endRaw,
+                          durationMinutes: durMins
+                      ) else {
                     return .fail("Provide 'title' and valid ISO-8601 'start_iso' to create a calendar event.")
                 }
-                let durMins = max(5, min(1440, GoogleToolsHelper.int(args, "duration_minutes", fallback: 60)))
-                let endDate = GoogleToolsHelper.parseIsoDate(GoogleToolsHelper.str(args, "end_iso"))
-                    ?? startDate.addingTimeInterval(Double(durMins) * 60.0)
-                let tz = TimeZone.current.identifier
 
                 var payload: [String: Any] = [
                     "summary": summary,
-                    "start": ["dateTime": GoogleToolsHelper.formatRfc3339(startDate), "timeZone": tz],
-                    "end": ["dateTime": GoogleToolsHelper.formatRfc3339(endDate), "timeZone": tz]
+                    "start": times.start,
+                    "end": times.end
                 ]
                 let desc = GoogleToolsHelper.str(args, "description")
                 if !desc.isEmpty { payload["description"] = desc }
@@ -1273,7 +1711,8 @@ struct GoogleCalendarTool: JarvisTool {
                 let attRaw = GoogleToolsHelper.str(args, "attendees")
                 if !attRaw.isEmpty {
                     let emails = attRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                    payload["attendees"] = emails.map { ["email": $0] }
+                    let attendeeObjs: [[String: String]] = emails.map { ["email": $0] }
+                    payload["attendees"] = attendeeObjs
                 }
 
                 let data = try JSONSerialization.data(withJSONObject: payload)
@@ -1282,11 +1721,12 @@ struct GoogleCalendarTool: JarvisTool {
                     return .fail("Could not create calendar event: \(resp.googleErrorMessage())")
                 }
                 let createdId = (resp.jsonDict()?["id"] as? String) ?? ""
-                return .ok("Created Google Calendar event '\(summary)' starting \(GoogleToolsHelper.formatRfc3339(startDate)) (event_id: \(createdId)).")
+                let startDisplay = times.start["dateTime"] ?? times.start["date"] ?? startRaw
+                return .ok("Created Google Calendar event '\(summary)' starting \(startDisplay) (event_id: \(createdId)).")
 
             case "update_event":
-                let eventId = GoogleToolsHelper.str(args, "event_id")
-                guard !eventId.isEmpty else { return .fail("Provide 'event_id' to update an event.") }
+                let eventId = try await resolveEventId(args: args, encodedCal: encodedCal, client: client, keychain: ctx.keychain, settings: settings)
+                guard !eventId.isEmpty else { return .fail("Provide 'event_id', 'query', or 'summary' to update a calendar event.") }
                 var patch: [String: Any] = [:]
                 let titleArg = GoogleToolsHelper.str(args, "title")
                 if !titleArg.isEmpty { patch["summary"] = titleArg }
@@ -1294,17 +1734,16 @@ struct GoogleCalendarTool: JarvisTool {
                 if !desc.isEmpty { patch["description"] = desc }
                 let loc = GoogleToolsHelper.str(args, "location")
                 if !loc.isEmpty { patch["location"] = loc }
-                let tz = TimeZone.current.identifier
-                if let startDate = GoogleToolsHelper.parseIsoDate(GoogleToolsHelper.str(args, "start_iso")) {
-                    patch["start"] = ["dateTime": GoogleToolsHelper.formatRfc3339(startDate), "timeZone": tz]
-                    if let endDate = GoogleToolsHelper.parseIsoDate(GoogleToolsHelper.str(args, "end_iso")) {
-                        patch["end"] = ["dateTime": GoogleToolsHelper.formatRfc3339(endDate), "timeZone": tz]
-                    } else if args["duration_minutes"] != nil {
-                        let mins = max(5, min(1440, GoogleToolsHelper.int(args, "duration_minutes", fallback: 60)))
-                        patch["end"] = ["dateTime": GoogleToolsHelper.formatRfc3339(startDate.addingTimeInterval(Double(mins) * 60.0)), "timeZone": tz]
+                let startRaw = GoogleToolsHelper.str(args, "start_iso")
+                let endRaw = GoogleToolsHelper.str(args, "end_iso")
+                if !startRaw.isEmpty {
+                    let mins = max(5, min(1440, GoogleToolsHelper.int(args, "duration_minutes", fallback: 60)))
+                    if let times = GoogleWorkspaceClient.buildCalendarEventTimes(startIso: startRaw, endIso: endRaw, durationMinutes: mins) {
+                        patch["start"] = times.start
+                        patch["end"] = times.end
                     }
-                } else if let endDate = GoogleToolsHelper.parseIsoDate(GoogleToolsHelper.str(args, "end_iso")) {
-                    patch["end"] = ["dateTime": GoogleToolsHelper.formatRfc3339(endDate), "timeZone": tz]
+                } else if !endRaw.isEmpty, let endObj = GoogleWorkspaceClient.buildCalendarTimeObject(endRaw) {
+                    patch["end"] = endObj
                 }
                 guard !patch.isEmpty else { return .fail("Provide at least one field to update (title, start_iso, end_iso, location, description).") }
                 let data = try JSONSerialization.data(withJSONObject: patch)
@@ -1316,8 +1755,8 @@ struct GoogleCalendarTool: JarvisTool {
                 return .ok("Updated Google Calendar event \(eventId).")
 
             case "delete_event", "delete":
-                let eventId = GoogleToolsHelper.str(args, "event_id")
-                guard !eventId.isEmpty else { return .fail("Provide 'event_id' to delete an event.") }
+                let eventId = try await resolveEventId(args: args, encodedCal: encodedCal, client: client, keychain: ctx.keychain, settings: settings)
+                guard !eventId.isEmpty else { return .fail("Provide 'event_id', 'query', or 'summary' to delete an event.") }
                 let url = "\(Self.base)/calendars/\(encodedCal)/events/\(GoogleToolsHelper.urlPathSegment(eventId))"
                 let resp = try await client.send(method: "DELETE", urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) || resp.status == 204 else {
@@ -1357,6 +1796,36 @@ struct GoogleCalendarTool: JarvisTool {
             return .fail(error.localizedDescription)
         }
     }
+
+    private func resolveEventId(
+        args: [String: Any],
+        encodedCal: String,
+        client: GoogleWorkspaceClient,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> String {
+        let explicit = GoogleToolsHelper.str(args, "event_id")
+        if !explicit.isEmpty { return explicit }
+        let queryArg = GoogleToolsHelper.str(args, "query")
+        let summaryArg = GoogleToolsHelper.str(args, "summary")
+        let titleArg = GoogleToolsHelper.str(args, "title")
+        let lookup = !queryArg.isEmpty ? queryArg : (!summaryArg.isEmpty ? summaryArg : titleArg)
+        guard !lookup.isEmpty else { return "" }
+
+        let lookbackStart = Date().addingTimeInterval(-7.0 * 86400.0)
+        let url = "\(Self.base)/calendars/\(encodedCal)/events?singleEvents=true&orderBy=startTime&maxResults=10&timeMin=\(GoogleToolsHelper.urlQueryEncode(GoogleToolsHelper.formatRfc3339(lookbackStart)))&q=\(GoogleToolsHelper.urlQueryEncode(lookup))"
+        let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: keychain, settings: settings)
+        guard (200...299).contains(resp.status),
+              let items = resp.jsonDict()?["items"] as? [[String: Any]] else {
+            return ""
+        }
+        let targetLower = lookup.lowercased()
+        if let exact = items.first(where: { (($0["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetLower }),
+           let id = exact["id"] as? String, !id.isEmpty {
+            return id
+        }
+        return (items.first?["id"] as? String) ?? ""
+    }
 }
 
 // MARK: - 3. google_drive
@@ -1384,7 +1853,10 @@ struct GoogleDriveTool: JarvisTool {
 
     func confirmationSummary(args: [String: Any]) -> String {
         let fid = GoogleToolsHelper.str(args, "file_id")
-        return "move Google Drive file '\(fid.isEmpty ? "selected file" : fid)' to Trash"
+        let name = GoogleToolsHelper.str(args, "name")
+        let query = GoogleToolsHelper.str(args, "query")
+        let label = !fid.isEmpty ? fid : (!name.isEmpty ? name : query)
+        return "move Google Drive file '\(label.isEmpty ? "selected file" : label)' to Trash"
     }
 
     func requiresConfirmation(args: [String: Any], safetyMode: SafetyMode) -> (Bool, String) {
@@ -1441,8 +1913,17 @@ struct GoogleDriveTool: JarvisTool {
                 return .ok("Google Drive files (\(files.count)):\n" + lines.joined(separator: "\n"))
 
             case "read_text":
-                let fileId = GoogleToolsHelper.str(args, "file_id")
-                guard !fileId.isEmpty else { return .fail("Provide 'file_id' to read a Google Drive file.") }
+                var fileId = GoogleToolsHelper.str(args, "file_id")
+                if fileId.isEmpty {
+                    let nameOrQuery = GoogleToolsHelper.str(args, "name").isEmpty
+                        ? GoogleToolsHelper.str(args, "query")
+                        : GoogleToolsHelper.str(args, "name")
+                    if !nameOrQuery.isEmpty,
+                       let hit = try await client.driveFindFirstByNameAndMime(nameQuery: nameOrQuery, mimeType: nil, keychain: ctx.keychain, settings: settings) {
+                        fileId = hit.id
+                    }
+                }
+                guard !fileId.isEmpty else { return .fail("Provide 'file_id' or matching 'name'/'query' to read a Google Drive file.") }
                 let encodedId = GoogleToolsHelper.urlPathSegment(fileId)
                 let metaResp = try await client.send(method: "GET", urlString: "\(Self.base)/\(encodedId)?fields=id,name,mimeType", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(metaResp.status), let meta = metaResp.jsonDict() else {
@@ -1516,9 +1997,19 @@ struct GoogleDriveTool: JarvisTool {
                 return .ok("Created Google Drive file '\(name)' (id: \(id)).")
 
             case "trash_file", "trash", "delete":
-                let fileId = GoogleToolsHelper.str(args, "file_id")
-                guard !fileId.isEmpty else { return .fail("Provide 'file_id' to trash.") }
-                let body = try JSONSerialization.data(withJSONObject: ["trashed": true])
+                var fileId = GoogleToolsHelper.str(args, "file_id")
+                if fileId.isEmpty {
+                    let nameOrQuery = GoogleToolsHelper.str(args, "name").isEmpty
+                        ? GoogleToolsHelper.str(args, "query")
+                        : GoogleToolsHelper.str(args, "name")
+                    if !nameOrQuery.isEmpty,
+                       let hit = try await client.driveFindFirstByNameAndMime(nameQuery: nameOrQuery, mimeType: nil, keychain: ctx.keychain, settings: settings) {
+                        fileId = hit.id
+                    }
+                }
+                guard !fileId.isEmpty else { return .fail("Provide 'file_id' or matching 'name'/'query' to trash.") }
+                let trashPayload: [String: Bool] = ["trashed": true]
+                let body = try JSONSerialization.data(withJSONObject: trashPayload)
                 let resp = try await client.send(method: "PATCH", urlString: "\(Self.base)/\(GoogleToolsHelper.urlPathSegment(fileId))?fields=id,name", body: body, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not move file to Trash: \(resp.googleErrorMessage())")
@@ -1539,18 +2030,24 @@ struct GoogleDriveTool: JarvisTool {
 
 struct GoogleDocsTool: JarvisTool {
     private static let base = "https://docs.googleapis.com/v1/documents"
+    private static let driveBase = "https://www.googleapis.com/drive/v3/files"
+    private static let docMimeType = "application/vnd.google-apps.document"
 
     let spec = ToolSpec(
         name: "google_docs",
-        description: "Reads, creates, appends text to, or finds-and-replaces text inside Google Docs documents.",
+        description: "Lists, reads, creates, appends text to, or finds-and-replaces text inside Google Docs directly via the Google Docs API. Supports title auto-resolution (no ID required), auto-creating a doc on append, and reading device clipboard via source='clipboard'.",
         riskLevel: .safe,
         params: [
-            ToolParamSpec("action", "string", "Google Docs operation.", required: true, enumValues: ["read", "create", "append", "replace_text"]),
-            ToolParamSpec("document_id", "string", "Google Doc ID for read, append, or replace_text."),
-            ToolParamSpec("title", "string", "Document title for create."),
+            ToolParamSpec("action", "string", "Google Docs operation.", required: true, enumValues: ["list", "read", "create", "append", "replace_text"]),
+            ToolParamSpec("document_id", "string", "Google Doc ID (optional when 'title' or 'query' is provided)."),
+            ToolParamSpec("title", "string", "Document title (for create, or to auto-resolve/find/auto-create a doc in read, append, or replace_text)."),
             ToolParamSpec("text", "string", "Text content to insert or append."),
+            ToolParamSpec("content", "string", "Alias for 'text' — content to insert or append."),
+            ToolParamSpec("source", "string", "Content source: 'text' (default) or 'clipboard' (reads current device clipboard).", enumValues: ["text", "clipboard"]),
+            ToolParamSpec("query", "string", "Optional title filter for action='list' or auto-resolving a doc."),
             ToolParamSpec("find_text", "string", "Text to search for in replace_text."),
-            ToolParamSpec("replace_with", "string", "Replacement text for replace_text.")
+            ToolParamSpec("replace_with", "string", "Replacement text for replace_text."),
+            ToolParamSpec("max_results", "integer", "Max documents to list for action='list' (1-30, default 15).")
         ]
     )
 
@@ -1561,9 +2058,54 @@ struct GoogleDocsTool: JarvisTool {
 
         do {
             switch action {
+            case "list":
+                let qRaw = GoogleToolsHelper.str(args, "query").isEmpty
+                    ? GoogleToolsHelper.str(args, "title")
+                    : GoogleToolsHelper.str(args, "query")
+                let maxRes = max(1, min(30, GoogleToolsHelper.int(args, "max_results", fallback: 15)))
+                var clauses: [String] = [
+                    "mimeType = '\(Self.docMimeType)'",
+                    "trashed = false"
+                ]
+                if !qRaw.isEmpty {
+                    let esc = GoogleToolsHelper.escapeDriveQuery(qRaw)
+                    clauses.append("name contains '\(esc)'")
+                }
+                let driveQuery = clauses.joined(separator: " and ")
+                let url = "\(Self.driveBase)?q=\(GoogleToolsHelper.urlQueryEncode(driveQuery))&fields=files(id,name,modifiedTime,webViewLink)&orderBy=modifiedTime%20desc&pageSize=\(maxRes)"
+                let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
+                guard (200...299).contains(resp.status) else {
+                    return .fail("Could not list Google Docs: \(resp.googleErrorMessage())")
+                }
+                let files = (resp.jsonDict()?["files"] as? [[String: Any]]) ?? []
+                if files.isEmpty {
+                    return .ok(qRaw.isEmpty ? "No Google Docs found." : "No Google Docs matched '\(qRaw)'.")
+                }
+                let lines = files.map { f -> String in
+                    let id = (f["id"] as? String) ?? ""
+                    let name = (f["name"] as? String) ?? id
+                    let mod = (f["modifiedTime"] as? String) ?? ""
+                    return "- [\(id)] \(name) (modified \(mod))"
+                }
+                return .ok("Google Docs (\(files.count)):\n" + lines.joined(separator: "\n"))
+
             case "read":
-                let docId = GoogleToolsHelper.str(args, "document_id")
-                guard !docId.isEmpty else { return .fail("Provide 'document_id' to read a Google Doc.") }
+                var docId = GoogleToolsHelper.str(args, "document_id")
+                if docId.isEmpty {
+                    let lookup = GoogleToolsHelper.str(args, "title").isEmpty
+                        ? GoogleToolsHelper.str(args, "query")
+                        : GoogleToolsHelper.str(args, "title")
+                    if !lookup.isEmpty,
+                       let hit = try await client.driveFindFirstByNameAndMime(
+                           nameQuery: lookup,
+                           mimeType: Self.docMimeType,
+                           keychain: ctx.keychain,
+                           settings: settings
+                       ) {
+                        docId = hit.id
+                    }
+                }
+                guard !docId.isEmpty else { return .fail("Provide 'document_id' or a matching 'title' to read a Google Doc.") }
                 let resp = try await client.send(method: "GET", urlString: "\(Self.base)/\(GoogleToolsHelper.urlPathSegment(docId))", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status), let dict = resp.jsonDict() else {
                     return .fail("Could not read Google Doc: \(resp.googleErrorMessage())")
@@ -1573,44 +2115,69 @@ struct GoogleDocsTool: JarvisTool {
                 return .ok("Google Doc '\(title)' (\(docId)):\n\n\(String(extracted.prefix(8000)))")
 
             case "create":
-                let title = GoogleToolsHelper.str(args, "title")
-                guard !title.isEmpty else { return .fail("Provide 'title' to create a Google Doc.") }
-                let body = try JSONSerialization.data(withJSONObject: ["title": title])
-                let resp = try await client.send(method: "POST", urlString: Self.base, body: body, contentType: "application/json", keychain: ctx.keychain, settings: settings)
-                guard (200...299).contains(resp.status), let dict = resp.jsonDict(),
-                      let docId = dict["documentId"] as? String else {
-                    return .fail("Could not create Google Doc: \(resp.googleErrorMessage())")
+                let resolvedContent = await Self.resolveContent(args: args)
+                let rawTitle = GoogleToolsHelper.str(args, "title")
+                let finalTitle = rawTitle.isEmpty
+                    ? (resolvedContent.isEmpty ? "" : GoogleToolsHelper.inferTitleSnippet(from: resolvedContent, fallback: "J.A.R.V.I.S. Document"))
+                    : rawTitle
+                guard !finalTitle.isEmpty else {
+                    return .fail("Provide 'title' (or 'text'/'content'/source='clipboard') to create a Google Doc.")
                 }
-                let initialText = GoogleToolsHelper.str(args, "text")
-                if !initialText.isEmpty {
-                    let insertSpec: [String: Any] = [
-                        "location": ["index": 1],
-                        "text": initialText
-                    ]
-                    let reqItem: [String: Any] = ["insertText": insertSpec]
-                    let reqBody: [String: Any] = ["requests": [reqItem]]
-                    let batchData = try JSONSerialization.data(withJSONObject: reqBody)
-                    _ = try await client.send(method: "POST", urlString: "\(Self.base)/\(GoogleToolsHelper.urlPathSegment(docId)):batchUpdate", body: batchData, contentType: "application/json", keychain: ctx.keychain, settings: settings)
-                }
-                return .ok("Created Google Doc '\(title)' (document_id: \(docId)).")
+                let created = try await client.docsCreateDocument(
+                    title: finalTitle,
+                    initialText: resolvedContent,
+                    keychain: ctx.keychain,
+                    settings: settings
+                )
+                return .ok("Created Google Doc '\(created.title)' (document_id: \(created.documentId)).")
 
             case "append":
-                let docId = GoogleToolsHelper.str(args, "document_id")
-                let text = GoogleToolsHelper.str(args, "text")
-                guard !docId.isEmpty, !text.isEmpty else {
-                    return .fail("Provide 'document_id' and 'text' to append to a Google Doc.")
+                let text = await Self.resolveContent(args: args)
+                guard !text.isEmpty else {
+                    return .fail("Provide 'text', 'content', or source='clipboard' (with non-empty clipboard) to append to a Google Doc.")
                 }
+                var docId = GoogleToolsHelper.str(args, "document_id")
+                let titleArg = GoogleToolsHelper.str(args, "title")
+                let queryArg = GoogleToolsHelper.str(args, "query")
+                let lookupTitle = titleArg.isEmpty ? queryArg : titleArg
+
+                if docId.isEmpty {
+                    if !lookupTitle.isEmpty,
+                       let hit = try await client.driveFindFirstByNameAndMime(
+                           nameQuery: lookupTitle,
+                           mimeType: Self.docMimeType,
+                           keychain: ctx.keychain,
+                           settings: settings
+                       ) {
+                        docId = hit.id
+                    } else {
+                        // Auto-create a new Google Doc when document_id is blank and no matching doc exists
+                        let newTitle = lookupTitle.isEmpty
+                            ? GoogleToolsHelper.inferTitleSnippet(from: text, fallback: "J.A.R.V.I.S. Document")
+                            : lookupTitle
+                        let created = try await client.docsCreateDocument(
+                            title: newTitle,
+                            initialText: text,
+                            keychain: ctx.keychain,
+                            settings: settings
+                        )
+                        return .ok("Created new Google Doc '\(created.title)' and wrote content (document_id: \(created.documentId)).")
+                    }
+                }
+
                 let encodedId = GoogleToolsHelper.urlPathSegment(docId)
                 let getResp = try await client.send(method: "GET", urlString: "\(Self.base)/\(encodedId)", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(getResp.status), let doc = getResp.jsonDict() else {
                     return .fail("Could not inspect Google Doc before append: \(getResp.googleErrorMessage())")
                 }
+                let resolvedDocTitle = (doc["title"] as? String) ?? docId
                 let contentArr = ((doc["body"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
                 let lastEnd = (contentArr.last?["endIndex"] as? Int) ?? 1
                 let insertIdx = max(1, lastEnd - 1)
                 let insertion = (insertIdx > 1 ? "\n" : "") + text
+                let locDict: [String: Int] = ["index": insertIdx]
                 let insertSpec: [String: Any] = [
-                    "location": ["index": insertIdx],
+                    "location": locDict,
                     "text": insertion
                 ]
                 let reqItem: [String: Any] = ["insertText": insertSpec]
@@ -1620,14 +2187,28 @@ struct GoogleDocsTool: JarvisTool {
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not append to Google Doc: \(resp.googleErrorMessage())")
                 }
-                return .ok("Appended text to Google Doc \(docId).")
+                return .ok("Appended text to Google Doc '\(resolvedDocTitle)' (\(docId)).")
 
             case "replace_text":
-                let docId = GoogleToolsHelper.str(args, "document_id")
+                var docId = GoogleToolsHelper.str(args, "document_id")
+                if docId.isEmpty {
+                    let lookup = GoogleToolsHelper.str(args, "title").isEmpty
+                        ? GoogleToolsHelper.str(args, "query")
+                        : GoogleToolsHelper.str(args, "title")
+                    if !lookup.isEmpty,
+                       let hit = try await client.driveFindFirstByNameAndMime(
+                           nameQuery: lookup,
+                           mimeType: Self.docMimeType,
+                           keychain: ctx.keychain,
+                           settings: settings
+                       ) {
+                        docId = hit.id
+                    }
+                }
                 let findText = GoogleToolsHelper.str(args, "find_text")
                 let replaceWith = (args["replace_with"] as? String) ?? ""
                 guard !docId.isEmpty, !findText.isEmpty else {
-                    return .fail("Provide 'document_id' and 'find_text' for replace_text.")
+                    return .fail("Provide 'document_id' (or matching 'title') and 'find_text' for replace_text.")
                 }
                 let containsSpec: [String: Any] = ["text": findText, "matchCase": false]
                 let replaceSpec: [String: Any] = [
@@ -1649,6 +2230,23 @@ struct GoogleDocsTool: JarvisTool {
         } catch {
             return .fail(error.localizedDescription)
         }
+    }
+
+    private static func resolveContent(args: [String: Any]) async -> String {
+        let source = GoogleToolsHelper.str(args, "source", fallback: "text").lowercased()
+        let explicitText = GoogleToolsHelper.str(args, "text")
+        let explicitContent = GoogleToolsHelper.str(args, "content")
+        let base = !explicitText.isEmpty ? explicitText : explicitContent
+        if source == "clipboard" {
+            let clip = await MainActor.run {
+                (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if base.isEmpty {
+                return clip
+            }
+            return clip.isEmpty ? base : "\(base)\n\n\(clip)"
+        }
+        return base
     }
 
     private static func extractDocText(from doc: [String: Any]) -> String {
@@ -1691,16 +2289,18 @@ struct GoogleDocsTool: JarvisTool {
 
 struct GoogleSheetsTool: JarvisTool {
     private static let base = "https://sheets.googleapis.com/v4/spreadsheets"
+    private static let sheetMimeType = "application/vnd.google-apps.spreadsheet"
 
     let spec = ToolSpec(
         name: "google_sheets",
-        description: "Reads cell ranges, creates spreadsheets, updates values, appends rows, or inspects sheet tabs in Google Sheets.",
+        description: "Reads cell ranges, creates spreadsheets, updates values, appends rows, or inspects sheet tabs in Google Sheets. Supports auto-resolving spreadsheet_id from 'title' and locale-agnostic A1 ranges ('A1' / 'A1:Z50').",
         riskLevel: .safe,
         params: [
             ToolParamSpec("action", "string", "Google Sheets operation.", required: true, enumValues: ["read", "create", "update_values", "append_rows", "get_info"]),
-            ToolParamSpec("spreadsheet_id", "string", "Google Spreadsheet ID."),
-            ToolParamSpec("title", "string", "Title for create."),
-            ToolParamSpec("range", "string", "A1 notation range (e.g. 'Sheet1!A1:D20', default 'A1:Z50')."),
+            ToolParamSpec("spreadsheet_id", "string", "Google Spreadsheet ID (optional when 'title' or 'query' is provided)."),
+            ToolParamSpec("title", "string", "Spreadsheet title (for create, or to auto-resolve spreadsheet_id for read/update_values/append_rows/get_info)."),
+            ToolParamSpec("query", "string", "Alias for 'title' to auto-resolve spreadsheet_id."),
+            ToolParamSpec("range", "string", "Locale-agnostic A1 notation range (e.g. 'A1:D20' or 'A1'; avoid hardcoding English 'Sheet1!')."),
             ToolParamSpec("values_json", "string", "2D JSON array of rows for update_values or append_rows, e.g. '[[\"Item\",\"Cost\"],[\"Coffee\",4.5]]'.")
         ]
     )
@@ -1715,7 +2315,9 @@ struct GoogleSheetsTool: JarvisTool {
             case "create":
                 let title = GoogleToolsHelper.str(args, "title")
                 guard !title.isEmpty else { return .fail("Provide 'title' to create a spreadsheet.") }
-                let body = try JSONSerialization.data(withJSONObject: ["properties": ["title": title]])
+                let props: [String: String] = ["title": title]
+                let payload: [String: Any] = ["properties": props]
+                let body = try JSONSerialization.data(withJSONObject: payload)
                 let resp = try await client.send(method: "POST", urlString: Self.base, body: body, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status), let dict = resp.jsonDict(),
                       let sheetId = dict["spreadsheetId"] as? String else {
@@ -1724,8 +2326,8 @@ struct GoogleSheetsTool: JarvisTool {
                 return .ok("Created Google Spreadsheet '\(title)' (spreadsheet_id: \(sheetId)).")
 
             case "get_info":
-                let sheetId = GoogleToolsHelper.str(args, "spreadsheet_id")
-                guard !sheetId.isEmpty else { return .fail("Provide 'spreadsheet_id'.") }
+                let sheetId = try await resolveSpreadsheetId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                guard !sheetId.isEmpty else { return .fail("Provide 'spreadsheet_id' or a matching 'title'.") }
                 let url = "\(Self.base)/\(GoogleToolsHelper.urlPathSegment(sheetId))?fields=properties.title,sheets.properties"
                 let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status), let dict = resp.jsonDict() else {
@@ -1737,11 +2339,15 @@ struct GoogleSheetsTool: JarvisTool {
                 return .ok("Spreadsheet '\(title)' (\(sheetId)) tabs: \(tabs.joined(separator: ", "))")
 
             case "read":
-                let sheetId = GoogleToolsHelper.str(args, "spreadsheet_id")
-                guard !sheetId.isEmpty else { return .fail("Provide 'spreadsheet_id' to read values.") }
-                let range = GoogleToolsHelper.str(args, "range", fallback: "A1:Z50")
-                let url = "\(Self.base)/\(GoogleToolsHelper.urlPathSegment(sheetId))/values/\(GoogleToolsHelper.urlPathSegment(range))"
-                let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
+                let sheetId = try await resolveSpreadsheetId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                guard !sheetId.isEmpty else { return .fail("Provide 'spreadsheet_id' or a matching 'title' to read values.") }
+                var range = GoogleWorkspaceClient.resolveSheetsRange(args["range"] as? String, defaultRange: "A1:Z50")
+                let encId = GoogleToolsHelper.urlPathSegment(sheetId)
+                var resp = try await client.send(method: "GET", urlString: "\(Self.base)/\(encId)/values/\(GoogleToolsHelper.urlPathSegment(range))", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
+                if resp.status == 400, let fallbackRange = GoogleWorkspaceClient.stripEnglishDefaultSheetPrefix(range) {
+                    range = fallbackRange
+                    resp = try await client.send(method: "GET", urlString: "\(Self.base)/\(encId)/values/\(GoogleToolsHelper.urlPathSegment(range))", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
+                }
                 guard (200...299).contains(resp.status), let dict = resp.jsonDict() else {
                     return .fail("Could not read spreadsheet range: \(resp.googleErrorMessage())")
                 }
@@ -1755,31 +2361,40 @@ struct GoogleSheetsTool: JarvisTool {
                 return .ok("Spreadsheet \(sheetId) (\(range)):\n\(formatted)")
 
             case "update_values", "append_rows":
-                let sheetId = GoogleToolsHelper.str(args, "spreadsheet_id")
-                let range = GoogleToolsHelper.str(args, "range", fallback: "A1")
+                let sheetId = try await resolveSpreadsheetId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                let rawRange = (args["range"] as? String) ?? ""
                 let valuesRaw = GoogleToolsHelper.str(args, "values_json")
                 guard !sheetId.isEmpty, !valuesRaw.isEmpty,
                       let vData = valuesRaw.data(using: .utf8),
                       let parsedRows = try? JSONSerialization.jsonObject(with: vData) as? [[Any]] else {
-                    return .fail("Provide 'spreadsheet_id' and a valid 2D JSON array in 'values_json'.")
+                    return .fail("Provide 'spreadsheet_id' (or matching 'title') and a valid 2D JSON array in 'values_json'.")
                 }
-                let body = try JSONSerialization.data(withJSONObject: ["values": parsedRows])
-                let encId = GoogleToolsHelper.urlPathSegment(sheetId)
-                let encRange = GoogleToolsHelper.urlPathSegment(range)
+                let bodyPayload: [String: Any] = ["values": parsedRows]
+                let body = try JSONSerialization.data(withJSONObject: bodyPayload)
                 if action == "append_rows" {
-                    let url = "\(Self.base)/\(encId)/values/\(encRange):append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS"
-                    let resp = try await client.send(method: "POST", urlString: url, body: body, contentType: "application/json", keychain: ctx.keychain, settings: settings)
-                    guard (200...299).contains(resp.status) else {
-                        return .fail("Could not append rows: \(resp.googleErrorMessage())")
+                    let result = try await client.sheetsAppendRow(
+                        spreadsheetId: sheetId,
+                        range: rawRange,
+                        valuesBody: body,
+                        keychain: ctx.keychain,
+                        settings: settings
+                    )
+                    guard (200...299).contains(result.response.status) else {
+                        return .fail("Could not append rows: \(result.response.googleErrorMessage())")
                     }
-                    return .ok("Appended \(parsedRows.count) row(s) to spreadsheet \(sheetId) at \(range).")
+                    return .ok("Appended \(parsedRows.count) row(s) to spreadsheet \(sheetId) at \(result.usedRange).")
                 } else {
-                    let url = "\(Self.base)/\(encId)/values/\(encRange)?valueInputOption=USER_ENTERED"
-                    let resp = try await client.send(method: "PUT", urlString: url, body: body, contentType: "application/json", keychain: ctx.keychain, settings: settings)
-                    guard (200...299).contains(resp.status) else {
-                        return .fail("Could not update spreadsheet values: \(resp.googleErrorMessage())")
+                    let result = try await client.sheetsUpdateRange(
+                        spreadsheetId: sheetId,
+                        range: rawRange,
+                        valuesBody: body,
+                        keychain: ctx.keychain,
+                        settings: settings
+                    )
+                    guard (200...299).contains(result.response.status) else {
+                        return .fail("Could not update spreadsheet values: \(result.response.googleErrorMessage())")
                     }
-                    return .ok("Updated \(parsedRows.count) row(s) in spreadsheet \(sheetId) at \(range).")
+                    return .ok("Updated \(parsedRows.count) row(s) in spreadsheet \(sheetId) at \(result.usedRange).")
                 }
 
             default:
@@ -1789,22 +2404,46 @@ struct GoogleSheetsTool: JarvisTool {
             return .fail(error.localizedDescription)
         }
     }
+
+    private func resolveSpreadsheetId(
+        args: [String: Any],
+        client: GoogleWorkspaceClient,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> String {
+        let explicit = GoogleToolsHelper.str(args, "spreadsheet_id")
+        if !explicit.isEmpty { return explicit }
+        let titleArg = GoogleToolsHelper.str(args, "title")
+        let queryArg = GoogleToolsHelper.str(args, "query")
+        let lookup = titleArg.isEmpty ? queryArg : titleArg
+        guard !lookup.isEmpty else { return "" }
+        let hit = try await client.driveFindFirstByNameAndMime(
+            nameQuery: lookup,
+            mimeType: Self.sheetMimeType,
+            keychain: keychain,
+            settings: settings
+        )
+        return hit?.id ?? ""
+    }
 }
 
 // MARK: - 6. google_slides
 
 struct GoogleSlidesTool: JarvisTool {
     private static let base = "https://slides.googleapis.com/v1/presentations"
+    private static let slidesMimeType = "application/vnd.google-apps.presentation"
 
     let spec = ToolSpec(
         name: "google_slides",
-        description: "Reads slides text, creates new presentations, or appends new title-and-body slides in Google Slides.",
+        description: "Reads slides text, creates new presentations, or appends new title-and-body slides in Google Slides. Supports auto-resolving presentation_id from 'presentation_title' or 'title'.",
         riskLevel: .safe,
         params: [
             ToolParamSpec("action", "string", "Google Slides operation.", required: true, enumValues: ["read", "create", "add_slide"]),
-            ToolParamSpec("presentation_id", "string", "Presentation ID for read or add_slide."),
-            ToolParamSpec("title", "string", "Presentation title (create) or slide heading (add_slide)."),
-            ToolParamSpec("body", "string", "Slide body text or bullet points for add_slide.")
+            ToolParamSpec("presentation_id", "string", "Presentation ID (optional when 'presentation_title' or 'title' is provided)."),
+            ToolParamSpec("presentation_title", "string", "Presentation title used to auto-resolve presentation_id (especially for add_slide when 'title' is the slide heading)."),
+            ToolParamSpec("title", "string", "Presentation title (create/read) or slide heading (add_slide)."),
+            ToolParamSpec("body", "string", "Slide body text or bullet points for add_slide."),
+            ToolParamSpec("query", "string", "Optional title search query to auto-resolve presentation_id.")
         ]
     )
 
@@ -1816,8 +2455,8 @@ struct GoogleSlidesTool: JarvisTool {
         do {
             switch action {
             case "read":
-                let presId = GoogleToolsHelper.str(args, "presentation_id")
-                guard !presId.isEmpty else { return .fail("Provide 'presentation_id' to read slides.") }
+                let presId = try await resolvePresentationId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                guard !presId.isEmpty else { return .fail("Provide 'presentation_id' or matching 'title'/'presentation_title' to read slides.") }
                 let resp = try await client.send(method: "GET", urlString: "\(Self.base)/\(GoogleToolsHelper.urlPathSegment(presId))", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status), let dict = resp.jsonDict() else {
                     return .fail("Could not read presentation: \(resp.googleErrorMessage())")
@@ -1842,21 +2481,23 @@ struct GoogleSlidesTool: JarvisTool {
                 return .ok(String(lines.joined(separator: "\n").prefix(8000)))
 
             case "create":
-                let title = GoogleToolsHelper.str(args, "title")
-                guard !title.isEmpty else { return .fail("Provide 'title' to create a presentation.") }
-                let body = try JSONSerialization.data(withJSONObject: ["title": title])
+                let titleArg = GoogleToolsHelper.str(args, "title")
+                let presTitle = titleArg.isEmpty ? GoogleToolsHelper.str(args, "presentation_title") : titleArg
+                guard !presTitle.isEmpty else { return .fail("Provide 'title' to create a presentation.") }
+                let createPayload: [String: String] = ["title": presTitle]
+                let body = try JSONSerialization.data(withJSONObject: createPayload)
                 let resp = try await client.send(method: "POST", urlString: Self.base, body: body, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status), let dict = resp.jsonDict(),
                       let presId = dict["presentationId"] as? String else {
                     return .fail("Could not create presentation: \(resp.googleErrorMessage())")
                 }
-                return .ok("Created Google Slides presentation '\(title)' (presentation_id: \(presId)).")
+                return .ok("Created Google Slides presentation '\(presTitle)' (presentation_id: \(presId)).")
 
             case "add_slide":
-                let presId = GoogleToolsHelper.str(args, "presentation_id")
+                let presId = try await resolvePresentationId(args: args, client: client, keychain: ctx.keychain, settings: settings)
                 let slideTitle = GoogleToolsHelper.str(args, "title")
                 let slideBody = GoogleToolsHelper.str(args, "body")
-                guard !presId.isEmpty else { return .fail("Provide 'presentation_id' to add a slide.") }
+                guard !presId.isEmpty else { return .fail("Provide 'presentation_id' or matching 'presentation_title'/'title' to add a slide.") }
                 let tag = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10))
                 let slideId = "slide_\(tag)"
                 let titleId = "title_\(tag)"
@@ -1866,9 +2507,10 @@ struct GoogleSlidesTool: JarvisTool {
                 let bodyPlaceholder: [String: Any] = ["type": "BODY", "index": 0]
                 let titleMapping: [String: Any] = ["layoutPlaceholder": titlePlaceholder, "objectId": titleId]
                 let bodyMapping: [String: Any] = ["layoutPlaceholder": bodyPlaceholder, "objectId": bodyId]
+                let layoutRef: [String: String] = ["predefinedLayout": "TITLE_AND_BODY"]
                 let createSlideSpec: [String: Any] = [
                     "objectId": slideId,
-                    "slideLayoutReference": ["predefinedLayout": "TITLE_AND_BODY"],
+                    "slideLayoutReference": layoutRef,
                     "placeholderIdMappings": [titleMapping, bodyMapping]
                 ]
                 var requests: [[String: Any]] = [
@@ -1882,7 +2524,8 @@ struct GoogleSlidesTool: JarvisTool {
                     let insertBody: [String: Any] = ["objectId": bodyId, "insertionIndex": 0, "text": slideBody]
                     requests.append(["insertText": insertBody])
                 }
-                let data = try JSONSerialization.data(withJSONObject: ["requests": requests])
+                let batchPayload: [String: Any] = ["requests": requests]
+                let data = try JSONSerialization.data(withJSONObject: batchPayload)
                 let resp = try await client.send(method: "POST", urlString: "\(Self.base)/\(GoogleToolsHelper.urlPathSegment(presId)):batchUpdate", body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not add slide: \(resp.googleErrorMessage())")
@@ -1896,6 +2539,28 @@ struct GoogleSlidesTool: JarvisTool {
             return .fail(error.localizedDescription)
         }
     }
+
+    private func resolvePresentationId(
+        args: [String: Any],
+        client: GoogleWorkspaceClient,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> String {
+        let explicit = GoogleToolsHelper.str(args, "presentation_id")
+        if !explicit.isEmpty { return explicit }
+        let presTitle = GoogleToolsHelper.str(args, "presentation_title")
+        let queryArg = GoogleToolsHelper.str(args, "query")
+        let titleArg = GoogleToolsHelper.str(args, "title")
+        let lookup = !presTitle.isEmpty ? presTitle : (!queryArg.isEmpty ? queryArg : titleArg)
+        guard !lookup.isEmpty else { return "" }
+        let hit = try await client.driveFindFirstByNameAndMime(
+            nameQuery: lookup,
+            mimeType: Self.slidesMimeType,
+            keychain: keychain,
+            settings: settings
+        )
+        return hit?.id ?? ""
+    }
 }
 
 // MARK: - 7. google_tasks
@@ -1906,13 +2571,14 @@ struct GoogleTasksTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "google_tasks",
-        description: "Lists task lists, lists tasks, creates tasks, marks tasks complete, or deletes tasks in Google Tasks.",
+        description: "Lists task lists, lists tasks, creates tasks, marks tasks complete, or deletes tasks in Google Tasks. Supports auto-resolving task_id from 'title' for complete_task and delete_task.",
         riskLevel: .sensitive,
         params: [
             ToolParamSpec("action", "string", "Google Tasks operation.", required: true, enumValues: ["list_lists", "list_tasks", "create_task", "complete_task", "delete_task"]),
             ToolParamSpec("tasklist_id", "string", "Task list ID (default '@default')."),
-            ToolParamSpec("task_id", "string", "Task ID for complete_task or delete_task."),
-            ToolParamSpec("title", "string", "Task title for create_task."),
+            ToolParamSpec("task_id", "string", "Task ID for complete_task or delete_task (optional when 'title' is provided)."),
+            ToolParamSpec("title", "string", "Task title (for create_task, or to auto-resolve task_id for complete_task/delete_task)."),
+            ToolParamSpec("query", "string", "Alias for 'title' to auto-resolve task_id."),
             ToolParamSpec("notes", "string", "Optional task notes."),
             ToolParamSpec("due_iso", "string", "Optional due date in ISO-8601 (e.g. '2026-12-15T00:00:00Z')."),
             ToolParamSpec("show_completed", "boolean", "Include completed tasks when listing (default false).")
@@ -1921,7 +2587,10 @@ struct GoogleTasksTool: JarvisTool {
 
     func confirmationSummary(args: [String: Any]) -> String {
         let tid = GoogleToolsHelper.str(args, "task_id")
-        return "delete Google Task '\(tid.isEmpty ? "selected task" : tid)'"
+        let title = GoogleToolsHelper.str(args, "title")
+        let query = GoogleToolsHelper.str(args, "query")
+        let label = !tid.isEmpty ? tid : (!title.isEmpty ? title : query)
+        return "delete Google Task '\(label.isEmpty ? "selected task" : label)'"
     }
 
     func requiresConfirmation(args: [String: Any], safetyMode: SafetyMode) -> (Bool, String) {
@@ -1991,9 +2660,10 @@ struct GoogleTasksTool: JarvisTool {
                 return .ok("Created Google Task '\(title)' (task_id: \(taskId)).")
 
             case "complete_task":
-                let taskId = GoogleToolsHelper.str(args, "task_id")
-                guard !taskId.isEmpty else { return .fail("Provide 'task_id' to complete a Google Task.") }
-                let data = try JSONSerialization.data(withJSONObject: ["status": "completed"])
+                let taskId = try await resolveTaskId(args: args, encListId: encListId, includeCompleted: false, client: client, keychain: ctx.keychain, settings: settings)
+                guard !taskId.isEmpty else { return .fail("Provide 'task_id' or a matching 'title' to complete a Google Task.") }
+                let completePayload: [String: String] = ["status": "completed"]
+                let data = try JSONSerialization.data(withJSONObject: completePayload)
                 let url = "\(Self.base)/lists/\(encListId)/tasks/\(GoogleToolsHelper.urlPathSegment(taskId))"
                 let resp = try await client.send(method: "PATCH", urlString: url, body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
@@ -2002,8 +2672,8 @@ struct GoogleTasksTool: JarvisTool {
                 return .ok("Marked Google Task \(taskId) as completed.")
 
             case "delete_task", "delete":
-                let taskId = GoogleToolsHelper.str(args, "task_id")
-                guard !taskId.isEmpty else { return .fail("Provide 'task_id' to delete a Google Task.") }
+                let taskId = try await resolveTaskId(args: args, encListId: encListId, includeCompleted: true, client: client, keychain: ctx.keychain, settings: settings)
+                guard !taskId.isEmpty else { return .fail("Provide 'task_id' or a matching 'title' to delete a Google Task.") }
                 let url = "\(Self.base)/lists/\(encListId)/tasks/\(GoogleToolsHelper.urlPathSegment(taskId))"
                 let resp = try await client.send(method: "DELETE", urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) || resp.status == 204 else {
@@ -2017,6 +2687,39 @@ struct GoogleTasksTool: JarvisTool {
         } catch {
             return .fail(error.localizedDescription)
         }
+    }
+
+    private func resolveTaskId(
+        args: [String: Any],
+        encListId: String,
+        includeCompleted: Bool,
+        client: GoogleWorkspaceClient,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> String {
+        let explicit = GoogleToolsHelper.str(args, "task_id")
+        if !explicit.isEmpty { return explicit }
+        let titleArg = GoogleToolsHelper.str(args, "title")
+        let queryArg = GoogleToolsHelper.str(args, "query")
+        let lookup = titleArg.isEmpty ? queryArg : titleArg
+        guard !lookup.isEmpty else { return "" }
+
+        let url = "\(Self.base)/lists/\(encListId)/tasks?maxResults=100&showCompleted=\(includeCompleted ? "true" : "false")&showHidden=false"
+        let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: keychain, settings: settings)
+        guard (200...299).contains(resp.status),
+              let items = resp.jsonDict()?["items"] as? [[String: Any]] else {
+            return ""
+        }
+        let targetLower = lookup.lowercased()
+        if let exact = items.first(where: { (($0["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetLower }),
+           let id = exact["id"] as? String, !id.isEmpty {
+            return id
+        }
+        if let partial = items.first(where: { (($0["title"] as? String) ?? "").lowercased().contains(targetLower) }),
+           let id = partial["id"] as? String, !id.isEmpty {
+            return id
+        }
+        return ""
     }
 }
 

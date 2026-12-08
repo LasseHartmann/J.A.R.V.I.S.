@@ -216,7 +216,7 @@ class HyperIslandModeV65Test {
         assertTrue(appSrc.contains("notesManager.bindHyperIslandPrimary"))
 
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.7.0\""))
-        assertTrue(gradleSrc.contains("?: 47"))
+        assertTrue(gradleSrc.contains("\"6.7.1\""))
+        assertTrue(gradleSrc.contains("?: 48"))
     }
 }

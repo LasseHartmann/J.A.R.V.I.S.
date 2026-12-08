@@ -52,8 +52,8 @@ class GeminiLiveClientTest {
         assertTrue(livePrompt.contains("Live Speech Mode"))
         assertTrue(livePrompt.contains("Just A Really Versatile Intelligent System"))
 
-        // Construct 45 tools (including screen pilot tools, end_conversation & deep_think_specialist at the very end) to verify curation <= MAX_LIVE_TOOLS
-        val manyTools = (1..43).map { i ->
+        // Construct 61 tools (including screen pilot tools, end_conversation & deep_think_specialist at the very end) to verify curation <= MAX_LIVE_TOOLS
+        val manyTools = (1..60).map { i ->
             ToolSpec(
                 name = when (i) {
                     1 -> "set_volume"
@@ -355,7 +355,7 @@ class GeminiLiveClientTest {
 
     @Test
     fun selectLiveToolsIncludesEndConversationAndV53MeshToolsWithin40Cap() {
-        assertEquals(40, GeminiLiveClient.MAX_LIVE_TOOLS)
+        assertEquals(51, GeminiLiveClient.MAX_LIVE_TOOLS)
         val specs = listOf(
             ToolSpec("mesh_remote_tool", "Remote RPC"),
             ToolSpec("mesh_list_remote_tools", "List remote tools"),
@@ -363,10 +363,10 @@ class GeminiLiveClientTest {
             ToolSpec("deep_think_specialist", "Deep think"),
             ToolSpec("mesh_device_action", "Mesh action"),
             ToolSpec("end_conversation", "End conversation cleanly")
-        ) + (1..42).map { ToolSpec("filler_tool_$it", "Filler $it") }
+        ) + (1..55).map { ToolSpec("filler_tool_$it", "Filler $it") }
 
         val selected = GeminiLiveClient.selectLiveTools(specs)
-        assertEquals(40, selected.size)
+        assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selected.size)
         val names = selected.map { it.name }
         assertTrue("end_conversation" in names)
         assertTrue("mesh_remote_tool" in names)

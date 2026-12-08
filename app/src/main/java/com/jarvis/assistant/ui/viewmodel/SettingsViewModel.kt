@@ -2,6 +2,7 @@ package com.jarvis.assistant.ui.viewmodel
 
 import android.app.Application
 import android.content.Intent
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.jarvis.assistant.BuildConfig
@@ -682,6 +683,61 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             )
         }
         _integrationsStatusMessage.value = "Disconnected Spotify."
+    }
+
+    fun testAllIntegrations() {
+        if (_oauthInProgress.value.isNotBlank()) return
+        val s = container.settingsStore.current()
+        if (!s.isGoogleWorkspaceConnected() && !s.isSpotifyConnected()) {
+            _integrationsStatusMessage.value = "Connect Google Workspace or Spotify first to test live connections."
+            return
+        }
+        _oauthInProgress.value = "testing"
+        _integrationsStatusMessage.value = "Testing Google Workspace & Spotify connections..."
+        viewModelScope.launch {
+            try {
+                val reportLines = withContext(Dispatchers.IO) {
+                    val lines = mutableListOf<String>()
+                    Log.i("JarvisIntegrationTest", "=== Starting Live Integration Health Check ===")
+                    if (s.isGoogleWorkspaceConnected()) {
+                        container.googleWorkspaceClient.runFullHealthCheck().forEach { item ->
+                            val status = if (item.ok) "PASS" else "FAIL"
+                            val line = "Google ${item.service}: $status — ${item.detail}"
+                            Log.i("JarvisIntegrationTest", line)
+                            lines.add(line)
+                        }
+                        if (s.googleNotesDriveSyncEnabled) {
+                            val syncReport = container.googleDriveNotesSync.syncBidirectional()
+                            val status = if (syncReport.success) "PASS" else "FAIL"
+                            val line = "Google Drive Notes Sync: $status — ${syncReport.message}"
+                            Log.i("JarvisIntegrationTest", line)
+                            lines.add(line)
+                        }
+                    }
+                    if (s.isSpotifyConnected()) {
+                        container.spotifyClient.runFullHealthCheck().forEach { item ->
+                            val status = if (item.ok) "PASS" else "FAIL"
+                            val line = "${item.service}: $status — ${item.detail}"
+                            Log.i("JarvisIntegrationTest", line)
+                            lines.add(line)
+                        }
+                    }
+                    Log.i("JarvisIntegrationTest", "=== Integration Health Check Complete ===")
+                    lines
+                }
+                val passed = reportLines.count { it.contains(": PASS") }
+                _integrationsStatusMessage.value = buildString {
+                    appendLine("Connection Test ($passed/${reportLines.size} passed):")
+                    reportLines.forEach { appendLine("• $it") }
+                }.trim()
+            } catch (err: Throwable) {
+                val msg = "Connection test failed: ${err.message ?: "unknown error"}"
+                Log.w("JarvisIntegrationTest", msg)
+                _integrationsStatusMessage.value = msg
+            } finally {
+                _oauthInProgress.value = ""
+            }
+        }
     }
 
     fun deleteProtocol(id: Long) {

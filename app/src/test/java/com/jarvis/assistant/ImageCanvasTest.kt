@@ -482,8 +482,8 @@ class ImageCanvasTest {
         assertTrue(regSrc.contains("CaptureImageWindowTool("))
         assertTrue(regSrc.contains("EditImageWindowTool("))
         assertTrue(regSrc.contains("ControlImageWindowTool("))
-        assertTrue(gradleSrc.contains("\"6.7.0\""))
-        assertTrue(gradleSrc.contains("?: 47"))
+        assertTrue(gradleSrc.contains("\"6.7.1\""))
+        assertTrue(gradleSrc.contains("?: 48"))
 
         // 3. Persona doctrine includes all 3 image canvas tools
         val prompt = JarvisPersona.buildSystemPrompt(
@@ -504,7 +504,7 @@ class ImageCanvasTest {
             ToolSpec("capture_image_window", "Capture image"),
             ToolSpec("edit_image_window", "Edit image"),
             ToolSpec("control_image_window", "Control image window")
-        ) + (1..44).map { ToolSpec("filler_$it", "Filler $it") }
+        ) + (1..55).map { ToolSpec("filler_$it", "Filler $it") }
         val selectedNames = GeminiLiveClient.selectLiveTools(specs).map { it.name }
         assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selectedNames.size)
         assertTrue("capture_image_window" in selectedNames)

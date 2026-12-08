@@ -338,8 +338,8 @@ class SpotifyLibraryTool(
             ),
             ToolParam("query", "string", "Search query (for search or resolving track/playlist).", required = false),
             ToolParam("type", "string", "Search type(s) comma-separated: track, artist, album, playlist.", required = false),
-            ToolParam("playlist_id", "string", "Playlist ID for playlist_tracks or add_to_playlist.", required = false),
-            ToolParam("name", "string", "Playlist name for create_playlist.", required = false),
+            ToolParam("playlist_id", "string", "Optional Playlist ID for playlist_tracks or add_to_playlist (omit to look up by 'name').", required = false),
+            ToolParam("name", "string", "Playlist name for create_playlist, or natural title lookup for playlist_tracks / add_to_playlist.", required = false),
             ToolParam("description", "string", "Optional playlist description.", required = false),
             ToolParam("track_id", "string", "Spotify track ID for save_track.", required = false),
             ToolParam("track_uri", "string", "Spotify track URI for add_to_playlist.", required = false),
@@ -394,7 +394,7 @@ class SpotifyLibraryTool(
                     appendLine("Your Spotify playlists (${items.length()}):")
                     for (i in 0 until items.length()) {
                         val p = items.optJSONObject(i) ?: continue
-                        val count = p.optJSONObject("tracks")?.optInt("total", 0) ?: 0
+                        val count = extractPlaylistTotalCount(p)
                         appendLine("- ${p.optString("name")} ($count tracks) | id=${p.optString("id")} | uri=${p.optString("uri")}")
                     }
                 }.trim()
@@ -402,15 +402,20 @@ class SpotifyLibraryTool(
             }
 
             "playlist_tracks" -> {
-                val pid = args.optString("playlist_id", "").trim()
-                if (pid.isBlank()) return ToolExecutionOutput(false, "Provide 'playlist_id' to inspect playlist tracks.")
+                val rawPid = args.optString("playlist_id", "").trim()
+                val nameLookup = args.optString("name", "").trim().ifBlank { args.optString("query", "").trim() }
+                val (pid, resolvedName, resolveErr) = resolvePlaylistId(client, rawPid, nameLookup)
+                if (pid.isNullOrBlank()) {
+                    return ToolExecutionOutput(false, resolveErr ?: "Provide 'playlist_id' or playlist 'name' to inspect playlist tracks.")
+                }
                 val res = client.getPlaylistTracks(pid, limit)
                 if (!res.success || res.value == null) return ToolExecutionOutput(false, res.error)
                 val items = res.value.optJSONArray("items") ?: JSONArray()
+                val header = if (resolvedName.isNotBlank()) "Tracks in '$resolvedName' (${items.length()}):" else "Playlist tracks (${items.length()}):"
                 val summary = buildString {
-                    appendLine("Playlist tracks (${items.length()}):")
+                    appendLine(header)
                     for (i in 0 until items.length()) {
-                        val t = items.optJSONObject(i)?.optJSONObject("track") ?: continue
+                        val t = extractPlaylistTrackObject(items.optJSONObject(i)) ?: continue
                         appendLine("- ${t.optString("name")} — ${SpotifyControlTool.formatArtists(t.optJSONArray("artists"))} (uri=${t.optString("uri")})")
                     }
                 }.trim()
@@ -433,9 +438,13 @@ class SpotifyLibraryTool(
             }
 
             "add_to_playlist" -> {
-                val pid = args.optString("playlist_id", "").trim()
+                val rawPid = args.optString("playlist_id", "").trim()
+                val nameLookup = args.optString("name", "").trim()
+                val (pid, resolvedName, resolveErr) = resolvePlaylistId(client, rawPid, nameLookup)
+                if (pid.isNullOrBlank()) {
+                    return ToolExecutionOutput(false, resolveErr ?: "Provide 'playlist_id' or playlist 'name'.")
+                }
                 var uri = args.optString("track_uri", "").trim()
-                if (pid.isBlank()) return ToolExecutionOutput(false, "Provide 'playlist_id'.")
                 if (uri.isBlank()) {
                     val q = args.optString("query", "").trim()
                     if (q.isNotBlank()) {
@@ -446,7 +455,8 @@ class SpotifyLibraryTool(
                 if (uri.isBlank()) return ToolExecutionOutput(false, "Provide 'track_uri' or a track 'query' to add to the playlist.")
                 val res = client.addTracksToPlaylist(pid, listOf(uri))
                 if (!res.success) return ToolExecutionOutput(false, res.error)
-                ToolExecutionOutput(true, "Added track to playlist '$pid'.", res.value)
+                val targetLabel = resolvedName.ifBlank { pid }
+                ToolExecutionOutput(true, "Added track to playlist '$targetLabel'.", res.value)
             }
 
             "like_current" -> {
@@ -541,6 +551,57 @@ class SpotifyLibraryTool(
             }
 
             else -> ToolExecutionOutput(false, "Unknown spotify_library action '$action'.")
+        }
+    }
+
+    private suspend fun resolvePlaylistId(
+        client: SpotifyClient,
+        explicitId: String,
+        nameLookup: String
+    ): Triple<String?, String, String?> {
+        if (explicitId.isNotBlank()) return Triple(explicitId, nameLookup, null)
+        if (nameLookup.isBlank()) return Triple(null, "", null)
+        val plRes = client.getPlaylists(50)
+        if (!plRes.success || plRes.value == null) {
+            return Triple(null, "", plRes.error.ifBlank { "Failed to list playlists." })
+        }
+        val items = plRes.value.optJSONArray("items") ?: JSONArray()
+        var partial: Pair<String, String>? = null
+        for (i in 0 until items.length()) {
+            val p = items.optJSONObject(i) ?: continue
+            val id = p.optString("id", "").trim()
+            val pName = p.optString("name", "").trim()
+            if (id.isBlank()) continue
+            if (pName.equals(nameLookup, ignoreCase = true)) {
+                return Triple(id, pName, null)
+            }
+            if (partial == null && (pName.contains(nameLookup, ignoreCase = true) || nameLookup.contains(pName, ignoreCase = true))) {
+                partial = id to pName
+            }
+        }
+        return if (partial != null) {
+            Triple(partial.first, partial.second, null)
+        } else {
+            Triple(null, "", "No Spotify playlist matched '$nameLookup'.")
+        }
+    }
+
+    companion object {
+        /**
+         * Supports both 2026 Spotify Web API `/items` (`row.item`) and legacy `/tracks` (`row.track`).
+         */
+        fun extractPlaylistTrackObject(row: JSONObject?): JSONObject? {
+            if (row == null) return null
+            return row.optJSONObject("item") ?: row.optJSONObject("track")
+        }
+
+        /**
+         * Supports both 2026 Spotify playlist objects (`items.total`) and legacy (`tracks.total`).
+         */
+        fun extractPlaylistTotalCount(playlist: JSONObject): Int {
+            val itemsTotal = playlist.optJSONObject("items")?.optInt("total", -1) ?: -1
+            if (itemsTotal >= 0) return itemsTotal
+            return playlist.optJSONObject("tracks")?.optInt("total", 0) ?: 0
         }
     }
 }

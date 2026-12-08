@@ -189,6 +189,7 @@ fun JarvisSheetHost(
     onSyncGoogleDriveNotes: () -> Unit = {},
     onConnectSpotify: () -> Unit = {},
     onDisconnectSpotify: () -> Unit = {},
+    onTestAllIntegrations: () -> Unit = {},
     onClearIntegrationsStatus: () -> Unit = {},
     onDeleteProtocol: (Long) -> Unit = {},
     onCancelReminder: (Long) -> Unit = {},
@@ -272,6 +273,7 @@ fun JarvisSheetHost(
                     onSyncGoogleDriveNotes = onSyncGoogleDriveNotes,
                     onConnectSpotify = onConnectSpotify,
                     onDisconnectSpotify = onDisconnectSpotify,
+                    onTestAllIntegrations = onTestAllIntegrations,
                     onClearIntegrationsStatus = onClearIntegrationsStatus,
                     onPairPcQr = onPairPcQr,
                     onReconnectPc = onReconnectPc,
@@ -2075,6 +2077,7 @@ private fun EcosystemSheetContent(
     onSyncGoogleDriveNotes: () -> Unit = {},
     onConnectSpotify: () -> Unit = {},
     onDisconnectSpotify: () -> Unit = {},
+    onTestAllIntegrations: () -> Unit = {},
     onClearIntegrationsStatus: () -> Unit = {},
     onPairPcQr: (String, Boolean) -> Unit,
     onReconnectPc: () -> Unit,
@@ -2141,6 +2144,26 @@ private fun EcosystemSheetContent(
                     Text("Dismiss", fontSize = 11.5.sp, color = accent)
                 }
             }
+        }
+        Spacer(Modifier.height(14.dp))
+    }
+
+    if (googleConnected || spotifyConnected) {
+        OutlinedButton(
+            onClick = onTestAllIntegrations,
+            enabled = oauthInProgress.isBlank(),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.8.dp, accent.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+        ) {
+            Text(
+                text = if (oauthInProgress == "testing") "Testing All Connections..." else "Test All Connections",
+                color = accent,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
         }
         Spacer(Modifier.height(14.dp))
     }
@@ -2312,13 +2335,23 @@ private fun EcosystemSheetContent(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text("Spotify Web API (PKCE)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = JarvisPalette.TextSecondary)
-        val tierBadge = settings.spotifyProductTier.trim().uppercase().takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+        val rawTier = settings.spotifyProductTier.trim().lowercase()
+        val tierLabel = when {
+            rawTier == "free" || rawTier == "open" -> "Free"
+            rawTier == "premium" -> "Premium"
+            rawTier.isNotBlank() -> rawTier.replaceFirstChar { it.uppercase() }
+            else -> ""
+        }
+        val acctName = settings.spotifyAccountName.trim()
+        val spotifyStatusText = when {
+            !spotifyConnected -> "NOT CONNECTED"
+            acctName.isNotBlank() && tierLabel.isNotBlank() -> "CONNECTED · $acctName · ${tierLabel.uppercase()}"
+            acctName.isNotBlank() -> "CONNECTED · $acctName"
+            tierLabel.isNotBlank() -> "CONNECTED · ${tierLabel.uppercase()}"
+            else -> "Connected"
+        }
         Text(
-            text = if (spotifyConnected) {
-                "CONNECTED · ${settings.spotifyAccountName.ifBlank { "Spotify" }}$tierBadge"
-            } else {
-                "NOT CONNECTED"
-            },
+            text = spotifyStatusText,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
             color = if (spotifyConnected) JarvisPalette.Success else JarvisPalette.TextSecondary,

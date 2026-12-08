@@ -373,7 +373,10 @@ final class JarvisOrchestrator: ObservableObject {
     @Published var isConnectingGoogle: Bool = false
     @Published var isSyncingDriveNotes: Bool = false
     @Published var isConnectingSpotify: Bool = false
+    @Published var isTestingIntegrations: Bool = false
     @Published var googleDriveLastSyncSummary: String = ""
+    @Published var integrationHealthChecks: [IntegrationHealthCheck] = []
+    @Published var integrationHealthSummary: String = ""
 
     private struct RemoteSessionEntry {
         var updatedAt: Date
@@ -1017,6 +1020,10 @@ final class JarvisOrchestrator: ObservableObject {
             cfg.googleAccountEmail = ""
         }
         googleDriveLastSyncSummary = ""
+        if !registry.isSpotifyConnected {
+            integrationHealthChecks = []
+            integrationHealthSummary = ""
+        }
         showToast("Disconnected Google Workspace.")
     }
 
@@ -1087,7 +1094,44 @@ final class JarvisOrchestrator: ObservableObject {
             cfg.spotifyAccountName = ""
             cfg.spotifyProductTier = ""
         }
+        if !registry.isGoogleWorkspaceConnected {
+            integrationHealthChecks = []
+            integrationHealthSummary = ""
+        }
         showToast("Disconnected Spotify.")
+    }
+
+    func testAllIntegrations() async {
+        guard !isTestingIntegrations else { return }
+        let googleReady = registry.isGoogleWorkspaceConnected
+        let spotifyReady = registry.isSpotifyConnected
+        guard googleReady || spotifyReady else {
+            integrationHealthChecks = []
+            integrationHealthSummary = "Connect Google Workspace or Spotify first."
+            showToast(integrationHealthSummary)
+            return
+        }
+
+        isTestingIntegrations = true
+        defer { isTestingIntegrations = false }
+
+        let curSettings = settings
+        let kc = keychain
+        var results: [IntegrationHealthCheck] = []
+        if googleReady {
+            let googleChecks = await GoogleWorkspaceClient.shared.runFullHealthCheck(keychain: kc, settings: curSettings)
+            results.append(contentsOf: googleChecks)
+        }
+        if spotifyReady {
+            let spotifyChecks = await SpotifyClient.shared.runFullHealthCheck(keychain: kc, settings: curSettings)
+            results.append(contentsOf: spotifyChecks)
+        }
+
+        integrationHealthChecks = results
+        let passed = results.filter(\.ok).count
+        let total = results.count
+        integrationHealthSummary = "\(passed)/\(total) passed"
+        showToast("Connection diagnostics: \(integrationHealthSummary).")
     }
 
     func exportNoteToGoogleKeep(noteId: String) {

@@ -256,6 +256,21 @@ export interface IntegrationsStatusPayload {
   spotify: SpotifyIntegrationStatus;
 }
 
+export interface IntegrationHealthCheckItem {
+  service: "google" | "spotify" | string;
+  key: string;
+  name: string;
+  ok: boolean;
+  status: "ok" | "warn" | "error" | "skipped" | string;
+  detail: string;
+}
+
+export interface IntegrationTestReport {
+  ok: boolean;
+  summary: string;
+  checks: IntegrationHealthCheckItem[];
+}
+
 export interface AboutInfo {
   name: string;
   acronym: string;

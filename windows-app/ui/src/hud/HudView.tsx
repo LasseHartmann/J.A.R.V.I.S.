@@ -60,6 +60,7 @@ import {
   CostCurrency,
   DeviceType,
   IntegrationsStatusPayload,
+  IntegrationTestReport,
   JarvisSettings,
   JarvisState,
   MemoryItem,
@@ -223,7 +224,7 @@ export const HudView: React.FC = () => {
   const [vpResult, setVpResult] = useState("");
 
   // Draft secrets / fields
-  const [appVersion, setAppVersion] = useState("6.7.0");
+  const [appVersion, setAppVersion] = useState("6.7.1");
   const [maxStepsDraft, setMaxStepsDraft] = useState<number>(14);
   const [tokenUsage, setTokenUsage] = useState<MeshTokenUsageSummary | null>(null);
   const [resettingTokens, setResettingTokens] = useState(false);
@@ -244,6 +245,8 @@ export const HudView: React.FC = () => {
   const [googleBusy, setGoogleBusy] = useState(false);
   const [googleSyncing, setGoogleSyncing] = useState(false);
   const [spotifyBusy, setSpotifyBusy] = useState(false);
+  const [testingIntegrations, setTestingIntegrations] = useState(false);
+  const [integrationTestReport, setIntegrationTestReport] = useState<IntegrationTestReport | null>(null);
   const [showGoogleGuide, setShowGoogleGuide] = useState(false);
   const [showSpotifyGuide, setShowSpotifyGuide] = useState(false);
   const [hotkeyDraft, setHotkeyDraft] = useState("Alt+Space");
@@ -836,6 +839,22 @@ export const HudView: React.FC = () => {
       showToast("Could not disconnect Spotify.");
     } finally {
       setSpotifyBusy(false);
+    }
+  };
+
+  const handleTestAllIntegrations = async () => {
+    if (testingIntegrations) return;
+    setTestingIntegrations(true);
+    try {
+      const res = await api<IntegrationTestReport>("/api/integrations/test", {
+        method: "POST",
+      });
+      setIntegrationTestReport(res);
+      showToast(res.summary || (res.ok ? "All integration checks passed." : "Some integration checks need attention."));
+    } catch {
+      showToast("Could not run live integration health checks.");
+    } finally {
+      setTestingIntegrations(false);
     }
   };
 
@@ -3152,6 +3171,87 @@ export const HudView: React.FC = () => {
 
             return (
               <>
+                {/* 1-Tap Live Integration Diagnostics Card */}
+                <section className="card">
+                  <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <div className="card-title">
+                      <Activity size={16} color="var(--accent)" /> Live Integrations Diagnostics
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {integrationTestReport && (
+                        <span className={`badge ${integrationTestReport.ok ? "badge-ok" : "badge-warn"}`}>
+                          {integrationTestReport.ok ? "ALL HEALTHY" : "CHECK REPORT"}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={testingIntegrations}
+                        onClick={() => void handleTestAllIntegrations()}
+                      >
+                        <RefreshCw size={13} />{" "}
+                        {testingIntegrations ? "Testing Connections..." : "Test All Connections"}
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    Run non-destructive live API probes across your connected Google Workspace services (OAuth, Gmail,
+                    Calendar, Drive, Docs, Sheets, Slides, Tasks, Contacts) and Spotify (OAuth, Profile, Playback,
+                    Connect Devices, Playlists, Search).
+                  </div>
+                  {integrationTestReport && (
+                    <div className="integration-guide" style={{ marginTop: 6 }}>
+                      <div className="integration-guide-title">{integrationTestReport.summary}</div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5, marginTop: 4 }}>
+                        {integrationTestReport.checks.map((chk) => {
+                          const badgeCls =
+                            chk.status === "skipped"
+                              ? "badge-off"
+                              : chk.ok
+                                ? "badge-ok"
+                                : "badge-danger";
+                          const badgeTxt =
+                            chk.status === "skipped" ? "SKIP" : chk.ok ? "OK" : "FAIL";
+                          return (
+                            <div
+                              key={chk.key}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                fontSize: 12,
+                                padding: "4px 6px",
+                                borderRadius: 6,
+                                background: "rgba(255, 255, 255, 0.025)",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                                <span className={`badge ${badgeCls}`} style={{ fontSize: 10, padding: "2px 6px" }}>
+                                  {badgeTxt}
+                                </span>
+                                <strong style={{ color: "var(--text-primary)", whiteSpace: "nowrap" }}>
+                                  {chk.name}
+                                </strong>
+                              </div>
+                              <span
+                                style={{
+                                  color: chk.ok || chk.status === "skipped" ? "var(--text-secondary)" : "#fca5a5",
+                                  textAlign: "right",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                }}
+                              >
+                                {chk.detail}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </section>
+
                 {/* Google Workspace (Free) Card */}
                 <section className="card">
                   <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -3351,22 +3451,32 @@ export const HudView: React.FC = () => {
                       <Music size={16} color="var(--accent)" /> Spotify (PKCE · Zero Secret)
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      {spConnected && spTier && (
-                        <span className={`badge ${spTier === "premium" ? "badge-ok" : "badge-warn"}`}>
-                          {spTier.toUpperCase()}
+                      {spConnected && (
+                        <span
+                          className={`badge ${
+                            spTier
+                              ? spTier === "premium"
+                                ? "badge-ok"
+                                : "badge-warn"
+                              : "badge-ok"
+                          }`}
+                        >
+                          {spTier ? spTier.toUpperCase() : "Connected"}
                         </span>
                       )}
-                      <span
-                        className={`badge ${
-                          spConnected ? "badge-ok" : spWaiting ? "badge-warn" : "badge-off"
-                        }`}
-                      >
-                        {spConnected
-                          ? spName || "CONNECTED"
-                          : spWaiting
-                            ? "WAITING FOR BROWSER..."
-                            : "NOT CONNECTED"}
-                      </span>
+                      {(!spConnected || spName) && (
+                        <span
+                          className={`badge ${
+                            spConnected ? "badge-ok" : spWaiting ? "badge-warn" : "badge-off"
+                          }`}
+                        >
+                          {spConnected
+                            ? spName
+                            : spWaiting
+                              ? "WAITING FOR BROWSER..."
+                              : "NOT CONNECTED"}
+                        </span>
+                      )}
                       <button
                         type="button"
                         className="btn"

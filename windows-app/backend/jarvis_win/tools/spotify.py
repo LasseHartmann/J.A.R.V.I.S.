@@ -100,6 +100,25 @@ def _format_duration_ms(ms: int | None) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
+def _extract_spotify_track_id(uri_or_id: str) -> str:
+    s = str(uri_or_id or "").strip()
+    if s.startswith("spotify:track:"):
+        return s.split(":")[-1]
+    if "/track/" in s:
+        return s.split("/track/", 1)[1].split("?", 1)[0].strip("/")
+    return s
+
+
+def _normalize_spotify_track_uri(uri_or_id: str) -> str:
+    s = str(uri_or_id or "").strip()
+    if not s:
+        return ""
+    if s.startswith("spotify:"):
+        return s
+    tid = _extract_spotify_track_id(s)
+    return f"spotify:track:{tid}" if tid else ""
+
+
 def _format_track_line(track: dict[str, Any]) -> str:
     name = str(track.get("name") or "Unknown Track")
     artists = ", ".join(str(a.get("name") or "") for a in (track.get("artists") or []) if a.get("name"))
@@ -307,6 +326,242 @@ class SpotifyClient:
             if artists:
                 title = f"{title} by {artists}"
         return {"uri": uri, "url": ext_url, "title": title, "type": st, "raw": first}
+
+    async def create_playlist(
+        self,
+        name: str,
+        *,
+        description: str = "Created by J.A.R.V.I.S.",
+        public: bool = False,
+    ) -> dict[str, Any]:
+        """Creates a playlist using 2026 POST /v1/me/playlists with automatic 404/405 fallback to /v1/users/{id}/playlists."""
+        body = {
+            "name": str(name).strip(),
+            "description": str(description or "Created by J.A.R.V.I.S."),
+            "public": bool(public),
+        }
+        try:
+            return await self.request("POST", "/me/playlists", json_body=body)
+        except SpotifyError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+            me = await self.request("GET", "/me")
+            uid = str(me.get("id") or "").strip()
+            if not uid:
+                raise SpotifyError("Could not determine Spotify user ID.")
+            return await self.request(
+                "POST",
+                f"/users/{urllib.parse.quote(uid, safe='')}/playlists",
+                json_body=body,
+            )
+
+    async def get_playlist_tracks(
+        self, playlist_id: str, *, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """Reads playlist tracks via 2026 GET /v1/playlists/{id}/items (parsing item|track) with 404/405 fallback to /tracks."""
+        q_pid = urllib.parse.quote(str(playlist_id or "").strip(), safe="")
+        try:
+            data = await self.request("GET", f"/playlists/{q_pid}/items", params={"limit": limit})
+        except SpotifyError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+            data = await self.request("GET", f"/playlists/{q_pid}/tracks", params={"limit": limit})
+        rows = data.get("items") or []
+        tracks: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = row.get("item") or row.get("track")
+            if isinstance(item, dict):
+                tracks.append(item)
+        return tracks
+
+    async def add_tracks_to_playlist(
+        self, playlist_id: str, uris: list[str] | str
+    ) -> dict[str, Any]:
+        """Adds tracks via 2026 POST /v1/playlists/{id}/items with 404/405 fallback to /tracks."""
+        q_pid = urllib.parse.quote(str(playlist_id or "").strip(), safe="")
+        raw_list = [uris] if isinstance(uris, str) else list(uris or [])
+        norm_uris = [u for u in (_normalize_spotify_track_uri(x) for x in raw_list) if u]
+        if not norm_uris:
+            raise SpotifyError("No valid Spotify track URIs provided.")
+        try:
+            return await self.request(
+                "POST",
+                f"/playlists/{q_pid}/items",
+                json_body={"uris": norm_uris},
+            )
+        except SpotifyError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+            return await self.request(
+                "POST",
+                f"/playlists/{q_pid}/tracks",
+                json_body={"uris": norm_uris},
+            )
+
+    async def save_tracks(self, track_ids_or_uris: list[str] | str) -> dict[str, Any]:
+        """Saves tracks via 2026 PUT /v1/me/library?uris=spotify:track:... with 400/404/405 fallback to PUT /v1/me/tracks."""
+        raw_list = [track_ids_or_uris] if isinstance(track_ids_or_uris, str) else list(track_ids_or_uris or [])
+        norm_uris: list[str] = []
+        bare_ids: list[str] = []
+        for raw in raw_list:
+            uri = _normalize_spotify_track_uri(raw)
+            tid = _extract_spotify_track_id(raw)
+            if uri:
+                norm_uris.append(uri)
+            if tid:
+                bare_ids.append(tid)
+        if not norm_uris:
+            raise SpotifyError("No valid Spotify track IDs or URIs provided.")
+        try:
+            return await self.request(
+                "PUT",
+                "/me/library",
+                params={"uris": ",".join(norm_uris)},
+            )
+        except SpotifyError as exc:
+            if exc.status_code not in (400, 404, 405):
+                raise
+            return await self.request(
+                "PUT",
+                "/me/tracks",
+                params={"ids": ",".join(bare_ids)},
+            )
+
+    async def run_full_health_check(self) -> dict[str, Any]:
+        """Runs live non-destructive checks for OAuth Token, Profile, Playback State, Connect Devices, Playlists & Search."""
+        if not self.is_connected():
+            return {
+                "connected": False,
+                "ok": False,
+                "summary": "Spotify is not connected.",
+                "checks": [
+                    {
+                        "service": "spotify",
+                        "key": "spotify_oauth",
+                        "name": "Spotify OAuth Token",
+                        "ok": False,
+                        "status": "skipped",
+                        "detail": "Not connected.",
+                    }
+                ],
+            }
+
+        checks: list[dict[str, Any]] = []
+        try:
+            await self.get_access_token(force_refresh=True)
+            checks.append(
+                {
+                    "service": "spotify",
+                    "key": "spotify_oauth",
+                    "name": "Spotify OAuth Token",
+                    "ok": True,
+                    "status": "ok",
+                    "detail": "Access token valid",
+                }
+            )
+        except Exception as exc:
+            checks.append(
+                {
+                    "service": "spotify",
+                    "key": "spotify_oauth",
+                    "name": "Spotify OAuth Token",
+                    "ok": False,
+                    "status": "error",
+                    "detail": str(exc),
+                }
+            )
+            return {
+                "connected": True,
+                "ok": False,
+                "summary": "Spotify: 0/1 checks passed (OAuth token refresh failed).",
+                "checks": checks,
+            }
+
+        async def _check_profile() -> dict[str, Any]:
+            try:
+                me = await self.request("GET", "/me")
+                name = str(me.get("display_name") or me.get("id") or "Spotify Account").strip()
+                tier = str(me.get("product") or "").strip()
+                detail = f"Signed in as {name}" + (f" ({tier})" if tier else "")
+                return {"service": "spotify", "key": "spotify_profile", "name": "Spotify Profile", "ok": True, "status": "ok", "detail": detail}
+            except Exception as exc:
+                return {"service": "spotify", "key": "spotify_profile", "name": "Spotify Profile", "ok": False, "status": "error", "detail": str(exc)}
+
+        async def _check_playback() -> dict[str, Any]:
+            try:
+                pb = await self.request("GET", "/me/player")
+                item = pb.get("item") if isinstance(pb, dict) else None
+                if isinstance(item, dict) and item.get("name"):
+                    state = "Playing" if pb.get("is_playing") else "Paused"
+                    detail = f"{state}: {item.get('name')}"
+                else:
+                    detail = "Playback state reachable (idle)"
+                return {"service": "spotify", "key": "spotify_playback", "name": "Spotify Playback State", "ok": True, "status": "ok", "detail": detail}
+            except Exception as exc:
+                return {"service": "spotify", "key": "spotify_playback", "name": "Spotify Playback State", "ok": False, "status": "error", "detail": str(exc)}
+
+        async def _check_devices() -> dict[str, Any]:
+            try:
+                res = await self.request("GET", "/me/player/devices")
+                devs = res.get("devices") or []
+                return {
+                    "service": "spotify",
+                    "key": "spotify_devices",
+                    "name": "Spotify Connect Devices",
+                    "ok": True,
+                    "status": "ok",
+                    "detail": f"{len(devs)} Connect device(s) detected",
+                }
+            except Exception as exc:
+                return {"service": "spotify", "key": "spotify_devices", "name": "Spotify Connect Devices", "ok": False, "status": "error", "detail": str(exc)}
+
+        async def _check_playlists() -> dict[str, Any]:
+            try:
+                res = await self.request("GET", "/me/playlists", params={"limit": 5})
+                items = res.get("items") or []
+                return {
+                    "service": "spotify",
+                    "key": "spotify_playlists",
+                    "name": "Spotify Playlists",
+                    "ok": True,
+                    "status": "ok",
+                    "detail": f"Playlists reachable ({len(items)} sampled)",
+                }
+            except Exception as exc:
+                return {"service": "spotify", "key": "spotify_playlists", "name": "Spotify Playlists", "ok": False, "status": "error", "detail": str(exc)}
+
+        async def _check_search() -> dict[str, Any]:
+            try:
+                res = await self.request("GET", "/search", params={"q": "Daft Punk", "type": "track", "limit": 1})
+                cnt = len(((res.get("tracks") or {}).get("items") or []))
+                return {
+                    "service": "spotify",
+                    "key": "spotify_search",
+                    "name": "Spotify Search",
+                    "ok": True,
+                    "status": "ok",
+                    "detail": f"Catalog search reachable ({cnt} result sampled)",
+                }
+            except Exception as exc:
+                return {"service": "spotify", "key": "spotify_search", "name": "Spotify Search", "ok": False, "status": "error", "detail": str(exc)}
+
+        prof_c, pb_c, dev_c, pl_c, search_c = await asyncio.gather(
+            _check_profile(),
+            _check_playback(),
+            _check_devices(),
+            _check_playlists(),
+            _check_search(),
+        )
+        checks.extend([prof_c, pb_c, dev_c, pl_c, search_c])
+        passed = sum(1 for c in checks if c["ok"])
+        return {
+            "connected": True,
+            "ok": passed == len(checks),
+            "summary": f"Spotify: {passed}/{len(checks)} checks passed",
+            "checks": checks,
+        }
 
 
 # --- 2 Spotify Tools ---
@@ -598,7 +853,7 @@ class SpotifyLibraryTool(JarvisTool):
             ToolParam("query", "string", "Search query (or track lookup for save_track/add_to_playlist)."),
             ToolParam("search_type", "string", "Comma-separated types for search: track, artist, album, playlist (default track)."),
             ToolParam("playlist_id", "string", "Playlist ID or playlist name for playlist_tracks / add_to_playlist."),
-            ToolParam("name", "string", "New playlist name for create_playlist."),
+            ToolParam("name", "string", "Playlist name (for create_playlist, or to resolve playlist by name for playlist_tracks / add_to_playlist)."),
             ToolParam("description", "string", "Optional playlist description for create_playlist."),
             ToolParam("public", "boolean", "Whether a newly created playlist is public (default false)."),
             ToolParam("track_uri", "string", "Track URI or track ID for save_track / add_to_playlist."),
@@ -617,27 +872,26 @@ class SpotifyLibraryTool(JarvisTool):
         if clean.startswith("spotify:playlist:"):
             pid = clean.split(":")[-1]
             return pid, pid
-        # If it looks like a 22-char base62 Spotify ID with no spaces, check playlists first then fallback
+        # Check user's playlists by ID, exact name match, then case-insensitive substring match
         data = await self._client.request("GET", "/me/playlists", params={"limit": 50})
-        items = data.get("items") or []
+        items = [pl for pl in (data.get("items") or []) if isinstance(pl, dict)]
         for pl in items:
             if str(pl.get("id") or "") == clean:
                 return clean, str(pl.get("name") or clean)
         low = clean.lower()
         for pl in items:
             pname = str(pl.get("name") or "")
-            if low == pname.lower() or low in pname.lower():
+            if low == pname.lower():
+                return str(pl.get("id") or ""), pname
+        for pl in items:
+            pname = str(pl.get("name") or "")
+            if low in pname.lower():
                 return str(pl.get("id") or ""), pname
         return clean, clean
 
     @staticmethod
     def _extract_track_id(uri_or_id: str) -> str:
-        s = str(uri_or_id or "").strip()
-        if s.startswith("spotify:track:"):
-            return s.split(":")[-1]
-        if "/track/" in s:
-            return s.split("/track/", 1)[1].split("?", 1)[0].strip("/")
-        return s
+        return _extract_spotify_track_id(uri_or_id)
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         act = str(args.get("action") or "").strip().lower()
@@ -676,41 +930,29 @@ class SpotifyLibraryTool(JarvisTool):
                     return ToolResult.ok("No Spotify playlists found.")
                 lines = [f"Your Spotify playlists ({len(items)}):"]
                 for pl in items:
-                    cnt = (pl.get("tracks") or {}).get("total", 0)
+                    cnt = (pl.get("items") or pl.get("tracks") or {}).get("total", 0)
                     lines.append(f"- {pl.get('name')} ({cnt} tracks) [id={pl.get('id')}, uri={pl.get('uri')}]")
                 return ToolResult.ok("\n".join(lines))
 
             if act == "playlist_tracks":
-                pid_hint = str(args.get("playlist_id") or "").strip()
+                pid_hint = str(args.get("playlist_id") or args.get("name") or "").strip()
                 if not pid_hint:
                     return ToolResult.fail("Missing playlist_id or playlist name for playlist_tracks.")
                 pid, pname = await self._resolve_playlist_id(pid_hint)
-                data = await self._client.request(
-                    "GET", f"/playlists/{urllib.parse.quote(pid, safe='')}/tracks", params={"limit": lim}
-                )
-                items = data.get("items") or []
-                tracks = [it.get("track") for it in items if isinstance(it, dict) and isinstance(it.get("track"), dict)]
+                tracks = await self._client.get_playlist_tracks(pid, limit=lim)
                 if not tracks:
                     return ToolResult.ok(f"Playlist '{pname}' has no tracks.")
                 lines = [f"Tracks in '{pname}' ({len(tracks)}):"] + [f"- {_format_track_line(t)}" for t in tracks]
-                return ToolResult.ok("\n".join(lines))
+                return ToolResult.ok("\n".join(lines), data={"playlist_id": pid, "count": len(tracks)})
 
             if act == "create_playlist":
                 name = str(args.get("name") or "").strip()
                 if not name:
                     return ToolResult.fail("Missing playlist name for create_playlist.")
-                me = await self._client.request("GET", "/me")
-                uid = str(me.get("id") or "").strip()
-                if not uid:
-                    return ToolResult.fail("Could not determine Spotify user ID.")
-                created = await self._client.request(
-                    "POST",
-                    f"/users/{urllib.parse.quote(uid, safe='')}/playlists",
-                    json_body={
-                        "name": name,
-                        "description": str(args.get("description") or "Created by J.A.R.V.I.S."),
-                        "public": bool(args.get("public", False)),
-                    },
+                created = await self._client.create_playlist(
+                    name,
+                    description=str(args.get("description") or "Created by J.A.R.V.I.S."),
+                    public=bool(args.get("public", False)),
                 )
                 return ToolResult.ok(
                     f"Created Spotify playlist '{created.get('name', name)}' (id={created.get('id')}, uri={created.get('uri')}).",
@@ -718,7 +960,7 @@ class SpotifyLibraryTool(JarvisTool):
                 )
 
             if act == "add_to_playlist":
-                pid_hint = str(args.get("playlist_id") or "").strip()
+                pid_hint = str(args.get("playlist_id") or args.get("name") or "").strip()
                 if not pid_hint:
                     return ToolResult.fail("Missing playlist_id or playlist name for add_to_playlist.")
                 pid, pname = await self._resolve_playlist_id(pid_hint)
@@ -739,22 +981,20 @@ class SpotifyLibraryTool(JarvisTool):
                         label = str(item.get("name") or track_uri)
                 if not track_uri:
                     return ToolResult.fail("Provide track_uri or query (or have a track playing) to add to a playlist.")
-                if not track_uri.startswith("spotify:"):
-                    track_uri = f"spotify:track:{self._extract_track_id(track_uri)}"
-                await self._client.request(
-                    "POST",
-                    f"/playlists/{urllib.parse.quote(pid, safe='')}/tracks",
-                    json_body={"uris": [track_uri]},
+                track_uri = _normalize_spotify_track_uri(track_uri)
+                await self._client.add_tracks_to_playlist(pid, [track_uri])
+                return ToolResult.ok(
+                    f"Added {label} to Spotify playlist '{pname}'.",
+                    data={"playlist_id": pid, "uri": track_uri},
                 )
-                return ToolResult.ok(f"Added {label} to Spotify playlist '{pname}'.")
 
             if act == "like_current":
                 cur = await self._client.request("GET", "/me/player/currently-playing")
                 item = cur.get("item") if isinstance(cur, dict) else None
-                if not isinstance(item, dict) or not item.get("id"):
+                if not isinstance(item, dict) or not (item.get("uri") or item.get("id")):
                     return ToolResult.fail("Nothing is currently playing on Spotify to like.")
-                tid = str(item["id"])
-                await self._client.request("PUT", "/me/tracks", params={"ids": tid})
+                ref = str(item.get("uri") or item.get("id"))
+                await self._client.save_tracks([ref])
                 return ToolResult.ok(f"Saved '{_format_track_line(item)}' to your Spotify Liked Songs.")
 
             if act == "save_track":
@@ -767,16 +1007,17 @@ class SpotifyLibraryTool(JarvisTool):
                         return ToolResult.fail(f"No Spotify track found matching '{query}'.")
                     raw_ref = found["uri"]
                     label = found["title"]
-                tid = self._extract_track_id(raw_ref)
-                if not tid:
+                if not _extract_spotify_track_id(raw_ref):
                     return ToolResult.fail("Provide track_uri or query for save_track.")
-                await self._client.request("PUT", "/me/tracks", params={"ids": tid})
+                await self._client.save_tracks([raw_ref])
                 return ToolResult.ok(f"Saved {label} to your Spotify Liked Songs.")
 
             if act == "liked_songs":
                 data = await self._client.request("GET", "/me/tracks", params={"limit": lim})
                 tracks = [
-                    it.get("track") for it in (data.get("items") or []) if isinstance(it, dict) and isinstance(it.get("track"), dict)
+                    (it.get("track") or it.get("item"))
+                    for it in (data.get("items") or [])
+                    if isinstance(it, dict) and isinstance(it.get("track") or it.get("item"), dict)
                 ]
                 if not tracks:
                     return ToolResult.ok("No Liked Songs found in your Spotify library.")

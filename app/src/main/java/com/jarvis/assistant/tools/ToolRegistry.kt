@@ -181,7 +181,12 @@ class ToolRegistry(
             GoogleGmailTool(googleWorkspaceClientProvider),
             GoogleCalendarTool(googleWorkspaceClientProvider),
             GoogleDriveTool(googleWorkspaceClientProvider, googleDriveNotesSyncProvider),
-            GoogleDocsTool(googleWorkspaceClientProvider),
+            GoogleDocsTool(
+                clientProvider = googleWorkspaceClientProvider,
+                context = context,
+                settingsProvider = settingsProvider,
+                prepareScreenForPilot = prepareScreenForPilot
+            ),
             GoogleSheetsTool(googleWorkspaceClientProvider),
             GoogleSlidesTool(googleWorkspaceClientProvider),
             GoogleTasksTool(googleWorkspaceClientProvider),

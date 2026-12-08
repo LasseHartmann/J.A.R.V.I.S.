@@ -20,10 +20,20 @@ import com.jarvis.assistant.integrations.GoogleWorkspaceClient
 import com.jarvis.assistant.integrations.OAuthLoopbackManager
 import com.jarvis.assistant.integrations.SpotifyClient
 import com.jarvis.assistant.integrations.SpotifyDevice
+import com.jarvis.assistant.tools.GoogleDocsTool
 import com.jarvis.assistant.tools.GoogleKeepTool
+import com.jarvis.assistant.tools.GoogleSheetsTool
 import com.jarvis.assistant.tools.KeepExportOutcome
+import com.jarvis.assistant.tools.SpotifyLibraryTool
 import com.jarvis.assistant.tools.ToolSpec
+import com.jarvis.assistant.voice.GeminiLiveClient
 import kotlinx.coroutines.test.runTest
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -595,14 +605,14 @@ class GoogleWorkspaceSpotifyV67Test {
     }
 
     // -------------------------------------------------------------------------
-    // 8. Version 6.7.0 / Build 47, Manifest Intent Filter & Wiring Checks
+    // 8. Version 6.7.1 / Build 48, Manifest Intent Filter & Wiring Checks
     // -------------------------------------------------------------------------
 
     @Test
-    fun version670Build47ManifestAndIntegrationWiringAreIntact() {
+    fun version671Build48ManifestAndIntegrationWiringAreIntact() {
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.7.0\""))
-        assertTrue(gradleSrc.contains("?: 47"))
+        assertTrue(gradleSrc.contains("\"6.7.1\""))
+        assertTrue(gradleSrc.contains("?: 48"))
 
         val manifestSrc = File("src/main/AndroidManifest.xml").readText()
         assertTrue(manifestSrc.contains("android:scheme=\"jarvis\""))
@@ -612,6 +622,7 @@ class GoogleWorkspaceSpotifyV67Test {
         val registrySrc = File("src/main/java/com/jarvis/assistant/tools/ToolRegistry.kt").readText()
         assertTrue(registrySrc.contains("GoogleGmailTool"))
         assertTrue(registrySrc.contains("GoogleDriveTool"))
+        assertTrue(registrySrc.contains("GoogleDocsTool("))
         assertTrue(registrySrc.contains("GoogleKeepTool"))
         assertTrue(registrySrc.contains("SpotifyControlTool"))
         assertTrue(registrySrc.contains("SpotifyLibraryTool"))
@@ -627,7 +638,271 @@ class GoogleWorkspaceSpotifyV67Test {
         assertTrue(sheetsSrc.contains("Google Workspace (Free)"))
         assertTrue(sheetsSrc.contains("Spotify Web API (PKCE)"))
         assertTrue(sheetsSrc.contains("Sync Notes Now"))
+        assertTrue(sheetsSrc.contains("Test All Connections"))
         assertTrue(sheetsSrc.contains("Enterprise Google Keep API"))
         assertTrue(sheetsSrc.contains("SPOTIFY_LOOPBACK_REDIRECT_URI"))
     }
+
+    // -------------------------------------------------------------------------
+    // 9. v6.7.1 Live Curation, Natural Voice Routing, Calendar TZ, Sheets A1,
+    //    Spotify 2026 Endpoints & GoogleDocsTool One-Shot Auto-Create/Append
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun geminiLiveCuratesAllElevenWorkspaceAndSpotifyToolsWhenConnected() {
+        assertEquals(51, GeminiLiveClient.MAX_LIVE_TOOLS)
+        assertEquals(51, GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.size)
+
+        val expectedEleven = listOf(
+            "google_docs", "google_drive", "google_gmail", "google_calendar",
+            "google_sheets", "google_slides", "google_tasks", "google_contacts",
+            "google_keep", "spotify_control", "spotify_library"
+        )
+        for (name in expectedEleven) {
+            assertTrue("$name must be in CURATED_LIVE_TOOL_PRIORITY", name in GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY)
+        }
+
+        val allSpecs = GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.map { ToolSpec(it, "Tool $it") } +
+            (1..20).map { ToolSpec("low_priority_$it", "Low priority $it") }
+        val selectedNames = GeminiLiveClient.selectLiveTools(allSpecs).map { it.name }
+        assertEquals(51, selectedNames.size)
+        for (name in expectedEleven) {
+            assertTrue("$name must be selected by selectLiveTools", name in selectedNames)
+        }
+
+        // When disconnected (none of the 11 tools in allSpecs), only <= 40 non-Google/Spotify tools ship
+        val disconnectedSpecs = GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY
+            .filterNot { it in expectedEleven }
+            .map { ToolSpec(it, "Tool $it") }
+        val selectedDisconnected = GeminiLiveClient.selectLiveTools(disconnectedSpecs)
+        assertEquals(40, selectedDisconnected.size)
+    }
+
+    @Test
+    fun toolContextRouterMatchesNaturalVoiceUtterancesAndAddsScreenPilotOnScreenCues() {
+        val fullCatalog = (ToolContextRouter.CORE_TOOL_NAMES + ToolContextRouter.DOMAIN_TOOLS.values.flatten())
+            .distinct()
+            .map { name -> ToolSpec(name = name, description = "Tool $name", params = emptyList(), defaultRisk = RiskLevel.SAFE) }
+
+        val addDocs = ToolContextRouter.selectToolsForTurn("add this to my a docs", fullCatalog)
+        assertTrue(ToolDomain.GOOGLE_WORKSPACE in addDocs.activeDomains)
+        assertTrue(ToolDomain.SCREEN_PILOT in addDocs.activeDomains)
+        assertTrue(addDocs.selectedTools.any { it.name == "google_docs" })
+        assertTrue(addDocs.selectedTools.any { it.name == "analyze_screen_vision" })
+
+        val putSheet = ToolContextRouter.selectToolsForTurn("put this in a sheet", fullCatalog)
+        assertTrue(ToolDomain.GOOGLE_WORKSPACE in putSheet.activeDomains)
+        assertTrue(ToolDomain.SCREEN_PILOT in putSheet.activeDomains)
+        assertTrue(putSheet.selectedTools.any { it.name == "google_sheets" })
+
+        val screenDoc = ToolContextRouter.selectToolsForTurn("save what's on screen to a document", fullCatalog)
+        assertTrue(ToolDomain.GOOGLE_WORKSPACE in screenDoc.activeDomains)
+        assertTrue(ToolDomain.SCREEN_PILOT in screenDoc.activeDomains)
+
+        val addTask = ToolContextRouter.selectToolsForTurn("add a task to buy milk", fullCatalog)
+        assertTrue(ToolDomain.GOOGLE_WORKSPACE in addTask.activeDomains)
+        assertFalse(ToolDomain.SCREEN_PILOT in addTask.activeDomains)
+        assertTrue(addTask.selectedTools.any { it.name == "google_tasks" })
+    }
+
+    @Test
+    fun calendarTimeObjectAttachesTimezoneAndSheetsUsesLocaleAgnosticA1Range() = runTest {
+        // Without offset -> attaches default timezone
+        val noOffset = GoogleWorkspaceClient.buildCalendarTimeObject("2026-06-15T14:00:00", defaultTimeZoneId = "Europe/Berlin")
+        assertEquals("2026-06-15T14:00:00", noOffset.getString("dateTime"))
+        assertEquals("Europe/Berlin", noOffset.getString("timeZone"))
+
+        // With Z or numeric offset -> does NOT redundantly attach timeZone
+        val utcObj = GoogleWorkspaceClient.buildCalendarTimeObject("2026-06-15T14:00:00Z", defaultTimeZoneId = "Europe/Berlin")
+        assertFalse(utcObj.has("timeZone"))
+        val offsetObj = GoogleWorkspaceClient.buildCalendarTimeObject("2026-06-15T14:00:00+02:00", defaultTimeZoneId = "Europe/Berlin")
+        assertFalse(offsetObj.has("timeZone"))
+
+        // All-day date -> date only
+        val allDay = GoogleWorkspaceClient.buildCalendarTimeObject("2026-06-15", defaultTimeZoneId = "Europe/Berlin")
+        assertEquals("2026-06-15", allDay.getString("date"))
+        assertFalse(allDay.has("timeZone"))
+
+        // Auto-default end time (+1 hour / +1 day)
+        assertEquals("2026-06-15T15:00", GoogleWorkspaceClient.computeDefaultEndIso("2026-06-15T14:00:00"))
+        assertEquals("2026-06-16", GoogleWorkspaceClient.computeDefaultEndIso("2026-06-15"))
+
+        // GoogleSheetsTool default write range is locale-agnostic "A1" (never "Sheet1!A1")
+        assertEquals("A1", GoogleSheetsTool.DEFAULT_WRITE_RANGE)
+        val capturedUrls = mutableListOf<String>()
+        val mockHttp = buildMockHttpClient { req ->
+            capturedUrls.add("${req.method} ${req.url}")
+            200 to """{"updates":{"updatedRange":"Tabellenblatt1!A2:B2"}}"""
+        }
+        val settings = JarvisSettings(googleClientId = "cid", googleRefreshToken = "rtok")
+        val client = GoogleWorkspaceClient(settingsProvider = { settings }, httpClient = mockHttp).apply {
+            primeAccessToken("test-access", 3600, "rtok")
+        }
+        val sheetsTool = GoogleSheetsTool { client }
+        val appendRes = sheetsTool.execute(
+            JSONObject()
+                .put("action", "append_row")
+                .put("spreadsheet_id", "sheet_de_1")
+                .put("values_json", """["Coffee","4.50"]""")
+        )
+        assertTrue(appendRes.success)
+        assertTrue(
+            "Expected locale-agnostic /values/A1:append, got $capturedUrls",
+            capturedUrls.any { it.contains("/spreadsheets/sheet_de_1/values/A1:append") }
+        )
+        assertFalse(capturedUrls.any { it.contains("Sheet1") })
+    }
+
+    @Test
+    fun spotify2026EndpointsLegacyFallbackAndItemOrTrackParsingWork() = runTest {
+        val requests = mutableListOf<String>()
+        val mockHttp = buildMockHttpClient { req ->
+            val pathWithQuery = req.url.encodedPath + (req.url.encodedQuery?.let { "?$it" } ?: "")
+            requests.add("${req.method} $pathWithQuery")
+            when {
+                req.method == "POST" && pathWithQuery == "/v1/me/playlists" ->
+                    201 to """{"id":"pl_2026","name":"Focus Mix"}"""
+                req.method == "GET" && pathWithQuery.startsWith("/v1/me/playlists") ->
+                    200 to """{"items":[{"id":"pl_2026","name":"Focus Mix","uri":"spotify:playlist:pl_2026","items":{"total":7}}]}"""
+                req.method == "GET" && pathWithQuery.startsWith("/v1/playlists/pl_2026/items") ->
+                    200 to """{"items":[{"item":{"name":"Midnight Drive","uri":"spotify:track:trk1","artists":[{"name":"Synth Duo"}]}}]}"""
+                req.method == "POST" && pathWithQuery == "/v1/playlists/pl_2026/items" ->
+                    201 to """{"snapshot_id":"snap_1"}"""
+                req.method == "PUT" && pathWithQuery.startsWith("/v1/me/library?uris=") ->
+                    200 to "{}"
+                else -> 404 to """{"error":{"status":404,"message":"Not found"}}"""
+            }
+        }
+        val settings = JarvisSettings(spotifyClientId = "sp_cid", spotifyRefreshToken = "sp_rtok")
+        val client = SpotifyClient(settingsProvider = { settings }, httpClient = mockHttp).apply {
+            primeAccessToken("sp_access", 3600, "sp_rtok")
+        }
+        val libTool = SpotifyLibraryTool { client }
+
+        // 1. create_playlist hits POST /v1/me/playlists directly (no /v1/users/{id}/playlists)
+        val created = libTool.execute(JSONObject().put("action", "create_playlist").put("name", "Focus Mix"))
+        assertTrue(created.success)
+        assertTrue(requests.contains("POST /v1/me/playlists"))
+
+        // 2. playlists reads 2026 `items.total`
+        val listed = libTool.execute(JSONObject().put("action", "playlists"))
+        assertTrue(listed.success)
+        assertTrue(listed.message.contains("Focus Mix (7 tracks)"))
+
+        // 3. playlist_tracks resolves by playlist `name` and parses 2026 `row.item`
+        val tracks = libTool.execute(JSONObject().put("action", "playlist_tracks").put("name", "Focus Mix"))
+        assertTrue(tracks.success)
+        assertTrue(tracks.message.contains("Midnight Drive"))
+        assertTrue(requests.any { it.startsWith("GET /v1/playlists/pl_2026/items") })
+
+        // 4. add_to_playlist resolves by `name` and calls POST /v1/playlists/{id}/items
+        val added = libTool.execute(
+            JSONObject()
+                .put("action", "add_to_playlist")
+                .put("name", "Focus Mix")
+                .put("track_uri", "spotify:track:trk1")
+        )
+        assertTrue(added.success)
+        assertTrue(requests.contains("POST /v1/playlists/pl_2026/items"))
+
+        // 5. save_track normalizes bare track ID and calls PUT /v1/me/library?uris=spotify%3Atrack%3A...
+        val saved = libTool.execute(JSONObject().put("action", "save_track").put("track_id", "trk999"))
+        assertTrue(saved.success)
+        assertTrue(requests.any { it.startsWith("PUT /v1/me/library?uris=spotify%3Atrack%3Atrk999") })
+
+        // 6. Dual parser handles BOTH 2026 ("item"/"items.total") and legacy ("track"/"tracks.total")
+        val legacyRow = JSONObject().put("track", JSONObject().put("name", "Legacy Song"))
+        val newRow = JSONObject().put("item", JSONObject().put("name", "New 2026 Song"))
+        assertEquals("Legacy Song", SpotifyLibraryTool.extractPlaylistTrackObject(legacyRow)?.optString("name"))
+        assertEquals("New 2026 Song", SpotifyLibraryTool.extractPlaylistTrackObject(newRow)?.optString("name"))
+        assertEquals(12, SpotifyLibraryTool.extractPlaylistTotalCount(JSONObject().put("tracks", JSONObject().put("total", 12))))
+        assertEquals(9, SpotifyLibraryTool.extractPlaylistTotalCount(JSONObject().put("items", JSONObject().put("total", 9))))
+    }
+
+    @Test
+    fun googleDocsToolSupportsListScreenSourceAndTitleAutoCreateOrAppend() = runTest {
+        val requests = mutableListOf<String>()
+        var existingDocInDrive = false
+        val mockHttp = buildMockHttpClient { req ->
+            val path = req.url.encodedPath
+            requests.add("${req.method} $path")
+            when {
+                req.method == "GET" && path == "/drive/v3/files" -> {
+                    val filesJson = if (existingDocInDrive) {
+                        """{"files":[{"id":"doc_existing","name":"Project Notes","mimeType":"application/vnd.google-apps.document","webViewLink":"https://docs.google.com/document/d/doc_existing/edit"}]}"""
+                    } else {
+                        """{"files":[]}"""
+                    }
+                    200 to filesJson
+                }
+                req.method == "POST" && path == "/v1/documents" ->
+                    200 to """{"documentId":"doc_new_1","title":"Auto Created Doc"}"""
+                req.method == "GET" && path == "/v1/documents/doc_existing" ->
+                    200 to """{"documentId":"doc_existing","title":"Project Notes","body":{"content":[{"endIndex":12}]}}"""
+                req.method == "POST" && path.endsWith(":batchUpdate") ->
+                    200 to """{"documentId":"doc_ok"}"""
+                else -> 404 to """{"error":{"message":"unexpected"}}"""
+            }
+        }
+        val settings = JarvisSettings(googleClientId = "cid", googleRefreshToken = "rtok")
+        val client = GoogleWorkspaceClient(settingsProvider = { settings }, httpClient = mockHttp).apply {
+            primeAccessToken("test-access", 3600, "rtok")
+        }
+        val docsTool = GoogleDocsTool(
+            clientProvider = { client },
+            settingsProvider = { settings },
+            screenCaptureOverride = { byteArrayOf(1, 2, 3) to "ok" },
+            llmVisionOverride = { _, _ -> "Highlighted paragraph from screen." },
+            clipboardReaderOverride = { "Clipboard text snippet" }
+        )
+
+        // Verify schema exposes list action and source param
+        val actionParam = docsTool.spec.params.first { it.name == "action" }
+        assertTrue("list" in actionParam.enumValues.orEmpty())
+        val sourceParam = docsTool.spec.params.first { it.name == "source" }
+        assertEquals(listOf("text", "screen", "clipboard"), sourceParam.enumValues)
+
+        // 1. append with source='screen' & blank title/id -> captures screen & auto-creates cleanly titled doc
+        val autoCreateRes = docsTool.execute(
+            JSONObject()
+                .put("action", "append")
+                .put("source", "screen")
+        )
+        assertTrue(autoCreateRes.success)
+        assertTrue(autoCreateRes.message.contains("Created Google Doc 'J.A.R.V.I.S. — Highlighted paragraph from screen'"))
+        assertTrue(requests.contains("POST /v1/documents"))
+        assertTrue(requests.contains("POST /v1/documents/doc_new_1:batchUpdate"))
+
+        // 2. append with title matching an existing doc -> appends to existing doc & returns url/title
+        existingDocInDrive = true
+        val appendExistingRes = docsTool.execute(
+            JSONObject()
+                .put("action", "append")
+                .put("title", "Project Notes")
+                .put("source", "clipboard")
+        )
+        assertTrue(appendExistingRes.success)
+        assertTrue(appendExistingRes.message.contains("Appended text to Google Doc 'Project Notes'"))
+        assertEquals("https://docs.google.com/document/d/doc_existing/edit", appendExistingRes.data?.optString("url"))
+
+        // 3. list returns Google Docs from Drive
+        val listRes = docsTool.execute(JSONObject().put("action", "list"))
+        assertTrue(listRes.success)
+        assertTrue(listRes.message.contains("Project Notes"))
+    }
+
+    private fun buildMockHttpClient(handler: (okhttp3.Request) -> Pair<Int, String>): OkHttpClient =
+        OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val (code, body) = handler(req)
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code in 200..299) "OK" else "ERR")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
 }

@@ -1286,7 +1286,7 @@ final class JarvisIOSTests: XCTestCase {
 
         let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
-        XCTAssertLessThanOrEqual(decls.count, 32)
+        XCTAssertLessThanOrEqual(decls.count, GeminiLiveClient.curatedLiveToolNames.count)
         let declNames: [String] = decls.compactMap { (d: [String: Any]) -> String? in d["name"] as? String }
         XCTAssertTrue(declNames.contains("deep_think_specialist"))
         XCTAssertTrue(declNames.contains("mesh_device_action"))
@@ -1494,7 +1494,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
         XCTAssertTrue(curatedNames.contains("mesh_handoff_media"))
         XCTAssertTrue(curatedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(curatedNames.contains("mesh_list_remote_tools"))
@@ -1507,7 +1507,7 @@ final class JarvisIOSTests: XCTestCase {
             allSpecs.append(ToolSpec(name: "overflow_tool_\(i)", description: "Overflow \(i)", riskLevel: .safe, params: []))
         }
         let selected = GeminiLiveClient.selectLiveTools(allSpecs)
-        XCTAssertLessThanOrEqual(selected.count, 32)
+        XCTAssertLessThanOrEqual(selected.count, GeminiLiveClient.curatedLiveToolNames.count)
         let selectedNames: [String] = selected.map { (s: ToolSpec) -> String in s.name }
         XCTAssertTrue(selectedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(selectedNames.contains("mesh_list_remote_tools"))
@@ -1891,7 +1891,7 @@ final class JarvisIOSTests: XCTestCase {
         // Curated Gemini Live tool list includes end_conversation and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
         XCTAssertTrue(curatedNames.contains("end_conversation"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -1900,7 +1900,7 @@ final class JarvisIOSTests: XCTestCase {
             allSpecs.append(ToolSpec(name: "extra_tool_\(i)", description: "Extra \(i)", riskLevel: .safe, params: []))
         }
         let selected = GeminiLiveClient.selectLiveTools(allSpecs)
-        XCTAssertLessThanOrEqual(selected.count, 32)
+        XCTAssertLessThanOrEqual(selected.count, GeminiLiveClient.curatedLiveToolNames.count)
         let selectedNames: [String] = selected.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(selectedNames.contains("end_conversation"))
         XCTAssertFalse(selectedNames.contains("extra_tool_1"))
@@ -2518,7 +2518,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
         XCTAssertFalse(curatedNames.contains("show_visual_overlay"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -2527,7 +2527,7 @@ final class JarvisIOSTests: XCTestCase {
             allSpecs.append(ToolSpec(name: "overflow_v560_\(idx)", description: "Overflow \(idx)", riskLevel: .safe, params: []))
         }
         let curatedSpecs = GeminiLiveClient.curateToolsForLive(allSpecs)
-        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        XCTAssertLessThanOrEqual(curatedSpecs.count, GeminiLiveClient.curatedLiveToolNames.count)
         let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(curatedSpecNames.contains("project_on_screen"))
         XCTAssertTrue(curatedSpecNames.contains("draw_on_screen"))
@@ -2979,10 +2979,10 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("project_on_screen"))
         XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
 
         let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
-        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        XCTAssertLessThanOrEqual(curatedSpecs.count, GeminiLiveClient.curatedLiveToolNames.count)
         let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(curatedSpecNames.contains("add_text_box"))
         XCTAssertTrue(curatedSpecNames.contains("draw_on_screen"))
@@ -3894,7 +3894,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "control_image_window"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
         XCTAssertTrue(curatedNames.contains("capture_image_window"))
         XCTAssertTrue(curatedNames.contains("edit_image_window"))
         XCTAssertTrue(curatedNames.contains("control_image_window"))
@@ -4328,13 +4328,13 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "modify_drawing"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
         XCTAssertTrue(curatedNames.contains("modify_drawing"))
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("edit_image_window"))
 
         let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
-        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        XCTAssertLessThanOrEqual(curatedSpecs.count, GeminiLiveClient.curatedLiveToolNames.count)
         let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(curatedSpecNames.contains("modify_drawing"))
 
@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4766,13 +4766,13 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "modify_drawing"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
         XCTAssertTrue(curatedNames.contains("open_web_app_window"))
         XCTAssertTrue(curatedNames.contains("control_web_app_window"))
         XCTAssertTrue(curatedNames.contains("modify_drawing"))
 
         let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
-        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        XCTAssertLessThanOrEqual(curatedSpecs.count, GeminiLiveClient.curatedLiveToolNames.count)
         let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(curatedSpecNames.contains("open_web_app_window"))
         XCTAssertTrue(curatedSpecNames.contains("control_web_app_window"))
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5183,12 +5183,12 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "manage_notes"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 32)
+        XCTAssertLessThanOrEqual(curatedNames.count, 43)
         XCTAssertTrue(curatedNames.contains("take_note"))
         XCTAssertTrue(curatedNames.contains("manage_notes"))
 
         let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
-        XCTAssertLessThanOrEqual(curatedSpecs.count, 32)
+        XCTAssertLessThanOrEqual(curatedSpecs.count, GeminiLiveClient.curatedLiveToolNames.count)
         let curatedSpecNames: [String] = curatedSpecs.map { (spec: ToolSpec) -> String in spec.name }
         XCTAssertTrue(curatedSpecNames.contains("take_note"))
         XCTAssertTrue(curatedSpecNames.contains("manage_notes"))
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5338,7 +5338,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5690,7 +5690,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
@@ -5971,8 +5971,238 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(onPrompt.contains("spotify_library"))
 
         let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.0")
+        XCTAssertEqual(devRec.appVersion, "6.7.1")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
+    }
+
+    // MARK: - v6.7.1 (Build 48) Live Tools, Smart Title Resolution, Locale Sheets, Calendar TZ & Spotify 2026 Tests
+
+    func testV671GeminiLiveExposesAllElevenGoogleAndSpotifyTools() async throws {
+        let elevenTools: [String] = [
+            "google_docs",
+            "google_drive",
+            "google_gmail",
+            "google_calendar",
+            "google_sheets",
+            "google_slides",
+            "google_tasks",
+            "google_contacts",
+            "google_keep",
+            "spotify_control",
+            "spotify_library"
+        ]
+
+        // 1. All 11 Google Workspace & Spotify tools are present in curatedLiveToolNames (43 total)
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertEqual(curatedNames.count, 43)
+        XCTAssertEqual(Set(curatedNames).count, 43, "Duplicate tool names found in curatedLiveToolNames")
+        for toolName in elevenTools {
+            XCTAssertTrue(curatedNames.contains(toolName), "Missing \(toolName) in curatedLiveToolNames")
+        }
+
+        // 2. When connected via ToolRegistry, selectLiveTools & buildSetupPayload deliver ALL 11 tools cleanly
+        let tmpStore = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v671_live_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpStore) }
+        let store = JarvisStore(fileURL: tmpStore)
+        let overlayStore = await VisualOverlayStore()
+        let allTools = await JarvisOrchestrator.makeDefaultTools(overlayStore: overlayStore, store: store)
+
+        let suite = "com.jarvis.tests.v671live.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let kc = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v671livesvc.\(UUID().uuidString)")
+        let registry = ToolRegistry(list: allTools, keychain: kc) { kc.loadSettings() }
+
+        // Disconnected -> 0 Google/Spotify tools sent to Live
+        let disconnectedLive = GeminiLiveClient.selectLiveTools(registry.activeSpecs())
+        let disconnectedNames = Set(disconnectedLive.map(\.name))
+        for toolName in elevenTools {
+            XCTAssertFalse(disconnectedNames.contains(toolName))
+        }
+
+        // Connected -> ALL 11 Google/Spotify tools sent to Live (and full setup payload includes all 43)
+        _ = kc.updateSettings { cfg in
+            cfg.googleClientId = "gid_live_v671"
+            cfg.spotifyClientId = "sp_live_v671"
+        }
+        kc.setSecret(.googleRefreshToken, value: "g_ref_v671")
+        kc.setSecret(.spotifyRefreshToken, value: "sp_ref_v671")
+
+        let connectedLive = GeminiLiveClient.selectLiveTools(registry.activeSpecs())
+        let connectedNames = Set(connectedLive.map(\.name))
+        XCTAssertEqual(connectedLive.count, 43)
+        for toolName in elevenTools {
+            XCTAssertTrue(connectedNames.contains(toolName), "selectLiveTools dropped \(toolName)")
+        }
+
+        let payload = GeminiLiveClient.buildSetupPayload(
+            model: "gemini-4-live",
+            systemPrompt: "You are J.A.R.V.I.S.",
+            voiceName: VoiceProfile.charon.geminiVoiceName,
+            tools: registry.activeSpecs()
+        )
+        let setup = try XCTUnwrap(payload["setup"] as? [String: Any])
+        let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
+        let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
+        XCTAssertEqual(decls.count, 43)
+        let declNames = Set(decls.compactMap { $0["name"] as? String })
+        for toolName in elevenTools {
+            XCTAssertTrue(declNames.contains(toolName), "Live setup payload missing \(toolName)")
+        }
+    }
+
+    func testV671LocaleAgnosticSheetsRangeTimezoneSafeCalendarAndDocsHelpers() throws {
+        // 1. Locale-agnostic Sheets A1 range defaults ("A1" instead of English "Sheet1!A1")
+        XCTAssertEqual(GoogleWorkspaceClient.resolveSheetsRange(nil), "A1")
+        XCTAssertEqual(GoogleWorkspaceClient.resolveSheetsRange(""), "A1")
+        XCTAssertEqual(GoogleWorkspaceClient.resolveSheetsRange("   "), "A1")
+        XCTAssertEqual(GoogleWorkspaceClient.resolveSheetsRange(nil, defaultRange: "A1:Z50"), "A1:Z50")
+        XCTAssertEqual(GoogleWorkspaceClient.resolveSheetsRange("Budget!B2:D10"), "Budget!B2:D10")
+
+        // Automatic fallback stripping English "Sheet1!" for localized sheets (e.g. German "Tabellenblatt1")
+        XCTAssertEqual(GoogleWorkspaceClient.stripEnglishDefaultSheetPrefix("Sheet1!A1"), "A1")
+        XCTAssertEqual(GoogleWorkspaceClient.stripEnglishDefaultSheetPrefix("sheet1!A1:D20"), "A1:D20")
+        XCTAssertEqual(GoogleWorkspaceClient.stripEnglishDefaultSheetPrefix("'Sheet1'!B3:E9"), "B3:E9")
+        XCTAssertNil(GoogleWorkspaceClient.stripEnglishDefaultSheetPrefix("Tabellenblatt1!A1"))
+        XCTAssertNil(GoogleWorkspaceClient.stripEnglishDefaultSheetPrefix("A1"))
+
+        // 2. Timezone-safe Calendar time object & default end_iso (+1 hour or +1 day all-day)
+        let naiveTimes = try XCTUnwrap(
+            GoogleWorkspaceClient.buildCalendarEventTimes(
+                startIso: "2026-12-10T14:00:00",
+                endIso: "",
+                durationMinutes: 60,
+                timeZoneId: "Europe/Berlin"
+            )
+        )
+        XCTAssertEqual(naiveTimes.start["dateTime"], "2026-12-10T14:00:00")
+        XCTAssertEqual(naiveTimes.start["timeZone"], "Europe/Berlin")
+        XCTAssertEqual(naiveTimes.end["dateTime"], "2026-12-10T15:00:00")
+        XCTAssertEqual(naiveTimes.end["timeZone"], "Europe/Berlin")
+
+        // Short naive ISO without seconds normalizes cleanly and attaches timeZone
+        let shortNaive = try XCTUnwrap(
+            GoogleWorkspaceClient.buildCalendarEventTimes(
+                startIso: "2026-12-10 09:30",
+                endIso: "",
+                durationMinutes: 60,
+                timeZoneId: "America/New_York"
+            )
+        )
+        XCTAssertEqual(shortNaive.start["dateTime"], "2026-12-10T09:30:00")
+        XCTAssertEqual(shortNaive.start["timeZone"], "America/New_York")
+        XCTAssertEqual(shortNaive.end["dateTime"], "2026-12-10T10:30:00")
+        XCTAssertEqual(shortNaive.end["timeZone"], "America/New_York")
+
+        // Explicit Z offset preserves UTC without injecting local timeZone, defaults +1h
+        let utcTimes = try XCTUnwrap(
+            GoogleWorkspaceClient.buildCalendarEventTimes(startIso: "2026-12-10T14:00:00Z")
+        )
+        XCTAssertEqual(utcTimes.start["dateTime"], "2026-12-10T14:00:00Z")
+        XCTAssertNil(utcTimes.start["timeZone"])
+        XCTAssertEqual(utcTimes.end["dateTime"], "2026-12-10T15:00:00Z")
+        XCTAssertNil(utcTimes.end["timeZone"])
+
+        // Explicit ±HH:MM offset preserves offset without injecting local timeZone, defaults +1h
+        let offsetTimes = try XCTUnwrap(
+            GoogleWorkspaceClient.buildCalendarEventTimes(startIso: "2026-12-10T14:00:00+02:00")
+        )
+        XCTAssertEqual(offsetTimes.start["dateTime"], "2026-12-10T14:00:00+02:00")
+        XCTAssertNil(offsetTimes.start["timeZone"])
+        XCTAssertEqual(offsetTimes.end["dateTime"], "2026-12-10T15:00:00+02:00")
+
+        // All-day YYYY-MM-DD produces {"date": ...} and defaults end to +1 day
+        let allDayTimes = try XCTUnwrap(
+            GoogleWorkspaceClient.buildCalendarEventTimes(startIso: "2026-12-31")
+        )
+        XCTAssertEqual(allDayTimes.start["date"], "2026-12-31")
+        XCTAssertNil(allDayTimes.start["dateTime"])
+        XCTAssertEqual(allDayTimes.end["date"], "2027-01-01")
+        XCTAssertNil(allDayTimes.end["dateTime"])
+
+        // 3. Google Docs tool schema (list action, clipboard source, title snippet) & 404-vs-403 health probe
+        let docsSpec = GoogleDocsTool().spec
+        let actionParam = try XCTUnwrap(docsSpec.params.first(where: { $0.name == "action" }))
+        XCTAssertTrue(actionParam.enumValues?.contains("list") == true)
+        let sourceParam = try XCTUnwrap(docsSpec.params.first(where: { $0.name == "source" }))
+        XCTAssertEqual(sourceParam.enumValues, ["text", "clipboard"])
+
+        XCTAssertEqual(
+            GoogleToolsHelper.inferTitleSnippet(from: "# Weekly Sprint Review\n- Ship v6.7.1"),
+            "Weekly Sprint Review"
+        )
+        XCTAssertEqual(GoogleToolsHelper.str(["range": "   "], "range", fallback: "A1"), "A1")
+
+        // 404-vs-403 probe logic for Docs/Sheets/Slides
+        XCTAssertTrue(GoogleWorkspaceClient.evaluateHealthProbeStatus(status: 404, errorMessage: "Not found", accept404AsEnabled: true).ok)
+        XCTAssertFalse(GoogleWorkspaceClient.evaluateHealthProbeStatus(status: 403, errorMessage: "API not enabled", accept404AsEnabled: true).ok)
+        XCTAssertTrue(GoogleWorkspaceClient.evaluateHealthProbeStatus(status: 200, errorMessage: "", accept404AsEnabled: false).ok)
+        XCTAssertFalse(GoogleWorkspaceClient.evaluateHealthProbeStatus(status: 404, errorMessage: "Not found", accept404AsEnabled: false).ok)
+    }
+
+    func testV671Spotify2026EndpointsParsingHealthProbeAndPersona() throws {
+        // 1. Spotify 2026 Development Mode primary + legacy fallback endpoint URLs
+        XCTAssertEqual(SpotifyClient.createPlaylistPrimaryUrl(), "https://api.spotify.com/v1/me/playlists")
+        XCTAssertEqual(SpotifyClient.createPlaylistFallbackUrl(userId: "user42"), "https://api.spotify.com/v1/users/user42/playlists")
+        XCTAssertEqual(SpotifyClient.playlistItemsPrimaryUrl(playlistId: "pl_abc", limit: 15), "https://api.spotify.com/v1/playlists/pl_abc/items?limit=15")
+        XCTAssertEqual(SpotifyClient.playlistItemsFallbackUrl(playlistId: "pl_abc", limit: 15), "https://api.spotify.com/v1/playlists/pl_abc/tracks?limit=15")
+        XCTAssertEqual(SpotifyClient.addPlaylistItemsPrimaryUrl(playlistId: "pl_abc"), "https://api.spotify.com/v1/playlists/pl_abc/items")
+        XCTAssertEqual(SpotifyClient.addPlaylistItemsFallbackUrl(playlistId: "pl_abc"), "https://api.spotify.com/v1/playlists/pl_abc/tracks")
+        XCTAssertEqual(
+            SpotifyClient.saveLibraryPrimaryUrl(trackUris: ["spotify:track:4cOdK2wGLETKBW3PvgPWqT"]),
+            "https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT"
+        )
+        XCTAssertEqual(
+            SpotifyClient.saveTracksFallbackUrl(trackIds: ["4cOdK2wGLETKBW3PvgPWqT"]),
+            "https://api.spotify.com/v1/me/tracks?ids=4cOdK2wGLETKBW3PvgPWqT"
+        )
+
+        // 2. Playlist item & track count extraction (2026 "item" / "items.total" + legacy "track" / "tracks.total")
+        let innerNew: [String: Any] = ["name": "Track New", "uri": "spotify:track:111"]
+        let entry2026: [String: Any] = ["item": innerNew]
+        let innerOld: [String: Any] = ["name": "Track Old", "uri": "spotify:track:222"]
+        let entryLegacy: [String: Any] = ["track": innerOld]
+        XCTAssertEqual(SpotifyClient.extractPlaylistTrackObject(from: entry2026)?["name"] as? String, "Track New")
+        XCTAssertEqual(SpotifyClient.extractPlaylistTrackObject(from: entryLegacy)?["name"] as? String, "Track Old")
+
+        let pl2026Items: [String: Any] = ["total": 42]
+        let pl2026: [String: Any] = ["items": pl2026Items]
+        let plLegacyTracks: [String: Any] = ["total": 19]
+        let plLegacy: [String: Any] = ["tracks": plLegacyTracks]
+        XCTAssertEqual(SpotifyClient.extractPlaylistTrackCount(from: pl2026), 42)
+        XCTAssertEqual(SpotifyClient.extractPlaylistTrackCount(from: plLegacy), 19)
+        XCTAssertEqual(SpotifyClient.extractPlaylistId("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=123"), "37i9dQZF1DXcBWIGoYBM5M")
+
+        // SpotifyLibraryTool exposes 'name' alias alongside 'playlist_name'
+        let spLibSpec = SpotifyLibraryTool().spec
+        XCTAssertTrue(spLibSpec.params.contains(where: { $0.name == "name" }))
+        XCTAssertTrue(spLibSpec.params.contains(where: { $0.name == "playlist_name" }))
+
+        // 3. IntegrationHealthCheck model & Persona direct API + natural title lookup rules
+        let check = IntegrationHealthCheck(service: "Google Docs", ok: true, detail: "API enabled & authorized")
+        XCTAssertEqual(check.id, "Google Docs")
+        XCTAssertTrue(check.ok)
+
+        var settings = JarvisSettings()
+        settings.spotifyProductTier = ""
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: settings,
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            googleConnected: true,
+            spotifyConnected: true
+        )
+        XCTAssertTrue(prompt.contains("ALWAYS call google_docs directly via API"))
+        XCTAssertTrue(prompt.contains("NEVER look for or open the Google Docs app on screen"))
+        XCTAssertTrue(prompt.contains("Natural title/query auto-resolution"))
+        XCTAssertTrue(prompt.contains("(Connected)"))
+
+        // 4. Semver 6.7.1 checks
+        let devRec = MeshDeviceRecord(deviceId: "d671", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.0"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.1"))
     }
 }

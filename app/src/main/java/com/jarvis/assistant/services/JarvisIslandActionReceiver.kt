@@ -4,8 +4,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.JarvisApplication
 import com.jarvis.assistant.assist.MinimizedWindowKind
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Handles interactive quick actions tapped on the expanded Xiaomi HyperIsland card
@@ -96,11 +100,41 @@ class JarvisIslandActionReceiver : BroadcastReceiver() {
                     }
                 }
             }
+
+            ACTION_TEST_INTEGRATIONS -> {
+                if (!BuildConfig.DEBUG) return
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        val s = container.settingsStore.current()
+                        Log.i(INTEGRATION_TEST_TAG, "=== Starting Live Integration Health Check ===")
+                        container.googleWorkspaceClient.runFullHealthCheck().forEach { item ->
+                            val status = if (item.ok) "PASS" else "FAIL"
+                            Log.i(INTEGRATION_TEST_TAG, "Google ${item.service}: $status — ${item.detail}")
+                        }
+                        if (s.isGoogleWorkspaceConnected() && s.googleNotesDriveSyncEnabled) {
+                            val syncReport = container.googleDriveNotesSync.syncBidirectional()
+                            val status = if (syncReport.success) "PASS" else "FAIL"
+                            Log.i(INTEGRATION_TEST_TAG, "Google Drive Notes Sync: $status — ${syncReport.message}")
+                        }
+                        container.spotifyClient.runFullHealthCheck().forEach { item ->
+                            val status = if (item.ok) "PASS" else "FAIL"
+                            Log.i(INTEGRATION_TEST_TAG, "${item.service}: $status — ${item.detail}")
+                        }
+                        Log.i(INTEGRATION_TEST_TAG, "=== Integration Health Check Complete ===")
+                    } catch (err: Throwable) {
+                        Log.e(INTEGRATION_TEST_TAG, "Health check error: ${err.message}")
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
         }
     }
 
     companion object {
         private const val TAG = "JarvisIslandAction"
+        private const val INTEGRATION_TEST_TAG = "JarvisIntegrationTest"
 
         const val ACTION_STOP = "com.jarvis.assistant.ACTION_ISLAND_STOP"
         const val ACTION_OPEN_HUD = "com.jarvis.assistant.ACTION_ISLAND_OPEN_HUD"
@@ -110,6 +144,7 @@ class JarvisIslandActionReceiver : BroadcastReceiver() {
         const val ACTION_CLEAR_OVERLAY = "com.jarvis.assistant.ACTION_ISLAND_CLEAR_OVERLAY"
         const val ACTION_RESTORE_WINDOW = "com.jarvis.assistant.ACTION_ISLAND_RESTORE_WINDOW"
         const val ACTION_CLOSE_WINDOW = "com.jarvis.assistant.ACTION_ISLAND_CLOSE_WINDOW"
+        const val ACTION_TEST_INTEGRATIONS = "com.jarvis.assistant.ACTION_TEST_INTEGRATIONS"
 
         const val EXTRA_WINDOW_KIND = "extra_window_kind"
     }

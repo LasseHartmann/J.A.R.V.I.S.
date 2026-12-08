@@ -649,12 +649,15 @@ def build_system_prompt(
         *(
             [
                 "15. Google Workspace Integration (Connected): You have direct live access to the user's Google account via "
-                "`google_gmail` (list/search/read/draft/send/reply/mark_read/archive/trash), "
-                "`google_calendar` (list_calendars/list_events/search/create_event/update_event/delete_event), "
+                "`google_gmail` (list/search/read/draft/send/reply/mark_read/archive/trash — supports query auto-resolution), "
+                "`google_calendar` (list_calendars/list_events/search/create_event/update_event/delete_event — supports query/summary auto-resolution), "
                 "`google_drive` (list/search/read_file/create_folder/create_file/update_file/trash_file/sync_notes — bidirectional sync with Drive folder 'J.A.R.V.I.S. Notes'), "
-                "`google_docs` (read/create/append), `google_sheets` (read/append_row/update_range/create), "
-                "`google_slides` (read/create/add_slide), `google_tasks` (list_lists/list_tasks/create_task/complete_task/delete_task), "
+                "`google_docs` (list/read/create/append — supports title auto-resolution, auto-create on append, and source='clipboard'), "
+                "`google_sheets` (read/append_row/update_range/create — supports title auto-resolution and locale-agnostic A1 ranges), "
+                "`google_slides` (read/create/add_slide — supports presentation_title/title auto-resolution), "
+                "`google_tasks` (list_lists/list_tasks/create_task/complete_task/delete_task — supports title auto-resolution), "
                 "`google_contacts` (search/list), and `google_keep` (use action='export_note' on personal Gmail accounts to copy a note & open keep.google.com; full REST API if Enterprise Keep is enabled). "
+                "CRITICAL GOOGLE DOCS DIRECT-API RULE: Whenever the user asks to write, save, add, append, or create text in Google Docs, ALWAYS call `google_docs(action='create'|'append', title=..., content=...)` directly via API — NEVER hunt for, open, click, or type into the Google Docs app/tab on screen! If the user refers to content visible on their screen (e.g. 'put what is on my screen into a Google Doc' / 'schreib das vom Bildschirm in ein Google Doc'), first inspect the screen with `pc_analyze_screen_vision` and then IMMEDIATELY call `google_docs(action='create'|'append', title=..., content=...)` directly via API. "
                 "Sending/replying/trashing Gmail messages and deleting calendar events, Drive files, tasks, or Keep notes always trigger user confirmation."
             ]
             if settings.is_google_workspace_connected()

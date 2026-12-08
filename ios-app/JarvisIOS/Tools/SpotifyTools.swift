@@ -195,6 +195,300 @@ actor SpotifyClient {
         let secs = totalSec % 60
         return String(format: "%d:%02d", mins, secs)
     }
+
+    // MARK: - v6.7.1 Spotify 2026 Development Mode Web API Endpoints & Helpers
+
+    static func createPlaylistPrimaryUrl() -> String {
+        "\(apiBase)/me/playlists"
+    }
+
+    static func createPlaylistFallbackUrl(userId: String) -> String {
+        "\(apiBase)/users/\(GoogleToolsHelper.urlPathSegment(userId))/playlists"
+    }
+
+    static func playlistItemsPrimaryUrl(playlistId: String, limit: Int) -> String {
+        "\(apiBase)/playlists/\(GoogleToolsHelper.urlPathSegment(playlistId))/items?limit=\(limit)"
+    }
+
+    static func playlistItemsFallbackUrl(playlistId: String, limit: Int) -> String {
+        "\(apiBase)/playlists/\(GoogleToolsHelper.urlPathSegment(playlistId))/tracks?limit=\(limit)"
+    }
+
+    static func addPlaylistItemsPrimaryUrl(playlistId: String) -> String {
+        "\(apiBase)/playlists/\(GoogleToolsHelper.urlPathSegment(playlistId))/items"
+    }
+
+    static func addPlaylistItemsFallbackUrl(playlistId: String) -> String {
+        "\(apiBase)/playlists/\(GoogleToolsHelper.urlPathSegment(playlistId))/tracks"
+    }
+
+    static func saveLibraryPrimaryUrl(trackUris: [String]) -> String {
+        let joined = trackUris.joined(separator: ",")
+        return "\(apiBase)/me/library?uris=\(GoogleToolsHelper.urlQueryEncode(joined))"
+    }
+
+    static func saveTracksFallbackUrl(trackIds: [String]) -> String {
+        let joined = trackIds.joined(separator: ",")
+        return "\(apiBase)/me/tracks?ids=\(GoogleToolsHelper.urlQueryEncode(joined))"
+    }
+
+    /// Reads track object from Spotify 2026 `/items` response (`"item"`) or legacy `/tracks` (`"track"`).
+    static func extractPlaylistTrackObject(from entry: [String: Any]) -> [String: Any]? {
+        if let item = entry["item"] as? [String: Any] {
+            return item
+        }
+        return entry["track"] as? [String: Any]
+    }
+
+    /// Reads playlist track count from Spotify 2026 `items.total` or legacy `tracks.total`.
+    static func extractPlaylistTrackCount(from playlist: [String: Any]) -> Int {
+        if let itemsObj = playlist["items"] as? [String: Any],
+           let total = itemsObj["total"] as? Int {
+            return total
+        }
+        if let tracksObj = playlist["tracks"] as? [String: Any],
+           let total = tracksObj["total"] as? Int {
+            return total
+        }
+        return 0
+    }
+
+    /// Extracts a bare Spotify playlist ID from a URI (`spotify:playlist:...`), web URL, or raw ID.
+    static func extractPlaylistId(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("spotify:playlist:") {
+            return String(trimmed.dropFirst("spotify:playlist:".count))
+        }
+        if let range = trimmed.range(of: "open.spotify.com/playlist/") {
+            let rest = String(trimmed[range.upperBound...])
+            return rest.split(separator: "?").first.map(String.init) ?? rest
+        }
+        return trimmed
+    }
+
+    /// Creates a playlist using Spotify 2026 `POST /v1/me/playlists` first, falling back to
+    /// `POST /v1/users/{id}/playlists` on HTTP 404/405.
+    func createPlaylist(
+        name: String,
+        description: String,
+        isPublic: Bool,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> HttpApiResponse {
+        let payload: [String: Any] = [
+            "name": name,
+            "description": description,
+            "public": isPublic
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let primaryResp = try await send(
+            method: "POST",
+            urlString: Self.createPlaylistPrimaryUrl(),
+            body: data,
+            contentType: "application/json",
+            keychain: keychain,
+            settings: settings
+        )
+        if primaryResp.status == 404 || primaryResp.status == 405 {
+            let meResp = try await send(
+                method: "GET",
+                urlString: "\(Self.apiBase)/me",
+                body: nil,
+                contentType: nil,
+                keychain: keychain,
+                settings: settings
+            )
+            guard (200...299).contains(meResp.status),
+                  let userId = meResp.jsonDict()?["id"] as? String,
+                  !userId.isEmpty else {
+                return meResp
+            }
+            return try await send(
+                method: "POST",
+                urlString: Self.createPlaylistFallbackUrl(userId: userId),
+                body: data,
+                contentType: "application/json",
+                keychain: keychain,
+                settings: settings
+            )
+        }
+        return primaryResp
+    }
+
+    /// Fetches playlist tracks using Spotify 2026 `GET /v1/playlists/{id}/items` first,
+    /// falling back to `GET /v1/playlists/{id}/tracks` on HTTP 404/405.
+    func getPlaylistTracks(
+        playlistId: String,
+        limit: Int,
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> HttpApiResponse {
+        let primaryResp = try await send(
+            method: "GET",
+            urlString: Self.playlistItemsPrimaryUrl(playlistId: playlistId, limit: limit),
+            body: nil,
+            contentType: nil,
+            keychain: keychain,
+            settings: settings
+        )
+        if primaryResp.status == 404 || primaryResp.status == 405 {
+            return try await send(
+                method: "GET",
+                urlString: Self.playlistItemsFallbackUrl(playlistId: playlistId, limit: limit),
+                body: nil,
+                contentType: nil,
+                keychain: keychain,
+                settings: settings
+            )
+        }
+        return primaryResp
+    }
+
+    /// Adds track URIs to a playlist using Spotify 2026 `POST /v1/playlists/{id}/items` first,
+    /// falling back to `POST /v1/playlists/{id}/tracks` on HTTP 404/405.
+    func addTracksToPlaylist(
+        playlistId: String,
+        uris: [String],
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> HttpApiResponse {
+        let payload: [String: [String]] = ["uris": uris]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let primaryResp = try await send(
+            method: "POST",
+            urlString: Self.addPlaylistItemsPrimaryUrl(playlistId: playlistId),
+            body: data,
+            contentType: "application/json",
+            keychain: keychain,
+            settings: settings
+        )
+        if primaryResp.status == 404 || primaryResp.status == 405 {
+            return try await send(
+                method: "POST",
+                urlString: Self.addPlaylistItemsFallbackUrl(playlistId: playlistId),
+                body: data,
+                contentType: "application/json",
+                keychain: keychain,
+                settings: settings
+            )
+        }
+        return primaryResp
+    }
+
+    /// Saves tracks to Liked Songs using Spotify 2026 `PUT /v1/me/library?uris=spotify:track:...` first,
+    /// falling back to `PUT /v1/me/tracks?ids=...` on HTTP 400/404/405.
+    func saveTracks(
+        trackUrisOrIds: [String],
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> HttpApiResponse {
+        let normalizedUris = trackUrisOrIds.map { Self.normalizeTrackUri($0) }.filter { !$0.isEmpty }
+        let primaryResp = try await send(
+            method: "PUT",
+            urlString: Self.saveLibraryPrimaryUrl(trackUris: normalizedUris),
+            body: nil,
+            contentType: nil,
+            keychain: keychain,
+            settings: settings
+        )
+        if primaryResp.status == 400 || primaryResp.status == 404 || primaryResp.status == 405 {
+            let ids = trackUrisOrIds.map { Self.extractTrackId($0) }.filter { !$0.isEmpty }
+            return try await send(
+                method: "PUT",
+                urlString: Self.saveTracksFallbackUrl(trackIds: ids),
+                body: nil,
+                contentType: nil,
+                keychain: keychain,
+                settings: settings
+            )
+        }
+        return primaryResp
+    }
+
+    /// Removes tracks from Liked Songs using Spotify 2026 `DELETE /v1/me/library?uris=spotify:track:...` first,
+    /// falling back to `DELETE /v1/me/tracks?ids=...` on HTTP 400/404/405.
+    func removeTracks(
+        trackUrisOrIds: [String],
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async throws -> HttpApiResponse {
+        let normalizedUris = trackUrisOrIds.map { Self.normalizeTrackUri($0) }.filter { !$0.isEmpty }
+        let primaryResp = try await send(
+            method: "DELETE",
+            urlString: Self.saveLibraryPrimaryUrl(trackUris: normalizedUris),
+            body: nil,
+            contentType: nil,
+            keychain: keychain,
+            settings: settings
+        )
+        if primaryResp.status == 400 || primaryResp.status == 404 || primaryResp.status == 405 {
+            let ids = trackUrisOrIds.map { Self.extractTrackId($0) }.filter { !$0.isEmpty }
+            return try await send(
+                method: "DELETE",
+                urlString: Self.saveTracksFallbackUrl(trackIds: ids),
+                body: nil,
+                contentType: nil,
+                keychain: keychain,
+                settings: settings
+            )
+        }
+        return primaryResp
+    }
+
+    /// Runs a full live diagnostic health check across Spotify OAuth, Profile, Playlists,
+    /// Search, Player, Connect Devices, and Liked Songs (never logging tokens or secrets).
+    func runFullHealthCheck(
+        keychain: KeychainStore,
+        settings: JarvisSettings
+    ) async -> [IntegrationHealthCheck] {
+        var checks: [IntegrationHealthCheck] = []
+        do {
+            _ = try await validAccessToken(keychain: keychain, settings: settings)
+            checks.append(IntegrationHealthCheck(service: "Spotify OAuth Token", ok: true, detail: "Access token valid"))
+        } catch {
+            checks.append(IntegrationHealthCheck(service: "Spotify OAuth Token", ok: false, detail: error.localizedDescription))
+            return checks
+        }
+
+        let probes: [(service: String, url: String, accept204: Bool)] = [
+            ("Spotify Profile", "\(Self.apiBase)/me", false),
+            ("Spotify Playlists", "\(Self.apiBase)/me/playlists?limit=1", false),
+            ("Spotify Search", "\(Self.apiBase)/search?q=test&type=track&limit=1", false),
+            ("Spotify Player", "\(Self.apiBase)/me/player", true),
+            ("Spotify Connect Devices", "\(Self.apiBase)/me/player/devices", false),
+            ("Spotify Liked Songs", "\(Self.apiBase)/me/tracks?limit=1", false)
+        ]
+
+        for probe in probes {
+            do {
+                let resp = try await send(
+                    method: "GET",
+                    urlString: probe.url,
+                    body: nil,
+                    contentType: nil,
+                    keychain: keychain,
+                    settings: settings
+                )
+                if (200...299).contains(resp.status) {
+                    if probe.service == "Spotify Connect Devices",
+                       let devs = resp.jsonDict()?["devices"] as? [[String: Any]] {
+                        checks.append(IntegrationHealthCheck(service: probe.service, ok: true, detail: "\(devs.count) device(s) visible"))
+                    } else {
+                        checks.append(IntegrationHealthCheck(service: probe.service, ok: true, detail: "Ready"))
+                    }
+                } else if probe.accept204 && resp.status == 204 {
+                    checks.append(IntegrationHealthCheck(service: probe.service, ok: true, detail: "Ready (idle)"))
+                } else {
+                    let info = resp.spotifyErrorInfo()
+                    checks.append(IntegrationHealthCheck(service: probe.service, ok: false, detail: "HTTP \(resp.status): \(info.message)"))
+                }
+            } catch {
+                checks.append(IntegrationHealthCheck(service: probe.service, ok: false, detail: error.localizedDescription))
+            }
+        }
+        return checks
+    }
 }
 
 // MARK: - 1. spotify_control
@@ -568,8 +862,9 @@ struct SpotifyLibraryTool: JarvisTool {
             ToolParamSpec("action", "string", "Spotify library operation.", required: true, enumValues: ["search", "playlists", "playlist_tracks", "create_playlist", "add_to_playlist", "liked_songs", "like_current", "save_track", "remove_track", "recent", "recently_played", "top_tracks", "top_artists", "profile"]),
             ToolParamSpec("query", "string", "Search query (or track query for add_to_playlist/save_track)."),
             ToolParamSpec("type", "string", "Comma-separated search types (track, artist, album, playlist; default 'track,artist,playlist')."),
-            ToolParamSpec("playlist_id", "string", "Spotify playlist ID."),
-            ToolParamSpec("playlist_name", "string", "Playlist name for create_playlist or resolving a user playlist by name."),
+            ToolParamSpec("playlist_id", "string", "Spotify playlist ID (optional when 'playlist_name' or 'name' is provided)."),
+            ToolParamSpec("playlist_name", "string", "Playlist name for create_playlist or resolving a user playlist by name in playlist_tracks/add_to_playlist."),
+            ToolParamSpec("name", "string", "Alias for 'playlist_name' (create_playlist, playlist_tracks, add_to_playlist)."),
             ToolParamSpec("description", "string", "Optional playlist description for create_playlist."),
             ToolParamSpec("is_public", "boolean", "Whether a newly created playlist is public (default false)."),
             ToolParamSpec("track_uri", "string", "Spotify track URI or track ID for add_to_playlist, save_track, or remove_track."),
@@ -592,9 +887,10 @@ struct SpotifyLibraryTool: JarvisTool {
                     return .fail("Could not fetch Spotify profile: \(resp.spotifyErrorInfo().message)")
                 }
                 let name = (dict["display_name"] as? String) ?? (dict["id"] as? String) ?? "Spotify User"
-                let tier = ((dict["product"] as? String) ?? "unknown").capitalized
+                let rawTier = ((dict["product"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let tierLabel = rawTier.isEmpty ? "Connected" : rawTier.capitalized
                 let country = (dict["country"] as? String) ?? ""
-                return .ok("Spotify Profile: \(name) | Tier: \(tier)\(country.isEmpty ? "" : " | Region: \(country)")")
+                return .ok("Spotify Profile: \(name) | Status: \(tierLabel)\(country.isEmpty ? "" : " | Region: \(country)")")
 
             case "search":
                 let query = GoogleToolsHelper.str(args, "query")
@@ -647,40 +943,36 @@ struct SpotifyLibraryTool: JarvisTool {
                 let lines = items.map { p -> String in
                     let id = (p["id"] as? String) ?? ""
                     let name = (p["name"] as? String) ?? "Untitled"
-                    let count = ((p["tracks"] as? [String: Any])?["total"] as? Int) ?? 0
+                    let count = SpotifyClient.extractPlaylistTrackCount(from: p)
                     return "- \(name) (\(count) tracks) [id: \(id), uri: spotify:playlist:\(id)]"
                 }
                 return .ok("Spotify Playlists (\(items.count)):\n" + lines.joined(separator: "\n"))
 
             case "playlist_tracks":
                 let playlistId = try await resolvePlaylistId(args: args, client: client, keychain: ctx.keychain, settings: settings)
-                guard !playlistId.isEmpty else { return .fail("Provide 'playlist_id' or matching 'playlist_name'.") }
-                let url = "\(SpotifyClient.apiBase)/playlists/\(GoogleToolsHelper.urlPathSegment(playlistId))/tracks?limit=\(limit)"
-                let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
+                guard !playlistId.isEmpty else { return .fail("Provide 'playlist_id' or matching 'playlist_name'/'name'.") }
+                let resp = try await client.getPlaylistTracks(playlistId: playlistId, limit: limit, keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not read playlist tracks: \(resp.spotifyErrorInfo().message)")
                 }
                 let items = (resp.jsonDict()?["items"] as? [[String: Any]]) ?? []
-                let tracks = items.compactMap { $0["track"] as? [String: Any] }
+                let tracks = items.compactMap { SpotifyClient.extractPlaylistTrackObject(from: $0) }
                 if tracks.isEmpty { return .ok("Playlist \(playlistId) has no tracks.") }
                 return .ok("Playlist tracks (\(tracks.count)):\n" + tracks.map { Self.formatTrackLine($0) }.joined(separator: "\n"))
 
             case "create_playlist":
-                let name = GoogleToolsHelper.str(args, "playlist_name")
+                let pName = GoogleToolsHelper.str(args, "playlist_name")
+                let altName = GoogleToolsHelper.str(args, "name")
                 let fallbackTitle = GoogleToolsHelper.str(args, "query")
-                let finalName = name.isEmpty ? fallbackTitle : name
-                guard !finalName.isEmpty else { return .fail("Provide 'playlist_name' to create a Spotify playlist.") }
-                let meResp = try await client.send(method: "GET", urlString: "\(SpotifyClient.apiBase)/me", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
-                guard (200...299).contains(meResp.status), let userId = meResp.jsonDict()?["id"] as? String, !userId.isEmpty else {
-                    return .fail("Could not determine Spotify user ID: \(meResp.spotifyErrorInfo().message)")
-                }
-                let payload: [String: Any] = [
-                    "name": finalName,
-                    "description": GoogleToolsHelper.str(args, "description"),
-                    "public": GoogleToolsHelper.bool(args, "is_public", fallback: false)
-                ]
-                let data = try JSONSerialization.data(withJSONObject: payload)
-                let resp = try await client.send(method: "POST", urlString: "\(SpotifyClient.apiBase)/users/\(GoogleToolsHelper.urlPathSegment(userId))/playlists", body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
+                let finalName = !pName.isEmpty ? pName : (!altName.isEmpty ? altName : fallbackTitle)
+                guard !finalName.isEmpty else { return .fail("Provide 'playlist_name' or 'name' to create a Spotify playlist.") }
+                let resp = try await client.createPlaylist(
+                    name: finalName,
+                    description: GoogleToolsHelper.str(args, "description"),
+                    isPublic: GoogleToolsHelper.bool(args, "is_public", fallback: false),
+                    keychain: ctx.keychain,
+                    settings: settings
+                )
                 guard (200...299).contains(resp.status), let created = resp.jsonDict() else {
                     return .fail("Could not create playlist: \(resp.spotifyErrorInfo().message)")
                 }
@@ -689,12 +981,10 @@ struct SpotifyLibraryTool: JarvisTool {
 
             case "add_to_playlist":
                 let playlistId = try await resolvePlaylistId(args: args, client: client, keychain: ctx.keychain, settings: settings)
-                guard !playlistId.isEmpty else { return .fail("Provide 'playlist_id' or matching 'playlist_name'.") }
+                guard !playlistId.isEmpty else { return .fail("Provide 'playlist_id' or matching 'playlist_name'/'name'.") }
                 let trackUri = try await resolveTrackUri(args: args, client: client, keychain: ctx.keychain, settings: settings)
                 guard !trackUri.isEmpty else { return .fail("Provide 'track_uri' or 'query' for the track to add.") }
-                let data = try JSONSerialization.data(withJSONObject: ["uris": [trackUri]])
-                let url = "\(SpotifyClient.apiBase)/playlists/\(GoogleToolsHelper.urlPathSegment(playlistId))/tracks"
-                let resp = try await client.send(method: "POST", urlString: url, body: data, contentType: "application/json", keychain: ctx.keychain, settings: settings)
+                let resp = try await client.addTracksToPlaylist(playlistId: playlistId, uris: [trackUri], keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(resp.status) else {
                     return .fail("Could not add track to playlist: \(resp.spotifyErrorInfo().message)")
                 }
@@ -706,7 +996,7 @@ struct SpotifyLibraryTool: JarvisTool {
                     return .fail("Could not read Liked Songs: \(resp.spotifyErrorInfo().message)")
                 }
                 let items = (resp.jsonDict()?["items"] as? [[String: Any]]) ?? []
-                let tracks = items.compactMap { $0["track"] as? [String: Any] }
+                let tracks = items.compactMap { SpotifyClient.extractPlaylistTrackObject(from: $0) }
                 if tracks.isEmpty { return .ok("No Liked Songs found.") }
                 return .ok("Liked Songs (\(tracks.count)):\n" + tracks.map { Self.formatTrackLine($0) }.joined(separator: "\n"))
 
@@ -721,7 +1011,8 @@ struct SpotifyLibraryTool: JarvisTool {
                     return .fail("Could not inspect currently playing Spotify track.")
                 }
                 let curName = (item["name"] as? String) ?? curId
-                let likeResp = try await client.send(method: "PUT", urlString: "\(SpotifyClient.apiBase)/me/tracks?ids=\(GoogleToolsHelper.urlQueryEncode(curId))", body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
+                let curUri = (item["uri"] as? String) ?? curId
+                let likeResp = try await client.saveTracks(trackUrisOrIds: [curUri], keychain: ctx.keychain, settings: settings)
                 guard (200...299).contains(likeResp.status) || likeResp.status == 204 else {
                     return .fail("Could not save current track: \(likeResp.spotifyErrorInfo().message)")
                 }
@@ -731,9 +1022,12 @@ struct SpotifyLibraryTool: JarvisTool {
                 let trackUri = try await resolveTrackUri(args: args, client: client, keychain: ctx.keychain, settings: settings)
                 let trackId = SpotifyClient.extractTrackId(trackUri)
                 guard !trackId.isEmpty else { return .fail("Provide 'track_uri' or 'query' for the track.") }
-                let method = (action == "save_track") ? "PUT" : "DELETE"
-                let url = "\(SpotifyClient.apiBase)/me/tracks?ids=\(GoogleToolsHelper.urlQueryEncode(trackId))"
-                let resp = try await client.send(method: method, urlString: url, body: nil, contentType: nil, keychain: ctx.keychain, settings: settings)
+                let resp: HttpApiResponse
+                if action == "save_track" {
+                    resp = try await client.saveTracks(trackUrisOrIds: [trackUri], keychain: ctx.keychain, settings: settings)
+                } else {
+                    resp = try await client.removeTracks(trackUrisOrIds: [trackUri], keychain: ctx.keychain, settings: settings)
+                }
                 guard (200...299).contains(resp.status) || resp.status == 204 else {
                     return .fail("Could not update Liked Songs: \(resp.spotifyErrorInfo().message)")
                 }
@@ -802,19 +1096,18 @@ struct SpotifyLibraryTool: JarvisTool {
     ) async throws -> String {
         let explicit = GoogleToolsHelper.str(args, "playlist_id")
         if !explicit.isEmpty {
-            if explicit.hasPrefix("spotify:playlist:") {
-                return String(explicit.dropFirst("spotify:playlist:".count))
-            }
-            return explicit
+            return SpotifyClient.extractPlaylistId(explicit)
         }
-        let wanted = GoogleToolsHelper.str(args, "playlist_name").lowercased()
+        let pName = GoogleToolsHelper.str(args, "playlist_name")
+        let altName = GoogleToolsHelper.str(args, "name")
+        let wanted = (pName.isEmpty ? altName : pName).lowercased()
         guard !wanted.isEmpty else { return "" }
-        let resp = try await client.send(method: "GET", urlString: "\(SpotifyClient.apiBase)/me/playlists?limit=40", body: nil, contentType: nil, keychain: keychain, settings: settings)
+        let resp = try await client.send(method: "GET", urlString: "\(SpotifyClient.apiBase)/me/playlists?limit=50", body: nil, contentType: nil, keychain: keychain, settings: settings)
         guard (200...299).contains(resp.status),
               let items = resp.jsonDict()?["items"] as? [[String: Any]] else {
             return ""
         }
-        if let exact = items.first(where: { (($0["name"] as? String) ?? "").lowercased() == wanted }),
+        if let exact = items.first(where: { (($0["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wanted }),
            let id = exact["id"] as? String {
             return id
         }

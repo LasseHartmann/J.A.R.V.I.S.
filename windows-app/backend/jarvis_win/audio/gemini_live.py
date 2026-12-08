@@ -48,8 +48,8 @@ DEFAULT_LIVE_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 
-# Curated core + desktop screen pilot + over-screen visual overlays + universal mesh RPC + Tier 2 deep_think_specialist tools (<= 40 tools so Live stays ~0.4s fast while supporting full cross-device parity)
-MAX_LIVE_TOOLS = 40
+# Curated core + desktop screen pilot + over-screen visual overlays + universal mesh RPC + Tier 2 deep_think_specialist + Google Workspace & Spotify tools (<= 51 tools; Google/Spotify filtered out automatically when disconnected)
+MAX_LIVE_TOOLS = 51
 
 CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "end_conversation",
@@ -92,6 +92,17 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "mesh_remote_tool",
     "mesh_list_remote_tools",
     "mesh_remote_session",
+    "google_docs",
+    "google_drive",
+    "google_gmail",
+    "google_calendar",
+    "google_sheets",
+    "google_slides",
+    "google_tasks",
+    "google_contacts",
+    "google_keep",
+    "spotify_control",
+    "spotify_library",
 )
 
 _TAG_LINE_RE = re.compile(r"(?im)^.*(?:\[DE\]|\[EN\]|CRITICAL LANGUAGE TAG).*$\n?")

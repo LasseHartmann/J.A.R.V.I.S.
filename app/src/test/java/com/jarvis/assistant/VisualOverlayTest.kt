@@ -607,7 +607,7 @@ class VisualOverlayTest {
             ToolSpec("project_on_screen", "Project scene hologram"),
             ToolSpec("draw_on_screen", "Draw over screen"),
             ToolSpec("dismiss_visual_overlay", "Dismiss HUD overlay")
-        ) + (1..44).map { ToolSpec("filler_tool_$it", "Filler $it") }
+        ) + (1..55).map { ToolSpec("filler_tool_$it", "Filler $it") }
 
         val selected = GeminiLiveClient.selectLiveTools(specs)
         assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selected.size)
@@ -1143,7 +1143,7 @@ class VisualOverlayTest {
             ToolSpec("draw_on_screen", "Draw over screen"),
             ToolSpec("add_text_box", "Place on-screen text box"),
             ToolSpec("dismiss_visual_overlay", "Dismiss HUD overlay")
-        ) + (1..44).map { ToolSpec("filler_tool_$it", "Filler $it") }
+        ) + (1..55).map { ToolSpec("filler_tool_$it", "Filler $it") }
         val selected = GeminiLiveClient.selectLiveTools(specs)
         assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selected.size)
         val selectedNames = selected.map { it.name }

@@ -101,6 +101,35 @@ def _copy_text_to_clipboard_sync(text: str) -> bool:
         return False
 
 
+def _read_text_from_clipboard_sync() -> str:
+    """Best-effort Windows clipboard read via PowerShell Get-Clipboard (safe empty on non-Win32)."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"],
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).decode("utf-8", errors="ignore")
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def _derive_snippet_title(content: str, fallback: str = "J.A.R.V.I.S. Document") -> str:
+    """Derives a clean short document title from the first meaningful line of content."""
+    for raw_line in str(content or "").replace("\r\n", "\n").splitlines():
+        line = re.sub(r"^\s*(?:#{1,6}|[-*•]+|\d+[.)])\s*", "", raw_line).strip()
+        line = re.sub(r"\s+", " ", line).strip(" .,:;-–—\"'")
+        if line:
+            if len(line) > 54:
+                clipped = line[:54].rsplit(" ", 1)[0].strip() or line[:54].strip()
+                return clipped
+            return line
+    return fallback
+
+
 def _open_url_in_browser(url: str) -> bool:
     try:
         return bool(webbrowser.open(url, new=2))
@@ -115,8 +144,23 @@ def _extract_google_api_error(resp: httpx.Response) -> str:
             err = data.get("error")
             if isinstance(err, dict):
                 msg = str(err.get("message") or "").strip()
+                reasons: list[str] = []
+                for det in err.get("details") or []:
+                    if isinstance(det, dict) and det.get("reason"):
+                        r = str(det["reason"]).strip()
+                        if r and r not in reasons:
+                            reasons.append(r)
+                for eitem in err.get("errors") or []:
+                    if isinstance(eitem, dict) and eitem.get("reason"):
+                        r = str(eitem["reason"]).strip()
+                        if r and r not in reasons:
+                            reasons.append(r)
                 if msg:
+                    if reasons and not any(r in msg for r in reasons):
+                        return f"{msg} [{', '.join(reasons[:2])}]"
                     return msg
+                if reasons:
+                    return ", ".join(reasons[:2])
             elif isinstance(err, str) and err:
                 desc = str(data.get("error_description") or "").strip()
                 return f"{err}: {desc}" if desc else err
@@ -148,28 +192,69 @@ def _parse_iso_to_ms(raw: str | None) -> int:
         return 0
 
 
-def _ensure_rfc3339(raw: str | None) -> str:
-    """Ensures an ISO-8601 timestamp carries timezone info for Google Calendar API."""
+_TZ_OFFSET_RE = re.compile(r"(?:[zZ]|[+-]\d{2}:?\d{2})$")
+_SHEET1_PREFIX_RE = re.compile(r"^(?:'Sheet1'|Sheet1)!(.*)$", re.IGNORECASE)
+
+
+def _local_tzinfo() -> datetime.tzinfo:
+    return datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
+
+
+def _ensure_rfc3339(raw: str | None, *, end_of_day: bool = False) -> str:
+    """Ensures an ISO-8601 timestamp carries explicit RFC 3339 timezone info for Google Calendar API."""
     s = str(raw or "").strip()
     if not s:
         return ""
+    local_tz = _local_tzinfo()
     if _DATE_ONLY_RE.match(s):
-        return s
+        d = datetime.date.fromisoformat(s)
+        t = datetime.time(23, 59, 59) if end_of_day else datetime.time(0, 0, 0)
+        return datetime.datetime.combine(d, t, tzinfo=local_tz).isoformat()
     try:
-        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        norm = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        dt = datetime.datetime.fromisoformat(norm)
         if dt.tzinfo is None:
-            local_tz = datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
             dt = dt.replace(tzinfo=local_tz)
         return dt.isoformat()
     except Exception:
+        if not _TZ_OFFSET_RE.search(s):
+            offset_str = datetime.datetime.now(local_tz).strftime("%z")
+            if len(offset_str) == 5:
+                offset_str = f"{offset_str[:3]}:{offset_str[3:]}"
+            return f"{s}{offset_str or 'Z'}"
         return s
 
 
 def _build_calendar_time_obj(raw: str) -> dict[str, str]:
+    """Builds a Google Calendar API `start`/`end` object with automatic local timezone offset."""
     s = str(raw or "").strip()
     if _DATE_ONLY_RE.match(s):
         return {"date": s}
-    return {"dateTime": _ensure_rfc3339(s)}
+    obj: dict[str, str] = {"dateTime": _ensure_rfc3339(s)}
+    tz = _local_tzinfo()
+    tz_key = getattr(tz, "key", None)
+    if isinstance(tz_key, str) and "/" in tz_key:
+        obj["timeZone"] = tz_key
+    return obj
+
+
+def _build_calendar_event_times(
+    start_iso: str, end_iso: str | None = None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Builds timezone-safe (start, end) objects, auto-defaulting omitted end to +1h (or +1 day for all-day)."""
+    start_obj = _build_calendar_time_obj(start_iso)
+    end_clean = str(end_iso or "").strip()
+    if end_clean:
+        end_obj = _build_calendar_time_obj(end_clean)
+    elif "date" in start_obj:
+        d0 = datetime.date.fromisoformat(start_obj["date"])
+        end_obj = {"date": (d0 + datetime.timedelta(days=1)).isoformat()}
+    else:
+        dt0 = datetime.datetime.fromisoformat(start_obj["dateTime"].replace("Z", "+00:00"))
+        end_obj = {"dateTime": (dt0 + datetime.timedelta(hours=1)).isoformat()}
+        if "timeZone" in start_obj:
+            end_obj["timeZone"] = start_obj["timeZone"]
+    return start_obj, end_obj
 
 
 def _normalize_tags_list(raw: Any) -> list[str]:
@@ -507,7 +592,9 @@ class GoogleWorkspaceClient:
                 if resp.status_code >= 400:
                     detail = _extract_google_api_error(resp)
                     hint = ""
-                    if resp.status_code == 403 and "disabled" in detail.lower():
+                    if resp.status_code == 403 and (
+                        "disabled" in detail.lower() or "service_disabled" in detail.lower()
+                    ):
                         hint = " Enable this API in your free Google Cloud Console project."
                     raise GoogleWorkspaceError(
                         f"Google API error (HTTP {resp.status_code}): {detail}{hint}",
@@ -522,6 +609,359 @@ class GoogleWorkspaceClient:
         finally:
             if owns:
                 await client.aclose()
+
+    async def drive_find_first_by_name_and_mime(
+        self, name_query: str, mime_type: str | None = None
+    ) -> dict[str, Any] | None:
+        """Finds the best-matching non-trashed Google Drive file by name and optional MIME type."""
+        q_name = str(name_query or "").strip()
+        if not q_name:
+            return None
+        esc = q_name.replace("\\", "\\\\").replace("'", "\\'")
+        clauses = ["trashed=false"]
+        if mime_type:
+            clauses.append(f"mimeType='{mime_type}'")
+        clauses.append(f"name contains '{esc}'")
+        data = await self.request(
+            "GET",
+            f"{DRIVE_BASE}/files",
+            params={
+                "q": " and ".join(clauses),
+                "fields": "files(id,name,mimeType,modifiedTime)",
+                "orderBy": "modifiedTime desc",
+                "pageSize": 10,
+            },
+        )
+        files = [f for f in (data.get("files") or []) if isinstance(f, dict) and f.get("id")]
+        if not files:
+            return None
+        low = q_name.lower()
+        for f in files:
+            if str(f.get("name") or "").strip().lower() == low:
+                return f
+        return files[0]
+
+    async def docs_create_document(self, title: str, initial_text: str = "") -> dict[str, Any]:
+        """Creates a Google Doc and verifies batchUpdate when inserting initial text."""
+        clean_title = str(title or "").strip() or "Untitled Document"
+        created = await self.request(
+            "POST", f"{DOCS_BASE}/documents", json_body={"title": clean_title}
+        )
+        did = str(created.get("documentId") or "").strip()
+        if not did:
+            raise GoogleWorkspaceError("Google Docs create did not return a documentId.")
+        if initial_text:
+            batch_res = await self.request(
+                "POST",
+                f"{DOCS_BASE}/documents/{did}:batchUpdate",
+                json_body={
+                    "requests": [
+                        {"insertText": {"location": {"index": 1}, "text": initial_text}}
+                    ]
+                },
+            )
+            if isinstance(batch_res, dict) and batch_res.get("error"):
+                err_obj = batch_res["error"]
+                err_msg = (
+                    err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                ) or "Unknown batchUpdate error"
+                raise GoogleWorkspaceError(
+                    f"Created Google Doc '{clean_title}' (id={did}), but inserting text failed: {err_msg}"
+                )
+        return {
+            "documentId": did,
+            "title": str(created.get("title") or clean_title),
+            "url": f"https://docs.google.com/document/d/{did}/edit",
+        }
+
+    async def sheets_read_range(self, spreadsheet_id: str, range_a1: str = "") -> dict[str, Any]:
+        """Reads a Google Sheets range with locale-agnostic default 'A1:Z50' and Sheet1! fallback."""
+        clean_range = str(range_a1 or "").strip() or "A1:Z50"
+        rng_enc = urllib.parse.quote(clean_range, safe="!:")
+        try:
+            return await self.request(
+                "GET", f"{SHEETS_BASE}/spreadsheets/{spreadsheet_id}/values/{rng_enc}"
+            )
+        except GoogleWorkspaceError as exc:
+            m = _SHEET1_PREFIX_RE.match(clean_range)
+            if exc.status_code == 400 and m and "parse range" in str(exc).lower():
+                fallback_range = (m.group(1) or "A1:Z50").strip() or "A1:Z50"
+                fb_enc = urllib.parse.quote(fallback_range, safe="!:")
+                return await self.request(
+                    "GET", f"{SHEETS_BASE}/spreadsheets/{spreadsheet_id}/values/{fb_enc}"
+                )
+            raise
+
+    async def sheets_append_row(
+        self, spreadsheet_id: str, rows: list[list[Any]], range_a1: str = ""
+    ) -> dict[str, Any]:
+        """Appends rows using locale-agnostic default range 'A1' (works on German 'Tabellenblatt1', etc.)."""
+        clean_range = str(range_a1 or "").strip() or "A1"
+        rng_enc = urllib.parse.quote(clean_range, safe="!:")
+        try:
+            return await self.request(
+                "POST",
+                f"{SHEETS_BASE}/spreadsheets/{spreadsheet_id}/values/{rng_enc}:append",
+                params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+                json_body={"values": rows},
+            )
+        except GoogleWorkspaceError as exc:
+            m = _SHEET1_PREFIX_RE.match(clean_range)
+            if exc.status_code == 400 and m and "parse range" in str(exc).lower():
+                fallback_range = (m.group(1) or "A1").strip() or "A1"
+                fb_enc = urllib.parse.quote(fallback_range, safe="!:")
+                return await self.request(
+                    "POST",
+                    f"{SHEETS_BASE}/spreadsheets/{spreadsheet_id}/values/{fb_enc}:append",
+                    params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+                    json_body={"values": rows},
+                )
+            raise
+
+    async def sheets_update_range(
+        self, spreadsheet_id: str, rows: list[list[Any]], range_a1: str = ""
+    ) -> dict[str, Any]:
+        """Updates cells using locale-agnostic default range 'A1' (works on non-English Google Sheets)."""
+        clean_range = str(range_a1 or "").strip() or "A1"
+        rng_enc = urllib.parse.quote(clean_range, safe="!:")
+        try:
+            return await self.request(
+                "PUT",
+                f"{SHEETS_BASE}/spreadsheets/{spreadsheet_id}/values/{rng_enc}",
+                params={"valueInputOption": "USER_ENTERED"},
+                json_body={"values": rows},
+            )
+        except GoogleWorkspaceError as exc:
+            m = _SHEET1_PREFIX_RE.match(clean_range)
+            if exc.status_code == 400 and m and "parse range" in str(exc).lower():
+                fallback_range = (m.group(1) or "A1").strip() or "A1"
+                fb_enc = urllib.parse.quote(fallback_range, safe="!:")
+                return await self.request(
+                    "PUT",
+                    f"{SHEETS_BASE}/spreadsheets/{spreadsheet_id}/values/{fb_enc}",
+                    params={"valueInputOption": "USER_ENTERED"},
+                    json_body={"values": rows},
+                )
+            raise
+
+    async def _probe_workspace_api(
+        self,
+        *,
+        key: str,
+        name: str,
+        mime_type: str,
+        sample_files: list[dict[str, Any]],
+        build_url: Callable[[str], str],
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Non-destructively probes Docs/Sheets/Slides by reading 1 existing file or checking 404 vs 403 SERVICE_DISABLED."""
+        target_id = ""
+        target_name = ""
+        for f in sample_files:
+            if str(f.get("mimeType") or "") == mime_type and f.get("id"):
+                target_id = str(f["id"])
+                target_name = str(f.get("name") or target_id)
+                break
+        if not target_id:
+            try:
+                found = await self.request(
+                    "GET",
+                    f"{DRIVE_BASE}/files",
+                    params={
+                        "q": f"mimeType='{mime_type}' and trashed=false",
+                        "fields": "files(id,name)",
+                        "pageSize": 1,
+                    },
+                )
+                items = found.get("files") or []
+                if items and items[0].get("id"):
+                    target_id = str(items[0]["id"])
+                    target_name = str(items[0].get("name") or target_id)
+            except Exception:
+                pass
+
+        is_probe = not bool(target_id)
+        probe_id = target_id or "jarvis_health_probe_nonexistent_id"
+        try:
+            await self.request("GET", build_url(probe_id), params=params)
+            detail = f"API enabled (read '{target_name}')" if target_name else "API enabled"
+            return {"service": "google", "key": key, "name": name, "ok": True, "status": "ok", "detail": detail}
+        except GoogleWorkspaceError as exc:
+            msg = str(exc)
+            low = msg.lower()
+            if is_probe and exc.status_code == 404:
+                return {
+                    "service": "google",
+                    "key": key,
+                    "name": name,
+                    "ok": True,
+                    "status": "ok",
+                    "detail": "API enabled (verified via 404 probe)",
+                }
+            if exc.status_code == 403 and ("service_disabled" in low or "disabled" in low or "not been used" in low):
+                return {
+                    "service": "google",
+                    "key": key,
+                    "name": name,
+                    "ok": False,
+                    "status": "error",
+                    "detail": f"API disabled in Google Cloud Console: {msg}",
+                }
+            return {"service": "google", "key": key, "name": name, "ok": False, "status": "error", "detail": msg}
+        except Exception as exc:
+            return {"service": "google", "key": key, "name": name, "ok": False, "status": "error", "detail": str(exc)}
+
+    async def run_full_health_check(self) -> dict[str, Any]:
+        """Runs live non-destructive checks for OAuth Token, Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks & Contacts."""
+        if not self.is_connected():
+            return {
+                "connected": False,
+                "ok": False,
+                "summary": "Google Workspace is not connected.",
+                "checks": [
+                    {
+                        "service": "google",
+                        "key": "google_oauth",
+                        "name": "Google OAuth Token",
+                        "ok": False,
+                        "status": "skipped",
+                        "detail": "Not connected.",
+                    }
+                ],
+            }
+
+        checks: list[dict[str, Any]] = []
+        try:
+            await self.get_access_token(force_refresh=True)
+            email_hint = str(getattr(self._settings_store.current, "google_account_email", "") or "").strip()
+            checks.append(
+                {
+                    "service": "google",
+                    "key": "google_oauth",
+                    "name": "Google OAuth Token",
+                    "ok": True,
+                    "status": "ok",
+                    "detail": f"Access token valid ({email_hint})" if email_hint else "Access token valid",
+                }
+            )
+        except Exception as exc:
+            checks.append(
+                {
+                    "service": "google",
+                    "key": "google_oauth",
+                    "name": "Google OAuth Token",
+                    "ok": False,
+                    "status": "error",
+                    "detail": str(exc),
+                }
+            )
+            return {
+                "connected": True,
+                "ok": False,
+                "summary": "Google Workspace: 0/1 checks passed (OAuth token refresh failed).",
+                "checks": checks,
+            }
+
+        sample_files: list[dict[str, Any]] = []
+        try:
+            drv = await self.request(
+                "GET",
+                f"{DRIVE_BASE}/files",
+                params={"q": "trashed=false", "fields": "files(id,name,mimeType)", "pageSize": 10},
+            )
+            sample_files = [f for f in (drv.get("files") or []) if isinstance(f, dict)]
+            drive_check = {
+                "service": "google",
+                "key": "google_drive",
+                "name": "Google Drive",
+                "ok": True,
+                "status": "ok",
+                "detail": f"Drive API reachable ({len(sample_files)} sample file(s))",
+            }
+        except Exception as exc:
+            drive_check = {
+                "service": "google",
+                "key": "google_drive",
+                "name": "Google Drive",
+                "ok": False,
+                "status": "error",
+                "detail": str(exc),
+            }
+
+        async def _check_gmail() -> dict[str, Any]:
+            try:
+                prof = await self.request("GET", f"{GMAIL_BASE}/profile")
+                addr = str(prof.get("emailAddress") or "").strip()
+                total = prof.get("messagesTotal")
+                detail = f"Gmail reachable ({addr}" + (f", {total} messages" if total is not None else "") + ")" if addr else "Gmail API reachable"
+                return {"service": "google", "key": "google_gmail", "name": "Google Gmail", "ok": True, "status": "ok", "detail": detail}
+            except Exception as exc:
+                return {"service": "google", "key": "google_gmail", "name": "Google Gmail", "ok": False, "status": "error", "detail": str(exc)}
+
+        async def _check_calendar() -> dict[str, Any]:
+            try:
+                cal = await self.request("GET", f"{CALENDAR_BASE}/users/me/calendarList", params={"maxResults": 1})
+                cnt = len(cal.get("items") or [])
+                return {"service": "google", "key": "google_calendar", "name": "Google Calendar", "ok": True, "status": "ok", "detail": f"Calendar API reachable ({cnt} calendar sampled)"}
+            except Exception as exc:
+                return {"service": "google", "key": "google_calendar", "name": "Google Calendar", "ok": False, "status": "error", "detail": str(exc)}
+
+        async def _check_tasks() -> dict[str, Any]:
+            try:
+                tl = await self.request("GET", f"{TASKS_BASE}/users/@me/lists", params={"maxResults": 1})
+                cnt = len(tl.get("items") or [])
+                return {"service": "google", "key": "google_tasks", "name": "Google Tasks", "ok": True, "status": "ok", "detail": f"Tasks API reachable ({cnt} list sampled)"}
+            except Exception as exc:
+                return {"service": "google", "key": "google_tasks", "name": "Google Tasks", "ok": False, "status": "error", "detail": str(exc)}
+
+        async def _check_contacts() -> dict[str, Any]:
+            try:
+                res = await self.request(
+                    "GET", f"{PEOPLE_BASE}/people/me/connections", params={"personFields": "names", "pageSize": 1}
+                )
+                cnt = len(res.get("connections") or [])
+                return {"service": "google", "key": "google_contacts", "name": "Google Contacts", "ok": True, "status": "ok", "detail": f"People API reachable ({cnt} contact sampled)"}
+            except Exception as exc:
+                return {"service": "google", "key": "google_contacts", "name": "Google Contacts", "ok": False, "status": "error", "detail": str(exc)}
+
+        gmail_c, cal_c, docs_c, sheets_c, slides_c, tasks_c, contacts_c = await asyncio.gather(
+            _check_gmail(),
+            _check_calendar(),
+            self._probe_workspace_api(
+                key="google_docs",
+                name="Google Docs",
+                mime_type=GOOGLE_DOC_MIME,
+                sample_files=sample_files,
+                build_url=lambda fid: f"{DOCS_BASE}/documents/{fid}",
+            ),
+            self._probe_workspace_api(
+                key="google_sheets",
+                name="Google Sheets",
+                mime_type=GOOGLE_SHEET_MIME,
+                sample_files=sample_files,
+                build_url=lambda sid: f"{SHEETS_BASE}/spreadsheets/{sid}",
+                params={"fields": "properties.title"},
+            ),
+            self._probe_workspace_api(
+                key="google_slides",
+                name="Google Slides",
+                mime_type=GOOGLE_SLIDE_MIME,
+                sample_files=sample_files,
+                build_url=lambda pid: f"{SLIDES_BASE}/presentations/{pid}",
+                params={"fields": "title"},
+            ),
+            _check_tasks(),
+            _check_contacts(),
+        )
+
+        checks.extend([gmail_c, cal_c, drive_check, docs_c, sheets_c, slides_c, tasks_c, contacts_c])
+        passed = sum(1 for c in checks if c["ok"])
+        return {
+            "connected": True,
+            "ok": passed == len(checks),
+            "summary": f"Google Workspace: {passed}/{len(checks)} checks passed",
+            "checks": checks,
+        }
 
 
 # --- Bidirectional Google Drive Notes Sync ---
@@ -1040,11 +1480,34 @@ class GoogleGmailTool(JarvisTool):
                 return True, f"send email via Gmail to {to} with subject '{subj}'"
             if act == "reply":
                 mid = str(args.get("message_id") or "").strip()
-                return True, f"send a Gmail reply to message {mid or '(unspecified)'}"
+                q = str(args.get("query") or "").strip()
+                target = mid or (f"matching '{q}'" if q else "(unspecified)")
+                return True, f"send a Gmail reply to message {target}"
             if act == "trash":
                 mid = str(args.get("message_id") or "").strip()
-                return True, f"move Gmail message {mid or '(unspecified)'} to Trash"
+                q = str(args.get("query") or "").strip()
+                target = mid or (f"matching '{q}'" if q else "(unspecified)")
+                return True, f"move Gmail message {target} to Trash"
         return super().requires_confirmation(args, safety_mode)
+
+    async def _resolve_message_id(self, args: dict[str, Any], act: str) -> tuple[str, str | None]:
+        mid = str(args.get("message_id") or "").strip()
+        if mid:
+            return mid, None
+        q = str(args.get("query") or "").strip()
+        if not q and act != "reply":
+            subj = str(args.get("subject") or "").strip()
+            if subj:
+                q = f"subject:{subj}"
+        if not q:
+            return "", f"Missing message_id (or query) for gmail {act}."
+        found = await self._client.request(
+            "GET", f"{GMAIL_BASE}/messages", params={"q": q, "maxResults": 1}
+        )
+        msgs = found.get("messages") or []
+        if not msgs or not msgs[0].get("id"):
+            return "", f"No Gmail message found matching query '{q}'."
+        return str(msgs[0]["id"]), None
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         act = str(args.get("action") or "").strip().lower()
@@ -1081,9 +1544,9 @@ class GoogleGmailTool(JarvisTool):
                 return ToolResult.ok("\n".join(lines), data={"count": len(details)})
 
             if act == "read":
-                mid = str(args.get("message_id") or "").strip()
-                if not mid:
-                    return ToolResult.fail("Missing message_id for gmail read.")
+                mid, err = await self._resolve_message_id(args, act)
+                if err or not mid:
+                    return ToolResult.fail(err or "Missing message_id for gmail read.")
                 d = await self._client.request("GET", f"{GMAIL_BASE}/messages/{mid}", params={"format": "full"})
                 payload = d.get("payload") or {}
                 hdrs = _header_map(payload.get("headers"))
@@ -1133,10 +1596,10 @@ class GoogleGmailTool(JarvisTool):
                 )
 
             if act == "reply":
-                mid = str(args.get("message_id") or "").strip()
+                mid, err = await self._resolve_message_id(args, act)
                 body = str(args.get("body") or "").strip()
-                if not mid:
-                    return ToolResult.fail("Missing message_id for gmail reply.")
+                if err or not mid:
+                    return ToolResult.fail(err or "Missing message_id for gmail reply.")
                 if not body:
                     return ToolResult.fail("Missing reply body text.")
                 orig = await self._client.request(
@@ -1170,33 +1633,33 @@ class GoogleGmailTool(JarvisTool):
                 )
 
             if act == "mark_read":
-                mid = str(args.get("message_id") or "").strip()
-                if not mid:
-                    return ToolResult.fail("Missing message_id for mark_read.")
+                mid, err = await self._resolve_message_id(args, act)
+                if err or not mid:
+                    return ToolResult.fail(err or "Missing message_id for mark_read.")
                 await self._client.request(
                     "POST",
                     f"{GMAIL_BASE}/messages/{mid}/modify",
                     json_body={"removeLabelIds": ["UNREAD"]},
                 )
-                return ToolResult.ok(f"Marked Gmail message {mid} as read.")
+                return ToolResult.ok(f"Marked Gmail message {mid} as read.", data={"message_id": mid})
 
             if act == "archive":
-                mid = str(args.get("message_id") or "").strip()
-                if not mid:
-                    return ToolResult.fail("Missing message_id for archive.")
+                mid, err = await self._resolve_message_id(args, act)
+                if err or not mid:
+                    return ToolResult.fail(err or "Missing message_id for archive.")
                 await self._client.request(
                     "POST",
                     f"{GMAIL_BASE}/messages/{mid}/modify",
                     json_body={"removeLabelIds": ["INBOX"]},
                 )
-                return ToolResult.ok(f"Archived Gmail message {mid}.")
+                return ToolResult.ok(f"Archived Gmail message {mid}.", data={"message_id": mid})
 
             if act == "trash":
-                mid = str(args.get("message_id") or "").strip()
-                if not mid:
-                    return ToolResult.fail("Missing message_id for trash.")
+                mid, err = await self._resolve_message_id(args, act)
+                if err or not mid:
+                    return ToolResult.fail(err or "Missing message_id for trash.")
                 await self._client.request("POST", f"{GMAIL_BASE}/messages/{mid}/trash")
-                return ToolResult.ok(f"Moved Gmail message {mid} to Trash.")
+                return ToolResult.ok(f"Moved Gmail message {mid} to Trash.", data={"message_id": mid})
 
             return ToolResult.fail(f"Unsupported google_gmail action '{act}'.")
         except GoogleWorkspaceError as exc:
@@ -1245,8 +1708,31 @@ class GoogleCalendarTool(JarvisTool):
         act = str(args.get("action") or "").strip().lower()
         if act in self.SENSITIVE_ACTIONS:
             eid = str(args.get("event_id") or "").strip()
-            return True, f"delete Google Calendar event {eid or '(unspecified)'}"
+            hint = str(args.get("query") or args.get("summary") or "").strip()
+            target = eid or (f"'{hint}'" if hint else "(unspecified)")
+            return True, f"delete Google Calendar event {target}"
         return super().requires_confirmation(args, safety_mode)
+
+    async def _resolve_event_id(self, cal_id: str, args: dict[str, Any], act: str) -> tuple[str, str | None]:
+        eid = str(args.get("event_id") or "").strip()
+        if eid:
+            return eid, None
+        lookup = str(args.get("query") or args.get("summary") or "").strip()
+        if not lookup:
+            return "", f"Missing event_id (or query/summary) for {act}."
+        data = await self._client.request(
+            "GET",
+            f"{CALENDAR_BASE}/calendars/{cal_id}/events",
+            params={"q": lookup, "singleEvents": "true", "orderBy": "startTime", "maxResults": 10},
+        )
+        items = [ev for ev in (data.get("items") or []) if isinstance(ev, dict) and ev.get("id")]
+        if not items:
+            return "", f"No Google Calendar event found matching '{lookup}'."
+        low = lookup.lower()
+        for ev in items:
+            if str(ev.get("summary") or "").strip().lower() == low:
+                return str(ev["id"]), None
+        return str(items[0]["id"]), None
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         act = str(args.get("action") or "").strip().lower()
@@ -1276,13 +1762,13 @@ class GoogleCalendarTool(JarvisTool):
                         return ToolResult.fail("Missing search query for google_calendar search.")
                     params["q"] = q
                     if args.get("time_min"):
-                        params["timeMin"] = _ensure_rfc3339(str(args["time_min"]))
+                        params["timeMin"] = _ensure_rfc3339(str(args["time_min"]), end_of_day=False)
                     if args.get("time_max"):
-                        params["timeMax"] = _ensure_rfc3339(str(args["time_max"]))
+                        params["timeMax"] = _ensure_rfc3339(str(args["time_max"]), end_of_day=True)
                 else:
                     now_utc = datetime.datetime.now(datetime.timezone.utc)
-                    tmin = _ensure_rfc3339(str(args.get("time_min") or "")) or now_utc.isoformat()
-                    tmax = _ensure_rfc3339(str(args.get("time_max") or "")) or (
+                    tmin = _ensure_rfc3339(str(args.get("time_min") or ""), end_of_day=False) or now_utc.isoformat()
+                    tmax = _ensure_rfc3339(str(args.get("time_max") or ""), end_of_day=True) or (
                         now_utc + datetime.timedelta(days=7)
                     ).isoformat()
                     params["timeMin"] = tmin
@@ -1310,15 +1796,7 @@ class GoogleCalendarTool(JarvisTool):
                 end_raw = str(args.get("end") or "").strip()
                 if not summary or not start_raw:
                     return ToolResult.fail("create_event requires both 'summary' and 'start'.")
-                start_obj = _build_calendar_time_obj(start_raw)
-                if end_raw:
-                    end_obj = _build_calendar_time_obj(end_raw)
-                elif "date" in start_obj:
-                    d0 = datetime.date.fromisoformat(start_obj["date"])
-                    end_obj = {"date": (d0 + datetime.timedelta(days=1)).isoformat()}
-                else:
-                    dt0 = datetime.datetime.fromisoformat(start_obj["dateTime"])
-                    end_obj = {"dateTime": (dt0 + datetime.timedelta(hours=1)).isoformat()}
+                start_obj, end_obj = _build_calendar_event_times(start_raw, end_raw or None)
 
                 body: dict[str, Any] = {
                     "summary": summary,
@@ -1343,9 +1821,9 @@ class GoogleCalendarTool(JarvisTool):
                 )
 
             if act == "update_event":
-                eid = str(args.get("event_id") or "").strip()
-                if not eid:
-                    return ToolResult.fail("Missing event_id for update_event.")
+                eid, err = await self._resolve_event_id(cal_id, args, act)
+                if err or not eid:
+                    return ToolResult.fail(err or "Missing event_id for update_event.")
                 patch: dict[str, Any] = {}
                 if args.get("summary") is not None:
                     patch["summary"] = str(args["summary"])
@@ -1354,8 +1832,12 @@ class GoogleCalendarTool(JarvisTool):
                 if args.get("location") is not None:
                     patch["location"] = str(args["location"])
                 if args.get("start"):
-                    patch["start"] = _build_calendar_time_obj(str(args["start"]))
-                if args.get("end"):
+                    start_obj, end_obj = _build_calendar_event_times(
+                        str(args["start"]), str(args.get("end") or "") or None
+                    )
+                    patch["start"] = start_obj
+                    patch["end"] = end_obj
+                elif args.get("end"):
                     patch["end"] = _build_calendar_time_obj(str(args["end"]))
                 if not patch:
                     return ToolResult.fail("Provide at least one field to update on the event.")
@@ -1370,14 +1852,14 @@ class GoogleCalendarTool(JarvisTool):
                 )
 
             if act == "delete_event":
-                eid = str(args.get("event_id") or "").strip()
-                if not eid:
-                    return ToolResult.fail("Missing event_id for delete_event.")
+                eid, err = await self._resolve_event_id(cal_id, args, act)
+                if err or not eid:
+                    return ToolResult.fail(err or "Missing event_id for delete_event.")
                 await self._client.request(
                     "DELETE",
                     f"{CALENDAR_BASE}/calendars/{cal_id}/events/{urllib.parse.quote(eid, safe='')}",
                 )
-                return ToolResult.ok(f"Deleted Google Calendar event {eid}.")
+                return ToolResult.ok(f"Deleted Google Calendar event {eid}.", data={"event_id": eid})
 
             return ToolResult.fail(f"Unsupported google_calendar action '{act}'.")
         except GoogleWorkspaceError as exc:
@@ -1592,18 +2074,42 @@ class GoogleDriveTool(JarvisTool):
 class GoogleDocsTool(JarvisTool):
     spec = ToolSpec(
         name="google_docs",
-        description="Read, create, or append text to Google Docs documents.",
+        description=(
+            "List, read, create, or append text directly to Google Docs via API (supports automatic title lookup, "
+            "auto-creation on append when no matching doc exists, and optional source='clipboard')."
+        ),
         risk_level=RiskLevel.SAFE,
         params=[
-            ToolParam("action", "string", "Google Docs action.", required=True, enum=["read", "create", "append"]),
-            ToolParam("document_id", "string", "Google Doc ID for read or append."),
-            ToolParam("title", "string", "Document title for create."),
+            ToolParam(
+                "action",
+                "string",
+                "Google Docs action.",
+                required=True,
+                enum=["list", "read", "create", "append"],
+            ),
+            ToolParam("document_id", "string", "Google Doc ID for read or append (optional if title is given)."),
+            ToolParam("title", "string", "Document title (for create, or to auto-resolve/auto-create for read/append)."),
+            ToolParam("content", "string", "Text content for create or append (alias for text)."),
             ToolParam("text", "string", "Text content for create (optional) or append."),
+            ToolParam(
+                "source",
+                "string",
+                "Content source for create/append: 'text' (default) or 'clipboard' to read the Windows clipboard.",
+                enum=["text", "clipboard"],
+            ),
+            ToolParam("query", "string", "Optional title filter for list or lookup for read."),
+            ToolParam("max_results", "integer", "Max documents to return for list (default 15, max 50)."),
         ],
     )
 
-    def __init__(self, client: GoogleWorkspaceClient) -> None:
+    def __init__(
+        self,
+        client: GoogleWorkspaceClient,
+        *,
+        read_clipboard_fn: Callable[[], str] | None = None,
+    ) -> None:
         self._client = client
+        self._read_clipboard = read_clipboard_fn or _read_text_from_clipboard_sync
 
     @staticmethod
     def _extract_doc_text(doc: dict[str, Any]) -> tuple[str, int]:
@@ -1636,13 +2142,61 @@ class GoogleDocsTool(JarvisTool):
                     chunks.append(" | ".join(row_cells) + "\n")
         return "".join(chunks).strip(), end_index
 
+    async def _resolve_content(self, args: dict[str, Any]) -> tuple[str, str | None]:
+        raw_text = str(
+            args.get("content") if args.get("content") is not None else (args.get("text") or "")
+        )
+        src = str(args.get("source") or "text").strip().lower() or "text"
+        if src == "clipboard":
+            clip = str(await asyncio.to_thread(self._read_clipboard) or "").strip()
+            if not clip and not raw_text.strip():
+                return "", "Windows clipboard is empty — copy text first or pass content/text directly."
+            if clip and raw_text.strip():
+                return f"{raw_text.rstrip()}\n\n{clip}", None
+            return clip or raw_text, None
+        return raw_text, None
+
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         act = str(args.get("action") or "").strip().lower()
         try:
+            if act == "list":
+                max_res = max(1, min(50, int(args.get("max_results") or 15)))
+                q_filter = str(args.get("query") or args.get("title") or "").strip()
+                clauses = [f"mimeType='{GOOGLE_DOC_MIME}'", "trashed=false"]
+                if q_filter:
+                    esc = q_filter.replace("\\", "\\\\").replace("'", "\\'")
+                    clauses.append(f"name contains '{esc}'")
+                data = await self._client.request(
+                    "GET",
+                    f"{DRIVE_BASE}/files",
+                    params={
+                        "q": " and ".join(clauses),
+                        "fields": "files(id,name,modifiedTime)",
+                        "orderBy": "modifiedTime desc",
+                        "pageSize": max_res,
+                    },
+                )
+                files = data.get("files") or []
+                if not files:
+                    return ToolResult.ok(
+                        f"No Google Docs found{f' matching {q_filter!r}' if q_filter else ''}."
+                    )
+                lines = [f"Google Docs ({len(files)}):"]
+                for f in files:
+                    lines.append(f"- [{f.get('id')}] {f.get('name')} (modified {f.get('modifiedTime', '')})")
+                return ToolResult.ok("\n".join(lines), data={"count": len(files), "documents": files})
+
             if act == "read":
                 did = str(args.get("document_id") or "").strip()
-                if not did:
-                    return ToolResult.fail("Missing document_id for google_docs read.")
+                title_hint = str(args.get("title") or args.get("query") or "").strip()
+                if not did or " " in did:
+                    lookup = title_hint or did
+                    if not lookup:
+                        return ToolResult.fail("Provide document_id or title for google_docs read.")
+                    found = await self._client.drive_find_first_by_name_and_mime(lookup, GOOGLE_DOC_MIME)
+                    if not found:
+                        return ToolResult.fail(f"No Google Doc found matching '{lookup}'.")
+                    did = str(found["id"])
                 doc = await self._client.request("GET", f"{DOCS_BASE}/documents/{did}")
                 text, _ = self._extract_doc_text(doc)
                 return ToolResult.ok(
@@ -1651,37 +2205,59 @@ class GoogleDocsTool(JarvisTool):
                 )
 
             if act == "create":
-                title = str(args.get("title") or "").strip() or "Untitled Document"
-                initial_text = str(args.get("text") or "")
-                created = await self._client.request(
-                    "POST", f"{DOCS_BASE}/documents", json_body={"title": title}
+                initial_text, clip_err = await self._resolve_content(args)
+                if clip_err:
+                    return ToolResult.fail(clip_err)
+                title = (
+                    str(args.get("title") or "").strip()
+                    or (_derive_snippet_title(initial_text) if initial_text.strip() else "Untitled Document")
                 )
-                did = str(created.get("documentId") or "")
-                if did and initial_text:
-                    await self._client.request(
-                        "POST",
-                        f"{DOCS_BASE}/documents/{did}:batchUpdate",
-                        json_body={
-                            "requests": [
-                                {"insertText": {"location": {"index": 1}, "text": initial_text}}
-                            ]
-                        },
-                    )
+                created = await self._client.docs_create_document(title, initial_text)
+                did = created["documentId"]
                 return ToolResult.ok(
-                    f"Created Google Doc '{title}' (id={did}).",
-                    data={"document_id": did, "url": f"https://docs.google.com/document/d/{did}/edit"},
+                    f"Created Google Doc '{created['title']}' (id={did}).",
+                    data={"document_id": did, "title": created["title"], "url": created["url"]},
                 )
 
             if act == "append":
+                text, clip_err = await self._resolve_content(args)
+                if clip_err:
+                    return ToolResult.fail(clip_err)
+                if not text:
+                    return ToolResult.fail("google_docs append requires content/text (or source='clipboard').")
+
                 did = str(args.get("document_id") or "").strip()
-                text = str(args.get("text") or "")
-                if not did or not text:
-                    return ToolResult.fail("google_docs append requires both document_id and text.")
+                title_hint = str(args.get("title") or "").strip()
+                if did and " " in did:
+                    title_hint = title_hint or did
+                    did = ""
+
+                if not did:
+                    if title_hint:
+                        found = await self._client.drive_find_first_by_name_and_mime(
+                            title_hint, GOOGLE_DOC_MIME
+                        )
+                        if found and found.get("id"):
+                            did = str(found["id"])
+                    if not did:
+                        auto_title = title_hint or _derive_snippet_title(text)
+                        created = await self._client.docs_create_document(auto_title, text)
+                        new_id = created["documentId"]
+                        return ToolResult.ok(
+                            f"Created Google Doc '{created['title']}' (id={new_id}) and inserted content.",
+                            data={
+                                "document_id": new_id,
+                                "title": created["title"],
+                                "url": created["url"],
+                                "auto_created": True,
+                            },
+                        )
+
                 doc = await self._client.request("GET", f"{DOCS_BASE}/documents/{did}")
                 existing_text, end_index = self._extract_doc_text(doc)
                 insert_at = max(1, end_index - 1)
                 prefix = "\n" if existing_text and not text.startswith("\n") else ""
-                await self._client.request(
+                batch_res = await self._client.request(
                     "POST",
                     f"{DOCS_BASE}/documents/{did}:batchUpdate",
                     json_body={
@@ -1690,7 +2266,12 @@ class GoogleDocsTool(JarvisTool):
                         ]
                     },
                 )
-                return ToolResult.ok(f"Appended text to Google Doc '{doc.get('title', did)}' (id={did}).")
+                if isinstance(batch_res, dict) and batch_res.get("error"):
+                    return ToolResult.fail(f"Google Docs append failed: {batch_res['error']}")
+                return ToolResult.ok(
+                    f"Appended text to Google Doc '{doc.get('title', did)}' (id={did}).",
+                    data={"document_id": did, "title": doc.get("title")},
+                )
 
             return ToolResult.fail(f"Unsupported google_docs action '{act}'.")
         except GoogleWorkspaceError as exc:
@@ -1702,7 +2283,7 @@ class GoogleDocsTool(JarvisTool):
 class GoogleSheetsTool(JarvisTool):
     spec = ToolSpec(
         name="google_sheets",
-        description="Read ranges, append rows, update ranges, or create Google Sheets spreadsheets.",
+        description="Read ranges, append rows, update ranges, or create Google Sheets spreadsheets (supports title auto-resolution and locale-agnostic ranges).",
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
@@ -1712,14 +2293,14 @@ class GoogleSheetsTool(JarvisTool):
                 required=True,
                 enum=["read", "append_row", "update_range", "create"],
             ),
-            ToolParam("spreadsheet_id", "string", "Spreadsheet ID for read, append_row, or update_range."),
-            ToolParam("range", "string", "A1 notation range (e.g. 'Sheet1!A1:D20')."),
+            ToolParam("spreadsheet_id", "string", "Spreadsheet ID for read, append_row, or update_range (optional if title is given)."),
+            ToolParam("range", "string", "Optional A1 notation range (defaults to locale-agnostic 'A1' for writes or 'A1:Z50' for read)."),
             ToolParam(
                 "values_json",
                 "string",
                 "JSON array of values (e.g. '[\"Item\", 42]' for append_row or '[[\"A\",\"B\"],[1,2]]' for update_range).",
             ),
-            ToolParam("title", "string", "Spreadsheet title for create."),
+            ToolParam("title", "string", "Spreadsheet title (for create, or to auto-resolve spreadsheet_id for read/append_row/update_range)."),
         ],
     )
 
@@ -1765,48 +2346,48 @@ class GoogleSheetsTool(JarvisTool):
                 )
 
             sid = str(args.get("spreadsheet_id") or "").strip()
-            if not sid:
-                return ToolResult.fail(f"Missing spreadsheet_id for google_sheets {act}.")
-            rng = urllib.parse.quote(str(args.get("range") or "A1:Z50").strip() or "A1:Z50", safe="!:")
+            title_hint = str(args.get("title") or "").strip()
+            if not sid or " " in sid:
+                lookup = title_hint or sid
+                if not lookup:
+                    return ToolResult.fail(f"Missing spreadsheet_id (or title) for google_sheets {act}.")
+                found = await self._client.drive_find_first_by_name_and_mime(lookup, GOOGLE_SHEET_MIME)
+                if not found or not found.get("id"):
+                    return ToolResult.fail(f"No Google Sheet found matching '{lookup}'.")
+                sid = str(found["id"])
+
+            raw_range = str(args.get("range") or "").strip()
 
             if act == "read":
-                data = await self._client.request(
-                    "GET", f"{SHEETS_BASE}/spreadsheets/{sid}/values/{rng}"
-                )
+                data = await self._client.sheets_read_range(sid, raw_range)
                 rows = data.get("values") or []
+                disp_rng = data.get("range") or raw_range or "A1:Z50"
                 if not rows:
-                    return ToolResult.ok(f"Range '{data.get('range', rng)}' is empty.")
-                lines = [f"Sheet range {data.get('range', rng)} ({len(rows)} rows):"]
+                    return ToolResult.ok(f"Range '{disp_rng}' is empty.", data={"spreadsheet_id": sid})
+                lines = [f"Sheet range {disp_rng} ({len(rows)} rows):"]
                 for r in rows[:40]:
                     lines.append(" | ".join(str(cell) for cell in r))
-                return ToolResult.ok("\n".join(lines), data={"rows": len(rows)})
+                return ToolResult.ok("\n".join(lines), data={"spreadsheet_id": sid, "rows": len(rows)})
 
             if act == "append_row":
                 rows = self._parse_values_rows(args.get("values_json"), single_row=True)
                 if not rows:
                     return ToolResult.fail("Missing values_json for append_row.")
-                rng_app = urllib.parse.quote(str(args.get("range") or "A1").strip() or "A1", safe="!:")
-                res = await self._client.request(
-                    "POST",
-                    f"{SHEETS_BASE}/spreadsheets/{sid}/values/{rng_app}:append",
-                    params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
-                    json_body={"values": rows},
+                res = await self._client.sheets_append_row(sid, rows, raw_range)
+                upd = (res.get("updates") or {}).get("updatedRange", raw_range or "A1")
+                return ToolResult.ok(
+                    f"Appended {len(rows)} row(s) to spreadsheet {sid} ({upd}).",
+                    data={"spreadsheet_id": sid, "updated_range": upd},
                 )
-                upd = (res.get("updates") or {}).get("updatedRange", rng_app)
-                return ToolResult.ok(f"Appended {len(rows)} row(s) to spreadsheet {sid} ({upd}).")
 
             if act == "update_range":
                 rows = self._parse_values_rows(args.get("values_json"), single_row=False)
                 if not rows:
                     return ToolResult.fail("Missing values_json for update_range.")
-                res = await self._client.request(
-                    "PUT",
-                    f"{SHEETS_BASE}/spreadsheets/{sid}/values/{rng}",
-                    params={"valueInputOption": "USER_ENTERED"},
-                    json_body={"values": rows},
-                )
+                res = await self._client.sheets_update_range(sid, rows, raw_range)
                 return ToolResult.ok(
-                    f"Updated {res.get('updatedCells', 0)} cell(s) in {res.get('updatedRange', rng)}."
+                    f"Updated {res.get('updatedCells', 0)} cell(s) in {res.get('updatedRange', raw_range or 'A1')}.",
+                    data={"spreadsheet_id": sid, "updated_range": res.get("updatedRange", raw_range or "A1")},
                 )
 
             return ToolResult.fail(f"Unsupported google_sheets action '{act}'.")
@@ -1819,12 +2400,13 @@ class GoogleSheetsTool(JarvisTool):
 class GoogleSlidesTool(JarvisTool):
     spec = ToolSpec(
         name="google_slides",
-        description="Read, create, or add slides to Google Slides presentations.",
+        description="Read, create, or add slides to Google Slides presentations (supports presentation_title/title auto-resolution).",
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam("action", "string", "Google Slides action.", required=True, enum=["read", "create", "add_slide"]),
-            ToolParam("presentation_id", "string", "Presentation ID for read or add_slide."),
-            ToolParam("title", "string", "Presentation title (create) or slide title (add_slide)."),
+            ToolParam("presentation_id", "string", "Presentation ID for read or add_slide (optional if presentation_title/title is given)."),
+            ToolParam("presentation_title", "string", "Optional presentation title to auto-resolve presentation_id for read or add_slide."),
+            ToolParam("title", "string", "Presentation title (create / read lookup) or slide title (add_slide)."),
             ToolParam("body", "string", "Body text for the new slide (add_slide)."),
         ],
     )
@@ -1836,7 +2418,7 @@ class GoogleSlidesTool(JarvisTool):
         act = str(args.get("action") or "").strip().lower()
         try:
             if act == "create":
-                title = str(args.get("title") or "").strip() or "Untitled Presentation"
+                title = str(args.get("title") or args.get("presentation_title") or "").strip() or "Untitled Presentation"
                 res = await self._client.request(
                     "POST", f"{SLIDES_BASE}/presentations", json_body={"title": title}
                 )
@@ -1847,8 +2429,17 @@ class GoogleSlidesTool(JarvisTool):
                 )
 
             pid = str(args.get("presentation_id") or "").strip()
-            if not pid:
-                return ToolResult.fail(f"Missing presentation_id for google_slides {act}.")
+            pres_title_hint = str(args.get("presentation_title") or "").strip()
+            if not pid or " " in pid:
+                lookup = pres_title_hint or (pid if " " in pid else "") or str(args.get("title") or "").strip()
+                if not lookup:
+                    return ToolResult.fail(
+                        f"Missing presentation_id (or presentation_title/title) for google_slides {act}."
+                    )
+                found = await self._client.drive_find_first_by_name_and_mime(lookup, GOOGLE_SLIDE_MIME)
+                if not found or not found.get("id"):
+                    return ToolResult.fail(f"No Google Slides presentation found matching '{lookup}'.")
+                pid = str(found["id"])
 
             if act == "read":
                 pres = await self._client.request("GET", f"{SLIDES_BASE}/presentations/{pid}")
@@ -1866,7 +2457,7 @@ class GoogleSlidesTool(JarvisTool):
                                 if s:
                                     texts.append(s)
                     lines.append(f"- Slide {idx}: {' | '.join(texts) or '(No text)'}")
-                return ToolResult.ok("\n".join(lines)[:4000])
+                return ToolResult.ok("\n".join(lines)[:4000], data={"presentation_id": pid})
 
             if act == "add_slide":
                 slide_title = str(args.get("title") or "").strip()
@@ -1918,8 +2509,8 @@ class GoogleTasksTool(JarvisTool):
     spec = ToolSpec(
         name="google_tasks",
         description=(
-            "List task lists, list tasks, create, complete, or delete Google Tasks. "
-            "Deleting a task requires user confirmation."
+            "List task lists, list tasks, create, complete, or delete Google Tasks "
+            "(supports title auto-resolution for complete_task/delete_task). Deleting a task requires user confirmation."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
@@ -1931,8 +2522,8 @@ class GoogleTasksTool(JarvisTool):
                 enum=["list_lists", "list_tasks", "create_task", "complete_task", "delete_task"],
             ),
             ToolParam("tasklist_id", "string", "Task list ID (default '@default')."),
-            ToolParam("task_id", "string", "Task ID for complete_task or delete_task."),
-            ToolParam("title", "string", "Task title for create_task."),
+            ToolParam("task_id", "string", "Task ID for complete_task or delete_task (optional if title is given)."),
+            ToolParam("title", "string", "Task title (for create_task, or to auto-resolve task_id for complete_task/delete_task)."),
             ToolParam("notes", "string", "Optional task notes for create_task."),
             ToolParam("due", "string", "Optional due date (YYYY-MM-DD or RFC 3339)."),
             ToolParam("show_completed", "boolean", "Include completed tasks in list_tasks (default false)."),
@@ -1946,8 +2537,36 @@ class GoogleTasksTool(JarvisTool):
         act = str(args.get("action") or "").strip().lower()
         if act in self.SENSITIVE_ACTIONS:
             tid = str(args.get("task_id") or "").strip()
-            return True, f"delete Google Task {tid or '(unspecified)'}"
+            title = str(args.get("title") or "").strip()
+            target = tid or (f"'{title}'" if title else "(unspecified)")
+            return True, f"delete Google Task {target}"
         return super().requires_confirmation(args, safety_mode)
+
+    async def _resolve_task_id(self, tl_id: str, args: dict[str, Any], act: str) -> tuple[str, str | None]:
+        tid = str(args.get("task_id") or "").strip()
+        if tid:
+            return tid, None
+        title_hint = str(args.get("title") or "").strip()
+        if not title_hint:
+            return "", f"Missing task_id (or title) for {act}."
+        data = await self._client.request(
+            "GET",
+            f"{TASKS_BASE}/lists/{tl_id}/tasks",
+            params={
+                "showCompleted": "true" if act == "delete_task" else "false",
+                "showHidden": "false",
+                "maxResults": 50,
+            },
+        )
+        items = [t for t in (data.get("items") or []) if isinstance(t, dict) and t.get("id")]
+        low = title_hint.lower()
+        for t in items:
+            if str(t.get("title") or "").strip().lower() == low:
+                return str(t["id"]), None
+        for t in items:
+            if low in str(t.get("title") or "").strip().lower():
+                return str(t["id"]), None
+        return "", f"No Google Task found matching title '{title_hint}'."
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         act = str(args.get("action") or "").strip().lower()
@@ -2003,25 +2622,28 @@ class GoogleTasksTool(JarvisTool):
                 )
 
             if act == "complete_task":
-                tid = str(args.get("task_id") or "").strip()
-                if not tid:
-                    return ToolResult.fail("Missing task_id for complete_task.")
+                tid, err = await self._resolve_task_id(tl_id, args, act)
+                if err or not tid:
+                    return ToolResult.fail(err or "Missing task_id for complete_task.")
                 updated = await self._client.request(
                     "PATCH",
                     f"{TASKS_BASE}/lists/{tl_id}/tasks/{urllib.parse.quote(tid, safe='')}",
                     json_body={"status": "completed"},
                 )
-                return ToolResult.ok(f"Completed Google Task '{updated.get('title', tid)}' (id={tid}).")
+                return ToolResult.ok(
+                    f"Completed Google Task '{updated.get('title', tid)}' (id={tid}).",
+                    data={"task_id": tid},
+                )
 
             if act == "delete_task":
-                tid = str(args.get("task_id") or "").strip()
-                if not tid:
-                    return ToolResult.fail("Missing task_id for delete_task.")
+                tid, err = await self._resolve_task_id(tl_id, args, act)
+                if err or not tid:
+                    return ToolResult.fail(err or "Missing task_id for delete_task.")
                 await self._client.request(
                     "DELETE",
                     f"{TASKS_BASE}/lists/{tl_id}/tasks/{urllib.parse.quote(tid, safe='')}",
                 )
-                return ToolResult.ok(f"Deleted Google Task {tid}.")
+                return ToolResult.ok(f"Deleted Google Task {tid}.", data={"task_id": tid})
 
             return ToolResult.fail(f"Unsupported google_tasks action '{act}'.")
         except GoogleWorkspaceError as exc:
@@ -2264,6 +2886,7 @@ def google_workspace_tools(
     drive_notes_sync: GoogleDriveNotesSync,
     *,
     copy_clipboard_fn: Callable[[str], bool] | None = None,
+    read_clipboard_fn: Callable[[], str] | None = None,
     open_url_fn: Callable[[str], bool] | None = None,
 ) -> list[JarvisTool]:
     """Returns all 9 Google Workspace tools ready to register in ToolRegistry."""
@@ -2271,7 +2894,7 @@ def google_workspace_tools(
         GoogleGmailTool(client),
         GoogleCalendarTool(client),
         GoogleDriveTool(client, drive_notes_sync),
-        GoogleDocsTool(client),
+        GoogleDocsTool(client, read_clipboard_fn=read_clipboard_fn),
         GoogleSheetsTool(client),
         GoogleSlidesTool(client),
         GoogleTasksTool(client),

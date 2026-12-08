@@ -117,6 +117,7 @@ class MainActivity : ComponentActivity() {
                         onSyncGoogleDriveNotes = viewModel::syncGoogleDriveNotesNow,
                         onConnectSpotify = viewModel::connectSpotify,
                         onDisconnectSpotify = viewModel::disconnectSpotify,
+                        onTestAllIntegrations = viewModel::testAllIntegrations,
                         onClearIntegrationsStatus = viewModel::clearIntegrationsStatus,
                         onDeleteProtocol = viewModel::deleteProtocol,
                         onCancelReminder = viewModel::cancelReminder,

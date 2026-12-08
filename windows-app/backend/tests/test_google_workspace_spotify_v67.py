@@ -91,14 +91,14 @@ EXPECTED_V67_GLOBAL_KEYS = (
 )
 
 
-def test_version_670_and_package_json() -> None:
-    assert __version__ == "6.7.0"
-    assert APP_BUILD == 47
-    assert BUILD_NUMBER == 47
+def test_version_671_and_package_json() -> None:
+    assert __version__ == "6.7.1"
+    assert APP_BUILD == 48
+    assert BUILD_NUMBER == 48
 
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.7.0"
+    assert pkg["version"] == "6.7.1"
 
 
 def test_settings_dpapi_secrets_and_global_config_keys(tmp_path: Path) -> None:
@@ -827,3 +827,549 @@ def test_integrations_fastapi_endpoints(tmp_path: Path) -> None:
         r_sync = client.post("/api/integrations/google/sync-notes")
         assert r_sync.status_code == 200
         assert r_sync.json()["ok"] is False
+
+        # 5) POST /api/integrations/test while disconnected returns clean skipped checks
+        r_test = client.post("/api/integrations/test")
+        assert r_test.status_code == 200
+        tb = r_test.json()
+        assert tb["ok"] is False
+        assert "summary" in tb and isinstance(tb["checks"], list) and len(tb["checks"]) == 2
+        assert all(c["status"] == "skipped" for c in tb["checks"])
+
+
+def test_v671_gemini_live_curated_tools_include_all_11_integrations(tmp_path: Path) -> None:
+    from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
+
+    assert MAX_LIVE_TOOLS == 51
+    expected_11 = (
+        "google_docs",
+        "google_drive",
+        "google_gmail",
+        "google_calendar",
+        "google_sheets",
+        "google_slides",
+        "google_tasks",
+        "google_contacts",
+        "google_keep",
+        "spotify_control",
+        "spotify_library",
+    )
+    for tname in expected_11:
+        assert tname in CURATED_LIVE_TOOL_NAMES, f"{tname} missing from CURATED_LIVE_TOOL_NAMES"
+    assert len(CURATED_LIVE_TOOL_NAMES) == 51
+
+    store = SettingsStore(tmp_path / "live11.json")
+    db = JarvisDatabase(tmp_path / "live11.db")
+    app = create_app(settings_store=store, db=db, enable_hardware=False)
+    all_specs = app.state.runtime.registry.specs()
+
+    # Disconnected: filter_active_tool_specs excludes Google/Spotify so Live sends 0 of them
+    dis_live = [sp.name for sp in select_live_tools(filter_active_tool_specs(all_specs, store.current, phone_linked=False))]
+    assert not any(n in dis_live for n in expected_11)
+
+    # Connected: ALL 11 Google Workspace & Spotify tools MUST be exposed to Gemini Live!
+    store.update(
+        {
+            "google_client_id": "gid",
+            "google_refresh_token": "gref",
+            "google_account_email": "live@example.com",
+            "spotify_client_id": "spid",
+            "spotify_refresh_token": "spref",
+        }
+    )
+    conn_live = [sp.name for sp in select_live_tools(filter_active_tool_specs(all_specs, store.current, phone_linked=False))]
+    assert len(conn_live) <= MAX_LIVE_TOOLS
+    for tname in expected_11:
+        assert tname in conn_live, f"{tname} was dropped from Gemini Live tools when connected!"
+
+    # Persona guidance instructs direct google_docs API usage without hunting for app on screen
+    prompt = build_system_prompt(store.current, "CPU 5%", "Not connected.", [], [])
+    assert "google_docs(action='create'|'append'" in prompt
+    assert "NEVER hunt for" in prompt
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_v671_google_docs_sheets_calendar_gmail_slides_tasks_upgrades(tmp_path: Path) -> None:
+    import re
+    from jarvis_win.tools.google_workspace import (
+        GoogleCalendarTool,
+        GoogleDocsTool,
+        GoogleGmailTool,
+        GoogleSheetsTool,
+        GoogleSlidesTool,
+        GoogleTasksTool,
+        _build_calendar_event_times,
+        _build_calendar_time_obj,
+    )
+
+    store = SettingsStore(tmp_path / "g_v671.json")
+    store.update(
+        {
+            "google_client_id": "gid",
+            "google_refresh_token": "gref",
+            "google_account_email": "tester@example.com",
+        }
+    )
+    ctx = ToolContext(settings_store=store, db=None, gemini_factory=lambda: None, phone_hub=None)
+
+    # 1) Timezone-safe Calendar builder + auto-default end (+1h / +1 day)
+    t_naive = _build_calendar_time_obj("2026-06-15T14:30:00")
+    assert "dateTime" in t_naive
+    assert re.search(r"(?:Z|[+-]\d{2}:\d{2})$", t_naive["dateTime"]), f"Missing TZ offset: {t_naive}"
+
+    st_dt, en_dt = _build_calendar_event_times("2026-06-15T14:30:00", None)
+    assert st_dt["dateTime"].startswith("2026-06-15T14:30:00")
+    assert en_dt["dateTime"].startswith("2026-06-15T15:30:00")
+
+    st_day, en_day = _build_calendar_event_times("2026-06-15", None)
+    assert st_day == {"date": "2026-06-15"}
+    assert en_day == {"date": "2026-06-16"}
+
+    calls: list[tuple[str, str, Any]] = []
+    fail_next_doc_batch = False
+
+    def _ws_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_next_doc_batch
+        url = str(request.url)
+        body_obj = None
+        if request.content:
+            try:
+                body_obj = json.loads(request.content.decode("utf-8"))
+            except Exception:
+                body_obj = request.content.decode("utf-8", errors="ignore")
+        calls.append((request.method, url, body_obj))
+
+        if url == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "tok-v671", "expires_in": 3600})
+
+        # Drive search / list
+        if request.method == "GET" and url.startswith("https://www.googleapis.com/drive/v3/files"):
+            q = (urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("q") or [""])[0]
+            if "application/vnd.google-apps.document" in q:
+                if "Missing Doc" in q:
+                    return httpx.Response(200, json={"files": []})
+                return httpx.Response(
+                    200,
+                    json={
+                        "files": [
+                            {"id": "doc_1", "name": "Project Notes", "mimeType": GOOGLE_DOC_MIME, "modifiedTime": "2026-06-01T10:00:00Z"}
+                        ]
+                    },
+                )
+            if "application/vnd.google-apps.spreadsheet" in q:
+                return httpx.Response(
+                    200,
+                    json={"files": [{"id": "sh_de_1", "name": "Budget DE", "mimeType": "application/vnd.google-apps.spreadsheet"}]},
+                )
+            if "application/vnd.google-apps.presentation" in q:
+                return httpx.Response(
+                    200,
+                    json={"files": [{"id": "sl_1", "name": "Pitch Deck", "mimeType": "application/vnd.google-apps.presentation"}]},
+                )
+
+        # Docs API
+        if request.method == "POST" and url == "https://docs.googleapis.com/v1/documents":
+            return httpx.Response(200, json={"documentId": "doc_new_1", "title": (body_obj or {}).get("title", "Untitled")})
+        if request.method == "POST" and ":batchUpdate" in url and "docs.googleapis.com" in url:
+            if fail_next_doc_batch:
+                fail_next_doc_batch = False
+                return httpx.Response(400, json={"error": {"message": "Invalid insertText index"}})
+            return httpx.Response(200, json={"documentId": "doc_1", "replies": [{}]})
+        if request.method == "GET" and url.startswith("https://docs.googleapis.com/v1/documents/doc_1"):
+            return httpx.Response(
+                200,
+                json={
+                    "documentId": "doc_1",
+                    "title": "Project Notes",
+                    "body": {"content": [{"endIndex": 15, "paragraph": {"elements": [{"textRun": {"content": "Existing text\n"}}]}}]},
+                },
+            )
+
+        # Sheets API (German Tabellenblatt1 -> Sheet1! fails 400, locale-agnostic A1 succeeds!)
+        if "sheets.googleapis.com/v4/spreadsheets/sh_de_1/values/" in url:
+            if "Sheet1!" in url:
+                return httpx.Response(400, json={"error": {"message": "Unable to parse range: Sheet1!A1"}})
+            if request.method == "GET":
+                return httpx.Response(200, json={"range": "Tabellenblatt1!A1:B2", "values": [["Item", "Cost"], ["Coffee", "5"]]})
+            if request.method == "POST" and ":append" in url:
+                return httpx.Response(200, json={"updates": {"updatedRange": "Tabellenblatt1!A3:B3"}})
+            if request.method == "PUT":
+                return httpx.Response(200, json={"updatedCells": 2, "updatedRange": "Tabellenblatt1!A1:B1"})
+
+        # Slides API
+        if request.method == "GET" and url.startswith("https://slides.googleapis.com/v1/presentations/sl_1"):
+            return httpx.Response(200, json={"presentationId": "sl_1", "title": "Pitch Deck", "slides": []})
+        if request.method == "POST" and "slides.googleapis.com/v1/presentations/sl_1:batchUpdate" in url:
+            return httpx.Response(200, json={"presentationId": "sl_1", "replies": []})
+
+        # Gmail API
+        if request.method == "GET" and url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/messages?"):
+            return httpx.Response(200, json={"messages": [{"id": "gm_42"}]})
+        if request.method == "GET" and "/messages/gm_42" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "gm_42",
+                    "threadId": "th_42",
+                    "snippet": "Invoice attached",
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "billing@example.com"},
+                            {"name": "Subject", "value": "Invoice #42"},
+                        ]
+                    },
+                },
+            )
+        if request.method == "POST" and "/messages/gm_42/modify" in url:
+            return httpx.Response(200, json={"id": "gm_42"})
+        if request.method == "POST" and "/messages/gm_42/trash" in url:
+            return httpx.Response(200, json={"id": "gm_42"})
+        if request.method == "POST" and "/messages/send" in url:
+            return httpx.Response(200, json={"id": "gm_reply_1", "threadId": "th_42"})
+
+        # Calendar API
+        if request.method == "GET" and "/calendars/primary/events" in url:
+            return httpx.Response(200, json={"items": [{"id": "ev_99", "summary": "Design Review"}]})
+        if request.method == "POST" and "/calendars/primary/events" in url:
+            return httpx.Response(200, json={"id": "ev_new_1", "summary": (body_obj or {}).get("summary")})
+        if request.method == "PATCH" and "/calendars/primary/events/ev_99" in url:
+            return httpx.Response(200, json={"id": "ev_99", "summary": (body_obj or {}).get("summary", "Design Review")})
+        if request.method == "DELETE" and "/calendars/primary/events/ev_99" in url:
+            return httpx.Response(204)
+
+        # Tasks API
+        if request.method == "GET" and "/tasks/v1/lists/@default/tasks" in url:
+            return httpx.Response(200, json={"items": [{"id": "tsk_7", "title": "Buy Milk", "status": "needsAction"}]})
+        if request.method == "PATCH" and "/tasks/v1/lists/@default/tasks/tsk_7" in url:
+            return httpx.Response(200, json={"id": "tsk_7", "title": "Buy Milk", "status": "completed"})
+        if request.method == "DELETE" and "/tasks/v1/lists/@default/tasks/tsk_7" in url:
+            return httpx.Response(204)
+
+        return httpx.Response(404, json={"error": {"message": f"Unhandled {request.method} {url}"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_ws_handler)) as mock_http:
+        gclient = GoogleWorkspaceClient(store, http_client=mock_http)
+        docs = GoogleDocsTool(gclient, read_clipboard_fn=lambda: "Clipboard snippet line\nMore details")
+        sheets = GoogleSheetsTool(gclient)
+        slides = GoogleSlidesTool(gclient)
+        gmail = GoogleGmailTool(gclient)
+        cal = GoogleCalendarTool(gclient)
+        tasks = GoogleTasksTool(gclient)
+
+        # Docs: list, read by title, create checks batchUpdate error, append by title, auto-create on append, clipboard source
+        r_list = await docs.execute({"action": "list"}, ctx)
+        assert r_list.success is True and "Project Notes" in r_list.output
+
+        r_read = await docs.execute({"action": "read", "title": "Project Notes"}, ctx)
+        assert r_read.success is True and "Existing text" in r_read.output
+
+        fail_next_doc_batch = True
+        r_create_fail = await docs.execute({"action": "create", "title": "Bad Batch", "content": "Hello"}, ctx)
+        assert r_create_fail.success is False and "Invalid insertText" in r_create_fail.output
+
+        r_app_existing = await docs.execute({"action": "append", "title": "Project Notes", "content": "New bullet"}, ctx)
+        assert r_app_existing.success is True and "Appended" in r_app_existing.output
+
+        r_app_autocreate = await docs.execute({"action": "append", "title": "Missing Doc", "content": "Brand new text"}, ctx)
+        assert r_app_autocreate.success is True and r_app_autocreate.data and r_app_autocreate.data.get("auto_created") is True
+
+        r_app_clip = await docs.execute({"action": "append", "source": "clipboard"}, ctx)
+        assert r_app_clip.success is True and r_app_clip.data and r_app_clip.data.get("title") == "Clipboard snippet line"
+
+        # Sheets: title auto-resolution + locale-agnostic A1 default range + Sheet1! 400 fallback
+        r_sh_read = await sheets.execute({"action": "read", "title": "Budget DE"}, ctx)
+        assert r_sh_read.success is True and "Coffee" in r_sh_read.output
+
+        r_sh_app = await sheets.execute({"action": "append_row", "title": "Budget DE", "values_json": '["Tea", 3]'}, ctx)
+        assert r_sh_app.success is True
+        assert any("/values/A1:append" in u for m, u, _ in calls if m == "POST")
+
+        r_sh_upd = await sheets.execute({"action": "update_range", "title": "Budget DE", "values_json": '[["A","B"]]'}, ctx)
+        assert r_sh_upd.success is True
+        assert any(u.endswith("/values/A1?valueInputOption=USER_ENTERED") for m, u, _ in calls if m == "PUT")
+
+        r_sh_de_fb = await sheets.execute(
+            {"action": "append_row", "spreadsheet_id": "sh_de_1", "range": "Sheet1!A1", "values_json": '["Cake", 4]'},
+            ctx,
+        )
+        assert r_sh_de_fb.success is True
+
+        # Slides: presentation_title auto-resolution on read & add_slide
+        r_sl_read = await slides.execute({"action": "read", "presentation_title": "Pitch Deck"}, ctx)
+        assert r_sl_read.success is True and "Pitch Deck" in r_sl_read.output
+        r_sl_add = await slides.execute(
+            {"action": "add_slide", "presentation_title": "Pitch Deck", "title": "Q4 Plan", "body": "Ship v6.7.1"}, ctx
+        )
+        assert r_sl_add.success is True and r_sl_add.data and r_sl_add.data.get("presentation_id") == "sl_1"
+
+        # Gmail: auto-resolve message_id from query on read, reply, mark_read, archive, trash
+        for act_args in (
+            {"action": "read", "query": "invoice"},
+            {"action": "reply", "query": "invoice", "body": "Paid!"},
+            {"action": "mark_read", "query": "invoice"},
+            {"action": "archive", "query": "invoice"},
+            {"action": "trash", "query": "invoice"},
+        ):
+            r_gm = await gmail.execute(act_args, ctx)
+            assert r_gm.success is True, f"Gmail {act_args} failed: {r_gm.output}"
+
+        # Calendar: create_event with naive time & no end, plus update_event/delete_event by query/summary
+        r_cal_cr = await cal.execute({"action": "create_event", "summary": "Sync", "start": "2026-06-20T09:00:00"}, ctx)
+        assert r_cal_cr.success is True
+        r_cal_up = await cal.execute({"action": "update_event", "query": "Design Review", "location": "Room 2"}, ctx)
+        assert r_cal_up.success is True and r_cal_up.data and r_cal_up.data.get("event_id") == "ev_99"
+        r_cal_del = await cal.execute({"action": "delete_event", "summary": "Design Review"}, ctx)
+        assert r_cal_del.success is True and r_cal_del.data and r_cal_del.data.get("event_id") == "ev_99"
+
+        # Tasks: complete_task & delete_task by title
+        r_tk_done = await tasks.execute({"action": "complete_task", "title": "Buy Milk"}, ctx)
+        assert r_tk_done.success is True and r_tk_done.data and r_tk_done.data.get("task_id") == "tsk_7"
+        r_tk_del = await tasks.execute({"action": "delete_task", "title": "Buy Milk"}, ctx)
+        assert r_tk_del.success is True and r_tk_del.data and r_tk_del.data.get("task_id") == "tsk_7"
+
+
+@pytest.mark.asyncio
+async def test_v671_spotify_2026_endpoints_fallbacks_and_name_resolution(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / "sp_2026.json")
+    store.update(
+        {
+            "spotify_client_id": "sp-cid-2026",
+            "spotify_refresh_token": "sp-ref-2026",
+            "spotify_account_name": "DevModeUser",
+            "spotify_product_tier": "",
+        }
+    )
+    ctx = ToolContext(settings_store=store, db=None, gemini_factory=lambda: None, phone_hub=None)
+
+    seen_calls: list[tuple[str, str]] = []
+    use_legacy_fallback = False
+
+    def _sp2026_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_calls.append((request.method, url))
+        if url == "https://accounts.spotify.com/api/token":
+            return httpx.Response(200, json={"access_token": "sp-tok-2026", "expires_in": 3600})
+        if request.method == "GET" and url == "https://api.spotify.com/v1/me":
+            return httpx.Response(200, json={"id": "user42", "display_name": "DevModeUser"})
+        if request.method == "GET" and url.startswith("https://api.spotify.com/v1/me/playlists"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "pl_2026",
+                            "name": "Coding Flow",
+                            "uri": "spotify:playlist:pl_2026",
+                            "items": {"total": 17},
+                        }
+                    ]
+                },
+            )
+        # create_playlist: POST /v1/me/playlists primary vs POST /v1/users/{id}/playlists fallback
+        if request.method == "POST" and url == "https://api.spotify.com/v1/me/playlists":
+            if use_legacy_fallback:
+                return httpx.Response(404, json={"error": {"status": 404, "message": "Not Found"}})
+            return httpx.Response(201, json={"id": "pl_created_new", "name": "Late Night", "uri": "spotify:playlist:pl_created_new"})
+        if request.method == "POST" and url == "https://api.spotify.com/v1/users/user42/playlists":
+            return httpx.Response(201, json={"id": "pl_created_legacy", "name": "Late Night Legacy", "uri": "spotify:playlist:pl_created_legacy"})
+
+        # get_playlist_tracks: GET /playlists/{id}/items primary vs /tracks fallback
+        if request.method == "GET" and "/playlists/pl_2026/items" in url:
+            if use_legacy_fallback:
+                return httpx.Response(404, json={"error": {"status": 404, "message": "Not Found"}})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "item": {
+                                "id": "t1",
+                                "name": "Veridis Quo",
+                                "uri": "spotify:track:t1",
+                                "duration_ms": 344000,
+                                "artists": [{"name": "Daft Punk"}],
+                            }
+                        }
+                    ]
+                },
+            )
+        if request.method == "GET" and "/playlists/pl_2026/tracks" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "track": {
+                                "id": "t2",
+                                "name": "Voyager",
+                                "uri": "spotify:track:t2",
+                                "duration_ms": 227000,
+                                "artists": [{"name": "Daft Punk"}],
+                            }
+                        }
+                    ]
+                },
+            )
+
+        # add_tracks_to_playlist: POST /playlists/{id}/items primary vs /tracks fallback
+        if request.method == "POST" and "/playlists/pl_2026/items" in url:
+            if use_legacy_fallback:
+                return httpx.Response(405, json={"error": {"status": 405, "message": "Method Not Allowed"}})
+            return httpx.Response(201, json={"snapshot_id": "snap_2026"})
+        if request.method == "POST" and "/playlists/pl_2026/tracks" in url:
+            return httpx.Response(201, json={"snapshot_id": "snap_legacy"})
+
+        # save_tracks: PUT /me/library?uris=spotify:track:... primary vs PUT /me/tracks fallback
+        if request.method == "PUT" and url.startswith("https://api.spotify.com/v1/me/library"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            assert qs["uris"] == ["spotify:track:trk77"]
+            if use_legacy_fallback:
+                return httpx.Response(404, json={"error": {"status": 404, "message": "Not Found"}})
+            return httpx.Response(200)
+        if request.method == "PUT" and url.startswith("https://api.spotify.com/v1/me/tracks"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            assert qs["ids"] == ["trk77"]
+            return httpx.Response(200)
+
+        return httpx.Response(404, json={"error": {"status": 404, "message": f"Unhandled {request.method} {url}"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_sp2026_handler)) as mock_http:
+        sp = SpotifyClient(store, http_client=mock_http)
+        lib = SpotifyLibraryTool(sp)
+
+        # 1) 2026 Dev Mode primary endpoints + `items.total` + `name` playlist resolution
+        r_pls = await lib.execute({"action": "playlists"}, ctx)
+        assert r_pls.success is True and "(17 tracks)" in r_pls.output
+
+        r_cr = await lib.execute({"action": "create_playlist", "name": "Late Night"}, ctx)
+        assert r_cr.success is True and r_cr.data and r_cr.data.get("playlist_id") == "pl_created_new"
+
+        r_pt = await lib.execute({"action": "playlist_tracks", "name": "Coding Flow"}, ctx)
+        assert r_pt.success is True and "Veridis Quo" in r_pt.output
+
+        r_add = await lib.execute({"action": "add_to_playlist", "name": "Coding Flow", "track_uri": "trk77"}, ctx)
+        assert r_add.success is True and "Coding Flow" in r_add.output
+
+        r_save = await lib.execute({"action": "save_track", "track_uri": "trk77"}, ctx)
+        assert r_save.success is True
+
+        # 2) Automatic fallback on 404/405 to legacy endpoints
+        use_legacy_fallback = True
+        r_cr2 = await lib.execute({"action": "create_playlist", "name": "Late Night Legacy"}, ctx)
+        assert r_cr2.success is True and r_cr2.data and r_cr2.data.get("playlist_id") == "pl_created_legacy"
+
+        r_pt2 = await lib.execute({"action": "playlist_tracks", "name": "Coding Flow"}, ctx)
+        assert r_pt2.success is True and "Voyager" in r_pt2.output
+
+        r_add2 = await lib.execute({"action": "add_to_playlist", "name": "Coding Flow", "track_uri": "trk77"}, ctx)
+        assert r_add2.success is True
+
+        r_save2 = await lib.execute({"action": "save_track", "track_uri": "trk77"}, ctx)
+        assert r_save2.success is True
+
+
+@pytest.mark.asyncio
+async def test_v671_health_checks_and_integrations_test_endpoint(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / "hc.json")
+    store.update(
+        {
+            "google_client_id": "gid",
+            "google_refresh_token": "gref",
+            "google_account_email": "hc@example.com",
+            "spotify_client_id": "spid",
+            "spotify_refresh_token": "spref",
+            "spotify_account_name": "HCUser",
+        }
+    )
+
+    def _hc_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "g-acc-hc", "expires_in": 3600})
+        if url == "https://gmail.googleapis.com/gmail/v1/users/me/profile":
+            return httpx.Response(200, json={"emailAddress": "hc@example.com", "messagesTotal": 12})
+        if url.startswith("https://www.googleapis.com/calendar/v3/users/me/calendarList"):
+            return httpx.Response(200, json={"items": [{"id": "primary"}]})
+        if url.startswith("https://www.googleapis.com/drive/v3/files"):
+            q = (urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("q") or [""])[0]
+            if "document" in q:
+                return httpx.Response(200, json={"files": [{"id": "doc_hc_1", "name": "Welcome Doc"}]})
+            return httpx.Response(200, json={"files": []})
+        if url.startswith("https://docs.googleapis.com/v1/documents/doc_hc_1"):
+            return httpx.Response(200, json={"documentId": "doc_hc_1", "title": "Welcome Doc"})
+        # Sheets returns 404 on dummy probe -> proves Sheets API is enabled!
+        if url.startswith("https://sheets.googleapis.com/v4/spreadsheets/jarvis_health_probe"):
+            return httpx.Response(404, json={"error": {"message": "Requested entity was not found."}})
+        # Slides returns 403 SERVICE_DISABLED -> proves disabled API detection!
+        if url.startswith("https://slides.googleapis.com/v1/presentations/jarvis_health_probe"):
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "message": "Google Slides API has not been used in project before or it is disabled.",
+                        "details": [{"reason": "SERVICE_DISABLED"}],
+                    }
+                },
+            )
+        if url.startswith("https://tasks.googleapis.com/tasks/v1/users/@me/lists"):
+            return httpx.Response(200, json={"items": [{"id": "@default"}]})
+        if url.startswith("https://people.googleapis.com/v1/people/me/connections"):
+            return httpx.Response(200, json={"connections": []})
+
+        # Spotify endpoints
+        if url == "https://accounts.spotify.com/api/token":
+            return httpx.Response(200, json={"access_token": "sp-acc-hc", "expires_in": 3600})
+        if url == "https://api.spotify.com/v1/me":
+            return httpx.Response(200, json={"id": "u1", "display_name": "HCUser"})
+        if url == "https://api.spotify.com/v1/me/player":
+            return httpx.Response(204)
+        if url == "https://api.spotify.com/v1/me/player/devices":
+            return httpx.Response(200, json={"devices": [{"id": "d1", "name": "Desktop"}]})
+        if url.startswith("https://api.spotify.com/v1/me/playlists"):
+            return httpx.Response(200, json={"items": []})
+        if url.startswith("https://api.spotify.com/v1/search"):
+            return httpx.Response(200, json={"tracks": {"items": [{"name": "One More Time"}]}})
+
+        return httpx.Response(404, json={"error": {"message": f"Unhandled {url}"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_hc_handler)) as mock_http:
+        gclient = GoogleWorkspaceClient(store, http_client=mock_http)
+        sclient = SpotifyClient(store, http_client=mock_http)
+
+        g_rep = await gclient.run_full_health_check()
+        assert g_rep["connected"] is True
+        g_by_key = {c["key"]: c for c in g_rep["checks"]}
+        assert g_by_key["google_oauth"]["ok"] is True
+        assert g_by_key["google_gmail"]["ok"] is True
+        assert g_by_key["google_calendar"]["ok"] is True
+        assert g_by_key["google_drive"]["ok"] is True
+        assert g_by_key["google_docs"]["ok"] is True
+        assert g_by_key["google_sheets"]["ok"] is True  # 404 probe == API enabled!
+        assert g_by_key["google_slides"]["ok"] is False  # 403 SERVICE_DISABLED caught!
+        assert g_by_key["google_tasks"]["ok"] is True
+        assert g_by_key["google_contacts"]["ok"] is True
+        # Ensure tokens never leak into health check output
+        raw_g = json.dumps(g_rep)
+        assert "g-acc-hc" not in raw_g and "gref" not in raw_g
+
+        sp_rep = await sclient.run_full_health_check()
+        assert sp_rep["connected"] is True and sp_rep["ok"] is True
+        assert len(sp_rep["checks"]) == 6
+        raw_sp = json.dumps(sp_rep)
+        assert "sp-acc-hc" not in raw_sp and "spref" not in raw_sp
+
+        # Test POST /api/integrations/test FastAPI endpoint wired to mocked clients
+        db = JarvisDatabase(tmp_path / "hc.db")
+        app = create_app(settings_store=store, db=db, enable_hardware=False)
+        app.state.runtime.google_client = gclient
+        app.state.runtime.spotify_client = sclient
+
+        with TestClient(app) as client:
+            r = client.post("/api/integrations/test")
+            assert r.status_code == 200
+            body = r.json()
+            assert body["ok"] is False  # because Slides returned 403 SERVICE_DISABLED
+            assert "14/15 live checks passed" in body["summary"]
+            assert len(body["checks"]) == 15
+        db.close()

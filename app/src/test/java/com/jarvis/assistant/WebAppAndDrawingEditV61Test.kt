@@ -497,7 +497,7 @@ class WebAppAndDrawingEditV61Test {
             ToolSpec("open_web_app_window", "Open web app"),
             ToolSpec("control_web_app_window", "Control web app"),
             ToolSpec("modify_drawing", "Modify drawing")
-        ) + (1..44).map { ToolSpec("filler_$it", "Filler $it") }
+        ) + (1..55).map { ToolSpec("filler_$it", "Filler $it") }
         val selected = GeminiLiveClient.selectLiveTools(specs).map { it.name }
         assertEquals(GeminiLiveClient.MAX_LIVE_TOOLS, selected.size)
         assertTrue("open_web_app_window" in selected)
@@ -532,8 +532,8 @@ class WebAppAndDrawingEditV61Test {
         assertTrue(a11ySrc.contains("webAppWindowManager?.detachWindowHost("))
         assertTrue(regSrc.contains("OpenWebAppWindowTool("))
         assertTrue(regSrc.contains("ControlWebAppWindowTool("))
-        assertTrue(gradleSrc.contains("\"6.7.0\""))
-        assertTrue(gradleSrc.contains("?: 47"))
+        assertTrue(gradleSrc.contains("\"6.7.1\""))
+        assertTrue(gradleSrc.contains("?: 48"))
     }
 
     private fun newJvmImageCanvasManager(): ImageCanvasManager = ImageCanvasManager(

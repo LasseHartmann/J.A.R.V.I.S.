@@ -488,9 +488,10 @@ struct SettingsSheetView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // 5. Google Workspace (Free) & Spotify (PKCE · Mesh Synced)
+                // 5. Google Workspace (Free), Spotify (PKCE · Mesh Synced) & Live Diagnostics
                 googleWorkspaceSection
                 spotifySection
+                integrationsHealthSection
 
                 // 6. Smart Home & Alexa (100% Standalone + Mesh Synced)
                 Section("Home Assistant & Amazon Alexa") {
@@ -659,7 +660,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.7.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.7.1"
     }
 
     private var googleWorkspaceSection: some View {
@@ -795,6 +796,7 @@ struct SettingsSheetView: View {
         let isPremium = tier == "premium"
         let hasClientId = !orchestrator.settings.spotifyClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let spotifyGreen = Color(red: 0.11, green: 0.73, blue: 0.33)
+        let spotifyBadgeColor = (isPremium || tier.isEmpty) ? spotifyGreen : accent
 
         return Section {
             HStack(spacing: 10) {
@@ -815,10 +817,10 @@ struct SettingsSheetView: View {
                 if isConnected {
                     Text(tier.isEmpty ? "Connected" : (isPremium ? "Premium" : "Free"))
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isPremium ? spotifyGreen : accent)
+                        .foregroundStyle(spotifyBadgeColor)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background((isPremium ? spotifyGreen : accent).opacity(0.16), in: Capsule())
+                        .background(spotifyBadgeColor.opacity(0.16), in: Capsule())
                 } else {
                     Text("PKCE")
                         .font(.caption2.weight(.semibold))
@@ -874,6 +876,51 @@ struct SettingsSheetView: View {
             }
         } header: {
             Text("Spotify")
+        }
+    }
+
+    private var integrationsHealthSection: some View {
+        let anyConnected = orchestrator.registry.isGoogleWorkspaceConnected || orchestrator.registry.isSpotifyConnected
+        return Section("Connection Diagnostics") {
+            Button {
+                Task { @MainActor in
+                    await orchestrator.testAllIntegrations()
+                }
+            } label: {
+                HStack {
+                    Label("Test All Connections", systemImage: "checkmark.shield")
+                        .foregroundStyle(anyConnected ? accent : Color.secondary)
+                        .fontWeight(.medium)
+                    Spacer()
+                    if orchestrator.isTestingIntegrations {
+                        ProgressView()
+                            .tint(accent)
+                    } else if !orchestrator.integrationHealthSummary.isEmpty {
+                        Text(orchestrator.integrationHealthSummary)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(!anyConnected || orchestrator.isTestingIntegrations)
+
+            ForEach(orchestrator.integrationHealthChecks) { check in
+                HStack(spacing: 10) {
+                    Image(systemName: check.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(check.ok ? Color.green : Color.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(check.service)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(check.detail)
+                            .font(.caption2)
+                            .foregroundStyle(check.ok ? Color.secondary : Color.orange)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 1)
+            }
         }
     }
 
@@ -1424,11 +1471,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.7.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.7.1"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "47"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "48"
     }
 
     private var costCurrencyBinding: Binding<CostCurrency> {

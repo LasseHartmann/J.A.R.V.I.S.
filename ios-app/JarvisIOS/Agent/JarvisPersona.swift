@@ -174,7 +174,7 @@ enum JarvisPersona {
             let keepHint = settings.googleWorkspaceEnterpriseKeep
                 ? "google_keep supports both 1-tap export_note and direct Workspace Enterprise Keep API (list/get/create/delete)."
                 : "On personal accounts, google_keep(action='export_note') copies any note and opens Google Keep, while google_drive(action='sync_notes') syncs all Smart Notes bidirectionally with the 'J.A.R.V.I.S. Notes' folder."
-            lines.append("14. Google Workspace Connected\(acctSuffix): Use google_gmail (list/search/read/send/reply/draft/mark_read/archive/trash), google_calendar (list_events/create_event/update_event/delete_event/list_calendars/freebusy), google_drive (list/search/read_text/create_file/create_folder/trash_file/sync_notes), google_docs, google_sheets, google_slides, google_tasks, google_contacts, and google_keep. \(keepHint)")
+            lines.append("14. Google Workspace Connected\(acctSuffix): Use google_gmail (list/search/read/send/reply/draft/mark_read/archive/trash), google_calendar (list_events/create_event/update_event/delete_event/list_calendars/freebusy), google_drive (list/search/read_text/create_file/create_folder/trash_file/sync_notes), google_docs (list/read/create/append/replace_text — ALWAYS call google_docs directly via API; NEVER look for or open the Google Docs app on screen), google_sheets, google_slides, google_tasks, google_contacts, and google_keep. Natural title/query auto-resolution is built in across all Google tools: pass 'title', 'presentation_title', or 'query' directly without needing an ID first (google_docs append with a title finds or auto-creates the doc, and supports source='clipboard'). \(keepHint)")
         }
 
         if spotifyConnected {
@@ -182,9 +182,9 @@ enum JarvisPersona {
             let spTier = settings.spotifyProductTier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let tierNote = spTier == "free"
                 ? " (Free tier: spotify_library works fully; spotify_control opens Spotify directly when Premium is required for remote playback)"
-                : (spTier.isEmpty ? "" : " (\(spTier.capitalized))")
+                : (spTier.isEmpty ? " (Connected)" : " (\(spTier.capitalized))")
             let spLabel = spName.isEmpty ? "" : " [\(spName)]"
-            lines.append("15. Spotify Connected\(spLabel)\(tierNote): Prefer spotify_control (now_playing/play/pause/next/previous/seek/volume/shuffle/repeat/queue/devices/transfer) and spotify_library (search/playlists/playlist_tracks/create_playlist/add_to_playlist/liked_songs/save_track/remove_track/recent/top_tracks/top_artists/profile) over generic play_music whenever \(title) asks for Spotify playback, Spotify Connect device switching, playlists, or Liked Songs.")
+            lines.append("15. Spotify Connected\(spLabel)\(tierNote): Prefer spotify_control (now_playing/play/pause/next/previous/seek/volume/shuffle/repeat/queue/devices/transfer) and spotify_library (search/playlists/playlist_tracks/create_playlist/add_to_playlist/liked_songs/save_track/remove_track/recent/top_tracks/top_artists/profile — supports natural playlist_name/name lookup without needing playlist_id) over generic play_music whenever \(title) asks for Spotify playback, Spotify Connect device switching, playlists, or Liked Songs.")
         }
 
         if !recentCrossDeviceTurns.isEmpty {
