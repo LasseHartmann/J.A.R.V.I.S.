@@ -492,10 +492,10 @@ class FastStreamingDrawingV63Test {
         assertTrue(engineSrc.contains("fun overlayCalibrationGridOnBitmap("))
         assertTrue(engineSrc.contains("fun encodeVisionJpegWithGrid("))
 
-        // Version bump 6.7.1 / build 48 in app/build.gradle.kts
+        // Version bump 6.8.0 / build 49 in app/build.gradle.kts
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.7.1\""))
-        assertTrue(gradleSrc.contains("?: 48"))
+        assertTrue(gradleSrc.contains("\"6.8.0\""))
+        assertTrue(gradleSrc.contains("?: 49"))
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 3_000L, condition: () -> Boolean) {

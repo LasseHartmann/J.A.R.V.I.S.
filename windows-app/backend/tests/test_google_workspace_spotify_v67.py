@@ -92,13 +92,13 @@ EXPECTED_V67_GLOBAL_KEYS = (
 
 
 def test_version_671_and_package_json() -> None:
-    assert __version__ == "6.7.1"
+    assert __version__ == "6.8.0"
     assert APP_BUILD == 48
     assert BUILD_NUMBER == 48
 
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.7.1"
+    assert pkg["version"] == "6.8.0"
 
 
 def test_settings_dpapi_secrets_and_global_config_keys(tmp_path: Path) -> None:
@@ -840,7 +840,7 @@ def test_integrations_fastapi_endpoints(tmp_path: Path) -> None:
 def test_v671_gemini_live_curated_tools_include_all_11_integrations(tmp_path: Path) -> None:
     from jarvis_win.audio.gemini_live import CURATED_LIVE_TOOL_NAMES, MAX_LIVE_TOOLS, select_live_tools
 
-    assert MAX_LIVE_TOOLS == 51
+    assert MAX_LIVE_TOOLS == 56
     expected_11 = (
         "google_docs",
         "google_drive",
@@ -856,7 +856,7 @@ def test_v671_gemini_live_curated_tools_include_all_11_integrations(tmp_path: Pa
     )
     for tname in expected_11:
         assert tname in CURATED_LIVE_TOOL_NAMES, f"{tname} missing from CURATED_LIVE_TOOL_NAMES"
-    assert len(CURATED_LIVE_TOOL_NAMES) == 51
+    assert len(CURATED_LIVE_TOOL_NAMES) == 56
 
     store = SettingsStore(tmp_path / "live11.json")
     db = JarvisDatabase(tmp_path / "live11.db")

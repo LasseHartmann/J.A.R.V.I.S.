@@ -69,11 +69,10 @@ struct ImageCanvasWindowView: View {
     @State private var pendingTextAnchor01: CGPoint? = nil
     @State private var pendingTextInput: String = ""
 
-    // Zoom & Pan (1x..4x) + Before/After Original Compare
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var pinchZoomStart: CGFloat = 1.0
-    @State private var panOffset: CGSize = .zero
-    @State private var panStartOffset: CGSize = .zero
+    // Viewport gesture baselines (state lives in ImageCanvasStore for programmatic + user sync)
+    @State private var pinchZoomStart: Double? = nil
+    @State private var rotationStartDegrees: Double? = nil
+    @State private var panStartOffset: CGSize? = nil
     @State private var isComparingOriginal: Bool = false
 
     // Floating window frame drag & resize
@@ -136,6 +135,13 @@ struct ImageCanvasWindowView: View {
         }
     }
 
+    private var hasViewportTransform: Bool {
+        store.viewportZoomScale > 1.01
+            || abs(store.viewportPanX) > 1.0
+            || abs(store.viewportPanY) > 1.0
+            || abs(store.viewportRotationDegrees) > 0.5
+    }
+
     private func resetInteractiveState() {
         activeStrokePoints = []
         dragShapeStart01 = nil
@@ -144,8 +150,10 @@ struct ImageCanvasWindowView: View {
         lastSelectDragPt01 = nil
         pendingTextAnchor01 = nil
         pendingTextInput = ""
-        zoomScale = 1.0
-        panOffset = .zero
+        pinchZoomStart = nil
+        rotationStartDegrees = nil
+        panStartOffset = nil
+        _ = store.resetViewport()
         isComparingOriginal = false
     }
 
@@ -438,8 +446,13 @@ struct ImageCanvasWindowView: View {
                     .interpolation(.high)
                     .frame(width: baseFitted.width, height: baseFitted.height)
                     .position(x: baseFitted.midX, y: baseFitted.midY)
-                    .scaleEffect(zoomScale, anchor: .center)
-                    .offset(panOffset)
+                    .scaleEffect(CGFloat(store.viewportZoomScale), anchor: .center)
+                    .rotationEffect(.degrees(store.viewportRotationDegrees), anchor: .center)
+                    .offset(x: CGFloat(store.viewportPanX), y: CGFloat(store.viewportPanY))
+                    .animation(.easeOut(duration: 0.16), value: store.viewportZoomScale)
+                    .animation(.easeOut(duration: 0.16), value: store.viewportRotationDegrees)
+                    .animation(.easeOut(duration: 0.14), value: store.viewportPanX)
+                    .animation(.easeOut(duration: 0.14), value: store.viewportPanY)
                     .id("\(session.imageRevision)_\(isComparingOriginal ? 1 : 0)")
 
                 // Selected vector layer dashed bounding highlight
@@ -467,7 +480,7 @@ struct ImageCanvasWindowView: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(canvasInteractiveGesture(fittedRect: transformedFitted))
-                } else if zoomScale > 1.01 {
+                } else if hasViewportTransform {
                     Color.clear
                         .contentShape(Rectangle())
                         .gesture(panZoomGesture())
@@ -495,14 +508,19 @@ struct ImageCanvasWindowView: View {
                                 .background(accent, in: Capsule())
                         }
                         Spacer(minLength: 0)
-                        if zoomScale > 1.01 {
+                        if hasViewportTransform {
                             Button {
                                 withAnimation(.easeOut(duration: 0.18)) {
-                                    zoomScale = 1.0
-                                    panOffset = .zero
+                                    pinchZoomStart = nil
+                                    rotationStartDegrees = nil
+                                    panStartOffset = nil
+                                    _ = store.resetViewport()
                                 }
                             } label: {
-                                Text(String(format: "%.1f× · Reset", Double(zoomScale)))
+                                let pillLabel: String = abs(store.viewportRotationDegrees) > 0.5
+                                    ? String(format: "%.1f× · %.0f° · Reset", store.viewportZoomScale, store.viewportRotationDegrees)
+                                    : String(format: "%.1f× · Reset", store.viewportZoomScale)
+                                Text(pillLabel)
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 8)
@@ -511,7 +529,7 @@ struct ImageCanvasWindowView: View {
                                     .overlay(Capsule().stroke(accent.opacity(0.60), lineWidth: 0.9))
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Reset canvas zoom")
+                            .accessibilityLabel("Reset canvas viewport")
                         }
                     }
                     .padding(7)
@@ -578,7 +596,7 @@ struct ImageCanvasWindowView: View {
             }
             .clipped()
             .contentShape(Rectangle())
-            .simultaneousGesture(canvasPinchZoomGesture())
+            .simultaneousGesture(canvasPinchZoomGesture().simultaneously(with: canvasRotationGesture()))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -691,25 +709,24 @@ struct ImageCanvasWindowView: View {
                 // Zoom Out / Zoom In
                 Button {
                     withAnimation(.easeOut(duration: 0.14)) {
-                        zoomScale = max(1.0, zoomScale - 0.5)
-                        if zoomScale <= 1.01 { panOffset = .zero }
+                        store.setViewportZoom(store.viewportZoomScale - 0.5)
                     }
                 } label: {
-                    toolbarIconChip(systemName: "minus.magnifyingglass", disabled: zoomScale <= 1.01)
+                    toolbarIconChip(systemName: "minus.magnifyingglass", disabled: store.viewportZoomScale <= 1.01)
                 }
                 .buttonStyle(.plain)
-                .disabled(zoomScale <= 1.01)
+                .disabled(store.viewportZoomScale <= 1.01)
                 .accessibilityLabel("Zoom out")
 
                 Button {
                     withAnimation(.easeOut(duration: 0.14)) {
-                        zoomScale = min(4.0, zoomScale + 0.5)
+                        store.setViewportZoom(store.viewportZoomScale + 0.5)
                     }
                 } label: {
-                    toolbarIconChip(systemName: "plus.magnifyingglass", disabled: zoomScale >= 3.99)
+                    toolbarIconChip(systemName: "plus.magnifyingglass", disabled: store.viewportZoomScale >= ImageCanvasStore.maxViewportZoom - 0.01)
                 }
                 .buttonStyle(.plain)
-                .disabled(zoomScale >= 3.99)
+                .disabled(store.viewportZoomScale >= ImageCanvasStore.maxViewportZoom - 0.01)
                 .accessibilityLabel("Zoom in")
 
                 // Quick Filters Menu
@@ -980,27 +997,45 @@ struct ImageCanvasWindowView: View {
     private func canvasPinchZoomGesture() -> some Gesture {
         MagnificationGesture()
             .onChanged { scale in
-                let next = max(1.0, min(4.0, pinchZoomStart * scale))
-                zoomScale = next
-                if next <= 1.01 {
-                    panOffset = .zero
+                let base = pinchZoomStart ?? store.viewportZoomScale
+                if pinchZoomStart == nil {
+                    pinchZoomStart = base
                 }
+                store.setViewportZoom(base * Double(scale))
             }
             .onEnded { _ in
-                pinchZoomStart = zoomScale
+                pinchZoomStart = nil
+            }
+    }
+
+    private func canvasRotationGesture() -> some Gesture {
+        RotationGesture()
+            .onChanged { angle in
+                let base = rotationStartDegrees ?? store.viewportRotationDegrees
+                if rotationStartDegrees == nil {
+                    rotationStartDegrees = base
+                }
+                store.setViewportRotation(base + angle.degrees)
+            }
+            .onEnded { _ in
+                rotationStartDegrees = nil
             }
     }
 
     private func panZoomGesture() -> some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: .local)
             .onChanged { value in
-                panOffset = CGSize(
-                    width: panStartOffset.width + value.translation.width,
-                    height: panStartOffset.height + value.translation.height
+                let base = panStartOffset ?? CGSize(width: store.viewportPanX, height: store.viewportPanY)
+                if panStartOffset == nil {
+                    panStartOffset = base
+                }
+                store.setViewportPan(
+                    x: Double(base.width + value.translation.width),
+                    y: Double(base.height + value.translation.height)
                 )
             }
             .onEnded { _ in
-                panStartOffset = panOffset
+                panStartOffset = nil
             }
     }
 
@@ -1168,10 +1203,11 @@ struct ImageCanvasWindowView: View {
     private func transformedImageRect(baseRect: CGRect, containerSize: CGSize) -> CGRect {
         let cx = containerSize.width * 0.5
         let cy = containerSize.height * 0.5
-        let newW = baseRect.width * zoomScale
-        let newH = baseRect.height * zoomScale
-        let newMidX = cx + (baseRect.midX - cx) * zoomScale + panOffset.width
-        let newMidY = cy + (baseRect.midY - cy) * zoomScale + panOffset.height
+        let scale = CGFloat(store.viewportZoomScale)
+        let newW = baseRect.width * scale
+        let newH = baseRect.height * scale
+        let newMidX = cx + (baseRect.midX - cx) * scale + CGFloat(store.viewportPanX)
+        let newMidY = cy + (baseRect.midY - cy) * scale + CGFloat(store.viewportPanY)
         return CGRect(
             x: newMidX - newW * 0.5,
             y: newMidY - newH * 0.5,

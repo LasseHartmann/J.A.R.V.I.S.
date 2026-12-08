@@ -549,8 +549,8 @@ class DrawingStudioV6Test {
 
         assertTrue(regSrc.contains("ModifyDrawingTool("))
         assertTrue(appSrc.contains("visualOverlayManager.onPromoteToWindowRequested"))
-        assertTrue(gradleSrc.contains("\"6.7.1\""))
-        assertTrue(gradleSrc.contains("?: 48"))
+        assertTrue(gradleSrc.contains("\"6.8.0\""))
+        assertTrue(gradleSrc.contains("?: 49"))
     }
 
     private fun newJvmImageCanvasManager(): ImageCanvasManager = ImageCanvasManager(

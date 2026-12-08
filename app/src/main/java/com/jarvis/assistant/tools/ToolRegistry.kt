@@ -126,6 +126,8 @@ class ToolRegistry(
             TapCoordinatesTool(prepareScreenForPilot),
             TypeTextTool(prepareScreenForPilot),
             ScrollScreenTool(prepareScreenForPilot),
+            DragAndDropTool(settingsProvider, prepareScreenForPilot),
+            TouchGestureTool(settingsProvider, prepareScreenForPilot),
             GlobalActionTool(prepareScreenForPilot),
             WaitBrieflyTool(),
             // Communications & Notifications

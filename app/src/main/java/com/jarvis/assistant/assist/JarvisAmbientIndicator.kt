@@ -131,6 +131,8 @@ object AmbientPillStateResolver {
             lower.contains("tap_element") || lower.contains("tap_coordinates") -> "Tapping"
             lower.contains("type_text") -> "Typing"
             lower.contains("scroll_screen") -> "Scrolling"
+            lower.contains("drag_and_drop") -> "Dragging"
+            lower.contains("touch_gesture") -> "Gesturing"
             lower.contains("read_screen") -> "Reading screen"
             lower.contains("global_action") -> "Navigating"
             lower.contains("navigate_to") -> "Starting Maps"

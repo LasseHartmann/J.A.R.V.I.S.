@@ -45,7 +45,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         "gemini-2.5-flash-native-audio-preview-09-2025"
     ]
 
-    /// Curated core + mesh + Tier 2 `deep_think_specialist` + Google Workspace & Spotify tools (43 tools).
+    /// Curated core + mesh + gestures + Tier 2 `deep_think_specialist` + Google Workspace & Spotify tools (44 tools).
     /// Google & Spotify tools are dynamically gated by `ToolRegistry.activeSpecs()` so disconnected accounts add 0 Live overhead.
     static let curatedLiveToolNames: [String] = [
         "deep_think_specialist",
@@ -60,6 +60,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         "control_image_window",
         "open_web_app_window",
         "control_web_app_window",
+        "perform_gesture",
         "take_note",
         "manage_notes",
         "get_calendar_events",
@@ -1024,7 +1025,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         return comps.url
     }
 
-    /// Filters tool specs down to the curated fast subset (up to `curatedLiveToolNames.count` = 43 tools, always prioritizing `deep_think_specialist`).
+    /// Filters tool specs down to the curated fast subset (up to `curatedLiveToolNames.count` = 44 tools, always prioritizing `deep_think_specialist`).
     static func curateToolsForLive(_ allSpecs: [ToolSpec], limit: Int = curatedLiveToolNames.count) -> [ToolSpec] {
         let maxCount = max(1, min(limit, curatedLiveToolNames.count))
         var byName: [String: ToolSpec] = [:]

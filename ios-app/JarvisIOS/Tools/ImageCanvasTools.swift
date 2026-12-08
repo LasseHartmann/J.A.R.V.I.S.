@@ -65,11 +65,19 @@ struct ArchivedImageCanvasSession {
 /// Reset to Original, Before/After comparison, Photos export, and active-window capture.
 @MainActor
 final class ImageCanvasStore: ObservableObject {
+    static let minViewportZoom: Double = 1.0
+    static let maxViewportZoom: Double = 6.0
+    static let maxViewportPan: Double = 600.0
+
     @Published var session: ImageCanvasSessionState? = nil
     @Published var isTemporarilyHiddenForCapture: Bool = false
     @Published var statusToast: String = ""
     @Published private(set) var activeVectorLayers: [[String: Any]] = []
     @Published private(set) var hasArchivedSession: Bool = false
+    @Published var viewportZoomScale: Double = 1.0
+    @Published var viewportPanX: Double = 0.0
+    @Published var viewportPanY: Double = 0.0
+    @Published var viewportRotationDegrees: Double = 0.0
 
     private(set) var lastClosedSession: ArchivedImageCanvasSession? = nil
     private(set) var workspaceSize: CGSize = CGSize(width: 430.0, height: 860.0)
@@ -148,6 +156,10 @@ final class ImageCanvasStore: ObservableObject {
         undoStack.removeAll()
         redoStack.removeAll()
         dragSnapshotEntry = nil
+        viewportZoomScale = 1.0
+        viewportPanX = 0.0
+        viewportPanY = 0.0
+        viewportRotationDegrees = 0.0
 
         let displayImage = expandedVectors.isEmpty
             ? normalized
@@ -657,6 +669,10 @@ final class ImageCanvasStore: ObservableObject {
         vectorLayers.removeAll()
         activeVectorLayers.removeAll()
         dragSnapshotEntry = nil
+        viewportZoomScale = 1.0
+        viewportPanX = 0.0
+        viewportPanY = 0.0
+        viewportRotationDegrees = 0.0
         let px = ImageCanvasEngine.pixelSize(of: origImage)
         current.currentImage = origImage
         current.imageRevision += 1
@@ -785,7 +801,145 @@ final class ImageCanvasStore: ObservableObject {
         dragSnapshotEntry = nil
         undoStack.removeAll()
         redoStack.removeAll()
+        viewportZoomScale = 1.0
+        viewportPanX = 0.0
+        viewportPanY = 0.0
+        viewportRotationDegrees = 0.0
         statusToast = ""
+    }
+
+    // MARK: - Programmatic & Interactive Viewport Gestures (Zoom, Pan, Rotate, Reset)
+
+    private static func normalizeViewportRotation(_ degrees: Double) -> Double {
+        guard degrees.isFinite else { return 0.0 }
+        var normalized = degrees.truncatingRemainder(dividingBy: 360.0)
+        if abs(normalized) < 0.0001 {
+            normalized = 0.0
+        }
+        return max(-360.0, min(360.0, normalized))
+    }
+
+    func setViewportZoom(_ scale: Double) {
+        guard scale.isFinite else { return }
+        let clamped = max(Self.minViewportZoom, min(Self.maxViewportZoom, scale))
+        viewportZoomScale = clamped
+        if clamped <= 1.01 {
+            viewportPanX = 0.0
+            viewportPanY = 0.0
+        }
+    }
+
+    func setViewportPan(x: Double, y: Double) {
+        if x.isFinite {
+            viewportPanX = max(-Self.maxViewportPan, min(Self.maxViewportPan, x))
+        }
+        if y.isFinite {
+            viewportPanY = max(-Self.maxViewportPan, min(Self.maxViewportPan, y))
+        }
+    }
+
+    func setViewportRotation(_ degrees: Double) {
+        viewportRotationDegrees = Self.normalizeViewportRotation(degrees)
+    }
+
+    @discardableResult
+    func applyPinchZoom(direction: String, scaleFactor: Double? = nil) -> String {
+        let dir = direction
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+
+        let isZoomOut = (
+            dir == "in"
+                || dir == "pinch_in"
+                || dir == "zoom_out"
+                || dir == "shrink"
+                || dir == "contract"
+                || dir == "closer"
+        )
+
+        let multiplier: Double
+        if let explicit = scaleFactor, explicit.isFinite, explicit > 0.0 {
+            if isZoomOut {
+                multiplier = explicit > 1.0 ? (1.0 / explicit) : explicit
+            } else {
+                multiplier = explicit >= 1.0 ? explicit : max(0.15, explicit)
+            }
+        } else {
+            let step: Double
+            switch dir {
+            case "small", "slight", "subtle":
+                step = 1.25
+            case "large", "big", "strong", "far":
+                step = 2.25
+            case "medium", "normal", "default":
+                step = 1.6
+            default:
+                step = 1.5
+            }
+            multiplier = isZoomOut ? (1.0 / step) : step
+        }
+
+        let nextZoom = max(Self.minViewportZoom, min(Self.maxViewportZoom, viewportZoomScale * multiplier))
+        viewportZoomScale = nextZoom
+        if nextZoom <= 1.01 {
+            viewportPanX = 0.0
+            viewportPanY = 0.0
+        }
+        if session != nil {
+            showStatusToast(String(format: "Zoom %.2f×", viewportZoomScale))
+        }
+        return String(
+            format: "Adjusted canvas viewport zoom to %.2f× (pan %.0f, %.0f; rotation %.0f°).",
+            viewportZoomScale,
+            viewportPanX,
+            viewportPanY,
+            viewportRotationDegrees
+        )
+    }
+
+    @discardableResult
+    func applyPan(dx: Double, dy: Double) -> String {
+        let safeDx = dx.isFinite ? dx : 0.0
+        let safeDy = dy.isFinite ? dy : 0.0
+        viewportPanX = max(-Self.maxViewportPan, min(Self.maxViewportPan, viewportPanX + safeDx))
+        viewportPanY = max(-Self.maxViewportPan, min(Self.maxViewportPan, viewportPanY + safeDy))
+        if session != nil {
+            showStatusToast(String(format: "Pan (%.0f, %.0f)", viewportPanX, viewportPanY))
+        }
+        return String(
+            format: "Panned canvas viewport to (%.0f, %.0f) at %.2f× zoom.",
+            viewportPanX,
+            viewportPanY,
+            viewportZoomScale
+        )
+    }
+
+    @discardableResult
+    func applyRotate(degrees: Double) -> String {
+        let safeDeg = degrees.isFinite ? degrees : 0.0
+        viewportRotationDegrees = Self.normalizeViewportRotation(viewportRotationDegrees + safeDeg)
+        if session != nil {
+            showStatusToast(String(format: "Rotated %.0f°", viewportRotationDegrees))
+        }
+        return String(
+            format: "Rotated canvas viewport to %.1f° (delta %+.1f°).",
+            viewportRotationDegrees,
+            safeDeg
+        )
+    }
+
+    @discardableResult
+    func resetViewport() -> String {
+        viewportZoomScale = 1.0
+        viewportPanX = 0.0
+        viewportPanY = 0.0
+        viewportRotationDegrees = 0.0
+        if session != nil {
+            showStatusToast("Viewport reset")
+        }
+        return "Reset canvas viewport to 1.00× zoom, (0, 0) pan, 0° rotation."
     }
 
     // MARK: - Live Streaming & Managed Background Pass-2 Refinement
@@ -1007,6 +1161,10 @@ final class ImageCanvasStore: ObservableObject {
         undoStack = archived.undoStack
         redoStack = archived.redoStack
         dragSnapshotEntry = nil
+        viewportZoomScale = 1.0
+        viewportPanX = 0.0
+        viewportPanY = 0.0
+        viewportRotationDegrees = 0.0
 
         let origImg: UIImage? = archived.originalSnapshot.flatMap { ImageCanvasEngine.decodeHistorySnapshot($0) }
         let composited = archived.vectorLayers.isEmpty

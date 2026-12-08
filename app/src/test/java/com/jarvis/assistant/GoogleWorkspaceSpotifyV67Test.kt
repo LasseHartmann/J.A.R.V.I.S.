@@ -611,8 +611,8 @@ class GoogleWorkspaceSpotifyV67Test {
     @Test
     fun version671Build48ManifestAndIntegrationWiringAreIntact() {
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.7.1\""))
-        assertTrue(gradleSrc.contains("?: 48"))
+        assertTrue(gradleSrc.contains("\"6.8.0\""))
+        assertTrue(gradleSrc.contains("?: 49"))
 
         val manifestSrc = File("src/main/AndroidManifest.xml").readText()
         assertTrue(manifestSrc.contains("android:scheme=\"jarvis\""))
@@ -650,8 +650,8 @@ class GoogleWorkspaceSpotifyV67Test {
 
     @Test
     fun geminiLiveCuratesAllElevenWorkspaceAndSpotifyToolsWhenConnected() {
-        assertEquals(51, GeminiLiveClient.MAX_LIVE_TOOLS)
-        assertEquals(51, GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.size)
+        assertEquals(53, GeminiLiveClient.MAX_LIVE_TOOLS)
+        assertEquals(53, GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.size)
 
         val expectedEleven = listOf(
             "google_docs", "google_drive", "google_gmail", "google_calendar",
@@ -665,17 +665,17 @@ class GoogleWorkspaceSpotifyV67Test {
         val allSpecs = GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.map { ToolSpec(it, "Tool $it") } +
             (1..20).map { ToolSpec("low_priority_$it", "Low priority $it") }
         val selectedNames = GeminiLiveClient.selectLiveTools(allSpecs).map { it.name }
-        assertEquals(51, selectedNames.size)
+        assertEquals(53, selectedNames.size)
         for (name in expectedEleven) {
             assertTrue("$name must be selected by selectLiveTools", name in selectedNames)
         }
 
-        // When disconnected (none of the 11 tools in allSpecs), only <= 40 non-Google/Spotify tools ship
+        // When disconnected (none of the 11 tools in allSpecs), only <= 42 non-Google/Spotify tools ship
         val disconnectedSpecs = GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY
             .filterNot { it in expectedEleven }
             .map { ToolSpec(it, "Tool $it") }
         val selectedDisconnected = GeminiLiveClient.selectLiveTools(disconnectedSpecs)
-        assertEquals(40, selectedDisconnected.size)
+        assertEquals(42, selectedDisconnected.size)
     }
 
     @Test

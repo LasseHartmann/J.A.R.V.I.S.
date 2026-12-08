@@ -355,7 +355,7 @@ class GeminiLiveClientTest {
 
     @Test
     fun selectLiveToolsIncludesEndConversationAndV53MeshToolsWithin40Cap() {
-        assertEquals(51, GeminiLiveClient.MAX_LIVE_TOOLS)
+        assertEquals(53, GeminiLiveClient.MAX_LIVE_TOOLS)
         val specs = listOf(
             ToolSpec("mesh_remote_tool", "Remote RPC"),
             ToolSpec("mesh_list_remote_tools", "List remote tools"),

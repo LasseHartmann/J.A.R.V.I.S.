@@ -259,15 +259,402 @@ class JarvisAccessibilityService : AccessibilityService() {
         return tapped to msg
     }
 
-    suspend fun tapNormalizedCoordinates(normX: Float, normY: Float, longPress: Boolean = false): Pair<Boolean, String> {
+    suspend fun tapNormalizedCoordinates(
+        normX: Float,
+        normY: Float,
+        longPress: Boolean = false,
+        clicks: Int = 1,
+        holdMs: Long? = null
+    ): Pair<Boolean, String> {
         delay(120L)
         val dm = resources.displayMetrics
-        val x = (normX.coerceIn(0.01f, 0.99f) * dm.widthPixels)
-        val y = (normY.coerceIn(0.01f, 0.99f) * dm.heightPixels)
-        val ok = dispatchTap(x, y, durationMs = if (longPress) 700L else 60L)
-        val kind = if (longPress) "Long-pressed" else "Tapped"
-        val msg = if (ok) "$kind (${x.toInt()}, ${y.toInt()})" else "Gesture dispatch failed."
-        Log.i(TAG, "tapNormalizedCoordinates ok=$ok: $msg")
+        val x = GestureMath.normalizeCoordinate(normX, dm.widthPixels)
+        val y = GestureMath.normalizeCoordinate(normY, dm.heightPixels)
+        val tapCount = clicks.coerceIn(1, 5)
+        val durationMs = when {
+            holdMs != null -> holdMs.coerceIn(40L, 5_000L)
+            longPress -> 700L
+            tapCount > 1 -> 55L
+            else -> 60L
+        }
+
+        var ok = true
+        for (i in 0 until tapCount) {
+            ok = dispatchTap(x, y, durationMs = durationMs)
+            if (!ok) break
+            if (i < tapCount - 1) {
+                delay(75L)
+            }
+        }
+
+        val msg = if (ok) {
+            when {
+                tapCount == 2 -> "Double-tapped (${x.toInt()}, ${y.toInt()})"
+                tapCount == 3 -> "Triple-tapped (${x.toInt()}, ${y.toInt()})"
+                tapCount > 3 -> "Tapped (${x.toInt()}, ${y.toInt()}) x$tapCount"
+                holdMs != null -> "Held (${x.toInt()}, ${y.toInt()}) for ${durationMs}ms"
+                longPress -> "Long-pressed (${x.toInt()}, ${y.toInt()})"
+                else -> "Tapped (${x.toInt()}, ${y.toInt()})"
+            }
+        } else {
+            "Gesture dispatch failed."
+        }
+        Log.i(TAG, "tapNormalizedCoordinates ok=$ok clicks=$tapCount dur=${durationMs}ms: $msg")
+        return ok to msg
+    }
+
+    suspend fun dragScreen(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 450L,
+        holdBeforeDragMs: Long = 0L,
+        holdAfterDragMs: Long = 0L
+    ): Pair<Boolean, String> {
+        delay(120L)
+        val dm = resources.displayMetrics
+        val sx = GestureMath.normalizeCoordinate(startX, dm.widthPixels)
+        val sy = GestureMath.normalizeCoordinate(startY, dm.heightPixels)
+        val ex = GestureMath.normalizeCoordinate(endX, dm.widthPixels)
+        val ey = GestureMath.normalizeCoordinate(endY, dm.heightPixels)
+        val dragMs = durationMs.coerceIn(80L, 4_000L)
+        val preHoldMs = holdBeforeDragMs.coerceIn(0L, 3_000L)
+        val postHoldMs = holdAfterDragMs.coerceIn(0L, 2_000L)
+
+        val dragPath = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+
+        val ok = when {
+            preHoldMs > 0L -> {
+                val holdPath = Path().apply { moveTo(sx, sy) }
+                val holdStroke = GestureDescription.StrokeDescription(holdPath, 0L, preHoldMs, true)
+                val heldOk = dispatchGestureAsync(
+                    GestureDescription.Builder().addStroke(holdStroke).build(),
+                    expectedDurationMs = preHoldMs
+                )
+                if (!heldOk) {
+                    false
+                } else {
+                    val dragStroke = holdStroke.continueStroke(dragPath, 0L, dragMs, postHoldMs > 0L)
+                    val draggedOk = dispatchGestureAsync(
+                        GestureDescription.Builder().addStroke(dragStroke).build(),
+                        expectedDurationMs = dragMs
+                    )
+                    if (draggedOk && postHoldMs > 0L) {
+                        val settlePath = Path().apply { moveTo(ex, ey) }
+                        val settleStroke = dragStroke.continueStroke(settlePath, 0L, postHoldMs, false)
+                        dispatchGestureAsync(
+                            GestureDescription.Builder().addStroke(settleStroke).build(),
+                            expectedDurationMs = postHoldMs
+                        )
+                    } else {
+                        draggedOk
+                    }
+                }
+            }
+
+            postHoldMs > 0L -> {
+                val dragStroke = GestureDescription.StrokeDescription(dragPath, 0L, dragMs, true)
+                val draggedOk = dispatchGestureAsync(
+                    GestureDescription.Builder().addStroke(dragStroke).build(),
+                    expectedDurationMs = dragMs
+                )
+                if (!draggedOk) {
+                    false
+                } else {
+                    val settlePath = Path().apply { moveTo(ex, ey) }
+                    val settleStroke = dragStroke.continueStroke(settlePath, 0L, postHoldMs, false)
+                    dispatchGestureAsync(
+                        GestureDescription.Builder().addStroke(settleStroke).build(),
+                        expectedDurationMs = postHoldMs
+                    )
+                }
+            }
+
+            else -> dispatchSwipe(sx, sy, ex, ey, durationMs = dragMs)
+        }
+
+        val holdNote = buildString {
+            if (preHoldMs > 0L) append(" after ${preHoldMs}ms hold")
+            if (postHoldMs > 0L) append(" with ${postHoldMs}ms settle")
+        }
+        val msg = if (ok) {
+            "Dragged from (${sx.toInt()}, ${sy.toInt()}) to (${ex.toInt()}, ${ey.toInt()})$holdNote (${dragMs}ms)."
+        } else {
+            "Drag gesture failed from (${sx.toInt()}, ${sy.toInt()}) to (${ex.toInt()}, ${ey.toInt()})."
+        }
+        Log.i(TAG, "dragScreen ok=$ok: $msg")
+        return ok to msg
+    }
+
+    suspend fun doubleTapAndDrag(
+        normX: Float,
+        normY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 450L
+    ): Pair<Boolean, String> {
+        delay(120L)
+        val dm = resources.displayMetrics
+        val sx = GestureMath.normalizeCoordinate(normX, dm.widthPixels)
+        val sy = GestureMath.normalizeCoordinate(normY, dm.heightPixels)
+        val ex = GestureMath.normalizeCoordinate(endX, dm.widthPixels)
+        val ey = GestureMath.normalizeCoordinate(endY, dm.heightPixels)
+        val dragMs = durationMs.coerceIn(100L, 3_000L)
+
+        val tap1Ok = dispatchTap(sx, sy, durationMs = 55L)
+        if (!tap1Ok) {
+            return false to "Double-tap-and-drag failed on initial tap."
+        }
+        delay(75L)
+        val dragOk = dispatchSwipe(sx, sy, ex, ey, durationMs = dragMs)
+        val msg = if (dragOk) {
+            "Double-tapped and dragged from (${sx.toInt()}, ${sy.toInt()}) to (${ex.toInt()}, ${ey.toInt()}) (${dragMs}ms)."
+        } else {
+            "Double-tap-and-drag failed on drag stroke."
+        }
+        Log.i(TAG, "doubleTapAndDrag ok=$dragOk: $msg")
+        return dragOk to msg
+    }
+
+    suspend fun pinchScreen(
+        centerX: Float = 0.5f,
+        centerY: Float = 0.5f,
+        direction: String = "out",
+        scale: String = "medium",
+        angleDeg: Float = 45f,
+        durationMs: Long = 420L
+    ): Pair<Boolean, String> {
+        val resolvedDir = GestureMath.normalizePinchDirection(direction)
+            ?: return false to "Invalid pinch direction '$direction'. Use 'out' (zoom in) or 'in' (zoom out)."
+        delay(120L)
+        val dm = resources.displayMetrics
+        val cx = GestureMath.normalizeCoordinate(centerX, dm.widthPixels)
+        val cy = GestureMath.normalizeCoordinate(centerY, dm.heightPixels)
+        val minDim = minOf(dm.widthPixels, dm.heightPixels)
+        val scaleFactor = GestureMath.resolvePinchScale(scale)
+        val dur = durationMs.coerceIn(120L, 2_500L)
+
+        val strokes = GestureMath.computePinchEndpoints(
+            cx = cx,
+            cy = cy,
+            minDim = minDim,
+            direction = resolvedDir,
+            scaleFactor = scaleFactor,
+            angleDeg = angleDeg,
+            displayWidth = dm.widthPixels,
+            displayHeight = dm.heightPixels
+        )
+        val p1 = Path().apply {
+            moveTo(strokes.finger1.start.x, strokes.finger1.start.y)
+            lineTo(strokes.finger1.end.x, strokes.finger1.end.y)
+        }
+        val p2 = Path().apply {
+            moveTo(strokes.finger2.start.x, strokes.finger2.start.y)
+            lineTo(strokes.finger2.end.x, strokes.finger2.end.y)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p1, 0L, dur))
+            .addStroke(GestureDescription.StrokeDescription(p2, 0L, dur))
+            .build()
+        val ok = dispatchGestureAsync(gesture, expectedDurationMs = dur)
+        val actionLabel = if (resolvedDir == "out") "zoomed in" else "zoomed out"
+        val msg = if (ok) {
+            "Pinched $resolvedDir ($actionLabel, scale=$scale) at (${cx.toInt()}, ${cy.toInt()})."
+        } else {
+            "Pinch-$resolvedDir gesture failed."
+        }
+        Log.i(TAG, "pinchScreen ok=$ok: $msg")
+        return ok to msg
+    }
+
+    suspend fun rotateScreen(
+        centerX: Float = 0.5f,
+        centerY: Float = 0.5f,
+        degrees: Float = 90f,
+        radius: Float = 0.22f,
+        durationMs: Long = 520L
+    ): Pair<Boolean, String> {
+        delay(120L)
+        val dm = resources.displayMetrics
+        val cx = GestureMath.normalizeCoordinate(centerX, dm.widthPixels)
+        val cy = GestureMath.normalizeCoordinate(centerY, dm.heightPixels)
+        val minDim = minOf(dm.widthPixels, dm.heightPixels)
+        val clampedRadiusPx = minDim * radius.coerceIn(0.08f, 0.44f)
+        val clampedDeg = degrees.coerceIn(-360f, 360f)
+        val dur = durationMs.coerceIn(150L, 3_000L)
+
+        val arcs = GestureMath.computeRotateArcPoints(
+            cx = cx,
+            cy = cy,
+            radiusPx = clampedRadiusPx,
+            degrees = clampedDeg,
+            steps = 24,
+            displayWidth = dm.widthPixels,
+            displayHeight = dm.heightPixels
+        )
+        val p1 = Path().apply {
+            moveTo(arcs.finger1.first().x, arcs.finger1.first().y)
+            for (i in 1 until arcs.finger1.size) {
+                lineTo(arcs.finger1[i].x, arcs.finger1[i].y)
+            }
+        }
+        val p2 = Path().apply {
+            moveTo(arcs.finger2.first().x, arcs.finger2.first().y)
+            for (i in 1 until arcs.finger2.size) {
+                lineTo(arcs.finger2[i].x, arcs.finger2[i].y)
+            }
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p1, 0L, dur))
+            .addStroke(GestureDescription.StrokeDescription(p2, 0L, dur))
+            .build()
+        val ok = dispatchGestureAsync(gesture, expectedDurationMs = dur)
+        val dirWord = if (clampedDeg >= 0f) "clockwise" else "counter-clockwise"
+        val msg = if (ok) {
+            "Rotated ${kotlin.math.abs(clampedDeg).toInt()}° $dirWord around (${cx.toInt()}, ${cy.toInt()})."
+        } else {
+            "Rotate gesture failed."
+        }
+        Log.i(TAG, "rotateScreen ok=$ok: $msg")
+        return ok to msg
+    }
+
+    suspend fun multiFingerSwipe(
+        direction: String = "up",
+        fingers: Int = 2,
+        distance: String = "medium",
+        durationMs: Long = 380L,
+        startX: Float? = null,
+        startY: Float? = null,
+        endX: Float? = null,
+        endY: Float? = null
+    ): Pair<Boolean, String> {
+        delay(120L)
+        val dm = resources.displayMetrics
+        val fingerCount = fingers.coerceIn(2, 4)
+        val dur = durationMs.coerceIn(100L, 2_500L)
+
+        val baseLine = if (startX != null && startY != null && endX != null && endY != null) {
+            StrokeLine(
+                start = PointF2D(
+                    GestureMath.normalizeCoordinate(startX, dm.widthPixels),
+                    GestureMath.normalizeCoordinate(startY, dm.heightPixels)
+                ),
+                end = PointF2D(
+                    GestureMath.normalizeCoordinate(endX, dm.widthPixels),
+                    GestureMath.normalizeCoordinate(endY, dm.heightPixels)
+                )
+            )
+        } else {
+            val distNorm = GestureMath.resolveScrollDistance(distance)
+            GestureMath.computePhysicalSwipeLine(
+                direction = direction,
+                distanceNorm = distNorm,
+                width = dm.widthPixels,
+                height = dm.heightPixels,
+                anchorX = startX,
+                anchorY = startY
+            ) ?: return false to "Invalid multi-finger swipe direction '$direction'. Use up, down, left, or right."
+        }
+
+        val spacingPx = (minOf(dm.widthPixels, dm.heightPixels) * 0.09f).coerceIn(64f, 130f)
+        val lines = GestureMath.computeMultiFingerLines(
+            x1 = baseLine.start.x,
+            y1 = baseLine.start.y,
+            x2 = baseLine.end.x,
+            y2 = baseLine.end.y,
+            fingers = fingerCount,
+            spacingPx = spacingPx,
+            displayWidth = dm.widthPixels,
+            displayHeight = dm.heightPixels
+        )
+        val builder = GestureDescription.Builder()
+        for (line in lines) {
+            val p = Path().apply {
+                moveTo(line.start.x, line.start.y)
+                lineTo(line.end.x, line.end.y)
+            }
+            builder.addStroke(GestureDescription.StrokeDescription(p, 0L, dur))
+        }
+        val ok = dispatchGestureAsync(builder.build(), expectedDurationMs = dur)
+        val msg = if (ok) {
+            "Performed $fingerCount-finger swipe $direction (${dur}ms)."
+        } else {
+            "$fingerCount-finger swipe $direction failed."
+        }
+        Log.i(TAG, "multiFingerSwipe ok=$ok: $msg")
+        return ok to msg
+    }
+
+    suspend fun edgeSwipe(edge: String, durationMs: Long = 280L): Pair<Boolean, String> {
+        delay(120L)
+        val dm = resources.displayMetrics
+        val line = GestureMath.computeEdgeSwipeCoords(edge, dm.widthPixels, dm.heightPixels)
+            ?: return false to "Invalid edge '$edge'. Use left, right, top, top_left, top_right, bottom, bottom_bar_left, or bottom_bar_right."
+        val dur = durationMs.coerceIn(100L, 1_500L)
+        val ok = dispatchSwipe(line.start.x, line.start.y, line.end.x, line.end.y, durationMs = dur)
+        val msg = if (ok) "Performed edge swipe from '$edge'." else "Edge swipe from '$edge' failed."
+        Log.i(TAG, "edgeSwipe edge=$edge ok=$ok")
+        return ok to msg
+    }
+
+    suspend fun performPathGesture(
+        points: List<Pair<Float, Float>>,
+        durationMs: Long = 600L,
+        holdBeforeDragMs: Long = 0L
+    ): Pair<Boolean, String> {
+        if (points.size < 2) {
+            return false to "Path gesture requires at least 2 waypoints."
+        }
+        delay(120L)
+        val dm = resources.displayMetrics
+        val capped = points.take(64).map { (nx, ny) ->
+            GestureMath.normalizeCoordinate(nx, dm.widthPixels) to GestureMath.normalizeCoordinate(ny, dm.heightPixels)
+        }
+        val dur = durationMs.coerceIn(100L, 5_000L)
+        val preHoldMs = holdBeforeDragMs.coerceIn(0L, 3_000L)
+
+        val path = Path().apply {
+            moveTo(capped.first().first, capped.first().second)
+            for (i in 1 until capped.size) {
+                lineTo(capped[i].first, capped[i].second)
+            }
+        }
+
+        val ok = if (preHoldMs > 0L) {
+            val holdPath = Path().apply { moveTo(capped.first().first, capped.first().second) }
+            val holdStroke = GestureDescription.StrokeDescription(holdPath, 0L, preHoldMs, true)
+            val heldOk = dispatchGestureAsync(
+                GestureDescription.Builder().addStroke(holdStroke).build(),
+                expectedDurationMs = preHoldMs
+            )
+            if (!heldOk) {
+                false
+            } else {
+                val pathStroke = holdStroke.continueStroke(path, 0L, dur, false)
+                dispatchGestureAsync(
+                    GestureDescription.Builder().addStroke(pathStroke).build(),
+                    expectedDurationMs = dur
+                )
+            }
+        } else {
+            val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
+            dispatchGestureAsync(
+                GestureDescription.Builder().addStroke(stroke).build(),
+                expectedDurationMs = dur
+            )
+        }
+
+        val msg = if (ok) {
+            "Executed ${capped.size}-point path gesture (${dur}ms${if (preHoldMs > 0L) ", pre-hold ${preHoldMs}ms" else ""})."
+        } else {
+            "Path gesture failed."
+        }
+        Log.i(TAG, "performPathGesture ok=$ok points=${capped.size}")
         return ok to msg
     }
 
@@ -357,35 +744,55 @@ class JarvisAccessibilityService : AccessibilityService() {
         return true to "Entered text (${text.length} chars)${if (submit) " and submitted" else ""}."
     }
 
-    suspend fun scrollScreen(direction: String): Pair<Boolean, String> {
+    suspend fun scrollScreen(
+        direction: String,
+        distance: String = "medium",
+        speed: String = "normal",
+        count: Int = 1,
+        anchorX: Float? = null,
+        anchorY: Float? = null
+    ): Pair<Boolean, String> {
         delay(120L)
         val dir = direction.trim().lowercase()
         val dm = resources.displayMetrics
-        val w = dm.widthPixels.toFloat()
-        val h = dm.heightPixels.toFloat()
+        val distNorm = GestureMath.resolveScrollDistance(distance)
+        val durMs = GestureMath.resolveScrollDurationMs(speed)
+        val repeatCount = count.coerceIn(1, 6)
 
-        val (x1, y1, x2, y2) = when (dir) {
-            "down", "next" -> arrayOf(w * 0.5f, h * 0.76f, w * 0.5f, h * 0.24f)
-            "up", "previous" -> arrayOf(w * 0.5f, h * 0.24f, w * 0.5f, h * 0.76f)
-            "right" -> arrayOf(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f)
-            "left" -> arrayOf(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f)
-            else -> return false to "Invalid scroll direction '$direction'. Use up, down, left, or right."
-        }
-        var ok = dispatchSwipe(x1, y1, x2, y2, durationMs = 360L)
-        if (!ok && (dir == "down" || dir == "up")) {
-            val root = findTargetApplicationRoot()
-            val scrollable = root?.let { findFirstScrollableNode(it) }
-            if (scrollable != null) {
-                val action = if (dir == "down") AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                ok = scrollable.performAction(action)
+        val line = GestureMath.computeScrollEndpoints(
+            direction = dir,
+            distanceNorm = distNorm,
+            width = dm.widthPixels,
+            height = dm.heightPixels,
+            anchorX = anchorX,
+            anchorY = anchorY
+        ) ?: return false to "Invalid scroll direction '$direction'. Use up, down, left, or right."
+
+        var completed = 0
+        for (i in 0 until repeatCount) {
+            var stepOk = dispatchSwipe(line.start.x, line.start.y, line.end.x, line.end.y, durationMs = durMs)
+            if (!stepOk && (dir == "down" || dir == "up")) {
+                val root = findTargetApplicationRoot()
+                val scrollable = root?.let { findFirstScrollableNode(it) }
+                if (scrollable != null) {
+                    val action = if (dir == "down") AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    stepOk = scrollable.performAction(action)
+                }
+            }
+            if (!stepOk) break
+            completed++
+            if (i < repeatCount - 1) {
+                delay(140L)
             }
         }
-        Log.i(TAG, "scrollScreen dir=$dir ok=$ok")
-        return ok to if (ok) "Scrolled $dir." else "Failed to dispatch scroll gesture."
+        val ok = completed > 0
+        val countNote = if (repeatCount > 1) " ($completed/$repeatCount)" else ""
+        Log.i(TAG, "scrollScreen dir=$dir dist=$distance speed=$speed completed=$completed/$repeatCount")
+        return ok to if (ok) "Scrolled $dir$countNote ($distance, $speed)." else "Failed to dispatch scroll gesture."
     }
 
     fun performGlobalActionByName(action: String): Pair<Boolean, String> {
-        val normalized = action.trim().lowercase().replace(" ", "_")
+        val normalized = action.trim().lowercase().replace('-', '_').replace(" ", "_")
         val code = when (normalized) {
             "home" -> GLOBAL_ACTION_HOME
             "back" -> GLOBAL_ACTION_BACK
@@ -395,9 +802,10 @@ class JarvisAccessibilityService : AccessibilityService() {
             "power_dialog" -> GLOBAL_ACTION_POWER_DIALOG
             "lock", "lock_screen" -> GLOBAL_ACTION_LOCK_SCREEN
             "screenshot", "take_screenshot" -> GLOBAL_ACTION_TAKE_SCREENSHOT
-            "dismiss_notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
-            } else GLOBAL_ACTION_BACK
+            "split_screen", "toggle_split_screen" -> GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN
+            "all_apps", "app_drawer" -> GLOBAL_ACTION_ACCESSIBILITY_ALL_APPS
+            "accessibility_button" -> GLOBAL_ACTION_ACCESSIBILITY_BUTTON
+            "dismiss_notifications" -> GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
             else -> return false to "Unknown global action '$action'."
         }
         val ok = performGlobalAction(code)
@@ -548,7 +956,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     private suspend fun dispatchTap(x: Float, y: Float, durationMs: Long = 60L): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        return dispatchGestureAsync(GestureDescription.Builder().addStroke(stroke).build())
+        return dispatchGestureAsync(GestureDescription.Builder().addStroke(stroke).build(), expectedDurationMs = durationMs)
     }
 
     private suspend fun dispatchSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
@@ -557,10 +965,10 @@ class JarvisAccessibilityService : AccessibilityService() {
             lineTo(x2, y2)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        return dispatchGestureAsync(GestureDescription.Builder().addStroke(stroke).build())
+        return dispatchGestureAsync(GestureDescription.Builder().addStroke(stroke).build(), expectedDurationMs = durationMs)
     }
 
-    private suspend fun dispatchGestureAsync(gesture: GestureDescription): Boolean {
+    private suspend fun dispatchGestureAsync(gesture: GestureDescription, expectedDurationMs: Long = 500L): Boolean {
         val deferred = CompletableDeferred<Boolean>()
         val dispatched = dispatchGesture(
             gesture,
@@ -579,7 +987,8 @@ class JarvisAccessibilityService : AccessibilityService() {
             Log.w(TAG, "dispatchGesture returned false immediately")
             return false
         }
-        return withTimeoutOrNull(2_500L) { deferred.await() } ?: false
+        val timeoutMs = maxOf(3_000L, expectedDurationMs + 2_500L)
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
     }
 
     private fun findBestMatchingNode(nodes: List<UiNodeSnapshot>, query: String): UiNodeSnapshot? {

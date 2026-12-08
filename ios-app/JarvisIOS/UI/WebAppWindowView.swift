@@ -9,6 +9,7 @@ private struct SandboxedWebAppContainerView: UIViewRepresentable {
     let windowId: String
     let revision: Int
     let htmlContent: String
+    let store: WebAppWindowStore
 
     private static let localBaseURL = URL(string: "https://jarvis.local/")
 
@@ -39,16 +40,43 @@ private struct SandboxedWebAppContainerView: UIViewRepresentable {
 
         context.coordinator.lastLoadedWindowId = windowId
         context.coordinator.lastLoadedRevision = revision
+        attachScriptEvaluator(for: webView)
         webView.loadHTMLString(htmlContent, baseURL: Self.localBaseURL)
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        attachScriptEvaluator(for: webView)
         if context.coordinator.lastLoadedWindowId != windowId
             || context.coordinator.lastLoadedRevision != revision {
             context.coordinator.lastLoadedWindowId = windowId
             context.coordinator.lastLoadedRevision = revision
             webView.loadHTMLString(htmlContent, baseURL: Self.localBaseURL)
+        }
+    }
+
+    @MainActor
+    private func attachScriptEvaluator(for webView: WKWebView) {
+        store.webViewScriptEvaluator = { [weak webView] script in
+            await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                Task { @MainActor [weak webView] in
+                    guard let wv = webView else {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    wv.evaluateJavaScript(script) { result, error in
+                        if let err = error {
+                            cont.resume(returning: "ERROR: \(err.localizedDescription)")
+                        } else if let str = result as? String {
+                            cont.resume(returning: str)
+                        } else if let result = result {
+                            cont.resume(returning: "\(result)")
+                        } else {
+                            cont.resume(returning: nil)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -162,7 +190,8 @@ struct WebAppWindowView: View {
                     SandboxedWebAppContainerView(
                         windowId: session.windowId,
                         revision: session.revision,
-                        htmlContent: session.wrappedHtml
+                        htmlContent: session.wrappedHtml,
+                        store: store
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(red: 0.032, green: 0.042, blue: 0.068).opacity(0.92))

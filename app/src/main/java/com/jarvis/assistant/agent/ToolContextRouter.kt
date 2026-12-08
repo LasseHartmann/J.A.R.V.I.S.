@@ -83,6 +83,8 @@ object ToolContextRouter {
             "tap_coordinates",
             "type_text",
             "scroll_screen",
+            "drag_and_drop",
+            "touch_gesture",
             "global_action",
             "wait_briefly",
             "analyze_screen_vision",
@@ -302,7 +304,13 @@ object ToolContextRouter {
             "bildschirm", "tipp", "klick", "drück", "drueck", "scroll", "wisch", "eingeben",
             "webseite", "zwischenablage", "kopier", "einfüg", "einfueg", "kamera", "schau mal",
             "was ist auf", "helligkeit", "nicht stören", "nicht stoeren", "stumm", "lautlos",
-            "wlan", "einstellungen", "zurück", "zurueck"
+            "wlan", "einstellungen", "zurück", "zurueck",
+            "drag", "drop", "pinch", "zoom", "zoom in", "zoom out", "rotate", "fling",
+            "edge swipe", "double tap", "double-tap", "long press", "hold", "slider",
+            "reorder", "pan ", "two finger", "three finger", "split screen",
+            "ziehe", "ziehen", "zieh", "zoomen", "reinzoomen", "rauszoomen",
+            "hineinzoomen", "herauszoomen", "drehen", "doppeltipp",
+            "gedrückt halten", "gedrueckt halten", "schieberegler", "verschieb"
         )
     )
 

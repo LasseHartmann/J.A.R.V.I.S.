@@ -24,7 +24,7 @@ object SafetyGuard {
         "send", "post", "publish", "tweet", "share now", "call", "dial", "submit"
     )
 
-    private val screenMutationTools = setOf("locate_and_tap", "tap_element", "tap_coordinates", "type_text")
+    private val screenMutationTools = setOf("locate_and_tap", "tap_element", "tap_coordinates", "type_text", "drag_and_drop", "touch_gesture")
 
     fun assess(
         call: ToolCall,
@@ -46,12 +46,15 @@ object SafetyGuard {
             reason = "Foreground app '$foregroundPackage' is protected under the Stark Security Shield."
         }
 
-        // Inspect tap targets for destructive/payment/outbound labels
-        if (call.name == "tap_element" || call.name == "locate_and_tap") {
-            val targetLabel = if (call.name == "locate_and_tap") {
-                call.arguments.optString("target", "").trim().lowercase()
-            } else {
-                resolveTargetLabel(call, lastNodes).lowercase()
+        // Inspect tap/drag/gesture targets for destructive/payment/outbound labels
+        if (call.name in setOf("tap_element", "locate_and_tap", "drag_and_drop", "touch_gesture")) {
+            val targetLabel = when (call.name) {
+                "locate_and_tap", "touch_gesture" -> call.arguments.optString("target", "").trim().lowercase()
+                "drag_and_drop" -> listOf(
+                    call.arguments.optString("from_target", "").trim(),
+                    call.arguments.optString("to_target", "").trim()
+                ).filter { it.isNotBlank() }.joinToString(" ").lowercase()
+                else -> resolveTargetLabel(call, lastNodes).lowercase()
             }
             if (targetLabel.isNotBlank()) {
                 when {
@@ -140,7 +143,7 @@ object SafetyGuard {
         "make_call" -> "Authorize Phone Call"
         "reply_notification" -> "Authorize Notification Reply"
         "set_dnd" -> "Authorize Do Not Disturb Change"
-        "locate_and_tap", "tap_element", "tap_coordinates" -> "Authorize Screen Interaction"
+        "locate_and_tap", "tap_element", "tap_coordinates", "drag_and_drop", "touch_gesture" -> "Authorize Screen Interaction"
         "type_text" -> "Authorize Text Entry"
         "create_calendar_event" -> "Authorize Calendar Entry"
         "google_gmail" -> when (call.arguments.optString("action").trim().lowercase()) {

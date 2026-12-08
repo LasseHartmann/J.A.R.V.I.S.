@@ -26,6 +26,8 @@ final class ToolRuntimeContext: @unchecked Sendable {
     let remoteSessionHandler: (String, String?) async -> (Bool, String)
     let onEndConversationRequested: @Sendable () -> Void
     let lastAssistantReplyProvider: @Sendable () -> String
+    let imageCanvasStore: ImageCanvasStore?
+    let webAppStore: WebAppWindowStore?
 
     init(
         keychain: KeychainStore,
@@ -56,7 +58,9 @@ final class ToolRuntimeContext: @unchecked Sendable {
             (false, "Remote control session unavailable.")
         },
         onEndConversationRequested: @escaping @Sendable () -> Void = {},
-        lastAssistantReplyProvider: @escaping @Sendable () -> String = { "" }
+        lastAssistantReplyProvider: @escaping @Sendable () -> String = { "" },
+        imageCanvasStore: ImageCanvasStore? = nil,
+        webAppStore: WebAppWindowStore? = nil
     ) {
         self.keychain = keychain
         self.store = store
@@ -75,6 +79,8 @@ final class ToolRuntimeContext: @unchecked Sendable {
         self.remoteSessionHandler = remoteSessionHandler
         self.onEndConversationRequested = onEndConversationRequested
         self.lastAssistantReplyProvider = lastAssistantReplyProvider
+        self.imageCanvasStore = imageCanvasStore
+        self.webAppStore = webAppStore
     }
 }
 

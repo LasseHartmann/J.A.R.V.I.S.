@@ -1494,7 +1494,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
         XCTAssertTrue(curatedNames.contains("mesh_handoff_media"))
         XCTAssertTrue(curatedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(curatedNames.contains("mesh_list_remote_tools"))
@@ -1891,7 +1891,7 @@ final class JarvisIOSTests: XCTestCase {
         // Curated Gemini Live tool list includes end_conversation and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
         XCTAssertTrue(curatedNames.contains("end_conversation"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -2518,7 +2518,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
         XCTAssertFalse(curatedNames.contains("show_visual_overlay"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -2979,7 +2979,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("project_on_screen"))
         XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
 
         let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
         XCTAssertLessThanOrEqual(curatedSpecs.count, GeminiLiveClient.curatedLiveToolNames.count)
@@ -3894,7 +3894,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "control_image_window"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
         XCTAssertTrue(curatedNames.contains("capture_image_window"))
         XCTAssertTrue(curatedNames.contains("edit_image_window"))
         XCTAssertTrue(curatedNames.contains("control_image_window"))
@@ -4328,7 +4328,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "modify_drawing"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
         XCTAssertTrue(curatedNames.contains("modify_drawing"))
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("edit_image_window"))
@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4766,7 +4766,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "modify_drawing"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
         XCTAssertTrue(curatedNames.contains("open_web_app_window"))
         XCTAssertTrue(curatedNames.contains("control_web_app_window"))
         XCTAssertTrue(curatedNames.contains("modify_drawing"))
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5183,7 +5183,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "manage_notes"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 43)
+        XCTAssertLessThanOrEqual(curatedNames.count, 44)
         XCTAssertTrue(curatedNames.contains("take_note"))
         XCTAssertTrue(curatedNames.contains("manage_notes"))
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5338,7 +5338,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5690,7 +5690,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
@@ -5971,7 +5971,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(onPrompt.contains("spotify_library"))
 
         let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
     }
@@ -5993,10 +5993,10 @@ final class JarvisIOSTests: XCTestCase {
             "spotify_library"
         ]
 
-        // 1. All 11 Google Workspace & Spotify tools are present in curatedLiveToolNames (43 total)
+        // 1. All 11 Google Workspace & Spotify tools are present in curatedLiveToolNames (44 total)
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertEqual(curatedNames.count, 43)
-        XCTAssertEqual(Set(curatedNames).count, 43, "Duplicate tool names found in curatedLiveToolNames")
+        XCTAssertEqual(curatedNames.count, 44)
+        XCTAssertEqual(Set(curatedNames).count, 44, "Duplicate tool names found in curatedLiveToolNames")
         for toolName in elevenTools {
             XCTAssertTrue(curatedNames.contains(toolName), "Missing \(toolName) in curatedLiveToolNames")
         }
@@ -6021,7 +6021,7 @@ final class JarvisIOSTests: XCTestCase {
             XCTAssertFalse(disconnectedNames.contains(toolName))
         }
 
-        // Connected -> ALL 11 Google/Spotify tools sent to Live (and full setup payload includes all 43)
+        // Connected -> ALL 11 Google/Spotify tools sent to Live (and full setup payload includes all 44)
         _ = kc.updateSettings { cfg in
             cfg.googleClientId = "gid_live_v671"
             cfg.spotifyClientId = "sp_live_v671"
@@ -6031,7 +6031,7 @@ final class JarvisIOSTests: XCTestCase {
 
         let connectedLive = GeminiLiveClient.selectLiveTools(registry.activeSpecs())
         let connectedNames = Set(connectedLive.map(\.name))
-        XCTAssertEqual(connectedLive.count, 43)
+        XCTAssertEqual(connectedLive.count, 44)
         for toolName in elevenTools {
             XCTAssertTrue(connectedNames.contains(toolName), "selectLiveTools dropped \(toolName)")
         }
@@ -6045,7 +6045,7 @@ final class JarvisIOSTests: XCTestCase {
         let setup = try XCTUnwrap(payload["setup"] as? [String: Any])
         let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
-        XCTAssertEqual(decls.count, 43)
+        XCTAssertEqual(decls.count, 44)
         let declNames = Set(decls.compactMap { $0["name"] as? String })
         for toolName in elevenTools {
             XCTAssertTrue(declNames.contains(toolName), "Live setup payload missing \(toolName)")
@@ -6201,8 +6201,493 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver 6.7.1 checks
         let devRec = MeshDeviceRecord(deviceId: "d671", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.7.1")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.1"))
+    }
+
+    // MARK: - v6.8.0 (Build 49) Universal Movements, Canvas Viewport, WebApp JS Bridge & Cross-Device Mesh Gestures Tests
+
+    private final class GestureTestRelayBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [(target: String, action: String, toolName: String, liveCaller: Bool)] = []
+
+        func append(target: String, action: String, payload: [String: Any]) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.append((
+                target: target,
+                action: action,
+                toolName: (payload["tool_name"] as? String) ?? "",
+                liveCaller: (payload["live_caller"] as? Bool) ?? false
+            ))
+        }
+
+        func snapshot() -> [(target: String, action: String, toolName: String, liveCaller: Bool)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries
+        }
+    }
+
+    private final class GestureTestScriptBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var scripts: [String] = []
+
+        func append(_ js: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            scripts.append(js)
+        }
+
+        func snapshot() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return scripts
+        }
+    }
+
+    func testUniversalGesturesV68() async throws {
+        // 1. ImageCanvasStore programmatic viewport pinch-zoom, pan, rotate, clamping, and reset
+        let canvasStore = await ImageCanvasStore()
+        let sampleImg = makeSyntheticCanvasTestImage(width: 240, height: 160)
+        _ = await canvasStore.openImage(sampleImg, title: "Gesture Canvas", source: "shared")
+
+        let initZoom = await canvasStore.viewportZoomScale
+        let initPanX = await canvasStore.viewportPanX
+        let initPanY = await canvasStore.viewportPanY
+        let initRot = await canvasStore.viewportRotationDegrees
+        XCTAssertEqual(initZoom, 1.0, accuracy: 0.001)
+        XCTAssertEqual(initPanX, 0.0, accuracy: 0.001)
+        XCTAssertEqual(initPanY, 0.0, accuracy: 0.001)
+        XCTAssertEqual(initRot, 0.0, accuracy: 0.001)
+
+        let zoomOutMsg = await canvasStore.applyPinchZoom(direction: "out")
+        XCTAssertTrue(zoomOutMsg.contains("1.50"))
+        let z1 = await canvasStore.viewportZoomScale
+        XCTAssertEqual(z1, 1.5, accuracy: 0.001)
+
+        _ = await canvasStore.applyPinchZoom(direction: "out", scaleFactor: 10.0)
+        let zMax = await canvasStore.viewportZoomScale
+        XCTAssertEqual(zMax, 6.0, accuracy: 0.001)
+
+        _ = await canvasStore.applyPinchZoom(direction: "in", scaleFactor: 2.0)
+        let zHalf = await canvasStore.viewportZoomScale
+        XCTAssertEqual(zHalf, 3.0, accuracy: 0.001)
+
+        _ = await canvasStore.applyPinchZoom(direction: "in", scaleFactor: 10.0)
+        let zMin = await canvasStore.viewportZoomScale
+        XCTAssertEqual(zMin, 1.0, accuracy: 0.001)
+
+        _ = await canvasStore.applyPinchZoom(direction: "large")
+        let zLarge = await canvasStore.viewportZoomScale
+        XCTAssertEqual(zLarge, 2.25, accuracy: 0.001)
+
+        let panMsg = await canvasStore.applyPan(dx: 140.0, dy: -90.0)
+        XCTAssertTrue(panMsg.contains("140"))
+        let px1 = await canvasStore.viewportPanX
+        let py1 = await canvasStore.viewportPanY
+        XCTAssertEqual(px1, 140.0, accuracy: 0.001)
+        XCTAssertEqual(py1, -90.0, accuracy: 0.001)
+
+        _ = await canvasStore.applyPan(dx: 900.0, dy: -900.0)
+        let pxClamp = await canvasStore.viewportPanX
+        let pyClamp = await canvasStore.viewportPanY
+        XCTAssertEqual(pxClamp, 600.0, accuracy: 0.001)
+        XCTAssertEqual(pyClamp, -600.0, accuracy: 0.001)
+
+        let rotMsg = await canvasStore.applyRotate(degrees: 45.0)
+        XCTAssertTrue(rotMsg.contains("45"))
+        let r1 = await canvasStore.viewportRotationDegrees
+        XCTAssertEqual(r1, 45.0, accuracy: 0.001)
+
+        _ = await canvasStore.applyRotate(degrees: 350.0)
+        let rWrap = await canvasStore.viewportRotationDegrees
+        XCTAssertEqual(rWrap, 35.0, accuracy: 0.001)
+
+        _ = await canvasStore.applyRotate(degrees: -50.0)
+        let rNeg = await canvasStore.viewportRotationDegrees
+        XCTAssertEqual(rNeg, -15.0, accuracy: 0.001)
+
+        let resetMsg = await canvasStore.resetViewport()
+        XCTAssertTrue(resetMsg.contains("Reset canvas viewport"))
+        let zReset = await canvasStore.viewportZoomScale
+        let pxReset = await canvasStore.viewportPanX
+        let pyReset = await canvasStore.viewportPanY
+        let rReset = await canvasStore.viewportRotationDegrees
+        XCTAssertEqual(zReset, 1.0, accuracy: 0.001)
+        XCTAssertEqual(pxReset, 0.0, accuracy: 0.001)
+        XCTAssertEqual(pyReset, 0.0, accuracy: 0.001)
+        XCTAssertEqual(rReset, 0.0, accuracy: 0.001)
+
+        // Opening a new image or resetting the session resets viewport transforms cleanly
+        _ = await canvasStore.applyPinchZoom(direction: "out", scaleFactor: 2.5)
+        _ = await canvasStore.applyPan(dx: 80.0, dy: 40.0)
+        _ = await canvasStore.applyRotate(degrees: 30.0)
+        _ = await canvasStore.reset()
+        let zAfterSessionReset = await canvasStore.viewportZoomScale
+        let rAfterSessionReset = await canvasStore.viewportRotationDegrees
+        XCTAssertEqual(zAfterSessionReset, 1.0, accuracy: 0.001)
+        XCTAssertEqual(rAfterSessionReset, 0.0, accuracy: 0.001)
+
+        _ = await canvasStore.applyPinchZoom(direction: "out", scaleFactor: 2.0)
+        _ = await canvasStore.openImage(sampleImg, title: "Fresh Canvas", source: "shared")
+        let zAfterReopen = await canvasStore.viewportZoomScale
+        XCTAssertEqual(zAfterReopen, 1.0, accuracy: 0.001)
+
+        // 2. WebAppWindowStore.buildGestureDispatchJavaScript for synthetic WKWebView gestures
+        let jsTap = WebAppWindowStore.buildGestureDispatchJavaScript(gesture: "tap", xNorm: 0.5, yNorm: 0.5)
+        XCTAssertTrue(jsTap.contains("PointerEvent"))
+        XCTAssertTrue(jsTap.contains("MouseEvent"))
+        XCTAssertTrue(jsTap.contains("pointerdown"))
+        XCTAssertTrue(jsTap.contains("pointerup"))
+        XCTAssertTrue(jsTap.contains(".click()"))
+
+        let jsDoubleTap = WebAppWindowStore.buildGestureDispatchJavaScript(gesture: "double_tap", xNorm: 250.0, yNorm: 750.0)
+        XCTAssertTrue(jsDoubleTap.contains("dblclick"))
+        XCTAssertTrue(jsDoubleTap.contains("0.2500"))
+        XCTAssertTrue(jsDoubleTap.contains("0.7500"))
+
+        let jsDrag = WebAppWindowStore.buildGestureDispatchJavaScript(
+            gesture: "drag",
+            xNorm: 0.2,
+            yNorm: 0.3,
+            endXNorm: 0.8,
+            endYNorm: 0.7
+        )
+        XCTAssertTrue(jsDrag.contains("pointermove"))
+        XCTAssertTrue(jsDrag.contains("mousemove"))
+        XCTAssertTrue(jsDrag.contains("0.8000"))
+
+        let jsScroll = WebAppWindowStore.buildGestureDispatchJavaScript(
+            gesture: "scroll",
+            xNorm: 0.5,
+            yNorm: 0.5,
+            direction: "down",
+            scale: 1.5
+        )
+        XCTAssertTrue(jsScroll.contains("WheelEvent"))
+        XCTAssertTrue(jsScroll.contains("scrollBy"))
+
+        let jsPinchOut = WebAppWindowStore.buildGestureDispatchJavaScript(gesture: "pinch_out", scale: 1.5)
+        XCTAssertTrue(jsPinchOut.contains("ctrlKey: true"))
+        XCTAssertTrue(jsPinchOut.contains("scale("))
+        XCTAssertTrue(jsPinchOut.contains("transform"))
+
+        let jsPinchIn = WebAppWindowStore.buildGestureDispatchJavaScript(gesture: "pinch_in", scale: 0.6)
+        XCTAssertTrue(jsPinchIn.contains("ctrlKey: true"))
+        XCTAssertTrue(jsPinchIn.contains("Pinched in"))
+
+        let jsRotate = WebAppWindowStore.buildGestureDispatchJavaScript(gesture: "rotate", degrees: 30.0)
+        XCTAssertTrue(jsRotate.contains("rotate("))
+        XCTAssertTrue(jsRotate.contains("30.0000"))
+
+        let jsReset = WebAppWindowStore.buildGestureDispatchJavaScript(gesture: "reset_view")
+        XCTAssertTrue(jsReset.contains("scrollTo"))
+
+        // 3. GestureRelayMapper.mapForPeerPlatform for Android and Windows
+        let androidDrag = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: [
+                "gesture": "drag",
+                "from_target": "Folder A",
+                "to_target": "Trash",
+                "start_x": 200,
+                "start_y": 300,
+                "end_x": 800,
+                "end_y": 900
+            ]
+        )
+        XCTAssertEqual(androidDrag.toolName, "drag_and_drop")
+        XCTAssertEqual(androidDrag.arguments["from_target"] as? String, "Folder A")
+        XCTAssertEqual(androidDrag.arguments["to_target"] as? String, "Trash")
+        XCTAssertEqual(try XCTUnwrap(androidDrag.arguments["start_x"] as? Double), 0.2, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(androidDrag.arguments["end_y"] as? Double), 0.9, accuracy: 0.001)
+
+        let androidLongDrag = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: ["gesture": "long_press_drag", "start_x": 0.1, "start_y": 0.2, "end_x": 0.6, "end_y": 0.7]
+        )
+        XCTAssertEqual(androidLongDrag.toolName, "drag_and_drop")
+        XCTAssertEqual(androidLongDrag.arguments["hold_before_drag_ms"] as? Int, 600)
+
+        let androidTripleTap = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: ["gesture": "triple_tap", "x_norm": 0.5, "y_norm": 0.5]
+        )
+        XCTAssertEqual(androidTripleTap.toolName, "tap_coordinates")
+        XCTAssertEqual(androidTripleTap.arguments["clicks"] as? Int, 3)
+
+        let androidPinch = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: ["gesture": "pinch_out", "scale": "large", "x_norm": 500, "y_norm": 500]
+        )
+        XCTAssertEqual(androidPinch.toolName, "touch_gesture")
+        XCTAssertEqual(androidPinch.arguments["gesture"] as? String, "pinch_out")
+        XCTAssertEqual(androidPinch.arguments["scale"] as? String, "large")
+        XCTAssertEqual(try XCTUnwrap(androidPinch.arguments["x_norm"] as? Double), 0.5, accuracy: 0.001)
+
+        let androidHold = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: ["gesture": "long_press", "x_norm": 0.4, "y_norm": 0.6]
+        )
+        XCTAssertEqual(androidHold.toolName, "touch_gesture")
+        XCTAssertEqual(androidHold.arguments["gesture"] as? String, "hold")
+
+        let androidScroll = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: ["gesture": "scroll", "direction": "up"]
+        )
+        XCTAssertEqual(androidScroll.toolName, "scroll_screen")
+        XCTAssertEqual(androidScroll.arguments["direction"] as? String, "up")
+
+        let androidTapTarget = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: ["gesture": "tap", "target": "Play button"]
+        )
+        XCTAssertEqual(androidTapTarget.toolName, "locate_and_tap")
+        XCTAssertEqual(androidTapTarget.arguments["target"] as? String, "Play button")
+
+        let androidTapCoord = GestureRelayMapper.mapForPeerPlatform(
+            platform: "android",
+            args: ["gesture": "tap", "x_norm": 300, "y_norm": 700]
+        )
+        XCTAssertEqual(androidTapCoord.toolName, "tap_coordinates")
+        XCTAssertEqual(try XCTUnwrap(androidTapCoord.arguments["x_norm"] as? Double), 0.3, accuracy: 0.001)
+
+        let winLocateDrag = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "drag", "from_target": "Report.pdf", "to_target": "Archive folder"]
+        )
+        XCTAssertEqual(winLocateDrag.toolName, "pc_locate_and_drag")
+        XCTAssertEqual(winLocateDrag.arguments["from_target"] as? String, "Report.pdf")
+        XCTAssertEqual(winLocateDrag.arguments["to_target"] as? String, "Archive folder")
+
+        let winMouseDrag = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "drag", "start_x": 0.25, "start_y": 0.5, "end_x": 0.75, "end_y": 0.5]
+        )
+        XCTAssertEqual(winMouseDrag.toolName, "pc_mouse_drag")
+        XCTAssertEqual(try XCTUnwrap(winMouseDrag.arguments["start_x"] as? Double), 250.0, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(winMouseDrag.arguments["end_x"] as? Double), 750.0, accuracy: 0.01)
+
+        let winPinch = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "pinch_in", "scale": "medium"]
+        )
+        XCTAssertEqual(winPinch.toolName, "pc_touch_gesture")
+        XCTAssertEqual(winPinch.arguments["gesture"] as? String, "pinch_in")
+        XCTAssertEqual(winPinch.arguments["amount"] as? String, "medium")
+
+        let winTwoFinger = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "multi_finger_swipe", "fingers": 2, "direction": "left"]
+        )
+        XCTAssertEqual(winTwoFinger.toolName, "pc_touch_gesture")
+        XCTAssertEqual(winTwoFinger.arguments["gesture"] as? String, "two_finger_swipe")
+
+        let winThreeFinger = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "multi_finger_swipe", "fingers": 3, "direction": "up"]
+        )
+        XCTAssertEqual(winThreeFinger.toolName, "pc_touch_gesture")
+        XCTAssertEqual(winThreeFinger.arguments["gesture"] as? String, "three_finger_swipe")
+
+        let winFourFinger = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "multi_finger_swipe", "fingers": 4, "direction": "left"]
+        )
+        XCTAssertEqual(winFourFinger.toolName, "pc_touch_gesture")
+        XCTAssertEqual(winFourFinger.arguments["gesture"] as? String, "four_finger_swipe")
+
+        let winPath = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "path", "path_points_json": "[[100,100],[500,500]]"]
+        )
+        XCTAssertEqual(winPath.toolName, "pc_touch_gesture")
+        XCTAssertEqual(winPath.arguments["gesture"] as? String, "path_drag")
+        XCTAssertEqual(winPath.arguments["waypoints_json"] as? String, "[[100,100],[500,500]]")
+
+        let winReset = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "reset_view"]
+        )
+        XCTAssertEqual(winReset.toolName, "pc_press_hotkey")
+        XCTAssertEqual(winReset.arguments["keys"] as? String, "ctrl+0")
+
+        let winHold = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "long_press", "x_norm": 0.5, "y_norm": 0.5]
+        )
+        XCTAssertEqual(winHold.toolName, "pc_touch_gesture")
+        XCTAssertEqual(winHold.arguments["gesture"] as? String, "mouse_hold")
+
+        let winScroll = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "scroll", "direction": "down", "scale": "large"]
+        )
+        XCTAssertEqual(winScroll.toolName, "pc_scroll")
+        XCTAssertEqual(winScroll.arguments["direction"] as? String, "down")
+        XCTAssertEqual(winScroll.arguments["amount"] as? Int, 10)
+
+        let winClickTarget = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "double_tap", "target": "My Folder"]
+        )
+        XCTAssertEqual(winClickTarget.toolName, "pc_locate_and_click")
+        XCTAssertEqual(winClickTarget.arguments["clicks"] as? Int, 2)
+
+        let winClickCoord = GestureRelayMapper.mapForPeerPlatform(
+            platform: "windows",
+            args: ["gesture": "tap", "x_norm": 0.4, "y_norm": 0.6]
+        )
+        XCTAssertEqual(winClickCoord.toolName, "pc_mouse_click")
+        XCTAssertEqual(try XCTUnwrap(winClickCoord.arguments["x"] as? Double), 400.0, accuracy: 0.01)
+
+        // 4. PerformGestureTool end-to-end: local canvas, local WebApp, honest sandbox, and remote mesh relay
+        let suite = "com.jarvis.tests.v680.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v680_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        let kc = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v680svc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmpFile)
+        _ = jarvisStore.upsertMeshDevice(
+            MeshDeviceRecord(deviceId: "dev_android_1", displayName: "Pocket Phone", deviceType: .phone, platform: "android", online: true),
+            notify: false
+        )
+        _ = jarvisStore.upsertMeshDevice(
+            MeshDeviceRecord(deviceId: "dev_win_1", displayName: "Studio Desktop", deviceType: .desktop, platform: "windows", online: true),
+            notify: false
+        )
+
+        let relayBox = GestureTestRelayBox()
+        let scriptBox = GestureTestScriptBox()
+        let localCanvas = await ImageCanvasStore()
+        let localWebApp = await WebAppWindowStore()
+
+        let ctx = ToolRuntimeContext(
+            keychain: kc,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {},
+            meshRelayHandler: { target, action, payload in
+                relayBox.append(target: target, action: action, payload: payload)
+                let tn = (payload["tool_name"] as? String) ?? "unknown"
+                return (true, "Relayed \(tn) to \(target).")
+            },
+            onlineDeviceIdsProvider: { ["dev_android_1", "dev_win_1"] },
+            isLiveVoice: true,
+            imageCanvasStore: localCanvas,
+            webAppStore: localWebApp
+        )
+
+        let gestureTool = PerformGestureTool()
+        XCTAssertEqual(gestureTool.spec.name, "perform_gesture")
+        XCTAssertEqual(gestureTool.spec.riskLevel, .safe)
+
+        // 4a. No surface open + no target_device -> honest Apple iOS sandbox explanation
+        let sandboxOut = await gestureTool.execute(args: ["gesture": "pinch_out"], ctx: ctx)
+        XCTAssertFalse(sandboxOut.success)
+        XCTAssertTrue(sandboxOut.message.lowercased().contains("sandbox"))
+        XCTAssertTrue(sandboxOut.message.contains("run_apple_shortcut"))
+        XCTAssertTrue(sandboxOut.message.contains("Voice Control"))
+        XCTAssertTrue(sandboxOut.message.contains("target_device"))
+
+        // 4b. Open Image Canvas -> local pinch_out, rotate, pan, reset_view work directly
+        _ = await localCanvas.openImage(sampleImg, title: "Blueprint", source: "shared")
+        let canvasZoomOut = await gestureTool.execute(args: ["gesture": "pinch_out", "scale": "2.0"], ctx: ctx)
+        XCTAssertTrue(canvasZoomOut.success)
+        let cz = await localCanvas.viewportZoomScale
+        XCTAssertEqual(cz, 2.0, accuracy: 0.001)
+
+        let canvasRot = await gestureTool.execute(args: ["gesture": "rotate", "degrees": 45], ctx: ctx)
+        XCTAssertTrue(canvasRot.success)
+        let cr = await localCanvas.viewportRotationDegrees
+        XCTAssertEqual(cr, 45.0, accuracy: 0.001)
+
+        let canvasPan = await gestureTool.execute(args: ["gesture": "drag", "direction": "right"], ctx: ctx)
+        XCTAssertTrue(canvasPan.success)
+        let cpx = await localCanvas.viewportPanX
+        XCTAssertEqual(cpx, 120.0, accuracy: 0.01)
+
+        let canvasReset = await gestureTool.execute(args: ["gesture": "reset_view"], ctx: ctx)
+        XCTAssertTrue(canvasReset.success)
+        let czAfter = await localCanvas.viewportZoomScale
+        XCTAssertEqual(czAfter, 1.0, accuracy: 0.001)
+        await localCanvas.close()
+
+        // 4c. Open WebApp -> synthetic JS dispatched via webViewScriptEvaluator
+        _ = await localWebApp.openPreset(preset: "calculator")
+        await MainActor.run {
+            localWebApp.webViewScriptEvaluator = { js in
+                scriptBox.append(js)
+                return "Tapped BUTTON#eq at (180,320)."
+            }
+        }
+        let webTapOut = await gestureTool.execute(args: ["gesture": "tap", "x_norm": 0.5, "y_norm": 0.6], ctx: ctx)
+        XCTAssertTrue(webTapOut.success)
+        XCTAssertTrue(webTapOut.message.contains("Tapped BUTTON#eq"))
+        XCTAssertEqual(scriptBox.snapshot().count, 1)
+        XCTAssertTrue(scriptBox.snapshot()[0].contains("PointerEvent"))
+
+        // 4d. Remote mesh relay to Android phone & Windows desktop
+        let relayAndroidOut = await gestureTool.execute(
+            args: ["gesture": "pinch_out", "target_device": "Pocket Phone", "scale": "large"],
+            ctx: ctx
+        )
+        XCTAssertTrue(relayAndroidOut.success)
+
+        let relayWinOut = await gestureTool.execute(
+            args: ["gesture": "drag", "target_device": "Studio Desktop", "from_target": "Icon A", "to_target": "Bin"],
+            ctx: ctx
+        )
+        XCTAssertTrue(relayWinOut.success)
+
+        let capturedRelays = relayBox.snapshot()
+        XCTAssertEqual(capturedRelays.count, 2)
+        XCTAssertEqual(capturedRelays[0].target, "Pocket Phone")
+        XCTAssertEqual(capturedRelays[0].action, "invoke_tool")
+        XCTAssertEqual(capturedRelays[0].toolName, "touch_gesture")
+        XCTAssertTrue(capturedRelays[0].liveCaller)
+        XCTAssertEqual(capturedRelays[1].target, "Studio Desktop")
+        XCTAssertEqual(capturedRelays[1].action, "invoke_tool")
+        XCTAssertEqual(capturedRelays[1].toolName, "pc_locate_and_drag")
+        XCTAssertTrue(capturedRelays[1].liveCaller)
+
+        // 5. Orchestrator registration, GeminiLiveClient curated list (44 tools), Persona & v6.8.0 Semver
+        let overlayStore = await VisualOverlayStore()
+        let allTools = await JarvisOrchestrator.makeDefaultTools(
+            overlayStore: overlayStore,
+            imageCanvasStore: localCanvas,
+            webAppStore: localWebApp,
+            store: jarvisStore
+        )
+        XCTAssertTrue(allTools.contains(where: { $0.spec.name == "perform_gesture" }))
+
+        let curatedNames = GeminiLiveClient.curatedLiveToolNames
+        XCTAssertEqual(curatedNames.count, 44)
+        XCTAssertEqual(Set(curatedNames).count, 44, "Duplicate tool names found in curatedLiveToolNames")
+        XCTAssertTrue(curatedNames.contains("perform_gesture"))
+
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: []
+        )
+        XCTAssertTrue(prompt.contains("perform_gesture"))
+        XCTAssertTrue(prompt.contains("Image Canvas"))
+        XCTAssertTrue(prompt.contains("Web App"))
+        XCTAssertTrue(prompt.contains("sandbox"))
+
+        let devRec = MeshDeviceRecord(deviceId: "d680", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(devRec.appVersion, "6.8.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.0", currentVersion: "6.7.1"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.0", currentVersion: "6.8.0"))
     }
 }

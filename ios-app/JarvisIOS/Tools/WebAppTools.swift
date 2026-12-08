@@ -39,6 +39,9 @@ final class WebAppWindowStore: ObservableObject {
     @Published var session: WebAppSessionState? = nil
     @Published var statusToast: String = ""
 
+    /// Async JavaScript evaluator attached by `SandboxedWebAppContainerView` when the `WKWebView` is mounted.
+    var webViewScriptEvaluator: ((String) async -> String?)? = nil
+
     private(set) var workspaceSize: CGSize = CGSize(width: 430.0, height: 860.0)
     private var undoStack: [WebAppUndoEntry] = []
     private var toastTask: Task<Void, Never>? = nil
@@ -357,9 +360,389 @@ final class WebAppWindowStore: ObservableObject {
     func close() {
         toastTask?.cancel()
         toastTask = nil
+        webViewScriptEvaluator = nil
         session = nil
         undoStack.removeAll()
         statusToast = ""
+    }
+
+    // MARK: - Synthetic WKWebView Gesture Bridge
+
+    private nonisolated static func normalizeUnitCoord(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0.5 }
+        let unit = abs(raw) > 1.0 ? (raw / 1000.0) : raw
+        return max(0.0, min(1.0, unit))
+    }
+
+    private nonisolated static func jsNumber(_ value: Double) -> String {
+        let safe = value.isFinite ? value : 0.0
+        return String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), safe)
+    }
+
+    /// Builds a safe, self-contained synchronous IIFE JavaScript payload that dispatches genuine DOM
+    /// `PointerEvent` / `MouseEvent` / `WheelEvent` / `scrollBy` / CSS `transform` zoom+rotate
+    /// inside the active floating `WKWebView` mini-app.
+    nonisolated static func buildGestureDispatchJavaScript(
+        gesture: String,
+        xNorm: Double = 0.5,
+        yNorm: Double = 0.5,
+        endXNorm: Double? = nil,
+        endYNorm: Double? = nil,
+        direction: String? = nil,
+        scale: Double? = nil,
+        degrees: Double? = nil,
+        durationMs: Int? = nil
+    ) -> String {
+        let rawGesture = gesture
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+
+        let canonicalGesture: String
+        switch rawGesture {
+        case "tap", "double_tap", "triple_tap", "long_press",
+             "drag", "long_press_drag", "swipe", "fling", "scroll",
+             "pinch_out", "pinch_in", "rotate", "reset_view":
+            canonicalGesture = rawGesture
+        default:
+            canonicalGesture = "tap"
+        }
+
+        let rawDir = (direction ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let safeDir: String
+        switch rawDir {
+        case "up", "down", "left", "right", "in", "out":
+            safeDir = rawDir
+        default:
+            safeDir = "down"
+        }
+
+        let nx = normalizeUnitCoord(xNorm)
+        let ny = normalizeUnitCoord(yNorm)
+
+        let defaultEndX: Double
+        let defaultEndY: Double
+        switch safeDir {
+        case "up":
+            defaultEndX = nx
+            defaultEndY = max(0.06, ny - 0.35)
+        case "down":
+            defaultEndX = nx
+            defaultEndY = min(0.94, ny + 0.35)
+        case "left":
+            defaultEndX = max(0.06, nx - 0.35)
+            defaultEndY = ny
+        case "right":
+            defaultEndX = min(0.94, nx + 0.35)
+            defaultEndY = ny
+        default:
+            defaultEndX = nx
+            defaultEndY = min(0.94, ny + 0.35)
+        }
+        let ex = endXNorm.map(normalizeUnitCoord) ?? defaultEndX
+        let ey = endYNorm.map(normalizeUnitCoord) ?? defaultEndY
+
+        let defaultScale: Double
+        if canonicalGesture == "pinch_out" {
+            defaultScale = 1.35
+        } else if canonicalGesture == "pinch_in" {
+            defaultScale = 0.74
+        } else {
+            defaultScale = 1.0
+        }
+        let resolvedScale: Double
+        if let sc = scale, sc.isFinite, sc > 0.0 {
+            resolvedScale = max(0.15, min(6.0, sc))
+        } else {
+            resolvedScale = defaultScale
+        }
+
+        let rawDeg = degrees ?? (safeDir == "left" ? -15.0 : 15.0)
+        let resolvedDeg = rawDeg.isFinite ? rawDeg.truncatingRemainder(dividingBy: 360.0) : 15.0
+
+        let defaultDur: Int
+        switch canonicalGesture {
+        case "long_press": defaultDur = 650
+        case "fling": defaultDur = 110
+        case "swipe": defaultDur = 220
+        case "drag", "long_press_drag": defaultDur = 360
+        default: defaultDur = 120
+        }
+        let resolvedDur = max(40, min(3000, durationMs ?? defaultDur))
+
+        let gestureBody: String
+        switch canonicalGesture {
+        case "tap":
+            gestureBody = """
+            firePtr(target, 'pointerdown', x, y, 1, 1);
+            fireMouse(target, 'mousedown', x, y, 1, 1);
+            firePtr(target, 'pointerup', x, y, 1, 0);
+            fireMouse(target, 'mouseup', x, y, 1, 0);
+            if (typeof target.click === 'function') { target.click(); } else { fireMouse(target, 'click', x, y, 1, 0); }
+            return 'Tapped ' + label + ' at (' + x + ',' + y + ').';
+            """
+
+        case "double_tap":
+            gestureBody = """
+            for (var c = 1; c <= 2; c++) {
+              firePtr(target, 'pointerdown', x, y, c, 1);
+              fireMouse(target, 'mousedown', x, y, c, 1);
+              firePtr(target, 'pointerup', x, y, c, 0);
+              fireMouse(target, 'mouseup', x, y, c, 0);
+              fireMouse(target, 'click', x, y, c, 0);
+            }
+            fireMouse(target, 'dblclick', x, y, 2, 0);
+            return 'Double-tapped ' + label + ' at (' + x + ',' + y + ').';
+            """
+
+        case "triple_tap":
+            gestureBody = """
+            for (var c = 1; c <= 3; c++) {
+              firePtr(target, 'pointerdown', x, y, c, 1);
+              fireMouse(target, 'mousedown', x, y, c, 1);
+              firePtr(target, 'pointerup', x, y, c, 0);
+              fireMouse(target, 'mouseup', x, y, c, 0);
+              fireMouse(target, 'click', x, y, c, 0);
+            }
+            fireMouse(target, 'dblclick', x, y, 2, 0);
+            return 'Triple-tapped ' + label + ' at (' + x + ',' + y + ').';
+            """
+
+        case "long_press":
+            gestureBody = """
+            firePtr(target, 'pointerdown', x, y, 1, 1);
+            fireMouse(target, 'mousedown', x, y, 1, 1);
+            setTimeout(function() {
+              fireMouse(target, 'contextmenu', x, y, 1, 0);
+              firePtr(target, 'pointerup', x, y, 1, 0);
+              fireMouse(target, 'mouseup', x, y, 1, 0);
+            }, \(resolvedDur));
+            return 'Long-pressed ' + label + ' at (' + x + ',' + y + ') for \(resolvedDur)ms.';
+            """
+
+        case "drag", "long_press_drag":
+            gestureBody = """
+            var steps = 8;
+            firePtr(target, 'pointerdown', x, y, 1, 1);
+            fireMouse(target, 'mousedown', x, y, 1, 1);
+            for (var i = 1; i <= steps; i++) {
+              var t = i / steps;
+              var mx = Math.round(x + (ex - x) * t);
+              var my = Math.round(y + (ey - y) * t);
+              var moveEl = document.elementFromPoint(mx, my) || target;
+              firePtr(moveEl, 'pointermove', mx, my, 0, 1);
+              fireMouse(moveEl, 'mousemove', mx, my, 0, 1);
+            }
+            var endEl = document.elementFromPoint(ex, ey) || target;
+            firePtr(endEl, 'pointerup', ex, ey, 1, 0);
+            fireMouse(endEl, 'mouseup', ex, ey, 1, 0);
+            return 'Dragged from (' + x + ',' + y + ') to (' + ex + ',' + ey + ').';
+            """
+
+        case "swipe", "fling":
+            let mult = canonicalGesture == "fling" ? "2.2" : "1.0"
+            let steps = canonicalGesture == "fling" ? "4" : "6"
+            gestureBody = """
+            var steps = \(steps);
+            firePtr(target, 'pointerdown', x, y, 1, 1);
+            fireMouse(target, 'mousedown', x, y, 1, 1);
+            for (var i = 1; i <= steps; i++) {
+              var t = i / steps;
+              var mx = Math.round(x + (ex - x) * t);
+              var my = Math.round(y + (ey - y) * t);
+              firePtr(target, 'pointermove', mx, my, 0, 1);
+              fireMouse(target, 'mousemove', mx, my, 0, 1);
+            }
+            firePtr(target, 'pointerup', ex, ey, 1, 0);
+            fireMouse(target, 'mouseup', ex, ey, 1, 0);
+            var sdx = Math.round((x - ex) * \(mult));
+            var sdy = Math.round((y - ey) * \(mult));
+            scrollNearest(target, sdx, sdy);
+            window.scrollBy({ left: sdx, top: sdy, behavior: 'smooth' });
+            return 'Performed \(canonicalGesture) from (' + x + ',' + y + ') to (' + ex + ',' + ey + ').';
+            """
+
+        case "scroll":
+            let mag = max(80.0, min(900.0, 260.0 * resolvedScale))
+            let dxStr: String
+            let dyStr: String
+            switch safeDir {
+            case "up":
+                dxStr = "0"
+                dyStr = jsNumber(-mag)
+            case "left":
+                dxStr = jsNumber(-mag)
+                dyStr = "0"
+            case "right":
+                dxStr = jsNumber(mag)
+                dyStr = "0"
+            default:
+                dxStr = "0"
+                dyStr = jsNumber(mag)
+            }
+            gestureBody = """
+            var sdx = Math.round(\(dxStr));
+            var sdy = Math.round(\(dyStr));
+            if (typeof WheelEvent === 'function' && target) {
+              target.dispatchEvent(new WheelEvent('wheel', {
+                bubbles: true, cancelable: true, view: window,
+                deltaX: sdx, deltaY: sdy, clientX: x, clientY: y
+              }));
+            }
+            scrollNearest(target, sdx, sdy);
+            window.scrollBy({ left: sdx, top: sdy, behavior: 'smooth' });
+            return 'Scrolled \(safeDir) (' + sdx + ',' + sdy + ') inside web app.';
+            """
+
+        case "pinch_out", "pinch_in":
+            let isZoomIn = (canonicalGesture == "pinch_out")
+            let multVal: Double
+            if isZoomIn {
+                multVal = resolvedScale >= 1.0 ? resolvedScale : (1.0 / max(0.2, resolvedScale))
+            } else {
+                multVal = resolvedScale < 1.0 ? resolvedScale : (1.0 / max(1.05, resolvedScale))
+            }
+            let wheelDelta = isZoomIn ? "-120" : "120"
+            let verb = isZoomIn ? "Pinched out (zoomed in)" : "Pinched in (zoomed out)"
+            gestureBody = """
+            if (typeof WheelEvent === 'function' && target) {
+              target.dispatchEvent(new WheelEvent('wheel', {
+                bubbles: true, cancelable: true, view: window,
+                ctrlKey: true, deltaY: \(wheelDelta), clientX: x, clientY: y
+              }));
+            }
+            var curS = (typeof window.__jarvisViewScale === 'number') ? window.__jarvisViewScale : 1.0;
+            var curR = (typeof window.__jarvisViewRot === 'number') ? window.__jarvisViewRot : 0.0;
+            applyViewTransform(curS * \(jsNumber(multVal)), curR);
+            return '\(verb) to ' + window.__jarvisViewScale.toFixed(2) + 'x.';
+            """
+
+        case "rotate":
+            gestureBody = """
+            var curS = (typeof window.__jarvisViewScale === 'number') ? window.__jarvisViewScale : 1.0;
+            var curR = (typeof window.__jarvisViewRot === 'number') ? window.__jarvisViewRot : 0.0;
+            applyViewTransform(curS, curR + \(jsNumber(resolvedDeg)));
+            return 'Rotated web app view to ' + window.__jarvisViewRot.toFixed(1) + ' deg.';
+            """
+
+        case "reset_view":
+            gestureBody = """
+            applyViewTransform(1.0, 0.0);
+            window.scrollTo({ left: 0, top: 0, behavior: 'smooth' });
+            return 'Reset web app view transform and scroll.';
+            """
+
+        default:
+            gestureBody = "return 'No-op gesture.';"
+        }
+
+        return """
+        (function() {
+          try {
+            var vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 320);
+            var vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 480);
+            var x = Math.round(vw * \(jsNumber(nx)));
+            var y = Math.round(vh * \(jsNumber(ny)));
+            var ex = Math.round(vw * \(jsNumber(ex)));
+            var ey = Math.round(vh * \(jsNumber(ey)));
+            var target = document.elementFromPoint(x, y) || document.body || document.documentElement;
+            var label = target ? (target.tagName + (target.id ? '#' + target.id : '')) : 'document';
+            function firePtr(el, type, cx, cy, detail, btns) {
+              if (!el || typeof PointerEvent !== 'function') return;
+              el.dispatchEvent(new PointerEvent(type, {
+                bubbles: true, cancelable: true, composed: true, view: window,
+                pointerId: 1, pointerType: 'touch', isPrimary: true,
+                clientX: cx, clientY: cy, button: 0, buttons: btns, detail: detail || 0
+              }));
+            }
+            function fireMouse(el, type, cx, cy, detail, btns) {
+              if (!el || typeof MouseEvent !== 'function') return;
+              el.dispatchEvent(new MouseEvent(type, {
+                bubbles: true, cancelable: true, composed: true, view: window,
+                clientX: cx, clientY: cy, button: 0, buttons: btns, detail: detail || 0
+              }));
+            }
+            function scrollNearest(el, dx, dy) {
+              var cur = el;
+              while (cur && cur !== document.body && cur !== document.documentElement) {
+                if ((dy !== 0 && cur.scrollHeight > cur.clientHeight + 2) || (dx !== 0 && cur.scrollWidth > cur.clientWidth + 2)) {
+                  if (typeof cur.scrollBy === 'function') { cur.scrollBy({ left: dx, top: dy, behavior: 'smooth' }); }
+                  break;
+                }
+                cur = cur.parentElement;
+              }
+            }
+            function applyViewTransform(nextScale, nextRot) {
+              window.__jarvisViewScale = Math.max(0.5, Math.min(5.0, nextScale));
+              var normR = nextRot % 360;
+              if (Math.abs(normR) < 0.001) { normR = 0; }
+              window.__jarvisViewRot = normR;
+              var root = document.body || document.documentElement;
+              if (root) {
+                root.style.transformOrigin = '50% 50%';
+                root.style.transition = 'transform 160ms ease-out';
+                if (Math.abs(window.__jarvisViewScale - 1.0) < 0.01 && Math.abs(window.__jarvisViewRot) < 0.5) {
+                  root.style.transform = '';
+                } else {
+                  root.style.transform = 'scale(' + window.__jarvisViewScale.toFixed(3) + ') rotate(' + window.__jarvisViewRot.toFixed(1) + 'deg)';
+                }
+              }
+            }
+            \(gestureBody)
+          } catch (e) {
+            return 'ERROR: ' + (e && e.message ? e.message : String(e));
+          }
+        })();
+        """
+    }
+
+    func dispatchSurfaceGesture(
+        gesture: String,
+        xNorm: Double = 0.5,
+        yNorm: Double = 0.5,
+        endXNorm: Double? = nil,
+        endYNorm: Double? = nil,
+        direction: String? = nil,
+        scale: Double? = nil,
+        degrees: Double? = nil,
+        durationMs: Int? = nil
+    ) async -> (Bool, String) {
+        guard let active = session else {
+            return (false, "No floating web app window is currently open.")
+        }
+        if active.isMinimized {
+            setMinimized(false)
+        }
+        let js = Self.buildGestureDispatchJavaScript(
+            gesture: gesture,
+            xNorm: xNorm,
+            yNorm: yNorm,
+            endXNorm: endXNorm,
+            endYNorm: endYNorm,
+            direction: direction,
+            scale: scale,
+            degrees: degrees,
+            durationMs: durationMs
+        )
+        guard let evaluator = webViewScriptEvaluator else {
+            return (false, "Floating web app '\(active.title)' WebView is not attached yet.")
+        }
+        if let rawReply = await evaluator(js) {
+            let trimmed = rawReply.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("ERROR:") {
+                return (false, trimmed)
+            }
+            if !trimmed.isEmpty {
+                showStatusToast(trimmed)
+                return (true, "[\(active.title)] \(trimmed)")
+            }
+        }
+        let fallbackMsg = "Dispatched '\(gesture)' inside floating web app '\(active.title)'."
+        showStatusToast(fallbackMsg)
+        return (true, fallbackMsg)
     }
 
     private func pushUndoSnapshot(from state: WebAppSessionState) {

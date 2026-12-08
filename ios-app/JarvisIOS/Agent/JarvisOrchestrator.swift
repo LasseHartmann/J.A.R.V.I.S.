@@ -492,6 +492,7 @@ final class JarvisOrchestrator: ObservableObject {
             ControlImageWindowTool(store: canvasStore),
             OpenWebAppWindowTool(store: appStore),
             ControlWebAppWindowTool(store: appStore),
+            PerformGestureTool(imageCanvasStore: canvasStore, webAppStore: appStore),
             TakeNoteTool(notesStore: resolvedNotesStore),
             ManageNotesTool(notesStore: resolvedNotesStore),
             GoogleGmailTool(),
@@ -2218,7 +2219,9 @@ final class JarvisOrchestrator: ObservableObject {
             },
             lastAssistantReplyProvider: {
                 replyBox.get()
-            }
+            },
+            imageCanvasStore: imageCanvasStore,
+            webAppStore: webAppStore
         )
     }
 
