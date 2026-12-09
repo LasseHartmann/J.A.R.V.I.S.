@@ -105,7 +105,8 @@ data class NormalizedCanvasShape(
     val innerRadiusRatio: Float = 0.45f,
     val bracketStyle: String = "curly",
     val bracketSide: String = "auto",
-    val icon: String = ""
+    val icon: String = "",
+    val group: String = ""
 )
 
 /**
@@ -822,6 +823,7 @@ object ImageCanvasEngine {
         val arrowHead = DrawingStudioHelper.normalizeArrowHead(firstStr(obj, "arrow_head", "arrowHead", "head_style"))
 
         val rawId = firstStr(obj, "id", "shape_id", "shapeId", "name")
+        val rawGroup = ShapeIdGenerator.sanitizeId(firstStr(obj, "group", "group_id", "groupId"))
         val idSet = existingIds ?: mutableSetOf()
         fun resolveId(txt: String = "", ttl: String = ""): String = ShapeIdGenerator.ensureSemanticId(
             rawId = rawId,
@@ -874,7 +876,7 @@ object ImageCanvasEngine {
             )
         }
 
-        return when (canonicalType) {
+        val parsedShape: NormalizedCanvasShape? = when (canonicalType) {
             "freehand" -> {
                 if (pts.size < 2) return null
                 NormalizedCanvasShape(
@@ -1302,6 +1304,7 @@ object ImageCanvasEngine {
 
             else -> null
         }
+        return parsedShape?.let { if (rawGroup.isNotBlank()) it.copy(group = rawGroup) else it }
     }
 
     private fun extractBox(obj: JSONObject): Pair<DoubleArray?, Boolean> {

@@ -528,6 +528,16 @@ class JarvisPcLinkClient(
     fun resolveActiveBaseUrl(settings: JarvisSettings = settingsStore.current()): String {
         val selfId = settings.deviceId
         val peers = _meshDevices.value.filter { !it.isSelf && !it.revoked && it.deviceId != selfId }
+        val priorityPcIds = listOfNotNull(
+            settings.priorityDeviceIdFor(MeshDeviceType.DESKTOP.wireValue),
+            settings.priorityDeviceIdFor(MeshDeviceType.LAPTOP.wireValue)
+        )
+        for (pid in priorityPcIds) {
+            val priorityPeer = peers.firstOrNull {
+                it.online && it.deviceId.equals(pid, ignoreCase = true) && it.allEndpoints().isNotEmpty()
+            }
+            if (priorityPeer != null) return priorityPeer.allEndpoints().first()
+        }
         val onlineWindows = peers.firstOrNull { it.online && it.platform == "windows" && it.allEndpoints().isNotEmpty() }
         if (onlineWindows != null) return onlineWindows.allEndpoints().first()
 
@@ -654,6 +664,154 @@ class JarvisPcLinkClient(
     }
 
     /**
+     * Encrypts and persists the latest `mesh_global_config` (AES-256-GCM LWW-CRDT) and broadcasts
+     * a mesh sync delta to all connected peers.
+     */
+    fun publishLocalGlobalConfig(updatedSettings: JarvisSettings = settingsStore.current()) {
+        if (updatedSettings.meshSecret.isBlank()) return
+        val now = System.currentTimeMillis()
+        val ts = maxOf(now, updatedSettings.meshGlobalConfigUpdatedAtMs + 1L)
+        val encrypted = MeshCrypto.encryptGlobalConfig(updatedSettings, ts) ?: return
+        if (applyingRemoteSettings.compareAndSet(false, true)) {
+            try {
+                settingsStore.update { it.copy(meshGlobalConfigUpdatedAtMs = maxOf(it.meshGlobalConfigUpdatedAtMs, ts)) }
+            } finally {
+                applyingRemoteSettings.set(false)
+            }
+        }
+        repository.upsertMeshGlobalConfig(encrypted, triggerSync = false)
+        pushSyncSnapshotAsync()
+    }
+
+    /**
+     * Designates or clears a Priority Device for a mesh category (`phone`, `desktop`, `laptop`, `tablet`, `tv_hub`, `other`),
+     * persisting locally and atomically syncing via encrypted `mesh_global_config` CRDT across all peers.
+     */
+    suspend fun setPriorityDevice(
+        deviceId: String?,
+        category: String? = null,
+        enabled: Boolean = true
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val settings = settingsStore.current()
+        val activeDevices = _meshDevices.value.filter { !it.revoked }
+        val explicitCategory = normalizePriorityCategory(category)
+        val rawSelector = deviceId?.trim().orEmpty()
+
+        if (enabled) {
+            val target = resolvePriorityTarget(rawSelector, settings, activeDevices)
+                ?: return@withContext false to "No mesh device matched '${rawSelector.ifBlank { "(none)" }}'."
+            val resolvedCategory = explicitCategory ?: MeshDeviceType.normalizeWire(target.deviceType)
+            val updatedMap = LinkedHashMap(MeshCrypto.normalizePriorityDevices(settings.priorityDevices))
+            updatedMap[resolvedCategory] = target.deviceId
+
+            if (applyingRemoteSettings.compareAndSet(false, true)) {
+                try {
+                    settingsStore.update { it.copy(priorityDevices = updatedMap.toMap()) }
+                } finally {
+                    applyingRemoteSettings.set(false)
+                }
+            } else {
+                settingsStore.update { it.copy(priorityDevices = updatedMap.toMap()) }
+            }
+            publishLocalGlobalConfig(settingsStore.current())
+            publishLiveMeshDevices()
+            val typeLabel = MeshDeviceType.fromWire(resolvedCategory).displayName
+            true to "Set '${target.displayName}' as Priority $typeLabel and synced across the J.A.R.V.I.S. Mesh."
+        } else {
+            val updatedMap = LinkedHashMap(MeshCrypto.normalizePriorityDevices(settings.priorityDevices))
+            val removedSummary: String
+            when {
+                explicitCategory != null -> {
+                    val prev = updatedMap.remove(explicitCategory)
+                    val typeLabel = MeshDeviceType.fromWire(explicitCategory).displayName
+                    if (prev == null) {
+                        return@withContext true to "No Priority $typeLabel was configured."
+                    }
+                    removedSummary = "Cleared Priority $typeLabel and synced across the J.A.R.V.I.S. Mesh."
+                }
+                rawSelector.isNotBlank() -> {
+                    val selectorAsCat = normalizePriorityCategory(rawSelector)
+                    val matchedDevice = resolvePriorityTarget(rawSelector, settings, activeDevices)
+                    var removedCount = 0
+                    if (matchedDevice != null) {
+                        val it = updatedMap.entries.iterator()
+                        while (it.hasNext()) {
+                            if (it.next().value.equals(matchedDevice.deviceId, ignoreCase = true)) {
+                                it.remove()
+                                removedCount++
+                            }
+                        }
+                    } else if (selectorAsCat != null) {
+                        if (updatedMap.remove(selectorAsCat) != null) removedCount++
+                    } else {
+                        val it = updatedMap.entries.iterator()
+                        while (it.hasNext()) {
+                            if (it.next().value.equals(rawSelector, ignoreCase = true)) {
+                                it.remove()
+                                removedCount++
+                            }
+                        }
+                    }
+                    if (removedCount == 0) {
+                        return@withContext true to "No priority device assignment matched '$rawSelector'."
+                    }
+                    val label = matchedDevice?.displayName ?: rawSelector
+                    removedSummary = "Removed priority status from '$label' and synced across the J.A.R.V.I.S. Mesh."
+                }
+                else -> {
+                    if (updatedMap.isEmpty()) {
+                        return@withContext true to "No priority devices are currently set."
+                    }
+                    updatedMap.clear()
+                    removedSummary = "Cleared all priority device assignments and synced across the J.A.R.V.I.S. Mesh."
+                }
+            }
+
+            if (applyingRemoteSettings.compareAndSet(false, true)) {
+                try {
+                    settingsStore.update { it.copy(priorityDevices = updatedMap.toMap()) }
+                } finally {
+                    applyingRemoteSettings.set(false)
+                }
+            } else {
+                settingsStore.update { it.copy(priorityDevices = updatedMap.toMap()) }
+            }
+            publishLocalGlobalConfig(settingsStore.current())
+            publishLiveMeshDevices()
+            true to removedSummary
+        }
+    }
+
+    private fun resolvePriorityTarget(
+        selector: String,
+        settings: JarvisSettings,
+        activeDevices: List<MeshDeviceRecord>
+    ): MeshDeviceRecord? {
+        if (selector.isBlank()) return null
+        activeDevices.firstOrNull { it.deviceId.equals(selector, ignoreCase = true) }?.let { return it }
+        return MeshTargetResolver.resolve(
+            selector = selector,
+            selfDeviceId = settings.deviceId,
+            devices = activeDevices,
+            priorityDevices = settings.priorityDevices
+        ).firstOrNull()
+    }
+
+    private fun normalizePriorityCategory(raw: String?): String? {
+        val clean = raw?.trim()?.lowercase()?.replace('-', '_')?.replace(' ', '_').orEmpty()
+        if (clean.isEmpty()) return null
+        return when (clean) {
+            "phone", "mobile", "handy", "smartphone", "iphone" -> MeshDeviceType.PHONE.wireValue
+            "desktop", "pc", "computer", "workstation", "rechner" -> MeshDeviceType.DESKTOP.wireValue
+            "laptop", "notebook", "macbook" -> MeshDeviceType.LAPTOP.wireValue
+            "tablet", "ipad", "tab" -> MeshDeviceType.TABLET.wireValue
+            "tv", "tv_hub", "hub", "fernseher" -> MeshDeviceType.TV_HUB.wireValue
+            "other" -> MeshDeviceType.OTHER.wireValue
+            else -> null
+        }
+    }
+
+    /**
      * Called when local Android settings change in SettingsViewModel.
      * Encrypts & syncs `mesh_global_config` (AES-256-GCM) and/or self `mesh_devices` profile via CRDT.
      */
@@ -712,10 +870,20 @@ class JarvisPcLinkClient(
             }
             val cleanName = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: s.deviceName
             val cleanType = deviceType?.let { MeshDeviceType.normalizeWire(it) } ?: s.deviceType
+            val prunedPriority = if (deviceType != null && cleanType != MeshDeviceType.normalizeWire(s.deviceType)) {
+                MeshCrypto.prunePriorityDevicesForDevice(s.priorityDevices, s.deviceId, newDeviceType = cleanType, revoked = false)
+            } else {
+                s.priorityDevices
+            }
+            val priorityChanged = MeshCrypto.normalizePriorityDevices(prunedPriority) != MeshCrypto.normalizePriorityDevices(s.priorityDevices)
             if (applyingRemoteSettings.compareAndSet(false, true)) {
                 try {
                     settingsStore.update { curr ->
-                        var next = curr.copy(deviceName = cleanName, deviceType = cleanType)
+                        var next = curr.copy(
+                            deviceName = cleanName,
+                            deviceType = cleanType,
+                            priorityDevices = if (priorityChanged) prunedPriority else curr.priorityDevices
+                        )
                         if (perDeviceSettings != null) {
                             next = next.copy(
                                 wakeWordEnabled = perDeviceSettings.wakeWordEnabled,
@@ -738,6 +906,9 @@ class JarvisPcLinkClient(
             val updated = buildSelfDeviceRecord(existing).copy(updatedAtMs = ts)
             repository.upsertMeshDevice(updated, triggerSync = false)
             scope.launch {
+                if (priorityChanged) {
+                    publishLocalGlobalConfig(settingsStore.current())
+                }
                 broadcastDeviceUpdate(updated)
                 pushSyncSnapshotAsync()
             }
@@ -757,7 +928,35 @@ class JarvisPcLinkClient(
             triggerSync = false
         ) ?: return null
 
+        val oldType = MeshDeviceType.normalizeWire(existing.deviceType)
+        val newType = MeshDeviceType.normalizeWire(updated.deviceType)
+        val prunedPriority = when {
+            revoked == true -> MeshCrypto.prunePriorityDevicesForDevice(s.priorityDevices, deviceId, revoked = true)
+            deviceType != null && newType != oldType -> MeshCrypto.prunePriorityDevicesForDevice(
+                s.priorityDevices,
+                deviceId,
+                newDeviceType = newType,
+                revoked = false
+            )
+            else -> s.priorityDevices
+        }
+        val priorityChanged = MeshCrypto.normalizePriorityDevices(prunedPriority) != MeshCrypto.normalizePriorityDevices(s.priorityDevices)
+        if (priorityChanged) {
+            if (applyingRemoteSettings.compareAndSet(false, true)) {
+                try {
+                    settingsStore.update { it.copy(priorityDevices = prunedPriority) }
+                } finally {
+                    applyingRemoteSettings.set(false)
+                }
+            } else {
+                settingsStore.update { it.copy(priorityDevices = prunedPriority) }
+            }
+        }
+
         scope.launch {
+            if (priorityChanged) {
+                publishLocalGlobalConfig(settingsStore.current())
+            }
             broadcastDeviceUpdate(updated)
             pushSyncSnapshotAsync()
             if (revoked == true) {
@@ -2315,7 +2514,8 @@ class JarvisPcLinkClient(
                         pcBridgeToken = "",
                         meshId = MeshCrypto.generateMeshId(),
                         meshSecret = MeshCrypto.generateMeshSecret(),
-                        meshGlobalConfigUpdatedAtMs = 0L
+                        meshGlobalConfigUpdatedAtMs = 0L,
+                        priorityDevices = emptyMap()
                     )
                 }
             } finally {

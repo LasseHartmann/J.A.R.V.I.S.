@@ -27,6 +27,16 @@ struct SettingsSheetView: View {
         return orchestrator.meshDevices.filter { $0.deviceId != selfId && !$0.revoked }
     }
 
+    private func isPriorityDevice(_ deviceId: String, type: DeviceType) -> Bool {
+        guard !deviceId.isEmpty else { return false }
+        let map = JarvisSettings.normalizePriorityDevices(orchestrator.settings.priorityDevices)
+        return map[type.rawValue] == deviceId
+    }
+
+    private var isSelfPriority: Bool {
+        isPriorityDevice(orchestrator.settings.deviceId, type: orchestrator.settings.deviceType)
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -75,6 +85,18 @@ struct SettingsSheetView: View {
                                     Text(orchestrator.pcLink.currentSelfPlatform().uppercased())
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)
+                                    if isPriorityDevice(orchestrator.settings.deviceId, type: orchestrator.settings.deviceType) {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "star.fill")
+                                                .font(.system(size: 8, weight: .bold))
+                                            Text("PRIORITY")
+                                                .font(.system(size: 9, weight: .bold))
+                                        }
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange, in: Capsule())
+                                    }
                                 }
                                 if !orchestrator.settings.deviceId.isEmpty {
                                     Text(orchestrator.settings.deviceId)
@@ -98,6 +120,28 @@ struct SettingsSheetView: View {
                             ForEach(DeviceType.allCases) { dt in
                                 Label(dt.displayName, systemImage: dt.symbolName).tag(dt)
                             }
+                        }
+
+                        if !orchestrator.settings.deviceId.isEmpty {
+                            Button {
+                                let (_, msg) = orchestrator.pcLink.setPriorityDevice(
+                                    deviceId: orchestrator.settings.deviceId,
+                                    category: orchestrator.settings.deviceType,
+                                    enabled: !isSelfPriority
+                                )
+                                orchestrator.refreshMeshDevices()
+                                orchestrator.showToast(msg)
+                            } label: {
+                                Label(
+                                    isSelfPriority
+                                        ? "Remove Priority \(orchestrator.settings.deviceType.displayName)"
+                                        : "Set as Priority \(orchestrator.settings.deviceType.displayName)",
+                                    systemImage: isSelfPriority ? "star.slash.fill" : "star.fill"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isSelfPriority ? Color.orange : accent)
+                            }
+                            .buttonStyle(.borderless)
                         }
                     }
                     .padding(.vertical, 4)
@@ -153,9 +197,23 @@ struct SettingsSheetView: View {
                                         .frame(width: 24)
 
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(dev.displayName)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
+                                        HStack(spacing: 6) {
+                                            Text(dev.displayName)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            if isPriorityDevice(dev.deviceId, type: dev.deviceType) {
+                                                HStack(spacing: 3) {
+                                                    Image(systemName: "star.fill")
+                                                        .font(.system(size: 8, weight: .bold))
+                                                    Text("PRIORITY")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                }
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.orange, in: Capsule())
+                                            }
+                                        }
                                         HStack(spacing: 6) {
                                             Text(dev.deviceType.displayName)
                                                 .font(.caption2.weight(.semibold))
@@ -660,7 +718,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.8.3"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.9.0"
     }
 
     private var googleWorkspaceSection: some View {
@@ -1065,6 +1123,11 @@ private struct MeshDeviceEditorSheet: View {
 
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
+    private var isPriorityForSelectedType: Bool {
+        let map = JarvisSettings.normalizePriorityDevices(orchestrator.settings.priorityDevices)
+        return map[deviceType.rawValue] == device.deviceId
+    }
+
     init(orchestrator: JarvisOrchestrator, device: MeshDeviceRecord) {
         self.orchestrator = orchestrator
         self.device = device
@@ -1144,6 +1207,25 @@ private struct MeshDeviceEditorSheet: View {
                 }
 
                 Section("Device Controls") {
+                    Button {
+                        let nextEnabled = !isPriorityForSelectedType
+                        let (_, msg) = orchestrator.pcLink.setPriorityDevice(
+                            deviceId: device.deviceId,
+                            category: deviceType,
+                            enabled: nextEnabled
+                        )
+                        orchestrator.refreshMeshDevices()
+                        orchestrator.showToast(msg)
+                    } label: {
+                        Label(
+                            isPriorityForSelectedType
+                                ? "Remove Priority \(deviceType.displayName)"
+                                : "Set as Priority \(deviceType.displayName)",
+                            systemImage: isPriorityForSelectedType ? "star.slash.fill" : "star.fill"
+                        )
+                        .foregroundStyle(isPriorityForSelectedType ? Color.orange : accent)
+                    }
+
                     Button {
                         Task {
                             let (_, msg) = await orchestrator.pcLink.pingDevice(deviceId: device.deviceId)
@@ -1471,11 +1553,11 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.8.3"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.9.0"
     }
 
     private var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "52"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "53"
     }
 
     private var costCurrencyBinding: Binding<CostCurrency> {

@@ -137,6 +137,8 @@ export interface MeshDevice {
   revoked: number;
   is_self?: boolean;
   online?: boolean;
+  is_priority?: boolean;
+  priority_category?: string | null;
 }
 
 export interface PhoneStatus {
@@ -223,6 +225,7 @@ export interface JarvisSettings {
   is_google_workspace_connected?: boolean;
   has_spotify_refresh_token?: boolean;
   is_spotify_connected?: boolean;
+  priority_devices?: Record<string, string>;
   enrolled_voiceprint_count: number;
 }
 
@@ -456,6 +459,7 @@ export type DrawShapeType =
 
 export interface DrawShape {
   id?: string;
+  group?: string;
   type: DrawShapeType;
   brush?: DrawBrush;
   delay_ms?: number;

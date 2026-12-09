@@ -156,7 +156,8 @@ enum CryptoBootstrap {
             "spotify_client_id": settings.spotifyClientId,
             "spotify_refresh_token": keychain.getSecret(.spotifyRefreshToken),
             "spotify_account_name": settings.spotifyAccountName,
-            "spotify_product_tier": settings.spotifyProductTier
+            "spotify_product_tier": settings.spotifyProductTier,
+            "priority_devices": JarvisSettings.normalizePriorityDevices(settings.priorityDevices)
         ]
     }
 

@@ -201,6 +201,7 @@ struct DrawShape: Identifiable, Equatable, Sendable {
     let braceStyle: String
     let braceSide: String
     let iconName: String
+    let group: String
 
     init(
         id: String = "shp_\(UUID().uuidString.prefix(8))",
@@ -247,7 +248,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         innerRadius: Double = 0.0,
         braceStyle: String = "curly",
         braceSide: String = "auto",
-        iconName: String = ""
+        iconName: String = "",
+        group: String = ""
     ) {
         self.id = id
         self.type = type
@@ -294,6 +296,7 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         self.braceStyle = braceStyle
         self.braceSide = braceSide
         self.iconName = iconName
+        self.group = group
     }
 
     func withGeometry(
@@ -349,7 +352,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             innerRadius: innerRadius,
             braceStyle: braceStyle,
             braceSide: braceSide,
-            iconName: iconName
+            iconName: iconName,
+            group: group
         )
     }
 
@@ -399,7 +403,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             innerRadius: innerRadius,
             braceStyle: braceStyle,
             braceSide: braceSide,
-            iconName: iconName
+            iconName: iconName,
+            group: group
         )
     }
 
@@ -504,7 +509,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             innerRadius: innerRadius,
             braceStyle: braceStyle,
             braceSide: braceSide,
-            iconName: iconName
+            iconName: iconName,
+            group: group
         )
     }
 
@@ -601,7 +607,174 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             innerRadius: nextInnerRadius,
             braceStyle: braceStyle,
             braceSide: braceSide,
-            iconName: iconName
+            iconName: iconName,
+            group: group
+        )
+    }
+
+    /// Rigidly rotates this shape clockwise by `angleDeg` around `(pivotX, pivotY)` in normalized `0..1` space.
+    /// Vertex/path shapes (`freehand`, `line`, `arrow`, `bracket`, `svg_path`, vertex `polygon`/`star`) rotate their
+    /// coordinates directly without incrementing `rotation` (avoiding double-rotation); box/center shapes orbit their
+    /// center rigidly around the pivot and accumulate `rotation`.
+    func rotated(byDegrees angleDeg: Double, pivotX: Double? = nil, pivotY: Double? = nil) -> DrawShape {
+        guard angleDeg.isFinite, abs(angleDeg) >= 0.0001 else { return self }
+        let clamp = VisualOverlayParser.clamp01
+        let bbox = boundingBox01()
+        let px = pivotX ?? ((bbox.minX + bbox.maxX) * 0.5)
+        let py = pivotY ?? ((bbox.minY + bbox.maxY) * 0.5)
+        let rad = angleDeg * Double.pi / 180.0
+        let cosA = cos(rad)
+        let sinA = sin(rad)
+
+        func rot01(_ x: Double, _ y: Double) -> (Double, Double) {
+            let dx = x - px
+            let dy = y - py
+            return (clamp(px + dx * cosA - dy * sinA), clamp(py + dx * sinA + dy * cosA))
+        }
+
+        func normDeg(_ deg: Double) -> Double {
+            var v = deg.truncatingRemainder(dividingBy: 360.0)
+            if abs(v) < 0.0001 { v = 0.0 }
+            return v
+        }
+
+        var nextPoints = points
+        var nextX1 = x1
+        var nextY1 = y1
+        var nextX2 = x2
+        var nextY2 = y2
+        var nextRx = rx
+        var nextRy = ry
+        var nextSvg = svgPath
+        var nextTailX = tailX
+        var nextTailY = tailY
+        var nextRotation = rotation
+
+        switch type {
+        case "freehand":
+            if !points.isEmpty {
+                var minX = 1.0; var minY = 1.0; var maxX = 0.0; var maxY = 0.0
+                nextPoints = points.map { (pt: DrawPoint) -> DrawPoint in
+                    let (nx, ny) = rot01(pt.x, pt.y)
+                    minX = min(minX, nx); minY = min(minY, ny)
+                    maxX = max(maxX, nx); maxY = max(maxY, ny)
+                    return DrawPoint(x: nx, y: ny)
+                }
+                nextX1 = minX; nextY1 = minY; nextX2 = maxX; nextY2 = maxY
+            } else {
+                let (nx1, ny1) = rot01(x1, y1)
+                let (nx2, ny2) = rot01(x2, y2)
+                nextX1 = nx1; nextY1 = ny1; nextX2 = nx2; nextY2 = ny2
+            }
+
+        case "polygon", "star":
+            if !points.isEmpty {
+                var minX = 1.0; var minY = 1.0; var maxX = 0.0; var maxY = 0.0
+                nextPoints = points.map { (pt: DrawPoint) -> DrawPoint in
+                    let (nx, ny) = rot01(pt.x, pt.y)
+                    minX = min(minX, nx); minY = min(minY, ny)
+                    maxX = max(maxX, nx); maxY = max(maxY, ny)
+                    return DrawPoint(x: nx, y: ny)
+                }
+                let cx = (minX + maxX) * 0.5
+                let cy = (minY + maxY) * 0.5
+                nextRx = max(0.015, (maxX - minX) * 0.5)
+                nextRy = max(0.015, (maxY - minY) * 0.5)
+                nextX1 = cx
+                nextY1 = cy
+                nextX2 = clamp(cx + nextRx)
+                nextY2 = clamp(cy + nextRy)
+            } else {
+                let (nx1, ny1) = rot01(x1, y1)
+                nextX1 = nx1
+                nextY1 = ny1
+                nextX2 = clamp(nx1 + rx)
+                nextY2 = clamp(ny1 + ry)
+                nextRotation = normDeg(rotation + angleDeg)
+            }
+
+        case "line", "arrow", "bracket":
+            let (nx1, ny1) = rot01(x1, y1)
+            let (nx2, ny2) = rot01(x2, y2)
+            nextX1 = nx1; nextY1 = ny1; nextX2 = nx2; nextY2 = ny2
+
+        case "svg_path":
+            if !svgPath.isEmpty {
+                nextSvg = VisualOverlayParser.rotateSvgPath(svgPath, angleDeg: angleDeg, pivotX01: px, pivotY01: py)
+            }
+
+        case "circle", "badge_icon", "text":
+            let (nx1, ny1) = rot01(x1, y1)
+            nextX1 = nx1
+            nextY1 = ny1
+            if type != "text" {
+                nextX2 = clamp(nx1 + rx)
+                nextY2 = clamp(ny1 + ry)
+            }
+            nextRotation = normDeg(rotation + angleDeg)
+
+        default:
+            let curCx = (bbox.minX + bbox.maxX) * 0.5
+            let curCy = (bbox.minY + bbox.maxY) * 0.5
+            let (newCx, newCy) = rot01(curCx, curCy)
+            let shiftX = newCx - curCx
+            let shiftY = newCy - curCy
+            nextX1 = clamp(x1 + shiftX)
+            nextY1 = clamp(y1 + shiftY)
+            nextX2 = clamp(x2 + shiftX)
+            nextY2 = (type == "textbox" && y2 <= 0.0) ? 0.0 : clamp(y2 + shiftY)
+            if tailX >= 0.0 { nextTailX = clamp(tailX + shiftX) }
+            if tailY >= 0.0 { nextTailY = clamp(tailY + shiftY) }
+            nextRotation = normDeg(rotation + angleDeg)
+        }
+
+        return DrawShape(
+            id: id,
+            type: type,
+            points: nextPoints,
+            x1: nextX1,
+            y1: nextY1,
+            x2: nextX2,
+            y2: nextY2,
+            rx: nextRx,
+            ry: nextRy,
+            cornerRadius: cornerRadius,
+            curve: curve,
+            text: text,
+            label: label,
+            color: color,
+            strokeWidth: strokeWidth,
+            brush: brush,
+            delayMs: delayMs,
+            smooth: smooth,
+            closed: closed,
+            fill: fill,
+            dashed: dashed,
+            badge: badge,
+            textSize: textSize,
+            svgPath: nextSvg,
+            target: target,
+            fromTarget: fromTarget,
+            toTarget: toTarget,
+            title: title,
+            boxStyle: boxStyle,
+            textAlign: textAlign,
+            editable: editable,
+            opacity: opacity,
+            rotation: nextRotation,
+            fillGradient: fillGradient,
+            gradientType: gradientType,
+            shadow: shadow,
+            arrowHead: arrowHead,
+            tailX: nextTailX,
+            tailY: nextTailY,
+            calloutStyle: calloutStyle,
+            sides: sides,
+            innerRadius: innerRadius,
+            braceStyle: braceStyle,
+            braceSide: braceSide,
+            iconName: iconName,
+            group: group
         )
     }
 
@@ -615,7 +788,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         text: String? = nil,
         label: String? = nil,
         shadow: Bool? = nil,
-        arrowHead: String? = nil
+        arrowHead: String? = nil,
+        group: String? = nil
     ) -> DrawShape {
         DrawShape(
             id: id,
@@ -662,7 +836,8 @@ struct DrawShape: Identifiable, Equatable, Sendable {
             innerRadius: innerRadius,
             braceStyle: braceStyle,
             braceSide: braceSide,
-            iconName: iconName
+            iconName: iconName,
+            group: group ?? self.group
         )
     }
 
@@ -700,6 +875,9 @@ struct DrawShape: Identifiable, Equatable, Sendable {
         }
         if !title.isEmpty {
             dict["title"] = title
+        }
+        if !group.isEmpty {
+            dict["group"] = group
         }
 
         switch type {
@@ -1594,7 +1772,47 @@ enum VisualOverlayParser {
         )
     }
 
+    static func normalizeGroupName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "" }
+        var out = ""
+        var lastWasUnderscore = false
+        for ch in trimmed {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                out.append(ch)
+                lastWasUnderscore = false
+            } else if !out.isEmpty && !lastWasUnderscore {
+                out.append("_")
+                lastWasUnderscore = true
+            }
+            if out.count >= 32 { break }
+        }
+        while out.hasSuffix("_") { out.removeLast() }
+        return out
+    }
+
     private static func parseSingleDrawShape(
+        _ dict: [String: Any],
+        index: Int,
+        defaultBrush: DrawBrush,
+        defaultDelayMs: Int = 0,
+        usedIds: inout Set<String>
+    ) -> DrawShape? {
+        guard let built = parseSingleDrawShapeCore(
+            dict,
+            index: index,
+            defaultBrush: defaultBrush,
+            defaultDelayMs: defaultDelayMs,
+            usedIds: &usedIds
+        ) else {
+            return nil
+        }
+        let rawGroup = firstString(in: dict, keys: ["group", "group_id", "groupId", "object_group"])
+        let cleanGroup = normalizeGroupName(rawGroup)
+        return cleanGroup.isEmpty ? built : built.restyled(group: cleanGroup)
+    }
+
+    private static func parseSingleDrawShapeCore(
         _ dict: [String: Any],
         index: Int,
         defaultBrush: DrawBrush,
@@ -3067,6 +3285,131 @@ enum VisualOverlayParser {
         return parts.joined(separator: " ")
     }
 
+    /// Rigidly rotates an SVG path `d` string clockwise by `angleDeg` around `(pivotX01, pivotY01)` in normalized `0..1`
+    /// coordinates, preserving `0..1000` vs `0..1` scale and converting `H/h`, `V/v`, and relative segments to rotated absolute segments.
+    static func rotateSvgPath(
+        _ d: String,
+        angleDeg: Double,
+        pivotX01: Double,
+        pivotY01: Double
+    ) -> String {
+        guard angleDeg.isFinite, abs(angleDeg) >= 0.0001 else { return d }
+        let commands = parseSvgPathCommands(d)
+        guard !commands.isEmpty else { return d }
+
+        var maxCoord = 0.0
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, _), .lineTo(let x, let y, _), .smoothQuadCurveTo(let x, let y, _):
+                maxCoord = max(maxCoord, max(abs(x), abs(y)))
+            case .horizontalLineTo(let x, _):
+                maxCoord = max(maxCoord, abs(x))
+            case .verticalLineTo(let y, _):
+                maxCoord = max(maxCoord, abs(y))
+            case .quadCurveTo(let cx, let cy, let x, let y, _), .smoothCubicCurveTo(let cx, let cy, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(cx), abs(cy)), max(abs(x), abs(y))))
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, _):
+                maxCoord = max(maxCoord, max(max(abs(c1x), abs(c1y)), max(max(abs(c2x), abs(c2y)), max(abs(x), abs(y)))))
+            case .closePath:
+                break
+            }
+        }
+        let scale: Double = maxCoord > 1.0 ? 1000.0 : 1.0
+        let px = pivotX01 * scale
+        let py = pivotY01 * scale
+        let rad = angleDeg * Double.pi / 180.0
+        let cosA = cos(rad)
+        let sinA = sin(rad)
+
+        func rot(_ x: Double, _ y: Double) -> (Double, Double) {
+            let dx = x - px
+            let dy = y - py
+            let rx = max(0.0, min(scale, px + dx * cosA - dy * sinA))
+            let ry = max(0.0, min(scale, py + dx * sinA + dy * cosA))
+            return (rx, ry)
+        }
+        func fmt(_ v: Double) -> String {
+            scale > 1.0 ? String(format: "%.1f", v) : String(format: "%.4f", v)
+        }
+
+        var curX = 0.0
+        var curY = 0.0
+        var startX = 0.0
+        var startY = 0.0
+        var parts: [String] = []
+        parts.reserveCapacity(commands.count)
+
+        for cmd in commands {
+            switch cmd {
+            case .moveTo(let x, let y, let rel):
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                startX = curX
+                startY = curY
+                let (rx, ry) = rot(curX, curY)
+                parts.append("M \(fmt(rx)) \(fmt(ry))")
+
+            case .lineTo(let x, let y, let rel):
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                let (rx, ry) = rot(curX, curY)
+                parts.append("L \(fmt(rx)) \(fmt(ry))")
+
+            case .horizontalLineTo(let x, let rel):
+                curX = rel ? (curX + x) : x
+                let (rx, ry) = rot(curX, curY)
+                parts.append("L \(fmt(rx)) \(fmt(ry))")
+
+            case .verticalLineTo(let y, let rel):
+                curY = rel ? (curY + y) : y
+                let (rx, ry) = rot(curX, curY)
+                parts.append("L \(fmt(rx)) \(fmt(ry))")
+
+            case .quadCurveTo(let cx, let cy, let x, let y, let rel):
+                let acx = rel ? (curX + cx) : cx
+                let acy = rel ? (curY + cy) : cy
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                let (rcx, rcy) = rot(acx, acy)
+                let (rx, ry) = rot(curX, curY)
+                parts.append("Q \(fmt(rcx)) \(fmt(rcy)) \(fmt(rx)) \(fmt(ry))")
+
+            case .smoothQuadCurveTo(let x, let y, let rel):
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                let (rx, ry) = rot(curX, curY)
+                parts.append("T \(fmt(rx)) \(fmt(ry))")
+
+            case .cubicCurveTo(let c1x, let c1y, let c2x, let c2y, let x, let y, let rel):
+                let ac1x = rel ? (curX + c1x) : c1x
+                let ac1y = rel ? (curY + c1y) : c1y
+                let ac2x = rel ? (curX + c2x) : c2x
+                let ac2y = rel ? (curY + c2y) : c2y
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                let (rc1x, rc1y) = rot(ac1x, ac1y)
+                let (rc2x, rc2y) = rot(ac2x, ac2y)
+                let (rx, ry) = rot(curX, curY)
+                parts.append("C \(fmt(rc1x)) \(fmt(rc1y)) \(fmt(rc2x)) \(fmt(rc2y)) \(fmt(rx)) \(fmt(ry))")
+
+            case .smoothCubicCurveTo(let c2x, let c2y, let x, let y, let rel):
+                let ac2x = rel ? (curX + c2x) : c2x
+                let ac2y = rel ? (curY + c2y) : c2y
+                curX = rel ? (curX + x) : x
+                curY = rel ? (curY + y) : y
+                let (rc2x, rc2y) = rot(ac2x, ac2y)
+                let (rx, ry) = rot(curX, curY)
+                parts.append("S \(fmt(rc2x)) \(fmt(rc2y)) \(fmt(rx)) \(fmt(ry))")
+
+            case .closePath:
+                curX = startX
+                curY = startY
+                parts.append("Z")
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
     /// Computes combined normalized `0..1` bounding-box center across the given shape indices.
     private static func combinedCenter01(of shapes: [DrawShape], indices: [Int]) -> (cx: Double, cy: Double) {
         var minX = 1.0
@@ -3086,7 +3429,171 @@ enum VisualOverlayParser {
         return ((minX + maxX) * 0.5, (minY + maxY) * 0.5)
     }
 
-    /// Applies surgical `move`, `scale`, `restyle`, `delete`, `add`, or `replace_all` patches to a list of `DrawShape`s.
+    /// Extracts explicit multi-shape IDs from a patch (`shape_ids` array or comma-separated string, or comma-separated `shape_id`).
+    static func extractShapeIds(from patch: [String: Any]) -> [String] {
+        var out: [String] = []
+        if let arr = patch["shape_ids"] as? [Any] {
+            for item in arr {
+                if let s = item as? String {
+                    let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { out.append(clean) }
+                }
+            }
+        } else if let str = patch["shape_ids"] as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["),
+               let data = trimmed.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                for item in parsed {
+                    if let s = item as? String {
+                        let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty { out.append(clean) }
+                    }
+                }
+            } else {
+                for part in trimmed.split(separator: ",") {
+                    let clean = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { out.append(clean) }
+                }
+            }
+        }
+        let singleId = firstString(in: patch, keys: ["shape_id", "id", "target_id"])
+        if singleId.contains(",") {
+            for part in singleId.split(separator: ",") {
+                let clean = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !out.contains(clean) {
+                    out.append(clean)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Multi-target matcher resolving `"all"`/`"*"`, explicit `shape_ids`, exact `id`, semantic `group`,
+    /// prefix (`q_`), token (`_q_`), suffix (`_q`), and substring across all shapes in that semantic object.
+    static func findMatchingIndices(
+        in shapes: [DrawShape],
+        shapeId: String = "",
+        shapeIds: [String] = [],
+        group: String = ""
+    ) -> [Int] {
+        guard !shapes.isEmpty else { return [] }
+
+        let cleanId = shapeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanGroup = normalizeGroupName(group)
+
+        if cleanId == "all" || cleanId == "*" || cleanGroup == "all" || group.trimmingCharacters(in: .whitespacesAndNewlines) == "*" {
+            return Array(shapes.indices)
+        }
+
+        func matchSingleQuery(_ rawQ: String, preferGroup: Bool) -> [Int] {
+            let q = rawQ.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let qNorm = normalizeGroupName(q)
+            guard !q.isEmpty else { return [] }
+            if q == "all" || q == "*" { return Array(shapes.indices) }
+            if q == "last" { return [shapes.count - 1] }
+
+            if !preferGroup {
+                let exactId = shapes.indices.filter { shapes[$0].id.lowercased() == q }
+                if !exactId.isEmpty { return exactId }
+            }
+
+            let exactGrp = shapes.indices.filter { idx in
+                let g = shapes[idx].group.lowercased()
+                return !g.isEmpty && (g == q || (!qNorm.isEmpty && g == qNorm))
+            }
+            if !exactGrp.isEmpty { return exactGrp }
+
+            if preferGroup {
+                let exactId = shapes.indices.filter { shapes[$0].id.lowercased() == q || (!qNorm.isEmpty && shapes[$0].id.lowercased() == qNorm) }
+                if !exactId.isEmpty { return exactId }
+            }
+
+            let tok = qNorm.isEmpty ? q : qNorm
+            let semantic = shapes.indices.filter { idx in
+                let idL = shapes[idx].id.lowercased()
+                let gL = shapes[idx].group.lowercased()
+                return idL.hasPrefix("\(tok)_")
+                    || idL.contains("_\(tok)_")
+                    || idL.hasSuffix("_\(tok)")
+                    || gL.hasPrefix("\(tok)_")
+                    || gL.contains("_\(tok)_")
+                    || gL.hasSuffix("_\(tok)")
+            }
+            if !semantic.isEmpty { return semantic }
+
+            return shapes.indices.filter { idx in
+                let idL = shapes[idx].id.lowercased()
+                let gL = shapes[idx].group.lowercased()
+                let lblL = shapes[idx].label.lowercased()
+                let titleL = shapes[idx].title.lowercased()
+                return idL.contains(q)
+                    || (!tok.isEmpty && (idL.contains(tok) || gL.contains(tok)))
+                    || gL.contains(q)
+                    || lblL.contains(q)
+                    || titleL.contains(q)
+            }
+        }
+
+        if !shapeIds.isEmpty {
+            var matchedSet = Set<Int>()
+            for token in shapeIds {
+                for idx in matchSingleQuery(token, preferGroup: false) {
+                    matchedSet.insert(idx)
+                }
+            }
+            if !matchedSet.isEmpty {
+                return matchedSet.sorted()
+            }
+        }
+
+        if !cleanGroup.isEmpty {
+            let groupMatched = matchSingleQuery(cleanGroup, preferGroup: true)
+            if !groupMatched.isEmpty {
+                return groupMatched
+            }
+        }
+
+        if cleanId.isEmpty || cleanId == "last" {
+            return [shapes.count - 1]
+        }
+
+        return matchSingleQuery(cleanId, preferGroup: false)
+    }
+
+    /// Serializes shapes into compact integer `0..1000` JSON omitting default fields for fast Vision `refine`.
+    static func serializeShapesCompactForVision(_ shapes: [DrawShape], limit: Int = maxDrawShapes) -> String {
+        let rows: [[String: Any]] = shapes.prefix(limit).map { (s: DrawShape) -> [String: Any] in
+            let b = s.boundingBox01()
+            let x1i = Int((b.minX * 1000.0).rounded())
+            let y1i = Int((b.minY * 1000.0).rounded())
+            let x2i = Int((b.maxX * 1000.0).rounded())
+            let y2i = Int((b.maxY * 1000.0).rounded())
+            var entry: [String: Any] = [
+                "id": s.id,
+                "type": s.type,
+                "box": [x1i, y1i, x2i, y2i],
+                "color": s.color.isEmpty ? "theme" : s.color
+            ]
+            if !s.group.isEmpty { entry["group"] = s.group }
+            if s.brush != .marker { entry["brush"] = s.brush.rawValue }
+            if s.opacity < 0.99 { entry["opacity"] = (s.opacity * 100.0).rounded() / 100.0 }
+            if abs(s.rotation) >= 0.1 { entry["rotation"] = Int(s.rotation.rounded()) }
+            if s.fill { entry["fill"] = true }
+            if s.dashed { entry["dashed"] = true }
+            if s.shadow { entry["shadow"] = true }
+            if !s.label.isEmpty { entry["label"] = s.label }
+            if !s.text.isEmpty { entry["text"] = String(s.text.prefix(80)) }
+            return entry
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: rows, options: []),
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return jsonStr
+    }
+
+    /// Applies surgical `move`, `scale`, `rotate`, `restyle`, `delete`, `add`, or `replace_all` patches to a list of `DrawShape`s.
     static func applyShapePatches(
         to shapes: [DrawShape],
         patches: [[String: Any]],
@@ -3095,23 +3602,16 @@ enum VisualOverlayParser {
         var current = shapes
         var modified = 0
 
-        func matchingIndices(for rawTargetId: String) -> [Int] {
-            let clean = rawTargetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if clean.isEmpty || clean == "last" {
-                return current.isEmpty ? [] : [current.count - 1]
-            }
-            if clean == "all" || clean == "*" {
-                return Array(current.indices)
-            }
-            let exact = current.indices.filter { current[$0].id.lowercased() == clean }
-            if !exact.isEmpty { return exact }
-            let partial = current.indices.filter {
-                let idL = current[$0].id.lowercased()
-                let lblL = current[$0].label.lowercased()
-                let titleL = current[$0].title.lowercased()
-                return idL.contains(clean) || lblL.contains(clean) || titleL.contains(clean)
-            }
-            return partial
+        func resolveIndices(for patch: [String: Any]) -> [Int] {
+            let targetId = firstString(in: patch, keys: ["shape_id", "id", "target_id"])
+            let targetGroup = firstString(in: patch, keys: ["group", "group_id", "groupId"])
+            let targetIds = extractShapeIds(from: patch)
+            return findMatchingIndices(
+                in: current,
+                shapeId: targetId,
+                shapeIds: targetIds,
+                group: targetGroup
+            )
         }
 
         for patch in patches {
@@ -3119,7 +3619,6 @@ enum VisualOverlayParser {
                 .lowercased()
                 .replacingOccurrences(of: "-", with: "_")
                 .replacingOccurrences(of: " ", with: "_")
-            let targetId = firstString(in: patch, keys: ["shape_id", "id", "target_id"])
 
             switch action {
             case "replace_all", "replace":
@@ -3138,7 +3637,7 @@ enum VisualOverlayParser {
                 }
 
             case "move", "shift", "translate":
-                let indices = matchingIndices(for: targetId)
+                let indices = resolveIndices(for: patch)
                 guard !indices.isEmpty else { continue }
                 let dxRaw = firstDouble(in: patch, keys: ["dx", "delta_x"])
                 let dyRaw = firstDouble(in: patch, keys: ["dy", "delta_y"])
@@ -3157,7 +3656,7 @@ enum VisualOverlayParser {
                     }
                 } else if xRaw != nil || yRaw != nil {
                     if indices.count > 1 {
-                        // Preserve relative layout when moving a whole group (e.g. shape_id == "all")
+                        // Preserve relative layout when moving a whole group (e.g. group="top_hat" or shape_id="all")
                         let groupCenter = combinedCenter01(of: current, indices: indices)
                         let nx01: Double = xRaw.map { clamp01(abs($0) > 1.0 ? ($0 / 1000.0) : $0) } ?? groupCenter.cx
                         let ny01: Double = yRaw.map { clamp01(abs($0) > 1.0 ? ($0 / 1000.0) : $0) } ?? groupCenter.cy
@@ -3181,7 +3680,7 @@ enum VisualOverlayParser {
                 }
 
             case "scale", "resize":
-                let indices = matchingIndices(for: targetId)
+                let indices = resolveIndices(for: patch)
                 guard !indices.isEmpty else { continue }
                 guard let rawFactor = firstDouble(in: patch, keys: ["scale_factor", "scale", "factor", "scaleFactor"]),
                       rawFactor.isFinite, rawFactor > 0.0 else { continue }
@@ -3196,8 +3695,32 @@ enum VisualOverlayParser {
                     modified += 1
                 }
 
+            case "rotate", "tilt", "turn":
+                let indices = resolveIndices(for: patch)
+                guard !indices.isEmpty else { continue }
+                let relAngle = firstDouble(in: patch, keys: ["angle_deg", "angleDeg", "delta_deg", "degrees", "angle"])
+                let absRotation = firstDouble(in: patch, keys: ["rotation"])
+                guard relAngle != nil || absRotation != nil else { continue }
+                let pivot = combinedCenter01(of: current, indices: indices)
+                for idx in indices {
+                    let deltaDeg: Double
+                    if let rel = relAngle {
+                        deltaDeg = rel
+                    } else if let targetRot = absRotation {
+                        deltaDeg = targetRot - current[idx].rotation
+                    } else {
+                        continue
+                    }
+                    current[idx] = current[idx].rotated(
+                        byDegrees: deltaDeg,
+                        pivotX: indices.count > 1 ? pivot.cx : nil,
+                        pivotY: indices.count > 1 ? pivot.cy : nil
+                    )
+                    modified += 1
+                }
+
             case "restyle", "style", "update", "edit":
-                let indices = matchingIndices(for: targetId)
+                let indices = resolveIndices(for: patch)
                 guard !indices.isEmpty else { continue }
                 let colorStr = firstString(in: patch, keys: ["color", "stroke_color", "accent_color"])
                 let brushStr = firstString(in: patch, keys: ["brush", "brush_style"])
@@ -3226,7 +3749,7 @@ enum VisualOverlayParser {
                 }
 
             case "delete", "remove", "erase":
-                let indices = Set(matchingIndices(for: targetId))
+                let indices = Set(resolveIndices(for: patch))
                 guard !indices.isEmpty else { continue }
                 let before = current.count
                 current = current.enumerated().compactMap { (pair: (offset: Int, element: DrawShape)) -> DrawShape? in
@@ -3297,7 +3820,8 @@ enum VisualOverlayParser {
                             innerRadius: shp.innerRadius,
                             braceStyle: shp.braceStyle,
                             braceSide: shp.braceSide,
-                            iconName: shp.iconName
+                            iconName: shp.iconName,
+                            group: shp.group
                         )
                         current.append(adjusted)
                         modified += 1
@@ -3652,13 +4176,162 @@ private enum DrawVisionGrounder {
 final class VisualOverlayStore: ObservableObject {
     static let maxActiveOverlays = 8
     static let maxUndoSteps = 20
+    static let autoRestoreWindowMs: Int64 = 300_000
 
     @Published private(set) var activeOverlays: [VisualOverlayItem] = []
     @Published private(set) var lastArchivedDrawOverlay: VisualOverlayItem? = nil
+    @Published private(set) var lastArchivedDrawAtMs: Int64 = 0
     @Published private(set) var canUndo: Bool = false
     @Published private(set) var canRedo: Bool = false
     @Published private(set) var undoCount: Int = 0
     @Published private(set) var redoCount: Int = 0
+
+    nonisolated static func nowMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000.0)
+    }
+
+    var hasRecentArchivedDrawing: Bool {
+        hasRecentArchivedDrawing(nowMs: Self.nowMs())
+    }
+
+    func hasRecentArchivedDrawing(nowMs: Int64) -> Bool {
+        guard let archived = lastArchivedDrawOverlay, !archived.shapes.isEmpty else { return false }
+        guard lastArchivedDrawAtMs > 0 else { return false }
+        return (nowMs - lastArchivedDrawAtMs) <= Self.autoRestoreWindowMs
+    }
+
+    func setLastArchivedDrawAtMsForTesting(_ tsMs: Int64) {
+        lastArchivedDrawAtMs = tsMs
+    }
+
+    /// Returns an active `.draw` overlay if present, or silently auto-restores a recently archived drawing
+    /// within the 5-minute `autoRestoreWindowMs` so post-drawing edits never hit a hard 60s expiry cliff.
+    @discardableResult
+    func ensureActiveOrAutoRestoreDrawing(
+        overlayId: String? = nil,
+        nowMs: Int64 = VisualOverlayStore.nowMs()
+    ) -> (overlay: VisualOverlayItem?, autoRestored: Bool) {
+        if let active = latestDrawOverlay(id: overlayId) {
+            return (active, false)
+        }
+        let cleanId = (overlayId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasRecentArchivedDrawing(nowMs: nowMs),
+              let archived = lastArchivedDrawOverlay,
+              cleanId.isEmpty || archived.id == cleanId else {
+            return (nil, false)
+        }
+        if let restored = restoreLastDrawing() {
+            return (restored, true)
+        }
+        return (nil, false)
+    }
+
+    /// Zero-idle-token prompt context builder: returns `""` when no active/recent screen drawing or floating
+    /// image canvas vector layer exists; otherwise emits a compact `## Active Drawing Surface` inventory.
+    func activeDrawingContextSummary(
+        canvasStore: ImageCanvasStore? = nil,
+        nowMs: Int64 = VisualOverlayStore.nowMs()
+    ) -> String {
+        var sections: [String] = []
+
+        func formatScreenInventory(for item: VisualOverlayItem) -> String {
+            var grouped: [String: [String]] = [:]
+            var groupOrder: [String] = []
+            var ungrouped: [String] = []
+
+            for shape in item.shapes.prefix(16) {
+                let b = shape.boundingBox01()
+                let cx = Int((((b.minX + b.maxX) * 0.5) * 1000.0).rounded())
+                let cy = Int((((b.minY + b.maxY) * 0.5) * 1000.0).rounded())
+                let w = Int(((b.maxX - b.minX) * 1000.0).rounded())
+                let h = Int(((b.maxY - b.minY) * 1000.0).rounded())
+                let col = shape.color.isEmpty ? "theme" : shape.color
+                let desc = "\(shape.id)(\(shape.type),\(col),@\(cx),\(cy),\(w)x\(h))"
+                if !shape.group.isEmpty {
+                    if grouped[shape.group] == nil {
+                        groupOrder.append(shape.group)
+                        grouped[shape.group] = []
+                    }
+                    grouped[shape.group]?.append(desc)
+                } else {
+                    ungrouped.append(desc)
+                }
+            }
+
+            var parts: [String] = []
+            for g in groupOrder {
+                if let list = grouped[g] {
+                    parts.append("\(g):[\(list.joined(separator: ", "))]")
+                }
+            }
+            if !ungrouped.isEmpty {
+                parts.append(ungrouped.joined(separator: ", "))
+            }
+            if item.shapes.count > 16 {
+                parts.append("+\(item.shapes.count - 16) more")
+            }
+            return parts.joined(separator: "; ")
+        }
+
+        if let activeDraw = latestDrawOverlay(), !activeDraw.shapes.isEmpty {
+            let titlePart = activeDraw.title.isEmpty ? "" : " Title: \"\(activeDraw.title)\""
+            sections.append("- Surface: screen [overlay_id=\(activeDraw.id), active, pinned=\(activeDraw.pinned)]\(titlePart)")
+            sections.append("- Groups/Shapes (0..1000): \(formatScreenInventory(for: activeDraw))")
+        } else if hasRecentArchivedDrawing(nowMs: nowMs), let archived = lastArchivedDrawOverlay {
+            let ageSec = max(0, (nowMs - lastArchivedDrawAtMs) / 1000)
+            let titlePart = archived.title.isEmpty ? "" : " Title: \"\(archived.title)\""
+            sections.append("- Surface: screen [overlay_id=\(archived.id), archived_\(ageSec)s_ago (auto-restores on edit)]\(titlePart)")
+            sections.append("- Groups/Shapes (0..1000): \(formatScreenInventory(for: archived))")
+        }
+
+        if let canvas = canvasStore,
+           let session = canvas.session,
+           !canvas.activeVectorLayers.isEmpty {
+            var grouped: [String: [String]] = [:]
+            var groupOrder: [String] = []
+            var ungrouped: [String] = []
+            let layers = canvas.activeVectorLayers
+            for layer in layers.prefix(16) {
+                let id = ImageCanvasEngine.firstString(in: layer, keys: ["id", "shape_id"])
+                let type = ImageCanvasEngine.firstString(in: layer, keys: ["shape", "type"])
+                let col = ImageCanvasEngine.firstString(in: layer, keys: ["color"])
+                let grp = VisualOverlayParser.normalizeGroupName(ImageCanvasEngine.firstString(in: layer, keys: ["group", "group_id"]))
+                let b = ImageCanvasEngine.vectorLayerBoundingBox01(layer)
+                let cx = Int((Double(b.midX) * 1000.0).rounded())
+                let cy = Int((Double(b.midY) * 1000.0).rounded())
+                let w = Int((Double(b.width) * 1000.0).rounded())
+                let h = Int((Double(b.height) * 1000.0).rounded())
+                let desc = "\(id.isEmpty ? "layer" : id)(\(type.isEmpty ? "shape" : type),\(col.isEmpty ? "default" : col),@\(cx),\(cy),\(w)x\(h))"
+                if !grp.isEmpty {
+                    if grouped[grp] == nil {
+                        groupOrder.append(grp)
+                        grouped[grp] = []
+                    }
+                    grouped[grp]?.append(desc)
+                } else {
+                    ungrouped.append(desc)
+                }
+            }
+            var parts: [String] = []
+            for g in groupOrder {
+                if let list = grouped[g] {
+                    parts.append("\(g):[\(list.joined(separator: ", "))]")
+                }
+            }
+            if !ungrouped.isEmpty {
+                parts.append(ungrouped.joined(separator: ", "))
+            }
+            if layers.count > 16 {
+                parts.append("+\(layers.count - 16) more")
+            }
+            sections.append("- Surface: image_window [window_id=\(session.windowId), active] Title: \"\(session.title)\"")
+            sections.append("- Groups/Shapes (0..1000): \(parts.joined(separator: "; "))")
+        }
+
+        guard !sections.isEmpty else { return "" }
+        sections.append("- Edit rule: Use modify_drawing (NEVER redraw from scratch) to move, scale, rotate, restyle, delete, add, or refine this drawing.")
+        return "## Active Drawing Surface\n" + sections.joined(separator: "\n")
+    }
 
     private var dismissalTasks: [String: Task<Void, Never>] = [:]
     private var bgRefineTasks: [String: Task<Void, Never>] = [:]
@@ -3693,7 +4366,7 @@ final class VisualOverlayStore: ObservableObject {
             bgRefineTasks[item.id]?.cancel()
             bgRefineTasks.removeValue(forKey: item.id)
             if let overwritten = activeOverlays.last(where: { $0.id == item.id && $0.kind == .draw && !$0.shapes.isEmpty }) {
-                lastArchivedDrawOverlay = overwritten
+                recordArchivedDraw(overwritten)
             }
             activeOverlays.removeAll { (existing: VisualOverlayItem) -> Bool in
                 existing.id == item.id
@@ -3702,7 +4375,7 @@ final class VisualOverlayStore: ObservableObject {
             while activeOverlays.count > Self.maxActiveOverlays {
                 let dropped = activeOverlays.removeFirst()
                 if dropped.kind == .draw && !dropped.shapes.isEmpty {
-                    lastArchivedDrawOverlay = dropped
+                    recordArchivedDraw(dropped)
                 }
                 dismissalTasks[dropped.id]?.cancel()
                 dismissalTasks.removeValue(forKey: dropped.id)
@@ -4057,7 +4730,11 @@ final class VisualOverlayStore: ObservableObject {
             return (0, target.id, target.shapes.map { $0.id })
         }
         pushUndoSnapshot()
-        activeOverlays[targetIdx] = target.withShapes(result.shapes)
+        let updated = target.withStreamingUpdate(shapes: result.shapes, refreshExpiry: true)
+        activeOverlays[targetIdx] = updated
+        dismissalTasks[updated.id]?.cancel()
+        dismissalTasks.removeValue(forKey: updated.id)
+        scheduleAutoDismissIfNeeded(for: updated)
         return (result.modifiedCount, target.id, result.shapes.map { $0.id })
     }
 
@@ -4083,7 +4760,7 @@ final class VisualOverlayStore: ObservableObject {
             return count
         }
         if let dyingDraw = activeOverlays.last(where: { $0.id == cleanId && $0.kind == .draw && !$0.shapes.isEmpty }) {
-            lastArchivedDrawOverlay = dyingDraw
+            recordArchivedDraw(dyingDraw)
         }
         dismissalTasks[cleanId]?.cancel()
         dismissalTasks.removeValue(forKey: cleanId)
@@ -4110,9 +4787,14 @@ final class VisualOverlayStore: ObservableObject {
         clearAll()
     }
 
+    private func recordArchivedDraw(_ item: VisualOverlayItem) {
+        lastArchivedDrawOverlay = item
+        lastArchivedDrawAtMs = Self.nowMs()
+    }
+
     private func archiveLatestDraw(from items: [VisualOverlayItem]) {
         if let latest = items.last(where: { $0.kind == .draw && !$0.shapes.isEmpty }) {
-            lastArchivedDrawOverlay = latest
+            recordArchivedDraw(latest)
         }
     }
 
@@ -4418,6 +5100,7 @@ struct DrawOnScreenTool: JarvisTool {
         - Use INTEGER 0..1000 coordinates ONLY (e.g. 240, NEVER decimals like 240.5).
         - OMIT redundant default keys (omit smooth:true, opacity:1, rotation:0, fill:false, dashed:false, closed:false, shadow:false, and NEVER emit delay_ms — animation timing is computed client-side).
         - Give every key shape a concise semantic "id" (e.g. "hat_brim","arrow_1","note_1") and keep freehand strokes <= 28 integer [x,y] points.
+        - For multi-part objects (e.g. a top hat, glasses, or labeled diagram element), assign a shared concise "group" tag (e.g. "group":"top_hat") to all shapes in that object so they can be moved, scaled, or rotated together.
         Brushes: marker, highlighter, pen, neon, pencil, airbrush, calligraphy.
         Optional non-default styling: opacity(0.1..0.95), rotation(deg), fill_gradient(["#hex1","#hex2"]), gradient_type("linear"|"radial"), shadow(true), fill(true), dashed(true), closed(true).
         Schemas (integer 0..1000 coords):

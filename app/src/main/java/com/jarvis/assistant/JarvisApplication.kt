@@ -198,10 +198,14 @@ class JarvisAppContainer(context: Context) {
         activeUiDomainsProvider = {
             ActiveUiDomains(
                 hasVisualOverlay = visualOverlayManager.activeOverlays.value.isNotEmpty(),
+                hasRecentArchivedDrawing = visualOverlayManager.hasRecentArchivedDrawing(),
                 hasImageCanvas = imageCanvasManager.activeCanvas.value != null,
                 hasWebAppWindow = webAppWindowManager.activeWindow.value != null,
                 hasNoteWindow = notesManager.activeWindow.value != null
             )
+        },
+        activeDrawingContextProvider = {
+            visualOverlayManager.buildActiveDrawingContextSummary(imageCanvasManager)
         }
     )
 

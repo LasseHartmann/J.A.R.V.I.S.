@@ -660,7 +660,7 @@ class DrawOnScreenTool(
                 captureLiveScreenForVision(
                     prepareScreenForPilot = prepareScreenForPilot,
                     screenCaptureOverride = screenCaptureOverride,
-                    includeCleanCopy = (verifyParam != false),
+                    includeCleanCopy = true,
                     maxDimension = visionDim,
                     quality = visionQuality
                 )
@@ -672,6 +672,10 @@ class DrawOnScreenTool(
             }
             visionJpeg = gridded
             rawScreenJpeg = cleanBase ?: gridded
+            visualOverlayManager.cacheCleanScreenJpeg(
+                jpeg = cleanBase ?: gridded,
+                foregroundPkg = JarvisAccessibilityService.currentForegroundPackage
+            )
         }
 
         val artistSystem = VISION_ARTIST_SYSTEM_PROMPT
@@ -985,7 +989,7 @@ class DrawOnScreenTool(
             Output ONLY single-line minified JSON (NO prose, NO markdown fences, NO newlines) with "title" BEFORE "shapes":[...]:
             {"title":"Short title","shapes":[...]}
             COORDINATES: Integer 0..1000 ONLY (no decimals; x: 0 left -> 1000 right, y: 0 top -> 1000 bottom). Read exact integer positions straight off the translucent 10x10 0..1000 calibration grid when present — NEVER draw the grid or ticks!
-            COMPACTNESS: Omit redundant defaults (smooth:true, opacity:1, rotation:0, fill:false, dashed:false, shadow:false, delay_ms is computed client-side). Include a short semantic "id" on every shape (1-48 shapes, <= 24 points per freehand curve).
+            COMPACTNESS: Omit redundant defaults (smooth:true, opacity:1, rotation:0, fill:false, dashed:false, shadow:false, delay_ms is computed client-side). Include a short semantic "id" on every shape (1-48 shapes, <= 24 points per freehand curve), and put a shared "group" tag on multi-part objects (e.g. "group":"top_hat" on crown/band/brim) so follow-up edits move/scale/rotate them as one unit.
             Shapes:
             - {"type":"freehand","id":"...","points":[[x,y],...],"brush":"marker|highlighter|pen|neon|pencil|airbrush|calligraphy","color":"...","stroke_width":7} (add "closed":true,"fill":true only if needed)
             - {"type":"arrow","id":"...","x1":...,"y1":...,"x2":...,"y2":...,"curve":0.18,"arrow_head":"double|hollow|dot","label":"...","color":"...","stroke_width":6}

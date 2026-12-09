@@ -494,8 +494,8 @@ class FastStreamingDrawingV63Test {
 
         // Version bump 6.8.3 / build 52 in app/build.gradle.kts
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.3\""))
-        assertTrue(gradleSrc.contains("?: 52"))
+        assertTrue(gradleSrc.contains("\"6.9.0\""))
+        assertTrue(gradleSrc.contains("?: 53"))
     }
 
     @Test

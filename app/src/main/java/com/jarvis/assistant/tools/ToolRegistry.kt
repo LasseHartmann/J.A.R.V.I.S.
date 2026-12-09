@@ -170,6 +170,7 @@ class ToolRegistry(
                 clearRemoteTarget = clearRemoteControlTarget
             ),
             MeshRenameDeviceTool(settingsProvider, meshClientProvider),
+            MeshSetPriorityDeviceTool(settingsProvider, meshClientProvider),
             MeshIntercomAnnounceTool(settingsProvider, meshClientProvider),
             MeshHandoffMediaTool(settingsProvider, meshClientProvider),
             // Memory & Stark Protocols
@@ -216,7 +217,7 @@ class ToolRegistry(
                 when (tool.spec.name) {
                     "control_ir_device" -> hasIrBlaster
                     "pc_bridge_action" -> pcLinked
-                    "mesh_list_devices", "mesh_rename_device" -> meshClient != null
+                    "mesh_list_devices", "mesh_rename_device", "mesh_set_priority_device" -> meshClient != null
                     "mesh_device_action", "mesh_intercom_announce", "mesh_handoff_media",
                     "mesh_remote_tool", "mesh_list_remote_tools", "mesh_remote_session" ->
                         meshClient != null && (hasMeshRemote || pcLinked)

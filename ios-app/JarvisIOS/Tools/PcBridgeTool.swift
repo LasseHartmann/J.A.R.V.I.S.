@@ -37,14 +37,17 @@ struct MeshListDevicesTool: JarvisTool {
             if aOn != bOn { return aOn && !bOn }
             return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
         }
+        let priorityMap = JarvisSettings.normalizePriorityDevices(s.priorityDevices)
         let lines = sorted.map { dev -> String in
             let isSelf = dev.deviceId == selfId
             let prefix = isSelf ? "[THIS DEVICE] " : ""
+            let isPriority = priorityMap[dev.deviceType.rawValue] == dev.deviceId
+            let priorityTag = isPriority ? "[PRIORITY \(dev.deviceType.rawValue.uppercased())] " : ""
             let isOnline = isSelf || onlineIds.contains(dev.deviceId) || dev.online
             let status = isOnline ? "ONLINE" : "OFFLINE"
             let batt = dev.batteryPct >= 0 ? " | battery=\(dev.batteryPct)%\(dev.charging ? " charging" : "")" : ""
             let caps = dev.capabilities.isEmpty ? "standard" : dev.capabilities.joined(separator: ", ")
-            return "- \(prefix)\(dev.displayName) (id=\(dev.deviceId), type=\(dev.deviceType.rawValue), platform=\(dev.platform)) — \(status)\(batt) | capabilities=[\(caps)]"
+            return "- \(prefix)\(priorityTag)\(dev.displayName) (id=\(dev.deviceId), type=\(dev.deviceType.rawValue), platform=\(dev.platform)) — \(status)\(batt) | capabilities=[\(caps)]"
         }
         return .ok("J.A.R.V.I.S. Mesh Devices (\(sorted.count)):\n" + lines.joined(separator: "\n"))
     }
@@ -256,6 +259,47 @@ struct MeshRenameDeviceTool: JarvisTool {
         let newTypeRaw = (args["new_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let newType = (newTypeRaw?.isEmpty == false) ? DeviceType.fromWire(newTypeRaw!) : nil
         let (ok, msg) = await ctx.meshRenameHandler(target, (newName?.isEmpty == false) ? newName : nil, newType)
+        return ok ? .ok(msg) : .fail(msg)
+    }
+}
+
+/// Sets, clears, or checks the Priority Device per category (phone, desktop, laptop, tablet, tv_hub) across the J.A.R.V.I.S. mesh (v6.9.0).
+struct MeshSetPriorityDeviceTool: JarvisTool {
+    let spec = ToolSpec(
+        name: "mesh_set_priority_device",
+        description: "Sets, clears, or checks the Priority Device for a device category (phone, desktop, laptop, tablet, tv_hub, other) in the J.A.R.V.I.S. mesh and syncs atomically across all linked devices. Category commands like 'my phone' or 'my PC' always target the designated priority device first.",
+        riskLevel: .safe,
+        params: [
+            ToolParamSpec(
+                "action",
+                "string",
+                "Priority action: 'set' (designate target_device as priority), 'clear' (remove priority for a category or device), or 'status' (list current priority devices).",
+                required: true,
+                enumValues: ["set", "clear", "status"]
+            ),
+            ToolParamSpec("target_device", "string", "Target device name, device_id, 'self', or category (required for action='set'; optional for action='clear')."),
+            ToolParamSpec(
+                "category",
+                "string",
+                "Optional device category override (defaults to the matched device's device_type).",
+                enumValues: ["desktop", "laptop", "phone", "tablet", "tv_hub", "other"]
+            )
+        ]
+    )
+
+    func execute(args: [String: Any], ctx: ToolRuntimeContext) async -> ToolExecutionOutput {
+        guard let action = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              ["set", "clear", "status"].contains(action) else {
+            return .fail("Invalid 'action': expected 'set', 'clear', or 'status'.")
+        }
+        let targetRaw = (args["target_device"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (targetRaw?.isEmpty == false) ? targetRaw : nil
+        if action == "set" && target == nil {
+            return .fail("Missing 'target_device' to set as priority device.")
+        }
+        let catRaw = (args["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let category = (catRaw?.isEmpty == false) ? DeviceType.fromWire(catRaw!) : nil
+        let (ok, msg) = await ctx.meshPriorityHandler(action, target, category)
         return ok ? .ok(msg) : .fail(msg)
     }
 }

@@ -1,13 +1,21 @@
 package com.jarvis.assistant.tools
 
 import com.jarvis.assistant.agent.JarvisSettings
+import com.jarvis.assistant.agent.MeshCrypto
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.link.JarvisPcLinkClient
+import com.jarvis.assistant.link.MeshResolveResult
 import com.jarvis.assistant.link.MeshTargetResolver
 import org.json.JSONArray
 import org.json.JSONObject
+
+private fun formatPriorityFallbackNote(resolved: MeshResolveResult, target: MeshDeviceRecord): String {
+    val offlineName = resolved.fallbackFromPriorityName?.trim().orEmpty()
+    if (offlineName.isEmpty()) return ""
+    return " (Note: priority ${target.deviceType} '$offlineName' is offline; routed to '${target.displayName}')"
+}
 
 class MeshListDevicesTool(
     private val settingsProvider: () -> JarvisSettings,
@@ -48,21 +56,31 @@ class MeshListDevicesTool(
         val visible = devices.filter { !it.revoked && (includeOffline || it.online || it.isSelf) }
         val lines = visible.map { d ->
             val tag = if (d.isSelf || d.deviceId == settings.deviceId) "[THIS DEVICE]" else if (d.online) "[ONLINE]" else "[OFFLINE]"
+            val isPriority = settings.isPriorityDevice(d.deviceId, d.deviceType)
+            val priorityTag = if (isPriority) " [PRIORITY ${MeshDeviceType.normalizeWire(d.deviceType).uppercase()}]" else ""
             val batt = if (d.batteryPct in 0..100) {
                 val chg = if (d.charging) " charging" else ""
                 " | battery=${d.batteryPct}%$chg"
             } else ""
             val caps = if (d.capabilities.isNotEmpty()) " | caps=${d.capabilities.joinToString(",")}" else ""
-            "$tag ${d.displayName} (id=${d.deviceId}, type=${d.deviceType}, platform=${d.platform}$batt$caps)"
+            "$tag$priorityTag ${d.displayName} (id=${d.deviceId}, type=${d.deviceType}, platform=${d.platform}$batt$caps)"
         }
         val arr = JSONArray()
         visible.forEach { d ->
-            arr.put(d.toWireJson().put("online", d.online).put("is_self", d.isSelf))
+            val isPriority = settings.isPriorityDevice(d.deviceId, d.deviceType)
+            arr.put(
+                d.toWireJson()
+                    .put("online", d.online)
+                    .put("is_self", d.isSelf)
+                    .put("is_priority", isPriority)
+            )
         }
         return ToolExecutionOutput(
             success = true,
             message = "J.A.R.V.I.S. Mesh Devices (${visible.size}):\n" + lines.joinToString("\n"),
-            data = JSONObject().put("devices", arr)
+            data = JSONObject()
+                .put("devices", arr)
+                .put("priority_devices", MeshCrypto.priorityDevicesToJson(settings.priorityDevices))
         )
     }
 }
@@ -149,7 +167,13 @@ class MeshDeviceActionTool(
 
         val settings = settingsProvider()
         val allDevices = client.meshDevices.value
-        val targets = MeshTargetResolver.resolve(selector, settings.deviceId, allDevices)
+        val resolved = MeshTargetResolver.resolveWithMeta(
+            selector = selector,
+            selfDeviceId = settings.deviceId,
+            devices = allDevices,
+            priorityDevices = settings.priorityDevices
+        )
+        val targets = resolved.targets
         if (targets.isEmpty()) {
             val available = allDevices.filter { !it.revoked }.joinToString(", ") { "${it.displayName} (${it.deviceType})" }
             return ToolExecutionOutput(
@@ -196,7 +220,8 @@ class MeshDeviceActionTool(
             } else {
                 client.executeActionOnDevice(target, action, payload)
             }
-            return ToolExecutionOutput(res.success, res.output, res.data)
+            val fallbackNote = formatPriorityFallbackNote(resolved, target)
+            return ToolExecutionOutput(res.success, res.output + fallbackNote, res.data)
         }
 
         val outcomes = mutableListOf<String>()
@@ -251,7 +276,14 @@ class MeshIntercomAnnounceTool(
         if (selector.isBlank() || message.isBlank()) {
             return ToolExecutionOutput(false, "Both 'target_device' and 'message' are required.")
         }
-        val targets = MeshTargetResolver.resolve(selector, settingsProvider().deviceId, client.meshDevices.value)
+        val settings = settingsProvider()
+        val resolved = MeshTargetResolver.resolveWithMeta(
+            selector = selector,
+            selfDeviceId = settings.deviceId,
+            devices = client.meshDevices.value,
+            priorityDevices = settings.priorityDevices
+        )
+        val targets = resolved.targets
         if (targets.isEmpty()) {
             return ToolExecutionOutput(false, "No mesh device matched '$selector' for intercom announcement.")
         }
@@ -262,7 +294,8 @@ class MeshIntercomAnnounceTool(
             if (res.success) anyOk = true
             lines.add("${target.displayName}: ${res.output}")
         }
-        return ToolExecutionOutput(anyOk, lines.joinToString("\n"))
+        val fallbackNote = if (targets.size == 1) formatPriorityFallbackNote(resolved, targets.first()) else ""
+        return ToolExecutionOutput(anyOk, lines.joinToString("\n") + fallbackNote)
     }
 }
 
@@ -307,12 +340,19 @@ class MeshHandoffMediaTool(
             args.optBoolean("pause_local", true)
         } else true
 
-        val targets = MeshTargetResolver.resolve(selector, settingsProvider().deviceId, client.meshDevices.value)
-        val target = targets.firstOrNull()
+        val settings = settingsProvider()
+        val resolved = MeshTargetResolver.resolveWithMeta(
+            selector = selector,
+            selfDeviceId = settings.deviceId,
+            devices = client.meshDevices.value,
+            priorityDevices = settings.priorityDevices
+        )
+        val target = resolved.targets.firstOrNull()
             ?: return ToolExecutionOutput(false, "No mesh device matched '$selector' for media handoff.")
 
         val res = client.handoffMediaToDevice(target, explicitUrl = url, pauseLocal = pauseLocal)
-        return ToolExecutionOutput(res.success, res.output, res.data)
+        val fallbackNote = formatPriorityFallbackNote(resolved, target)
+        return ToolExecutionOutput(res.success, res.output + fallbackNote, res.data)
     }
 }
 
@@ -362,7 +402,12 @@ class MeshRenameDeviceTool(
         }
 
         val settings = settingsProvider()
-        val matched = MeshTargetResolver.resolve(selector, settings.deviceId, client.meshDevices.value)
+        val matched = MeshTargetResolver.resolve(
+            selector = selector,
+            selfDeviceId = settings.deviceId,
+            devices = client.meshDevices.value,
+            priorityDevices = settings.priorityDevices
+        )
         val target = matched.firstOrNull()
             ?: return ToolExecutionOutput(false, "Could not find a mesh device matching '$selector'.")
 
@@ -444,7 +489,13 @@ class MeshRemoteTool(
 
         val settings = settingsProvider()
         val allDevices = client.meshDevices.value
-        val target = MeshTargetResolver.resolve(selector, settings.deviceId, allDevices).firstOrNull()
+        val resolved = MeshTargetResolver.resolveWithMeta(
+            selector = selector,
+            selfDeviceId = settings.deviceId,
+            devices = allDevices,
+            priorityDevices = settings.priorityDevices
+        )
+        val target = resolved.targets.firstOrNull()
             ?: run {
                 val available = allDevices.filter { !it.revoked }.joinToString(", ") { "${it.displayName} (${it.deviceType})" }
                 return ToolExecutionOutput(
@@ -461,7 +512,8 @@ class MeshRemoteTool(
             .put("return_preview", args.optBoolean("return_preview", false))
 
         val res = client.executeActionOnDevice(target, "invoke_tool", payload)
-        return ToolExecutionOutput(res.success, res.output, res.data)
+        val fallbackNote = formatPriorityFallbackNote(resolved, target)
+        return ToolExecutionOutput(res.success, res.output + fallbackNote, res.data)
     }
 }
 
@@ -499,14 +551,21 @@ class MeshListRemoteToolsTool(
         }
         val filter = args.optString("filter").trim()
         val settings = settingsProvider()
-        val target = MeshTargetResolver.resolve(selector, settings.deviceId, client.meshDevices.value).firstOrNull()
+        val resolved = MeshTargetResolver.resolveWithMeta(
+            selector = selector,
+            selfDeviceId = settings.deviceId,
+            devices = client.meshDevices.value,
+            priorityDevices = settings.priorityDevices
+        )
+        val target = resolved.targets.firstOrNull()
             ?: return ToolExecutionOutput(false, "No mesh device matched '$selector'.")
 
         val payload = JSONObject().apply {
             if (filter.isNotBlank()) put("filter", filter)
         }
         val res = client.executeActionOnDevice(target, "list_tools", payload)
-        return ToolExecutionOutput(res.success, res.output, res.data)
+        val fallbackNote = formatPriorityFallbackNote(resolved, target)
+        return ToolExecutionOutput(res.success, res.output + fallbackNote, res.data)
     }
 }
 
@@ -570,21 +629,133 @@ class MeshRemoteSessionTool(
                 }
                 val client = meshClientProvider()
                     ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
-                val target = MeshTargetResolver.resolve(selector, settings.deviceId, client.meshDevices.value).firstOrNull()
+                val resolved = MeshTargetResolver.resolveWithMeta(
+                    selector = selector,
+                    selfDeviceId = settings.deviceId,
+                    devices = client.meshDevices.value,
+                    priorityDevices = settings.priorityDevices
+                )
+                val target = resolved.targets.firstOrNull()
                     ?: return ToolExecutionOutput(false, "No mesh device matched '$selector'.")
                 if (target.isSelf || target.deviceId == settings.deviceId) {
                     clearRemoteTarget()
                     return ToolExecutionOutput(true, "Returned control to this device ($selfName).")
                 }
                 setRemoteTarget(target.deviceId, target.displayName)
+                val fallbackNote = formatPriorityFallbackNote(resolved, target)
                 ToolExecutionOutput(
                     true,
-                    "Remote Control Mode active: now controlling ${target.displayName} (${target.deviceType}). Subsequent commands will route directly to ${target.displayName} until you say 'stop controlling' or 10 minutes of inactivity.",
+                    "Remote Control Mode active: now controlling ${target.displayName} (${target.deviceType}). Subsequent commands will route directly to ${target.displayName} until you say 'stop controlling' or 10 minutes of inactivity.$fallbackNote",
                     JSONObject().put("device_id", target.deviceId).put("display_name", target.displayName)
                 )
             }
 
             else -> ToolExecutionOutput(false, "Unsupported action '$action'. Expected 'start', 'stop', or 'status'.")
+        }
+    }
+}
+
+class MeshSetPriorityDeviceTool(
+    private val settingsProvider: () -> JarvisSettings,
+    private val meshClientProvider: () -> JarvisPcLinkClient?,
+    private val setPriorityOverride: (suspend (deviceId: String?, category: String?, enabled: Boolean) -> Pair<Boolean, String>)? = null
+) : JarvisTool {
+
+    override val spec = ToolSpec(
+        name = "mesh_set_priority_device",
+        description = "Sets, clears, or inspects Priority Devices per category (phone, desktop, laptop, tablet, tv_hub, other) in the J.A.R.V.I.S. Mesh so category commands like 'my phone' or 'my PC' deterministically target the chosen device across all paired peers.",
+        params = listOf(
+            ToolParam(
+                name = "action",
+                type = "string",
+                description = "Operation to perform: 'set' to assign a priority device, 'clear' to remove a priority assignment, or 'status' to list current priority devices.",
+                required = true,
+                enumValues = listOf("set", "clear", "status")
+            ),
+            ToolParam(
+                name = "target_device",
+                type = "string",
+                description = "Device name, device_id, 'self', or category (required for action='set'; optional for action='clear').",
+                required = false
+            ),
+            ToolParam(
+                name = "category",
+                type = "string",
+                description = "Optional category override (defaults to the matched device's device_type).",
+                required = false,
+                enumValues = listOf("phone", "desktop", "laptop", "tablet", "tv_hub", "other")
+            )
+        ),
+        defaultRisk = RiskLevel.SAFE
+    )
+
+    override suspend fun execute(args: JSONObject): ToolExecutionOutput {
+        val action = args.optString("action").trim().lowercase()
+        val targetDevice = args.optString("target_device").trim().takeIf { it.isNotEmpty() }
+        val category = args.optString("category").trim().takeIf { it.isNotEmpty() }
+        val settings = settingsProvider()
+        val client = meshClientProvider()
+
+        return when (action) {
+            "status" -> {
+                val map = MeshCrypto.normalizePriorityDevices(settings.priorityDevices)
+                val devicesById = client?.meshDevices?.value?.associateBy { it.deviceId }.orEmpty()
+                if (map.isEmpty()) {
+                    return ToolExecutionOutput(
+                        true,
+                        "No priority devices are currently configured in the J.A.R.V.I.S. Mesh.",
+                        JSONObject().put("priority_devices", JSONObject())
+                    )
+                }
+                val lines = map.entries.map { (cat, devId) ->
+                    val rec = devicesById[devId]
+                    val typeLabel = MeshDeviceType.fromWire(cat).displayName
+                    val namePart = when {
+                        rec != null -> "${rec.displayName} (${if (rec.isSelf) "this device" else if (rec.online) "online" else "offline"}, id=$devId)"
+                        devId == settings.deviceId -> "${settings.effectiveDeviceName()} (this device, id=$devId)"
+                        else -> "id=$devId"
+                    }
+                    "- Priority $typeLabel: $namePart"
+                }
+                ToolExecutionOutput(
+                    true,
+                    "Current Mesh Priority Devices:\n" + lines.joinToString("\n"),
+                    JSONObject().put("priority_devices", MeshCrypto.priorityDevicesToJson(map))
+                )
+            }
+
+            "set" -> {
+                if (targetDevice == null) {
+                    return ToolExecutionOutput(false, "'target_device' is required when action='set'.")
+                }
+                val (ok, msg) = if (setPriorityOverride != null) {
+                    setPriorityOverride.invoke(targetDevice, category, true)
+                } else {
+                    val c = client ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+                    c.setPriorityDevice(deviceId = targetDevice, category = category, enabled = true)
+                }
+                ToolExecutionOutput(
+                    ok,
+                    msg,
+                    JSONObject().put("priority_devices", MeshCrypto.priorityDevicesToJson(settingsProvider().priorityDevices))
+                )
+            }
+
+            "clear" -> {
+                val (ok, msg) = if (setPriorityOverride != null) {
+                    setPriorityOverride.invoke(targetDevice, category, false)
+                } else {
+                    val c = client ?: return ToolExecutionOutput(false, "Mesh client is not initialized.")
+                    c.setPriorityDevice(deviceId = targetDevice, category = category, enabled = false)
+                }
+                ToolExecutionOutput(
+                    ok,
+                    msg,
+                    JSONObject().put("priority_devices", MeshCrypto.priorityDevicesToJson(settingsProvider().priorityDevices))
+                )
+            }
+
+            else -> ToolExecutionOutput(false, "Unsupported action '$action'. Expected 'set', 'clear', or 'status'.")
         }
     }
 }

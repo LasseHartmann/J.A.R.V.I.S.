@@ -4,6 +4,12 @@ import Photos
 import UIKit
 import UserNotifications
 
+struct MeshResolveOutcome: Equatable, Sendable {
+    let targets: [MeshDeviceRecord]
+    let fallbackFromPriorityName: String?
+    let offlinePriorityName: String?
+}
+
 /// Native iOS/iPadOS Multi-Host N-Device J.A.R.V.I.S. Mesh v5.0.0 Client:
 /// - Simultaneous WebSocket connections to ALL reachable mesh hosts (Desktop PC, Laptop PC, Android LAN host)
 ///   with automatic failover and `/ws/mesh` -> legacy `/ws/phone` fallback
@@ -246,6 +252,7 @@ final class PcLinkClient: @unchecked Sendable {
             cfg.pcBridgeUrl = ""
             cfg.meshId = ""
             cfg.meshGlobalConfigUpdatedAtMs = 0
+            cfg.priorityDevices = [:]
         }
         keychain.setSecret(.pcBridgeToken, value: "")
         keychain.setSecret(.meshSecret, value: "")
@@ -321,7 +328,7 @@ final class PcLinkClient: @unchecked Sendable {
         let lanUrls = hostPort.map { p in addrs.lanIps.map { "http://\($0):\(p)" } } ?? []
         let vpnUrls = hostPort.map { p in addrs.vpnIps.map { "http://\($0):\(p)" } } ?? []
         let nowMs = Self.nowMs()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.8.3"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.9.0"
         let plat = currentSelfPlatform()
         let existing = store.getMeshDevice(s.deviceId)
         let updatedTs: Int64
@@ -476,6 +483,15 @@ final class PcLinkClient: @unchecked Sendable {
             if let v = dict["spotify_client_id"] as? String { cfg.spotifyClientId = v }
             if let v = dict["spotify_account_name"] as? String { cfg.spotifyAccountName = v }
             if let v = dict["spotify_product_tier"] as? String { cfg.spotifyProductTier = v }
+            if let rawPriority = dict["priority_devices"] as? [String: Any] {
+                var parsedPriority: [String: String] = [:]
+                for (k, v) in rawPriority {
+                    if let strVal = v as? String {
+                        parsedPriority[k] = strVal
+                    }
+                }
+                cfg.priorityDevices = JarvisSettings.normalizePriorityDevices(parsedPriority)
+            }
             cfg.meshGlobalConfigUpdatedAtMs = config.updatedAtMs
         }
     }
@@ -512,7 +528,10 @@ final class PcLinkClient: @unchecked Sendable {
         deviceType: DeviceType? = nil,
         perDeviceSettings: MeshDeviceSettings? = nil
     ) -> MeshDeviceRecord? {
-        let selfId = settingsProvider().deviceId
+        let currentSettings = settingsProvider()
+        let selfId = currentSettings.deviceId
+        let previousType: DeviceType? = store.getMeshDevice(deviceId)?.deviceType
+            ?? (deviceId == selfId ? currentSettings.deviceType : nil)
         if deviceId == selfId {
             updateSettings { cfg in
                 if let dn = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !dn.isEmpty {
@@ -539,6 +558,23 @@ final class PcLinkClient: @unchecked Sendable {
             perDeviceSettings: perDeviceSettings,
             notify: true
         )
+        if let newType = deviceType, let oldType = previousType, oldType != newType {
+            var nextMap = JarvisSettings.normalizePriorityDevices(settingsProvider().priorityDevices)
+            if nextMap[oldType.rawValue] == deviceId {
+                nextMap.removeValue(forKey: oldType.rawValue)
+                if nextMap[newType.rawValue] == nil {
+                    nextMap[newType.rawValue] = deviceId
+                }
+                var updatedSettings: JarvisSettings?
+                updateSettings { cfg in
+                    cfg.priorityDevices = nextMap
+                    updatedSettings = cfg
+                }
+                if let updatedSettings {
+                    publishLocalGlobalConfig(settings: updatedSettings)
+                }
+            }
+        }
         if let updated {
             broadcastDeviceUpdate(updated)
             recomputeAndEmitStatus()
@@ -551,6 +587,18 @@ final class PcLinkClient: @unchecked Sendable {
         if deviceId == selfId {
             leaveMesh(notifyMessage: "Left the J.A.R.V.I.S. mesh.")
             return
+        }
+        let existingMap = JarvisSettings.normalizePriorityDevices(settingsProvider().priorityDevices)
+        let prunedMap = existingMap.filter { $0.value != deviceId }
+        if prunedMap != existingMap {
+            var updatedSettings: JarvisSettings?
+            updateSettings { cfg in
+                cfg.priorityDevices = prunedMap
+                updatedSettings = cfg
+            }
+            if let updatedSettings {
+                publishLocalGlobalConfig(settings: updatedSettings)
+            }
         }
         if let revokedRec = store.updateMeshDeviceProfile(deviceId: deviceId, revoked: true, notify: true) {
             broadcastDeviceUpdate(revokedRec)
@@ -566,6 +614,190 @@ final class PcLinkClient: @unchecked Sendable {
             sock.task.cancel(with: .normalClosure, reason: nil)
         }
         recomputeAndEmitStatus()
+    }
+
+    /// Sets or clears a Priority Device for a device category and syncs atomically via encrypted `mesh_global_config`.
+    @discardableResult
+    func setPriorityDevice(
+        deviceId: String?,
+        category: DeviceType? = nil,
+        enabled: Bool = true
+    ) -> (Bool, String) {
+        let s = settingsProvider()
+        let selfId = s.deviceId
+        let cleanDevId = (deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func lookupDevice(_ id: String) -> MeshDeviceRecord? {
+            guard !id.isEmpty else { return nil }
+            if let stored = store.getMeshDevice(id), !stored.revoked {
+                return stored
+            }
+            if id == selfId {
+                return MeshDeviceRecord(
+                    deviceId: selfId,
+                    displayName: s.deviceName.isEmpty ? "Apple Device" : s.deviceName,
+                    deviceType: s.deviceType,
+                    platform: currentSelfPlatform(),
+                    capabilities: MeshCapabilities.appleDefault,
+                    online: true
+                )
+            }
+            return nil
+        }
+
+        let matchedRec = lookupDevice(cleanDevId)
+
+        if enabled {
+            guard let rec = matchedRec else {
+                return (false, cleanDevId.isEmpty
+                    ? "Specify a device to set as priority."
+                    : "Mesh device '\(cleanDevId)' was not found.")
+            }
+            let targetCat = category ?? rec.deviceType
+            var updatedSettings: JarvisSettings?
+            updateSettings { cfg in
+                var map = JarvisSettings.normalizePriorityDevices(cfg.priorityDevices)
+                map[targetCat.rawValue] = rec.deviceId
+                cfg.priorityDevices = map
+                updatedSettings = cfg
+            }
+            if let updatedSettings {
+                publishLocalGlobalConfig(settings: updatedSettings)
+            }
+            pushSyncSnapshotAsync()
+            return (true, "Set '\(rec.displayName)' as Priority \(targetCat.displayName) and synced across the mesh.")
+        } else {
+            var removedDesc = ""
+            var changed = false
+            var updatedSettings: JarvisSettings?
+            updateSettings { cfg in
+                var map = JarvisSettings.normalizePriorityDevices(cfg.priorityDevices)
+                if let explicitCat = category {
+                    if map.removeValue(forKey: explicitCat.rawValue) != nil {
+                        changed = true
+                        removedDesc = "Cleared Priority \(explicitCat.displayName)."
+                    } else {
+                        removedDesc = "No Priority \(explicitCat.displayName) was set."
+                    }
+                } else if !cleanDevId.isEmpty {
+                    let removedKeys = map.filter { $0.value == cleanDevId }.map(\.key)
+                    for k in removedKeys {
+                        map.removeValue(forKey: k)
+                    }
+                    if !removedKeys.isEmpty {
+                        changed = true
+                        let label = matchedRec?.displayName ?? cleanDevId
+                        removedDesc = "Removed priority status from '\(label)'."
+                    } else {
+                        let label = matchedRec?.displayName ?? cleanDevId
+                        removedDesc = "'\(label)' was not set as a priority device."
+                    }
+                } else if !map.isEmpty {
+                    map.removeAll()
+                    changed = true
+                    removedDesc = "Cleared all priority mesh devices."
+                } else {
+                    removedDesc = "No priority mesh devices were set."
+                }
+                cfg.priorityDevices = map
+                updatedSettings = cfg
+            }
+            if changed, let updatedSettings {
+                publishLocalGlobalConfig(settings: updatedSettings)
+                pushSyncSnapshotAsync()
+            }
+            return (true, removedDesc)
+        }
+    }
+
+    /// Unified handler for `mesh_set_priority_device` voice/AI tool (`action`: `set` | `clear` | `status`).
+    func handlePriorityCommand(
+        action: String,
+        targetDevice: String?,
+        category: DeviceType?
+    ) -> (Bool, String) {
+        let normAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let s = settingsProvider()
+        let selfId = s.deviceId
+        let onlineIds = onlineDeviceIds()
+
+        switch normAction {
+        case "status":
+            let map = JarvisSettings.normalizePriorityDevices(s.priorityDevices)
+            guard !map.isEmpty else {
+                return (true, "No priority mesh devices are configured yet.")
+            }
+            var lines: [String] = []
+            for dt in DeviceType.allCases {
+                guard let devId = map[dt.rawValue] else { continue }
+                let stored = store.getMeshDevice(devId)
+                let name: String
+                if let stored {
+                    name = stored.displayName
+                } else if devId == selfId {
+                    name = s.deviceName.isEmpty ? "Apple Device" : s.deviceName
+                } else {
+                    name = devId
+                }
+                let isOnline = (devId == selfId) || onlineIds.contains(devId)
+                lines.append("- Priority \(dt.displayName): \(name) (\(devId), \(isOnline ? "ONLINE" : "OFFLINE"))")
+            }
+            return (true, "Priority Mesh Devices:\n" + lines.joined(separator: "\n"))
+
+        case "set":
+            let rawTarget = (targetDevice ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawTarget.isEmpty else {
+                return (false, "Missing 'target_device' to set as priority device.")
+            }
+            let matches = resolveTargetDevices(rawTarget)
+            guard let dev = matches.first else {
+                return (false, "No mesh device matched '\(rawTarget)'. Use mesh_list_devices to inspect connected devices.")
+            }
+            return setPriorityDevice(deviceId: dev.deviceId, category: category ?? dev.deviceType, enabled: true)
+
+        case "clear":
+            if let explicitCat = category {
+                return setPriorityDevice(deviceId: nil, category: explicitCat, enabled: false)
+            }
+            let rawTarget = (targetDevice ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawTarget.isEmpty || rawTarget.lowercased() == "all" || rawTarget == "*" {
+                return setPriorityDevice(deviceId: nil, category: nil, enabled: false)
+            }
+            let stripped = Self.stripCategoryModifiers(rawTarget.lowercased())
+            switch stripped {
+            case "phone", "mobile", "smartphone", "handy", "iphone", "android":
+                return setPriorityDevice(deviceId: nil, category: .phone, enabled: false)
+            case "desktop", "desktop pc":
+                return setPriorityDevice(deviceId: nil, category: .desktop, enabled: false)
+            case "laptop", "notebook":
+                return setPriorityDevice(deviceId: nil, category: .laptop, enabled: false)
+            case "pc", "windows", "windows pc", "computer":
+                let map = JarvisSettings.normalizePriorityDevices(s.priorityDevices)
+                if map[DeviceType.desktop.rawValue] != nil {
+                    return setPriorityDevice(deviceId: nil, category: .desktop, enabled: false)
+                }
+                if map[DeviceType.laptop.rawValue] != nil {
+                    return setPriorityDevice(deviceId: nil, category: .laptop, enabled: false)
+                }
+                return setPriorityDevice(deviceId: nil, category: .desktop, enabled: false)
+            case "tablet", "ipad":
+                return setPriorityDevice(deviceId: nil, category: .tablet, enabled: false)
+            case "tv", "tv_hub", "tv hub":
+                return setPriorityDevice(deviceId: nil, category: .tvHub, enabled: false)
+            case "other":
+                return setPriorityDevice(deviceId: nil, category: .other, enabled: false)
+            default:
+                break
+            }
+            let matches = resolveTargetDevices(rawTarget)
+            if let dev = matches.first {
+                return setPriorityDevice(deviceId: dev.deviceId, category: nil, enabled: false)
+            }
+            return (false, "No mesh device or category matched '\(rawTarget)'.")
+
+        default:
+            return (false, "Invalid priority action '\(action)': expected 'set', 'clear', or 'status'.")
+        }
     }
 
     func renameDevice(target: String, newName: String?, newType: DeviceType?) async -> (Bool, String) {
@@ -648,7 +880,7 @@ final class PcLinkClient: @unchecked Sendable {
                 "device_type": s.deviceType.rawValue,
                 "platform": currentSelfPlatform(),
                 "capabilities": MeshCapabilities.appleDefault,
-                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.8.3",
+                "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.9.0",
                 "provider": s.provider.rawValue,
                 "gemini_model": s.geminiModel,
                 "thinking_level": s.thinkingLevel.rawValue,
@@ -909,7 +1141,7 @@ final class PcLinkClient: @unchecked Sendable {
                         lanUrls: lanList,
                         vpnUrls: vpnList,
                         online: true,
-                        appVersion: parsed.schemeVersion == "v2" ? "6.8.3" : "4.1.0",
+                        appVersion: parsed.schemeVersion == "v2" ? "6.9.0" : "4.1.0",
                         lastSeenMs: nowMs,
                         updatedAtMs: nowMs,
                         revoked: false
@@ -1237,7 +1469,257 @@ final class PcLinkClient: @unchecked Sendable {
 
     // MARK: - Targeted Mesh Device Resolution & Relay
 
-    func resolveTargetDevices(_ target: String) -> [MeshDeviceRecord] {
+    private static let singularCategoryAliases: Set<String> = [
+        "pc", "windows", "windows pc", "computer",
+        "desktop", "desktop pc",
+        "laptop", "notebook",
+        "phone", "mobile", "smartphone", "handy", "android", "iphone",
+        "tablet", "ipad",
+        "tv", "tv_hub", "tv hub"
+    ]
+
+    static func stripCategoryModifiers(_ rawLower: String) -> String {
+        var s = rawLower.trimmingCharacters(in: .whitespacesAndNewlines)
+        let leadingPrefixes = [
+            "my ", "the ", "mein ", "meine ", "meinen ", "meinem ",
+            "priority ", "primary ", "default ", "haupt "
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in leadingPrefixes {
+                if s.hasPrefix(prefix) {
+                    s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    changed = true
+                    break
+                }
+            }
+        }
+        if s.hasPrefix("haupt"), s.count > 5 {
+            let tail = String(s.dropFirst(5)).trimmingCharacters(in: CharacterSet(charactersIn: "- "))
+            if singularCategoryAliases.contains(tail) {
+                s = tail
+            }
+        }
+        return s
+    }
+
+    /// Pure deterministic O(N) priority target resolver (shared by live runtime and unit tests).
+    static func resolveTargets(
+        _ target: String,
+        devices: [MeshDeviceRecord],
+        selfDeviceId: String,
+        selfDeviceType: DeviceType = .phone,
+        priorityDevices: [String: String] = [:]
+    ) -> MeshResolveOutcome {
+        let all = devices.filter { !$0.revoked }
+        let q = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty, !all.isEmpty else {
+            return MeshResolveOutcome(targets: [], fallbackFromPriorityName: nil, offlinePriorityName: nil)
+        }
+
+        let priorityMap = JarvisSettings.normalizePriorityDevices(priorityDevices)
+        func isPriority(_ dev: MeshDeviceRecord) -> Bool {
+            priorityMap[dev.deviceType.rawValue] == dev.deviceId
+        }
+
+        // 1. Special keywords
+        if q == "self" || q == "this" || q == "this device" || q == "local" || q == "here"
+            || (!selfDeviceId.isEmpty && q == selfDeviceId.lowercased()) {
+            return MeshResolveOutcome(
+                targets: all.filter { $0.deviceId == selfDeviceId },
+                fallbackFromPriorityName: nil,
+                offlinePriorityName: nil
+            )
+        }
+        if q == "all" || q == "everywhere" || q == "*" {
+            return MeshResolveOutcome(targets: all, fallbackFromPriorityName: nil, offlinePriorityName: nil)
+        }
+        if q == "others" || q == "other devices" || q == "peers" {
+            return MeshResolveOutcome(
+                targets: all.filter { $0.deviceId != selfDeviceId },
+                fallbackFromPriorityName: nil,
+                offlinePriorityName: nil
+            )
+        }
+
+        // 2. Plural category selectors -> broadcast to ALL matching devices (online if any online, else all)
+        let pluralMatches: [MeshDeviceRecord]?
+        switch q {
+        case "all phones", "phones", "every phone", "alle handys", "handys":
+            pluralMatches = all.filter { $0.deviceType == .phone }
+        case "all tablets", "tablets", "all ipads", "ipads", "alle tablets":
+            pluralMatches = all.filter { $0.deviceType == .tablet || (q.contains("ipad") && $0.platform == "ipados") }
+        case "all pcs", "pcs", "all computers", "alle pcs":
+            pluralMatches = all.filter { $0.platform == "windows" || $0.deviceType == .desktop || $0.deviceType == .laptop }
+        case "all desktops", "desktops":
+            pluralMatches = all.filter { $0.deviceType == .desktop }
+        case "all laptops", "laptops":
+            pluralMatches = all.filter { $0.deviceType == .laptop }
+        case "all tvs", "tvs":
+            pluralMatches = all.filter { $0.deviceType == .tvHub }
+        default:
+            pluralMatches = nil
+        }
+        if let matches = pluralMatches {
+            guard !matches.isEmpty else {
+                return MeshResolveOutcome(targets: [], fallbackFromPriorityName: nil, offlinePriorityName: nil)
+            }
+            let online = matches.filter(\.online)
+            let pool = online.isEmpty ? matches : online
+            let sorted = pool.sorted { a, b in
+                let aP = isPriority(a)
+                let bP = isPriority(b)
+                if aP != bP { return aP && !bP }
+                if a.lastSeenMs != b.lastSeenMs { return a.lastSeenMs > b.lastSeenMs }
+                let cmp = a.displayName.localizedCaseInsensitiveCompare(b.displayName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return a.deviceId < b.deviceId
+            }
+            return MeshResolveOutcome(targets: sorted, fallbackFromPriorityName: nil, offlinePriorityName: nil)
+        }
+
+        // 3. Exact deviceId match
+        if let exactId = all.first(where: { $0.deviceId.lowercased() == q }) {
+            return MeshResolveOutcome(targets: [exactId], fallbackFromPriorityName: nil, offlinePriorityName: nil)
+        }
+
+        // 4. Exact displayName match (case-insensitive; prefer online priority > online > offline priority)
+        let exactNames = all.filter { $0.displayName.lowercased() == q }
+        if !exactNames.isEmpty {
+            let sorted = exactNames.sorted { a, b in
+                let aOnP = a.online && isPriority(a)
+                let bOnP = b.online && isPriority(b)
+                if aOnP != bOnP { return aOnP && !bOnP }
+                if a.online != b.online { return a.online && !b.online }
+                let aP = isPriority(a)
+                let bP = isPriority(b)
+                if aP != bP { return aP && !bP }
+                if a.lastSeenMs != b.lastSeenMs { return a.lastSeenMs > b.lastSeenMs }
+                return a.deviceId < b.deviceId
+            }
+            return MeshResolveOutcome(targets: [sorted[0]], fallbackFromPriorityName: nil, offlinePriorityName: nil)
+        }
+
+        // 5. Singular category / platform selector -> single deterministic winner with priority precedence
+        let cleaned = stripCategoryModifiers(q)
+        let singularSpec: (candidates: [MeshDeviceRecord], priorityCategories: [DeviceType])?
+        switch cleaned {
+        case "pc", "windows", "windows pc", "computer":
+            singularSpec = (
+                all.filter { $0.platform == "windows" || $0.deviceType == .desktop || $0.deviceType == .laptop },
+                [.desktop, .laptop]
+            )
+        case "desktop", "desktop pc":
+            singularSpec = (all.filter { $0.deviceType == .desktop }, [.desktop])
+        case "laptop", "notebook":
+            singularSpec = (all.filter { $0.deviceType == .laptop }, [.laptop])
+        case "phone", "mobile", "smartphone", "handy", "android", "iphone":
+            singularSpec = (
+                all.filter {
+                    $0.deviceType == .phone
+                        || (cleaned == "android" && $0.platform == "android")
+                        || (cleaned == "iphone" && $0.platform == "ios")
+                },
+                [.phone]
+            )
+        case "tablet", "ipad":
+            singularSpec = (
+                all.filter { $0.deviceType == .tablet || (cleaned == "ipad" && $0.platform == "ipados") },
+                [.tablet]
+            )
+        case "tv", "tv_hub", "tv hub":
+            singularSpec = (all.filter { $0.deviceType == .tvHub }, [.tvHub])
+        default:
+            singularSpec = nil
+        }
+
+        if let spec = singularSpec, !spec.candidates.isEmpty {
+            let candidates = spec.candidates
+            let priorityRecs: [MeshDeviceRecord] = spec.priorityCategories.compactMap { cat in
+                guard let pid = priorityMap[cat.rawValue] else { return nil }
+                return candidates.first(where: { $0.deviceId == pid })
+            }
+
+            // (a) Online Priority device for this category
+            if let onlinePriority = priorityRecs.first(where: { $0.online }) {
+                return MeshResolveOutcome(
+                    targets: [onlinePriority],
+                    fallbackFromPriorityName: nil,
+                    offlinePriorityName: nil
+                )
+            }
+
+            // (b) Online fallback (non-self preferred when called from another device type, else highest lastSeenMs, then displayName)
+            let onlineCandidates = candidates.filter(\.online)
+            if !onlineCandidates.isEmpty {
+                let preferNonSelf = !spec.priorityCategories.contains(selfDeviceType)
+                let sortedOnline = onlineCandidates.sorted { a, b in
+                    if preferNonSelf {
+                        let aNonSelf = a.deviceId != selfDeviceId
+                        let bNonSelf = b.deviceId != selfDeviceId
+                        if aNonSelf != bNonSelf { return aNonSelf && !bNonSelf }
+                    }
+                    if a.lastSeenMs != b.lastSeenMs { return a.lastSeenMs > b.lastSeenMs }
+                    let cmp = a.displayName.localizedCaseInsensitiveCompare(b.displayName)
+                    if cmp != .orderedSame { return cmp == .orderedAscending }
+                    return a.deviceId < b.deviceId
+                }
+                let offlinePrio = priorityRecs.first(where: { !$0.online })
+                return MeshResolveOutcome(
+                    targets: [sortedOnline[0]],
+                    fallbackFromPriorityName: offlinePrio?.displayName,
+                    offlinePriorityName: nil
+                )
+            }
+
+            // (c) Offline Priority device
+            if let offlinePriority = priorityRecs.first {
+                return MeshResolveOutcome(
+                    targets: [offlinePriority],
+                    fallbackFromPriorityName: nil,
+                    offlinePriorityName: offlinePriority.displayName
+                )
+            }
+
+            // (d) Offline fallback
+            let sortedOffline = candidates.sorted { a, b in
+                if a.lastSeenMs != b.lastSeenMs { return a.lastSeenMs > b.lastSeenMs }
+                let cmp = a.displayName.localizedCaseInsensitiveCompare(b.displayName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return a.deviceId < b.deviceId
+            }
+            return MeshResolveOutcome(
+                targets: [sortedOffline[0]],
+                fallbackFromPriorityName: nil,
+                offlinePriorityName: nil
+            )
+        }
+
+        // 6. Case-insensitive substring on displayName
+        let subMatches = all.filter { $0.displayName.lowercased().contains(q) }
+        if !subMatches.isEmpty {
+            let sorted = subMatches.sorted { a, b in
+                let aOnP = a.online && isPriority(a)
+                let bOnP = b.online && isPriority(b)
+                if aOnP != bOnP { return aOnP && !bOnP }
+                if a.online != b.online { return a.online && !b.online }
+                let aP = isPriority(a)
+                let bP = isPriority(b)
+                if aP != bP { return aP && !bP }
+                if a.displayName.count != b.displayName.count { return a.displayName.count < b.displayName.count }
+                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+            }
+            return MeshResolveOutcome(targets: [sorted[0]], fallbackFromPriorityName: nil, offlinePriorityName: nil)
+        }
+
+        return MeshResolveOutcome(targets: [], fallbackFromPriorityName: nil, offlinePriorityName: nil)
+    }
+
+    func resolveTargetDevicesWithMeta(
+        _ target: String,
+        onlineIdsOverride: Set<String>? = nil
+    ) -> MeshResolveOutcome {
         let s = settingsProvider()
         let selfId = s.deviceId
         var all = store.listMeshDevices(includeRevoked: false)
@@ -1254,81 +1736,35 @@ final class PcLinkClient: @unchecked Sendable {
                 at: 0
             )
         }
-        let onlineIds = onlineDeviceIds()
+        let onlineIds = onlineIdsOverride ?? onlineDeviceIds()
         all = all.map { rec in
             var copy = rec
             copy.online = onlineIds.contains(rec.deviceId) || rec.deviceId == selfId
             return copy
         }
+        return Self.resolveTargets(
+            target,
+            devices: all,
+            selfDeviceId: selfId,
+            selfDeviceType: s.deviceType,
+            priorityDevices: s.priorityDevices
+        )
+    }
 
-        let q = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return [] }
-
-        if q == "self" || q == "this" || q == "this device" || q == selfId.lowercased() {
-            return all.filter { $0.deviceId == selfId }
-        }
-        if q == "all" || q == "*" {
-            return all
-        }
-        if q == "others" || q == "other devices" {
-            return all.filter { $0.deviceId != selfId }
-        }
-        if let exactId = all.first(where: { $0.deviceId.lowercased() == q }) {
-            return [exactId]
-        }
-        if let exactName = all.first(where: { $0.displayName.lowercased() == q }) {
-            return [exactName]
-        }
-
-        // Device type / platform aliases (prefer online non-self matches first)
-        let typeMatches: [MeshDeviceRecord]
-        switch q {
-        case "pc", "windows", "windows pc", "computer":
-            typeMatches = all.filter { $0.platform == "windows" || $0.deviceType == .desktop || $0.deviceType == .laptop }
-        case "desktop", "desktop pc":
-            typeMatches = all.filter { $0.deviceType == .desktop }
-        case "laptop", "notebook":
-            typeMatches = all.filter { $0.deviceType == .laptop }
-        case "phone", "mobile", "smartphone", "android", "iphone":
-            typeMatches = all.filter { $0.deviceType == .phone || (q == "android" && $0.platform == "android") }
-        case "tablet", "ipad":
-            typeMatches = all.filter { $0.deviceType == .tablet || (q == "ipad" && $0.platform == "ipados") }
-        case "tv", "tv_hub", "tv hub":
-            typeMatches = all.filter { $0.deviceType == .tvHub }
-        default:
-            typeMatches = []
-        }
-        if !typeMatches.isEmpty {
-            let sorted = typeMatches.sorted { a, b in
-                if a.online != b.online { return a.online && !b.online }
-                if (a.deviceId != selfId) != (b.deviceId != selfId) { return a.deviceId != selfId }
-                return a.displayName < b.displayName
-            }
-            return [sorted[0]]
-        }
-
-        // Case-insensitive substring on displayName
-        let subMatches = all.filter { $0.displayName.lowercased().contains(q) }
-        if !subMatches.isEmpty {
-            let sorted = subMatches.sorted { a, b in
-                if a.online != b.online { return a.online && !b.online }
-                return a.displayName.count < b.displayName.count
-            }
-            return [sorted[0]]
-        }
-
-        return []
+    func resolveTargetDevices(_ target: String) -> [MeshDeviceRecord] {
+        resolveTargetDevicesWithMeta(target).targets
     }
 
     func relayToDevice(target: String, action: String, payload: [String: Any] = [:]) async -> (Bool, String) {
-        let targets = resolveTargetDevices(target)
+        let outcome = resolveTargetDevicesWithMeta(target)
+        let targets = outcome.targets
         let selfId = settingsProvider().deviceId
         let normAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         if targets.isEmpty {
             // Backward-compatible fallback: if targeting a Windows PC and pcBridgeUrl is configured directly
-            let q = target.lowercased()
-            if (q == "pc" || q == "desktop" || q == "laptop" || q == "windows" || q == "others"),
+            let q = Self.stripCategoryModifiers(target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            if (q == "pc" || q == "desktop" || q == "laptop" || q == "windows" || q == "computer" || q == "others"),
                let httpRes = await executeDirectHttpAction(baseUrl: activeBaseUrl(), action: normAction, payload: payload) {
                 return httpRes
             }
@@ -1336,7 +1772,15 @@ final class PcLinkClient: @unchecked Sendable {
         }
 
         if targets.count == 1, let single = targets.first {
-            return await relayToSingleDevice(single, selfId: selfId, action: normAction, payload: payload)
+            let (ok, rawMsg) = await relayToSingleDevice(single, selfId: selfId, action: normAction, payload: payload)
+            var finalMsg = rawMsg
+            if let fallbackName = outcome.fallbackFromPriorityName, !fallbackName.isEmpty {
+                finalMsg += " (Note: priority device '\(fallbackName)' is offline; routed to '\(single.displayName)')"
+            } else if !ok, let offlinePriority = outcome.offlinePriorityName, !offlinePriority.isEmpty,
+                      !finalMsg.lowercased().contains("priority") {
+                finalMsg = "Priority \(single.deviceType.displayName.lowercased()) '\(offlinePriority)' is currently offline or unreachable."
+            }
+            return (ok, finalMsg)
         }
 
         var parts: [String] = []
@@ -1789,7 +2233,7 @@ final class PcLinkClient: @unchecked Sendable {
     private func sendHelloAndHeartbeat(to sock: PeerSocket) async {
         let s = keychain.ensureSelfIdentity()
         let dev = await AppleDeviceTelemetry.snapshot()
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.8.3"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.9.0"
         let plat = currentSelfPlatform()
         let toolNames = localToolNamesProvider?() ?? []
         let hello: [String: Any] = [
@@ -1811,7 +2255,7 @@ final class PcLinkClient: @unchecked Sendable {
         let s = settingsProvider()
         let dev = await AppleDeviceTelemetry.snapshot()
         let activeRems = store.listReminders(activeOnly: true).count
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.8.3"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "6.9.0"
         let plat = currentSelfPlatform()
         if !s.deviceId.isEmpty {
             store.updateMeshDeviceRuntimeStatus(

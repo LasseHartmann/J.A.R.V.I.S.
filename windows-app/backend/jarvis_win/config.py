@@ -111,6 +111,7 @@ GLOBAL_CONFIG_KEYS: tuple[str, ...] = (
     "spotify_refresh_token",
     "spotify_account_name",
     "spotify_product_tier",
+    "priority_devices",
 )
 
 PER_DEVICE_SETTING_KEYS: tuple[str, ...] = (
@@ -160,6 +161,27 @@ def normalize_cost_currency(raw: Any) -> str:
     """Normalizes cost_currency to 'EUR' | 'USD' | 'GBP' with 'EUR' as the default."""
     norm = str(raw or "").strip().upper()
     return norm if norm in VALID_COST_CURRENCIES else "EUR"
+
+
+def normalize_priority_devices(raw: Any) -> dict[str, str]:
+    """Normalizes a priority_devices mapping to {valid_device_type: non_empty_device_id}."""
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return {}
+        try:
+            raw = json.loads(txt)
+        except Exception:
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        key = str(k or "").strip().lower()
+        val = str(v or "").strip()
+        if key in DEVICE_TYPES and val:
+            out[key] = val
+    return out
 
 
 def detect_default_device_type() -> str:
@@ -354,6 +376,7 @@ class JarvisWinSettings:
     spotify_refresh_token: str = ""
     spotify_account_name: str = ""
     spotify_product_tier: str = ""
+    priority_devices: dict[str, str] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def is_google_workspace_connected(self) -> bool:
@@ -401,11 +424,14 @@ class JarvisWinSettings:
         }
 
     def global_config_dict(self) -> dict[str, Any]:
-        return {k: getattr(self, k) for k in GLOBAL_CONFIG_KEYS}
+        out = {k: getattr(self, k) for k in GLOBAL_CONFIG_KEYS}
+        out["priority_devices"] = normalize_priority_devices(self.priority_devices)
+        return out
 
     def public_dict(self) -> dict[str, Any]:
         """Safe settings view for UI rendering (masks secret contents while exposing set flags)."""
         d = asdict(self)
+        d["priority_devices"] = normalize_priority_devices(self.priority_devices)
         d["has_gemini_key"] = bool(self.gemini_api_key.strip())
         d["has_open_ai_key"] = bool(self.open_ai_api_key.strip())
         d["has_home_assistant"] = bool(self.home_assistant_url.strip() and self.home_assistant_token.strip())
@@ -512,6 +538,8 @@ class SettingsStore:
                     v = clamp_agent_steps(v)
                 elif k == "cost_currency":
                     v = normalize_cost_currency(v)
+                elif k == "priority_devices":
+                    v = normalize_priority_devices(v)
                 elif k in ("voice_profile", "voice_profile_en", "voice_profile_de"):
                     v = str(v).strip().upper() or "CHARON"
                 setattr(self._settings, k, v)
@@ -541,6 +569,8 @@ class SettingsStore:
                 kwargs["max_agent_steps"] = clamp_agent_steps(kwargs["max_agent_steps"])
             if "cost_currency" in kwargs:
                 kwargs["cost_currency"] = normalize_cost_currency(kwargs["cost_currency"])
+            if "priority_devices" in kwargs:
+                kwargs["priority_devices"] = normalize_priority_devices(kwargs["priority_devices"])
             legacy_vp = str(kwargs.get("voice_profile") or "").strip().upper()
             if legacy_vp:
                 if not str(kwargs.get("voice_profile_en") or "").strip():

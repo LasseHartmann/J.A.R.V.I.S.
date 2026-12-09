@@ -28,6 +28,7 @@ final class ToolRuntimeContext: @unchecked Sendable {
     let lastAssistantReplyProvider: @Sendable () -> String
     let imageCanvasStore: ImageCanvasStore?
     let webAppStore: WebAppWindowStore?
+    let meshPriorityHandler: (String, String?, DeviceType?) async -> (Bool, String)
 
     init(
         keychain: KeychainStore,
@@ -60,7 +61,10 @@ final class ToolRuntimeContext: @unchecked Sendable {
         onEndConversationRequested: @escaping @Sendable () -> Void = {},
         lastAssistantReplyProvider: @escaping @Sendable () -> String = { "" },
         imageCanvasStore: ImageCanvasStore? = nil,
-        webAppStore: WebAppWindowStore? = nil
+        webAppStore: WebAppWindowStore? = nil,
+        meshPriorityHandler: @escaping (String, String?, DeviceType?) async -> (Bool, String) = { _, _, _ in
+            (false, "Mesh priority control unavailable.")
+        }
     ) {
         self.keychain = keychain
         self.store = store
@@ -81,6 +85,7 @@ final class ToolRuntimeContext: @unchecked Sendable {
         self.lastAssistantReplyProvider = lastAssistantReplyProvider
         self.imageCanvasStore = imageCanvasStore
         self.webAppStore = webAppStore
+        self.meshPriorityHandler = meshPriorityHandler
     }
 }
 

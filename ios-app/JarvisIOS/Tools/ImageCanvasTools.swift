@@ -1203,19 +1203,23 @@ final class ImageCanvasStore: ObservableObject {
     }
 
     /// Renders the active floating image canvas composited with its vector layers and light coordinate edge ticks
-    /// in a single 1024px (quality 0.74) pass for Vision inspection/refinement.
-    func renderCurrentCompositeForVision(lightEdgeTicksOnly: Bool = true) -> Data? {
+    /// in a single pass for Vision inspection/refinement.
+    func renderCurrentCompositeForVision(
+        lightEdgeTicksOnly: Bool = true,
+        maxDimension: CGFloat = 1024.0,
+        quality: CGFloat = 0.74
+    ) -> Data? {
         guard let cur = session else { return nil }
         if !vectorLayers.isEmpty,
            let baseData = rasterBaseData,
            let baseImg = ImageCanvasEngine.decodeHistorySnapshot(baseData) {
-            let resized = ImageCanvasEngine.normalizeWorkingImage(baseImg, maxDim: 1024.0)
+            let resized = ImageCanvasEngine.normalizeWorkingImage(baseImg, maxDim: maxDimension)
             let origImg = originalSnapshot.flatMap { ImageCanvasEngine.decodeHistorySnapshot($0) }
             let composited = ImageCanvasEngine.compositeVectorLayers(vectorLayers, onto: resized, originalImage: origImg)
             let encoded = ImageCanvasEngine.encodeVisionJpegWithGrid(
                 from: composited,
-                maxDimension: 1024.0,
-                quality: 0.74,
+                maxDimension: maxDimension,
+                quality: quality,
                 drawGrid: true,
                 lightEdgeTicksOnly: lightEdgeTicksOnly
             )
@@ -1223,15 +1227,15 @@ final class ImageCanvasStore: ObservableObject {
         }
         let encoded = ImageCanvasEngine.encodeVisionJpegWithGrid(
             from: cur.currentImage,
-            maxDimension: 1024.0,
-            quality: 0.74,
+            maxDimension: maxDimension,
+            quality: quality,
             drawGrid: true,
             lightEdgeTicksOnly: lightEdgeTicksOnly
         )
         return encoded.isEmpty ? nil : encoded
     }
 
-    /// Serializes active non-destructive vector layers into compact JSON for Vision-guided post-drawing refinement.
+    /// Serializes active non-destructive vector layers into compact JSON (omitting defaults) for fast Vision refinement.
     func currentVectorLayersJson() -> String {
         let rows: [[String: Any]] = vectorLayers.prefix(ImageCanvasEngine.maxShapes).map { (layer: [String: Any]) -> [String: Any] in
             let b = ImageCanvasEngine.vectorLayerBoundingBox01(layer)
@@ -1243,9 +1247,19 @@ final class ImageCanvasStore: ObservableObject {
                 "id": ImageCanvasEngine.firstString(in: layer, keys: ["id", "shape_id"]),
                 "type": ImageCanvasEngine.firstString(in: layer, keys: ["shape", "type"]),
                 "box": [x1i, y1i, x2i, y2i],
-                "color": ImageCanvasEngine.firstString(in: layer, keys: ["color"]),
-                "brush": ImageCanvasEngine.firstString(in: layer, keys: ["brush", "brush_style"])
+                "color": ImageCanvasEngine.firstString(in: layer, keys: ["color"])
             ]
+            let grp = VisualOverlayParser.normalizeGroupName(ImageCanvasEngine.firstString(in: layer, keys: ["group", "group_id"]))
+            if !grp.isEmpty { entry["group"] = grp }
+            let brushStr = ImageCanvasEngine.firstString(in: layer, keys: ["brush", "brush_style"]).lowercased()
+            if !brushStr.isEmpty && brushStr != "marker" { entry["brush"] = brushStr }
+            if let rot = ImageCanvasEngine.firstDouble(in: layer, keys: ["rotation", "angle"]), abs(rot) >= 0.1 {
+                entry["rotation"] = Int(rot.rounded())
+            }
+            if let op = ImageCanvasEngine.firstDouble(in: layer, keys: ["opacity", "alpha"]), op < 0.99 {
+                entry["opacity"] = (op * 100.0).rounded() / 100.0
+            }
+            if ImageCanvasEngine.firstBool(in: layer, keys: ["fill", "filled"]) == true { entry["fill"] = true }
             let lbl = ImageCanvasEngine.firstString(in: layer, keys: ["label"])
             if !lbl.isEmpty { entry["label"] = lbl }
             let txt = ImageCanvasEngine.firstString(in: layer, keys: ["text"])
@@ -1604,6 +1618,7 @@ struct EditImageWindowTool: JarvisTool {
         - Use INTEGER 0..1000 coordinates ONLY (e.g. 240, NEVER decimals). Region boxes use [x1,y1,x2,y2].
         - OMIT redundant default keys (omit smooth:true, opacity:1, rotation:0, fill:false, dashed:false, shadow:false, and NEVER emit delay_ms).
         - Give every draw shape a concise semantic "id" (e.g. "hat_brim","arrow_1") and keep freehand strokes <= 28 integer [x,y] points.
+        - For multi-part objects (e.g. a top hat, glasses, or labeled diagram part), assign a shared concise "group" tag (e.g. "group":"top_hat") to all shapes in that object so they transform together.
         Geometry: {"op":"crop","box":[x1,y1,x2,y2]} | {"op":"crop","aspect":"1:1|16:9|4:3|9:16"} | {"op":"rotate","degrees":90} | {"op":"flip","direction":"horizontal|vertical"} | {"op":"resize","width":800,"height":600} | {"op":"border","width":18,"color":"amber|#RRGGBB"}
         Tone & Filters: {"op":"brightness","value":0.2} | {"op":"contrast","value":1.3} | {"op":"saturation","value":1.4} | {"op":"warmth","value":0.35} | {"op":"sharpness","value":0.8} | {"op":"auto_enhance"} | {"op":"grayscale"} | {"op":"sepia","intensity":0.85} | {"op":"invert"} | {"op":"blur","radius":10} | {"op":"pixelate","scale":18} | {"op":"posterize","levels":6} | {"op":"vignette","intensity":1.2} | {"op":"sketch","intensity":3.5}
         Privacy & Focus: {"op":"blur_region","box":[x1,y1,x2,y2],"radius":20} | {"op":"pixelate_region","box":[x1,y1,x2,y2],"scale":18} | {"op":"redact_region","box":[x1,y1,x2,y2],"color":"black"} | {"op":"spotlight_region","box":[x1,y1,x2,y2],"shape":"rect|circle","color":"amber","dim_alpha":0.62}
@@ -2123,7 +2138,7 @@ struct ModifyDrawingTool: JarvisTool {
 
     let spec = ToolSpec(
         name: "modify_drawing",
-        description: "Post-drawing editing tool for finished or active screen drawings and floating image window vector layers: Vision-guided 'refine' (inspects the composited finished drawing and applies multi-shape fixes in one undoable step), visual 'inspect', atomic 'batch' patches, 'scale' (single shape or shape_id='all'), 'move' & 'restyle' (single shape or 'all'), 'delete', 'add', 'restore' (brings back the last dismissed/expired screen drawing or closed image canvas), 'undo'/'redo', 'pin'/'unpin', 'promote_to_window', and 'list_shapes'.",
+        description: "Post-drawing editing tool for finished or active screen drawings and floating image window vector layers (auto-restores drawings expired within 5 minutes): Vision-guided 'refine' (inspects the composited finished drawing and applies multi-shape fixes in one undoable step), visual 'inspect', atomic 'batch' patches, group/multi-shape 'scale', 'rotate' (rigid shared-centroid rotation via angle_deg), 'move', 'restyle', 'delete', 'add', 'restore' (brings back a dismissed/expired screen drawing or closed image canvas), 'undo'/'redo', 'pin'/'unpin', 'promote_to_window', and 'list_shapes'.",
         riskLevel: .safe,
         params: [
             ToolParamSpec(
@@ -2132,7 +2147,7 @@ struct ModifyDrawingTool: JarvisTool {
                 "Modification action to perform.",
                 required: true,
                 enumValues: [
-                    "refine", "inspect", "move", "scale", "restyle", "delete", "add",
+                    "refine", "inspect", "move", "scale", "rotate", "restyle", "delete", "add",
                     "batch", "restore", "undo", "redo", "pin", "unpin", "promote_to_window", "list_shapes"
                 ]
             ),
@@ -2142,11 +2157,14 @@ struct ModifyDrawingTool: JarvisTool {
                 "Target surface: 'auto' (default), 'screen' (live screen overlay), or 'image_window' (floating image canvas vector layers).",
                 enumValues: ["auto", "screen", "image_window"]
             ),
-            ToolParamSpec("shape_id", "string", "Semantic ID of the shape to move/scale/restyle/delete (e.g. 'top_hat_brim', 'arrow_1', 'last', or 'all' to transform the entire finished drawing together)."),
-            ToolParamSpec("prompt", "string", "Natural-language Vision refinement instruction for action='refine' (e.g. 'Make the whole hat 20% bigger, shift it slightly right, and turn the arrow cyan')."),
+            ToolParamSpec("shape_id", "string", "Semantic ID, prefix, group name, 'last', or 'all' (e.g. 'top_hat_brim', 'hat', 'all')."),
+            ToolParamSpec("shape_ids", "string", "Optional comma-separated list or JSON array of shape IDs to transform together as one group."),
+            ToolParamSpec("group", "string", "Optional semantic group name (e.g. 'top_hat') matching all shapes belonging to that object."),
+            ToolParamSpec("angle_deg", "number", "Relative clockwise rotation delta in degrees for action='rotate' (e.g. 15 to tilt right, -15 to tilt left)."),
+            ToolParamSpec("prompt", "string", "Natural-language Vision refinement instruction for action='refine' (e.g. 'Tilt the hat slightly right, make the band gold, and add a monocle')."),
             ToolParamSpec("question", "string", "Visual question to answer about the composited finished drawing for action='inspect'."),
             ToolParamSpec("scale_factor", "number", "Scale multiplier for action='scale' (e.g. 1.25 to enlarge 25%, 0.8 to shrink 20%; clamped 0.15..5.0)."),
-            ToolParamSpec("patches_json", "string", "JSON array of surgical patch objects (move, scale, restyle, delete, add, replace_all) applied atomically in one undoable step for action='batch'."),
+            ToolParamSpec("patches_json", "string", "JSON array of surgical patch objects (move, scale, rotate, restyle, delete, add, replace_all) applied atomically in one undoable step for action='batch'."),
             ToolParamSpec("dx", "number", "Horizontal shift in 0..1000 (or 0..1) units for action='move'."),
             ToolParamSpec("dy", "number", "Vertical shift in 0..1000 (or 0..1) units for action='move'."),
             ToolParamSpec("x", "number", "Absolute target center X in 0..1000 (or 0..1) units for action='move'."),
@@ -2160,7 +2178,7 @@ struct ModifyDrawingTool: JarvisTool {
             ),
             ToolParamSpec("stroke_width", "number", "New stroke width (1..36) for action='restyle'."),
             ToolParamSpec("opacity", "number", "New opacity (0.05..1.0) for action='restyle'."),
-            ToolParamSpec("rotation", "number", "New rotation in degrees for action='restyle'."),
+            ToolParamSpec("rotation", "number", "Absolute rotation angle in degrees for action='rotate' or 'restyle'."),
             ToolParamSpec("fill", "boolean", "Toggle shape fill for action='restyle'."),
             ToolParamSpec("text", "string", "Updated text content for action='restyle'."),
             ToolParamSpec("shapes_json", "string", "JSON array/object of shape(s) to add for action='add'."),
@@ -2182,6 +2200,8 @@ struct ModifyDrawingTool: JarvisTool {
         let overlayIdArg = ImageCanvasEngine.firstString(in: args, keys: ["overlay_id"])
         let windowIdArg = ImageCanvasEngine.firstString(in: args, keys: ["window_id"])
         let shapeIdArg = ImageCanvasEngine.firstString(in: args, keys: ["shape_id", "id"])
+        let groupArg = ImageCanvasEngine.firstString(in: args, keys: ["group", "group_id"])
+        let shapeIdsRaw = args["shape_ids"]
 
         // Post-completion archive restore (works even when no drawing is currently active!)
         if action == "restore" {
@@ -2192,10 +2212,12 @@ struct ModifyDrawingTool: JarvisTool {
             )
         }
 
-        // Actions exclusive to screen overlays
+        // Actions exclusive to screen overlays (auto-restore within 5 min if recently expired)
         if action == "pin" || action == "unpin" {
             let shouldPin = (action == "pin")
-            let ok = await overlayStore.setPinned(id: overlayIdArg.isEmpty ? nil : overlayIdArg, pinned: shouldPin)
+            let targetOverlayId = overlayIdArg.isEmpty ? nil : overlayIdArg
+            _ = await overlayStore.ensureActiveOrAutoRestoreDrawing(overlayId: targetOverlayId)
+            let ok = await overlayStore.setPinned(id: targetOverlayId, pinned: shouldPin)
             guard ok else {
                 return .fail("No active screen drawing overlay found to \(action).")
             }
@@ -2205,15 +2227,24 @@ struct ModifyDrawingTool: JarvisTool {
         }
 
         if action == "promote_to_window" {
-            return await promoteScreenOverlayToWindow(overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg, ctx: ctx)
+            let targetOverlayId = overlayIdArg.isEmpty ? nil : overlayIdArg
+            _ = await overlayStore.ensureActiveOrAutoRestoreDrawing(overlayId: targetOverlayId)
+            return await promoteScreenOverlayToWindow(overlayId: targetOverlayId, ctx: ctx)
         }
 
-        // Resolve target surface ("screen" vs "image_window")
+        let allowsAutoRestore = [
+            "move", "shift", "translate", "scale", "resize", "rotate", "tilt", "turn",
+            "restyle", "style", "update", "edit", "delete", "remove", "erase",
+            "add", "append", "insert", "batch", "refine", "inspect", "list_shapes"
+        ].contains(action)
+
+        // Resolve target surface ("screen" vs "image_window"), auto-restoring recently archived screen drawings within 5m
         let resolvedTarget = await resolveTarget(
             rawTarget: rawTarget,
             overlayId: overlayIdArg,
             windowId: windowIdArg,
-            shapeId: shapeIdArg
+            shapeId: shapeIdArg.isEmpty ? groupArg : shapeIdArg,
+            allowAutoRestore: allowsAutoRestore
         )
         guard let targetSurface = resolvedTarget else {
             return .fail("No active screen drawing or floating image window found. Use action='restore' if a finished drawing was dismissed or closed.")
@@ -2324,6 +2355,8 @@ struct ModifyDrawingTool: JarvisTool {
                 "scale_factor": scaleFactor
             ]
             if !shapeIdArg.isEmpty { patch["shape_id"] = shapeIdArg }
+            if !groupArg.isEmpty { patch["group"] = groupArg }
+            if let sids = shapeIdsRaw { patch["shape_ids"] = sids }
             return await applyAtomicPatches(
                 targetSurface: targetSurface,
                 overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
@@ -2333,15 +2366,41 @@ struct ModifyDrawingTool: JarvisTool {
             )
         }
 
+        if action == "rotate" || action == "tilt" || action == "turn" {
+            let angleDeg = ImageCanvasEngine.firstDouble(in: args, keys: ["angle_deg", "angleDeg", "delta_deg", "degrees", "angle"])
+            let absRot = ImageCanvasEngine.firstDouble(in: args, keys: ["rotation"])
+            guard angleDeg != nil || absRot != nil else {
+                return .fail("Provide numeric 'angle_deg' (e.g. 15 or -15) or 'rotation' for action='rotate'.")
+            }
+            var patch: [String: Any] = ["action": "rotate"]
+            if let a = angleDeg { patch["angle_deg"] = a }
+            if let r = absRot { patch["rotation"] = r }
+            if !shapeIdArg.isEmpty { patch["shape_id"] = shapeIdArg }
+            if !groupArg.isEmpty { patch["group"] = groupArg }
+            if let sids = shapeIdsRaw { patch["shape_ids"] = sids }
+            return await applyAtomicPatches(
+                targetSurface: targetSurface,
+                overlayId: overlayIdArg.isEmpty ? nil : overlayIdArg,
+                patches: [patch],
+                defaultBrush: .marker,
+                actionLabel: "rotate"
+            )
+        }
+
         // Build unified patch dictionary for move / restyle / delete / add
         var patch: [String: Any] = ["action": action]
         if !shapeIdArg.isEmpty { patch["shape_id"] = shapeIdArg }
+        if !groupArg.isEmpty { patch["group"] = groupArg }
+        if let sids = shapeIdsRaw { patch["shape_ids"] = sids }
         if let dx = ImageCanvasEngine.firstDouble(in: args, keys: ["dx"]) { patch["dx"] = dx }
         if let dy = ImageCanvasEngine.firstDouble(in: args, keys: ["dy"]) { patch["dy"] = dy }
         if let x = ImageCanvasEngine.firstDouble(in: args, keys: ["x"]) { patch["x"] = x }
         if let y = ImageCanvasEngine.firstDouble(in: args, keys: ["y"]) { patch["y"] = y }
         if let sf = ImageCanvasEngine.firstDouble(in: args, keys: ["scale_factor", "scale", "factor"]) {
             patch["scale_factor"] = sf
+        }
+        if let a = ImageCanvasEngine.firstDouble(in: args, keys: ["angle_deg", "angleDeg", "delta_deg", "degrees"]) {
+            patch["angle_deg"] = a
         }
         let colorStr = ImageCanvasEngine.firstString(in: args, keys: ["color"])
         if !colorStr.isEmpty { patch["color"] = colorStr }
@@ -2454,41 +2513,29 @@ struct ModifyDrawingTool: JarvisTool {
     private func renderCompositeAndShapesJson(
         targetSurface: String,
         overlayId: String?,
-        ctx: ToolRuntimeContext
+        ctx: ToolRuntimeContext,
+        maxDim: CGFloat = 1024.0,
+        quality: CGFloat = 0.74
     ) async -> (jpeg: Data?, shapesJson: String, shapeCount: Int) {
         if targetSurface == "image_window" {
-            let jpeg = await canvasStore.renderCurrentCompositeForVision(lightEdgeTicksOnly: true)
+            let jpeg = await canvasStore.renderCurrentCompositeForVision(
+                lightEdgeTicksOnly: true,
+                maxDimension: maxDim,
+                quality: quality
+            )
             let json = await canvasStore.currentVectorLayersJson()
             let count = await canvasStore.session?.vectorLayerCount ?? 0
             return (jpeg, json, count)
         } else {
             let shapes = await overlayStore.allActiveDrawShapes(overlayId: overlayId)
             let sharedJpeg = ctx.sharedImageProvider()
-            let jpeg = ImageCanvasEngine.renderShapesForVerification(shapes, baseJpeg: sharedJpeg)
-            let rows: [[String: Any]] = shapes.prefix(VisualOverlayParser.maxDrawShapes).map { (s: DrawShape) -> [String: Any] in
-                let b = s.boundingBox01()
-                let x1i = Int((b.minX * 1000.0).rounded())
-                let y1i = Int((b.minY * 1000.0).rounded())
-                let x2i = Int((b.maxX * 1000.0).rounded())
-                let y2i = Int((b.maxY * 1000.0).rounded())
-                var entry: [String: Any] = [
-                    "id": s.id,
-                    "type": s.type,
-                    "box": [x1i, y1i, x2i, y2i],
-                    "color": s.color.isEmpty ? "theme" : s.color,
-                    "brush": s.brush.rawValue
-                ]
-                if !s.label.isEmpty { entry["label"] = s.label }
-                if !s.text.isEmpty { entry["text"] = String(s.text.prefix(80)) }
-                return entry
-            }
-            let json: String
-            if let data = try? JSONSerialization.data(withJSONObject: rows),
-               let encoded = String(data: data, encoding: .utf8) {
-                json = encoded
-            } else {
-                json = "[]"
-            }
+            let jpeg = ImageCanvasEngine.renderShapesForVerification(
+                shapes,
+                baseJpeg: sharedJpeg,
+                maxDim: maxDim,
+                quality: quality
+            )
+            let json = VisualOverlayParser.serializeShapesCompactForVision(shapes)
             return (jpeg, json, shapes.count)
         }
     }
@@ -2521,6 +2568,26 @@ struct ModifyDrawingTool: JarvisTool {
         }
     }
 
+    private static func isSimpleRefineInstruction(_ prompt: String) -> Bool {
+        let lower = prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.count <= 96 else { return false }
+        let complexHints = [
+            "redraw", "replace everything", "from scratch", "diagram", "worksheet",
+            "annotate everything", "detailed", "blueprint", "flowchart", "circuit",
+            "komplett neu", "von grund auf", "arbeitsblatt"
+        ]
+        if complexHints.contains(where: { lower.contains($0) }) { return false }
+        let simpleHints = [
+            "move", "shift", "nudge", "higher", "lower", "left", "right", "up", "down",
+            "bigger", "larger", "smaller", "shrink", "enlarge", "scale", "resize",
+            "rotate", "tilt", "turn", "angle", "color", "colour", "recolor", "gold",
+            "red", "blue", "cyan", "green", "yellow", "white", "black", "amber", "pink",
+            "delete", "remove", "erase", "hide", "thicker", "thinner", "opacity",
+            "verschieb", "größer", "groesser", "kleiner", "dreh", "neig", "farbe", "lösch", "loesch", "entfern"
+        ]
+        return simpleHints.contains(where: { lower.contains($0) })
+    }
+
     private func handleRefine(
         targetSurface: String,
         overlayId: String?,
@@ -2532,8 +2599,37 @@ struct ModifyDrawingTool: JarvisTool {
         guard !apiKey.isEmpty else {
             return .fail("Gemini API key is required for Vision-guided drawing refinement. Add it in Settings -> AI Engine.")
         }
-        let snap = await renderCompositeAndShapesJson(targetSurface: targetSurface, overlayId: overlayId, ctx: ctx)
+
+        // Immediate t=0 visual progress feedback on active drawing surface
+        let activeScreenId: String?
+        if targetSurface == "image_window" {
+            activeScreenId = nil
+            await canvasStore.setStreamingStatus("refining")
+        } else {
+            activeScreenId = await overlayStore.latestDrawOverlay(id: overlayId)?.id
+            if let oid = activeScreenId {
+                await overlayStore.updateStreamingStatus(overlayId: oid, status: "refining")
+            }
+        }
+
+        func clearRefiningStatus() async {
+            if targetSurface == "image_window" {
+                await canvasStore.setStreamingStatus("")
+            } else if let oid = activeScreenId {
+                await overlayStore.updateStreamingStatus(overlayId: oid, status: "")
+            }
+        }
+
+        // Fast 768px @ 65% composite JPEG + compact default-stripped shape JSON
+        let snap = await renderCompositeAndShapesJson(
+            targetSurface: targetSurface,
+            overlayId: overlayId,
+            ctx: ctx,
+            maxDim: 768.0,
+            quality: 0.65
+        )
         guard let compositeJpeg = snap.jpeg else {
+            await clearRefiningStatus()
             return .fail("Could not render composite preview of the current drawing for refinement.")
         }
 
@@ -2542,14 +2638,23 @@ struct ModifyDrawingTool: JarvisTool {
             settings: ctx.settingsProvider(),
             taskKind: .draw
         )
-        let lowerModel = route.model.lowercased()
-        let refineThinking: ThinkingLevel = (lowerModel.contains("neon") || lowerModel.contains("carbon"))
-            ? .low
-            : route.thinkingLevel
+        let refineModel: String
+        let refineThinking: ThinkingLevel
+        let maxTokens: Int
+        if route.tier == .fast {
+            refineModel = GeminiModel.hydrogen.rawValue
+            refineThinking = Self.isSimpleRefineInstruction(prompt) ? .minimal : .low
+            maxTokens = 2048
+        } else {
+            refineModel = route.model
+            refineThinking = .low
+            maxTokens = 4096
+        }
+
         let client = GeminiClient(
             provider: .gemini,
             apiKey: apiKey,
-            model: route.model,
+            model: refineModel,
             thinkingLevel: refineThinking
         )
 
@@ -2557,33 +2662,35 @@ struct ModifyDrawingTool: JarvisTool {
         Inspect this composited finished drawing (with light 100..900 edge ticks ONLY for coordinate reading) and apply the user's refinement request:
         "\(prompt)"
 
-        Current shapes JSON:
+        Current shapes JSON (integer 0..1000 coords):
         \(snap.shapesJson)
 
         Return STRICTLY compact single-line JSON (no markdown fences, no commentary) with surgical patches to apply atomically:
         {"patches":[
-          {"action":"move","shape_id":"<id or all>","dx":0,"dy":-40},
-          {"action":"scale","shape_id":"<id or all>","scale_factor":1.2},
-          {"action":"restyle","shape_id":"<id or all>","color":"cyan","brush":"neon","stroke_width":5,"opacity":0.9,"rotation":10},
-          {"action":"delete","shape_id":"<id>"},
-          {"action":"add","shape":{"id":"new_1","type":"arrow","x1":200,"y1":300,"x2":500,"y2":400,"color":"amber","brush":"marker"}}
+          {"action":"move","group":"<group>","shape_id":"<id or all>","dx":0,"dy":-40},
+          {"action":"scale","group":"<group>","shape_id":"<id or all>","scale_factor":1.2},
+          {"action":"rotate","group":"<group>","shape_id":"<id or all>","angle_deg":-12},
+          {"action":"restyle","shape_ids":["id1","id2"],"color":"cyan","brush":"neon","stroke_width":5,"opacity":0.9},
+          {"action":"delete","group":"<group>","shape_id":"<id>"},
+          {"action":"add","shape":{"id":"new_1","group":"<group>","type":"arrow","x1":200,"y1":300,"x2":500,"y2":400,"color":"amber"}}
         ]}
         Or if the whole drawing needs to be redrawn from scratch:
-        {"replace_all":[...full array of shapes in 0..1000 coordinates...]}
-        NEVER draw the reference ticks or grid. Use exact existing shape_ids or "all" for group transforms.
+        {"replace_all":[...full array of shapes in integer 0..1000 coordinates...]}
+        NEVER draw the reference ticks or grid. Prefer concise group patches ("group":"top_hat" or "shape_ids":[...]) over duplicating patches per sub-shape. Preserve existing shapes unless asked to remove or replace them.
         """
-        let refineSystem = "You are J.A.R.V.I.S. Vision Post-Drawing Editor. Output strictly compact JSON containing a 'patches' array (move, scale, restyle, delete, add) or 'replace_all' array, with zero prose."
+        let refineSystem = "You are J.A.R.V.I.S. Fast Vision Post-Drawing Editor. Output strictly compact single-line JSON containing a 'patches' array (move, scale, rotate, restyle, delete, add with group/shape_ids/shape_id) or 'replace_all' array, with zero prose."
 
         do {
             let rawJson = try await client.generateDeepResponse(
                 prompt: refinePrompt,
                 imageJpeg: compositeJpeg,
                 systemInstruction: refineSystem,
-                maxOutputTokens: 4096,
+                maxOutputTokens: maxTokens,
                 responseMimeType: "application/json"
             )
             let patches = ImageCanvasEngine.parsePatchesJson(rawJson)
             guard !patches.isEmpty else {
+                await clearRefiningStatus()
                 return .fail("Vision refinement did not return any actionable drawing patches for '\(prompt)'.")
             }
             let applied = await applyAtomicPatches(
@@ -2591,10 +2698,12 @@ struct ModifyDrawingTool: JarvisTool {
                 overlayId: overlayId,
                 patches: patches,
                 defaultBrush: defaultBrush,
-                actionLabel: "refine via \(route.model)"
+                actionLabel: "refine via \(refineModel)"
             )
+            await clearRefiningStatus()
             return applied
         } catch {
+            await clearRefiningStatus()
             return .fail("Vision-guided drawing refinement failed: \(error.localizedDescription)")
         }
     }
@@ -2603,18 +2712,27 @@ struct ModifyDrawingTool: JarvisTool {
         rawTarget: String,
         overlayId: String,
         windowId: String,
-        shapeId: String
+        shapeId: String,
+        allowAutoRestore: Bool = false
     ) async -> String? {
         if rawTarget == "screen" || rawTarget == "overlay" {
+            if allowAutoRestore {
+                _ = await overlayStore.ensureActiveOrAutoRestoreDrawing(overlayId: overlayId.isEmpty ? nil : overlayId)
+            }
             return "screen"
         }
         if rawTarget == "image_window" || rawTarget == "window" || rawTarget == "canvas" {
             return "image_window"
         }
-        if !overlayId.isEmpty { return "screen" }
+        if !overlayId.isEmpty {
+            if allowAutoRestore {
+                _ = await overlayStore.ensureActiveOrAutoRestoreDrawing(overlayId: overlayId)
+            }
+            return "screen"
+        }
         if !windowId.isEmpty { return "image_window" }
 
-        let hasScreenDraw = (await overlayStore.latestDrawOverlay() != nil)
+        var hasScreenDraw = (await overlayStore.latestDrawOverlay() != nil)
         let windowSession = await canvasStore.session
         let hasWindow = (windowSession != nil)
 
@@ -2624,14 +2742,27 @@ struct ModifyDrawingTool: JarvisTool {
             if winIds.contains(where: { $0 == lowerId || $0.contains(lowerId) }) {
                 return "image_window"
             }
-            let screenIds = await overlayStore.allActiveDrawShapes().map { $0.id.lowercased() }
-            if screenIds.contains(where: { $0 == lowerId || $0.contains(lowerId) }) {
+            let screenShapes = await overlayStore.allActiveDrawShapes()
+            if screenShapes.contains(where: {
+                $0.id.lowercased() == lowerId
+                    || $0.id.lowercased().contains(lowerId)
+                    || $0.group.lowercased() == lowerId
+                    || $0.group.lowercased().contains(lowerId)
+            }) {
                 return "screen"
             }
         }
 
         if hasScreenDraw { return "screen" }
         if hasWindow { return "image_window" }
+
+        if allowAutoRestore {
+            let restored = await overlayStore.ensureActiveOrAutoRestoreDrawing(overlayId: nil)
+            hasScreenDraw = (restored.overlay != nil)
+            if hasScreenDraw {
+                return "screen"
+            }
+        }
         return nil
     }
 

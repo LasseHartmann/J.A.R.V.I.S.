@@ -46,6 +46,7 @@ class JarvisOrchestrator(
     private val recentCrossDeviceTurnsProvider: () -> List<ConversationTurn> = { emptyList() },
     private val activeRemoteTargetProvider: () -> Pair<String, String>? = { null },
     private val activeUiDomainsProvider: () -> ActiveUiDomains = { ActiveUiDomains() },
+    private val activeDrawingContextProvider: () -> String = { "" },
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
 
@@ -158,7 +159,8 @@ class JarvisOrchestrator(
             activeRemoteTarget = activeRemoteTargetProvider(),
             compactForLive = true,
             googleWorkspaceConnected = settings.isGoogleWorkspaceConnected(),
-            spotifyConnected = settings.isSpotifyConnected()
+            spotifyConnected = settings.isSpotifyConnected(),
+            activeDrawingContext = activeDrawingContextProvider()
         )
     }
 
@@ -345,7 +347,8 @@ class JarvisOrchestrator(
                 forLiveAudio = false,
                 activeRemoteTarget = activeRemoteTargetProvider(),
                 googleWorkspaceConnected = settings.isGoogleWorkspaceConnected(),
-                spotifyConnected = settings.isSpotifyConnected()
+                spotifyConnected = settings.isSpotifyConnected(),
+                activeDrawingContext = activeDrawingContextProvider()
             )
 
             val messages = mutableListOf<LlmMessage>()
@@ -525,8 +528,10 @@ class JarvisOrchestrator(
                     effectiveInput.contains(";") ||
                     effectiveInput.length > 42
                 )
+            val reflexUiDomains = activeUiDomainsProvider()
             val localPlan = if (!skipReflexForComplexRemote && (settings.localReflexFirst || !settings.hasActiveCloudKey())) {
-                LocalCommandRouter.match(rawInput, userLang) ?: LocalCommandRouter.match(effectiveInput, userLang)
+                LocalCommandRouter.match(rawInput, userLang, reflexUiDomains)
+                    ?: LocalCommandRouter.match(effectiveInput, userLang, reflexUiDomains)
             } else null
 
             if (localPlan != null) {
@@ -642,7 +647,8 @@ class JarvisOrchestrator(
                 activeRemoteTarget = activeRemote,
                 activeDomains = toolRouting.activeDomains,
                 googleWorkspaceConnected = settings.isGoogleWorkspaceConnected(),
-                spotifyConnected = settings.isSpotifyConnected()
+                spotifyConnected = settings.isSpotifyConnected(),
+                activeDrawingContext = activeDrawingContextProvider()
             )
             val messages = mutableListOf<LlmMessage>()
             if (isRemoteDirective) {

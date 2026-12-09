@@ -629,6 +629,11 @@ def normalize_canvas_shape(
 
     sh["type"] = raw_type
     sh.pop("op", None)
+    raw_grp = str(sh.get("group") or "").strip()
+    if raw_grp:
+        sh["group"] = raw_grp[:48]
+    elif "group" in sh:
+        sh.pop("group", None)
     brush = _normalize_brush(sh.get("brush"), fallback=default_brush)
     sh["brush"] = brush
 

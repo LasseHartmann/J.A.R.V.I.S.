@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5338,7 +5338,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5690,7 +5690,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
@@ -5971,7 +5971,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(onPrompt.contains("spotify_library"))
 
         let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
     }
@@ -6201,7 +6201,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver 6.7.1 checks
         let devRec = MeshDeviceRecord(deviceId: "d671", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.1"))
     }
@@ -6686,9 +6686,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(prompt.contains("sandbox"))
 
         let devRec = MeshDeviceRecord(deviceId: "d680", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.8.3")
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.3", currentVersion: "6.8.2"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.8.3", currentVersion: "6.8.3"))
+        XCTAssertEqual(devRec.appVersion, "6.9.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.0", currentVersion: "6.8.3"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.0", currentVersion: "6.9.0"))
     }
 
     func testV681LiveEmptyTurnAndFastDrawHydrogenRouting() {
@@ -6723,5 +6723,384 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(fastFromCarbon.tier, .fast)
         XCTAssertEqual(fastFromCarbon.model, GeminiModel.hydrogen.rawValue)
         XCTAssertEqual(fastFromCarbon.thinkingLevel, .low)
+    }
+
+    func testV690MeshPriorityDevicesCryptoSyncAndResolution() async throws {
+        // 1. Backward-compatible JarvisSettings decode missing priorityDevices + normalization
+        let legacyJson = Data("{\"userTitle\":\"Boss\"}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(JarvisSettings.self, from: legacyJson)
+        XCTAssertTrue(decodedLegacy.priorityDevices.isEmpty)
+
+        let normalized = JarvisSettings.normalizePriorityDevices([
+            "PC": "dev_studio",
+            "Handy": "dev_xiaomi",
+            "  ": "ignored",
+            "tablet": "   "
+        ])
+        XCTAssertEqual(normalized, ["desktop": "dev_studio", "phone": "dev_xiaomi"])
+
+        // 2. Encrypted global_config round-trip (set, clear to empty {}, and v6.8.x missing-key backward compat)
+        let suiteA = "com.jarvis.tests.v690a.\(UUID().uuidString)"
+        let suiteB = "com.jarvis.tests.v690b.\(UUID().uuidString)"
+        let udA = try XCTUnwrap(UserDefaults(suiteName: suiteA))
+        let udB = try XCTUnwrap(UserDefaults(suiteName: suiteB))
+        defer {
+            udA.removePersistentDomain(forName: suiteA)
+            udB.removePersistentDomain(forName: suiteB)
+        }
+        let kcA = KeychainStore(defaults: udA, serviceName: "com.jarvis.tests.v690svca.\(UUID().uuidString)")
+        let kcB = KeychainStore(defaults: udB, serviceName: "com.jarvis.tests.v690svcb.\(UUID().uuidString)")
+        let tmpA = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v690a_\(UUID().uuidString).json")
+        let tmpB = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v690b_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tmpA)
+            try? FileManager.default.removeItem(at: tmpB)
+        }
+        let storeA = JarvisStore(fileURL: tmpA)
+        let storeB = JarvisStore(fileURL: tmpB)
+        let secret = KeychainStore.randomBase64Url(byteCount: 32)
+        kcA.setSecret(.meshSecret, value: secret)
+        kcB.setSecret(.meshSecret, value: secret)
+
+        var settingsA = JarvisSettings()
+        settingsA.deviceId = "dev_ipad_self"
+        settingsA.deviceName = "iPad Pro"
+        settingsA.deviceType = .tablet
+        settingsA.priorityDevices = ["phone": "dev_xiaomi", "desktop": "dev_studio"]
+        kcA.saveSettings(settingsA)
+
+        let encSet = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: secret,
+            settings: settingsA,
+            keychain: kcA,
+            updatedAtMs: 10_000
+        )
+        let decryptedSet = try CryptoBootstrap.decryptGlobalConfig(meshSecret: secret, config: encSet)
+        let wireMap = try XCTUnwrap(decryptedSet["priority_devices"] as? [String: String])
+        XCTAssertEqual(wireMap["phone"], "dev_xiaomi")
+        XCTAssertEqual(wireMap["desktop"], "dev_studio")
+
+        let linkB = PcLinkClient(keychain: kcB, store: storeB, soundFX: StarkSoundEffects { false })
+        linkB.applyRemoteGlobalConfig(encSet)
+        XCTAssertEqual(kcB.loadSettings().priorityDevices, ["phone": "dev_xiaomi", "desktop": "dev_studio"])
+
+        // Older v6.8.x payload missing "priority_devices" must preserve existing local priorityDevices
+        var legacyDict = CryptoBootstrap.buildGlobalConfigPlaintext(settings: settingsA, keychain: kcA)
+        legacyDict.removeValue(forKey: "priority_devices")
+        let legacyEncRaw = try CryptoBootstrap.encryptBundle(ephemeralKeyUrlSafeB64: secret, payload: legacyDict)
+        let legacyEnc = EncryptedGlobalConfig(updatedAtMs: 11_000, iv: legacyEncRaw.iv, ciphertext: legacyEncRaw.ciphertext)
+        linkB.applyRemoteGlobalConfig(legacyEnc)
+        XCTAssertEqual(kcB.loadSettings().priorityDevices, ["phone": "dev_xiaomi", "desktop": "dev_studio"])
+
+        // Clearing priorityDevices to [:] must sync and clear remote map
+        settingsA.priorityDevices = [:]
+        let encClear = try CryptoBootstrap.encryptGlobalConfig(
+            meshSecret: secret,
+            settings: settingsA,
+            keychain: kcA,
+            updatedAtMs: 12_000
+        )
+        linkB.applyRemoteGlobalConfig(encClear)
+        XCTAssertTrue(kcB.loadSettings().priorityDevices.isEmpty)
+
+        // 3. Unified O(N) priority resolution on PcLinkClient
+        _ = kcA.updateSettings { cfg in
+            cfg.deviceId = "dev_ipad_self"
+            cfg.deviceName = "iPad Pro"
+            cfg.deviceType = .tablet
+            cfg.priorityDevices = ["phone": "dev_xiaomi", "desktop": "dev_studio"]
+        }
+        _ = storeA.upsertMeshDevice(
+            MeshDeviceRecord(deviceId: "dev_alpha", displayName: "Alpha Phone", deviceType: .phone, platform: "android", online: true, lastSeenMs: 9_000),
+            notify: false
+        )
+        _ = storeA.upsertMeshDevice(
+            MeshDeviceRecord(deviceId: "dev_xiaomi", displayName: "Xiaomi 15", deviceType: .phone, platform: "android", online: true, lastSeenMs: 5_000),
+            notify: false
+        )
+        _ = storeA.upsertMeshDevice(
+            MeshDeviceRecord(deviceId: "dev_studio", displayName: "Studio PC", deviceType: .desktop, platform: "windows", online: true, lastSeenMs: 4_000),
+            notify: false
+        )
+        _ = storeA.upsertMeshDevice(
+            MeshDeviceRecord(deviceId: "dev_laptop", displayName: "Field Laptop", deviceType: .laptop, platform: "windows", online: true, lastSeenMs: 8_000),
+            notify: false
+        )
+
+        let linkA = PcLinkClient(keychain: kcA, store: storeA, soundFX: StarkSoundEffects { false })
+        let allOnline: Set<String> = ["dev_ipad_self", "dev_alpha", "dev_xiaomi", "dev_studio", "dev_laptop"]
+
+        // Priority phone beats alphabetically earlier AND more-recently-seen phone
+        let myPhoneRes = linkA.resolveTargetDevicesWithMeta("my phone", onlineIdsOverride: allOnline)
+        XCTAssertEqual(myPhoneRes.targets.map(\.deviceId), ["dev_xiaomi"])
+        XCTAssertNil(myPhoneRes.fallbackFromPriorityName)
+
+        let handyRes = linkA.resolveTargetDevicesWithMeta("mein haupthandy", onlineIdsOverride: allOnline)
+        XCTAssertEqual(handyRes.targets.map(\.deviceId), ["dev_xiaomi"])
+
+        // Explicit displayName ALWAYS beats priority
+        let explicitRes = linkA.resolveTargetDevicesWithMeta("Alpha Phone", onlineIdsOverride: allOnline)
+        XCTAssertEqual(explicitRes.targets.map(\.deviceId), ["dev_alpha"])
+
+        // Plural selector broadcasts to ALL online phones
+        let broadcastRes = linkA.resolveTargetDevicesWithMeta("all phones", onlineIdsOverride: allOnline)
+        XCTAssertEqual(Set(broadcastRes.targets.map(\.deviceId)), Set(["dev_alpha", "dev_xiaomi"]))
+        XCTAssertEqual(broadcastRes.targets.first?.deviceId, "dev_xiaomi")
+
+        // PC prefers priority desktop over higher-lastSeen laptop
+        let pcRes = linkA.resolveTargetDevicesWithMeta("my pc", onlineIdsOverride: allOnline)
+        XCTAssertEqual(pcRes.targets.map(\.deviceId), ["dev_studio"])
+
+        // Offline priority phone falls back to online secondary phone with explicit fallback metadata
+        let fallbackOnline: Set<String> = ["dev_ipad_self", "dev_alpha", "dev_studio"]
+        let fallbackRes = linkA.resolveTargetDevicesWithMeta("phone", onlineIdsOverride: fallbackOnline)
+        XCTAssertEqual(fallbackRes.targets.map(\.deviceId), ["dev_alpha"])
+        XCTAssertEqual(fallbackRes.fallbackFromPriorityName, "Xiaomi 15")
+
+        // All phones offline -> returns offline priority phone with offlinePriorityName set
+        let noneOnline: Set<String> = ["dev_ipad_self"]
+        let offlineRes = linkA.resolveTargetDevicesWithMeta("phone", onlineIdsOverride: noneOnline)
+        XCTAssertEqual(offlineRes.targets.map(\.deviceId), ["dev_xiaomi"])
+        XCTAssertEqual(offlineRes.offlinePriorityName, "Xiaomi 15")
+
+        // 4. setPriorityDevice, retype migration, and revoke pruning
+        let setRes = linkA.setPriorityDevice(deviceId: "dev_alpha", category: .phone, enabled: true)
+        XCTAssertTrue(setRes.0)
+        XCTAssertEqual(kcA.loadSettings().priorityDevices["phone"], "dev_alpha")
+
+        _ = storeA.upsertMeshDevice(
+            MeshDeviceRecord(deviceId: "dev_other", displayName: "Slate", deviceType: .other, platform: "android", online: true),
+            notify: false
+        )
+        _ = linkA.setPriorityDevice(deviceId: "dev_other", category: .other, enabled: true)
+        XCTAssertEqual(kcA.loadSettings().priorityDevices["other"], "dev_other")
+        _ = linkA.editDeviceProfile(deviceId: "dev_other", deviceType: .tablet)
+        XCTAssertNil(kcA.loadSettings().priorityDevices["other"])
+        XCTAssertEqual(kcA.loadSettings().priorityDevices["tablet"], "dev_other")
+
+        linkA.removeDeviceFromMesh(deviceId: "dev_other")
+        XCTAssertNil(kcA.loadSettings().priorityDevices["tablet"])
+
+        // 5. MeshSetPriorityDeviceTool, MeshListDevicesTool [PRIORITY] badge & JarvisPersona badge
+        let ctx = ToolRuntimeContext(
+            keychain: kcA,
+            store: storeA,
+            settingsProvider: { kcA.loadSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {},
+            onlineDeviceIdsProvider: { allOnline },
+            meshPriorityHandler: { action, target, cat in
+                linkA.handlePriorityCommand(action: action, targetDevice: target, category: cat)
+            }
+        )
+        let prioTool = MeshSetPriorityDeviceTool()
+        let setToolOut = await prioTool.execute(args: ["action": "set", "target_device": "Xiaomi 15"], ctx: ctx)
+        XCTAssertTrue(setToolOut.success)
+        let statusOut = await prioTool.execute(args: ["action": "status"], ctx: ctx)
+        XCTAssertTrue(statusOut.success)
+        XCTAssertTrue(statusOut.message.contains("Xiaomi 15"))
+
+        let listOut = await MeshListDevicesTool().execute(args: [:], ctx: ctx)
+        XCTAssertTrue(listOut.success)
+        XCTAssertTrue(listOut.message.contains("[PRIORITY PHONE]"))
+
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: kcA.loadSettings(),
+            deviceContext: "Device: iPad Pro",
+            memories: [],
+            protocols: [],
+            pcLinked: true,
+            meshDevices: storeA.listMeshDevices(includeRevoked: false)
+        )
+        XCTAssertTrue(prompt.contains("[PRIORITY PHONE]"))
+        XCTAssertTrue(prompt.contains("mesh_set_priority_device"))
+
+        let overlayStore = await VisualOverlayStore()
+        let defaultTools = await JarvisOrchestrator.makeDefaultTools(overlayStore: overlayStore, store: storeA)
+        XCTAssertTrue(defaultTools.contains(where: { $0.spec.name == "mesh_set_priority_device" }))
+    }
+
+    func testV690GroupAwareDrawingRotationAutoRestoreAndZeroIdleContext() async throws {
+        // 1. Parse group field onto DrawShape & serialize back to vector dict
+        let groupedJson = """
+        {"title":"Car Top Hat","shapes":[
+          {"id":"top_hat_crown","group":"top_hat","type":"rect","x1":440,"y1":200,"x2":560,"y2":280,"color":"black","fill":true},
+          {"id":"top_hat_band","group":"top_hat","type":"rect","x1":440,"y1":265,"x2":560,"y2":280,"color":"red","fill":true},
+          {"id":"top_hat_brim","group":"top_hat","type":"rect","x1":400,"y1":280,"x2":600,"y2":300,"color":"black","fill":true},
+          {"id":"car_monocle","group":"monocle","type":"circle","cx":300,"cy":500,"rx":40,"ry":40,"color":"amber"}
+        ]}
+        """
+        let shapes = VisualOverlayParser.parseDrawShapes(raw: groupedJson)
+        XCTAssertEqual(shapes.count, 4)
+        XCTAssertEqual(shapes[0].group, "top_hat")
+        XCTAssertEqual(shapes[1].group, "top_hat")
+        XCTAssertEqual(shapes[2].group, "top_hat")
+        XCTAssertEqual(shapes[3].group, "monocle")
+        XCTAssertEqual(shapes[0].toVectorDict()["group"] as? String, "top_hat")
+
+        // 2. Semantic group & multi-ID matching moves/scales/rotates ALL 3 hat shapes without touching monocle
+        let movedHat = VisualOverlayParser.applyShapePatches(
+            to: shapes,
+            patches: [["action": "move", "group": "top_hat", "dx": 50, "dy": -20]]
+        )
+        XCTAssertEqual(movedHat.modifiedCount, 3)
+        XCTAssertEqual(movedHat.shapes[0].x1, 0.49, accuracy: 0.002)
+        XCTAssertEqual(movedHat.shapes[2].x1, 0.45, accuracy: 0.002)
+        XCTAssertEqual(movedHat.shapes[3].x1, 0.30, accuracy: 0.001, "Monocle must not move when patching top_hat group")
+
+        // Prefix/token matching without explicit group param (shape_id="hat" matches top_hat_*)
+        let scaledHat = VisualOverlayParser.applyShapePatches(
+            to: shapes,
+            patches: [["action": "scale", "shape_id": "hat", "scale_factor": 1.2]]
+        )
+        XCTAssertEqual(scaledHat.modifiedCount, 3)
+        XCTAssertEqual(scaledHat.shapes[3].rx, 0.04, accuracy: 0.001)
+
+        // Multi-ID selection via comma-separated string & array
+        let multiRestyled = VisualOverlayParser.applyShapePatches(
+            to: shapes,
+            patches: [["action": "restyle", "shape_ids": "top_hat_crown,top_hat_brim", "color": "navy"]]
+        )
+        XCTAssertEqual(multiRestyled.modifiedCount, 2)
+        XCTAssertEqual(multiRestyled.shapes[0].color, "navy")
+        XCTAssertEqual(multiRestyled.shapes[1].color, "red")
+        XCTAssertEqual(multiRestyled.shapes[2].color, "navy")
+
+        // Rigid group rotation (+90° clockwise around shared top_hat centroid (0.50, 0.25))
+        let rotatedHat = VisualOverlayParser.applyShapePatches(
+            to: shapes,
+            patches: [["action": "rotate", "group": "top_hat", "angle_deg": 90]]
+        )
+        XCTAssertEqual(rotatedHat.modifiedCount, 3)
+        // Crown started centered at (0.50, 0.24) above pivot (0.50, 0.25) -> orbits right to ~0.51
+        let crownBox = rotatedHat.shapes[0].boundingBox01()
+        let brimBox = rotatedHat.shapes[2].boundingBox01()
+        XCTAssertGreaterThan((crownBox.minX + crownBox.maxX) * 0.5, (brimBox.minX + brimBox.maxX) * 0.5)
+        XCTAssertEqual(rotatedHat.shapes[0].rotation, 90.0, accuracy: 0.01)
+        XCTAssertEqual(rotatedHat.shapes[2].rotation, 90.0, accuracy: 0.01)
+        XCTAssertEqual(rotatedHat.shapes[3].rotation, 0.0, accuracy: 0.01)
+
+        // 3. rotateSvgPath rotates H/V segments cleanly and vertex/path shapes do not double-rotate
+        let rotSvg = VisualOverlayParser.rotateSvgPath("M 400 500 H 600", angleDeg: 90, pivotX01: 0.5, pivotY01: 0.5)
+        let rotBox = try XCTUnwrap(VisualOverlayParser.svgPathBoundingBox01(rotSvg))
+        XCTAssertEqual((rotBox.minX + rotBox.maxX) * 0.5, 0.5, accuracy: 0.01)
+        XCTAssertEqual(rotBox.minY, 0.4, accuracy: 0.01)
+        XCTAssertEqual(rotBox.maxY, 0.6, accuracy: 0.01)
+
+        let lineShape = DrawShape(id: "arr_1", type: "arrow", x1: 0.4, y1: 0.5, x2: 0.6, y2: 0.5)
+        let rotLine = lineShape.rotated(byDegrees: 90, pivotX: 0.5, pivotY: 0.5)
+        XCTAssertEqual(rotLine.x1, 0.5, accuracy: 0.002)
+        XCTAssertEqual(rotLine.y1, 0.4, accuracy: 0.002)
+        XCTAssertEqual(rotLine.x2, 0.5, accuracy: 0.002)
+        XCTAssertEqual(rotLine.y2, 0.6, accuracy: 0.002)
+        XCTAssertEqual(rotLine.rotation, 0.0, accuracy: 0.001, "Line/arrow must not accumulate rotation after rotating endpoints")
+
+        // 4. Compact Vision serialization omits defaults and emits integer 0..1000 coords + group
+        let compactJson = VisualOverlayParser.serializeShapesCompactForVision(shapes)
+        XCTAssertTrue(compactJson.contains("\"group\":\"top_hat\""))
+        XCTAssertFalse(compactJson.contains("delay_ms"))
+        XCTAssertFalse(compactJson.contains("\"smooth\""))
+        XCTAssertFalse(compactJson.contains("\"brush\":\"marker\""))
+
+        // 5. ImageCanvasEngine group vector patching + rigid rotate
+        let vectorLayers = shapes.map { $0.toVectorDict() }
+        let vecRot = ImageCanvasEngine.applyVectorPatches(
+            to: vectorLayers,
+            patches: [["action": "rotate", "group": "top_hat", "angle_deg": 45]]
+        )
+        XCTAssertEqual(vecRot.modifiedCount, 3)
+        XCTAssertEqual(vecRot.layers[0]["rotation"] as? Double ?? 0.0, 45.0, accuracy: 0.01)
+        XCTAssertEqual(vecRot.layers[3]["rotation"] as? Double ?? 0.0, 0.0, accuracy: 0.01)
+
+        // 6. Zero-idle-token activeDrawingContextSummary + 5-min auto-restore on edit
+        let suite = "com.jarvis.tests.v690draw.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ud.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis_v690draw_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let kc = KeychainStore(defaults: ud, serviceName: "com.jarvis.tests.v690drawsvc.\(UUID().uuidString)")
+        let jarvisStore = JarvisStore(fileURL: tmp)
+        let ctx = ToolRuntimeContext(
+            keychain: kc,
+            store: jarvisStore,
+            settingsProvider: { JarvisSettings() },
+            geminiFactory: { GeminiClient(apiKey: "test-key") },
+            pcBaseUrlProvider: { "" },
+            sharedImageProvider: { nil },
+            onReminderChanged: {}
+        )
+
+        let overlayStore = await VisualOverlayStore()
+        let canvasStore = await ImageCanvasStore()
+
+        // Idle -> 0 tokens!
+        let idleSummary = await overlayStore.activeDrawingContextSummary(canvasStore: canvasStore)
+        XCTAssertEqual(idleSummary, "")
+        let idlePrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: iPad",
+            memories: [],
+            protocols: [],
+            activeDrawingContext: idleSummary
+        )
+        XCTAssertFalse(idlePrompt.contains("Active Drawing Surface"))
+
+        // Active drawing -> compact Active Drawing Surface block injected
+        let drawTool = DrawOnScreenTool(store: overlayStore)
+        let modifyTool = ModifyDrawingTool(overlayStore: overlayStore, canvasStore: canvasStore)
+        let actionEnums = modifyTool.spec.params.first(where: { $0.name == "action" })?.enumValues ?? []
+        XCTAssertTrue(actionEnums.contains("rotate"))
+        let modParamNames = Set(modifyTool.spec.params.map(\.name))
+        XCTAssertTrue(modParamNames.contains("shape_ids"))
+        XCTAssertTrue(modParamNames.contains("group"))
+        XCTAssertTrue(modParamNames.contains("angle_deg"))
+
+        let drawOut = await drawTool.execute(args: ["title": "Car Top Hat", "shapes_json": groupedJson], ctx: ctx)
+        XCTAssertTrue(drawOut.success)
+
+        let activeSummary = await overlayStore.activeDrawingContextSummary(canvasStore: canvasStore)
+        XCTAssertTrue(activeSummary.contains("## Active Drawing Surface"))
+        XCTAssertTrue(activeSummary.contains("top_hat:["))
+        let activePrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: iPad",
+            memories: [],
+            protocols: [],
+            forLiveAudio: true,
+            activeDrawingContext: activeSummary
+        )
+        XCTAssertTrue(activePrompt.contains("## Active Drawing Surface"))
+
+        // Dismiss -> archived within 5 minutes -> ModifyDrawingTool auto-restores seamlessly on action='rotate'!
+        _ = await overlayStore.dismiss(id: nil)
+        let activeAfterDismiss = await overlayStore.latestDrawOverlay()
+        XCTAssertNil(activeAfterDismiss)
+        let hasRecent = await overlayStore.hasRecentArchivedDrawing
+        XCTAssertTrue(hasRecent)
+
+        let archivedSummary = await overlayStore.activeDrawingContextSummary(canvasStore: canvasStore)
+        XCTAssertTrue(archivedSummary.contains("auto-restores on edit"))
+
+        let autoRestoredRot = await modifyTool.execute(
+            args: ["action": "rotate", "group": "top_hat", "angle_deg": 15],
+            ctx: ctx
+        )
+        XCTAssertTrue(autoRestoredRot.success)
+        let restoredOverlay = await overlayStore.latestDrawOverlay()
+        XCTAssertNotNil(restoredOverlay)
+        XCTAssertEqual(restoredOverlay?.shapes.first?.rotation ?? 0.0, 15.0, accuracy: 0.01)
+
+        // Expire >5 min -> auto-restore refuses and context returns "" (0 idle tokens)
+        _ = await overlayStore.dismiss(id: nil)
+        let oldTimestamp = VisualOverlayStore.nowMs() - VisualOverlayStore.autoRestoreWindowMs - 60_000
+        await overlayStore.setLastArchivedDrawAtMsForTesting(oldTimestamp)
+        let expiredCheck = await overlayStore.hasRecentArchivedDrawing
+        XCTAssertFalse(expiredCheck)
+        let expiredSummary = await overlayStore.activeDrawingContextSummary(canvasStore: canvasStore)
+        XCTAssertEqual(expiredSummary, "")
+        let expiredEdit = await modifyTool.execute(args: ["action": "rotate", "group": "top_hat", "angle_deg": 10], ctx: ctx)
+        XCTAssertFalse(expiredEdit.success)
     }
 }

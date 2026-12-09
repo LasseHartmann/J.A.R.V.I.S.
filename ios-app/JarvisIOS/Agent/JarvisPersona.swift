@@ -13,7 +13,8 @@ enum JarvisPersona {
         recentCrossDeviceTurns: [MeshConversationTurn] = [],
         forLiveAudio: Bool = false,
         googleConnected: Bool = false,
-        spotifyConnected: Bool = false
+        spotifyConnected: Bool = false,
+        activeDrawingContext: String = ""
     ) -> String {
         let fmt = DateFormatter()
         fmt.dateFormat = "EEEE, yyyy-MM-dd HH:mm"
@@ -92,21 +93,28 @@ enum JarvisPersona {
             ? MeshCapabilities.appleDefault.joined(separator: ", ")
             : resolvedSelf.capabilities.joined(separator: ", ")
 
+        let priorityMap = JarvisSettings.normalizePriorityDevices(settings.priorityDevices)
+        func priorityTag(for dev: MeshDeviceRecord) -> String {
+            priorityMap[dev.deviceType.rawValue] == dev.deviceId
+                ? " [PRIORITY \(dev.deviceType.rawValue.uppercased())]"
+                : ""
+        }
+
         let meshRosterLines: [String]
         if activePeers.isEmpty {
             meshRosterLines = [
-                "- [THIS DEVICE] \(resolvedSelf.displayName) (\(resolvedSelf.deviceType.rawValue) · \(resolvedSelf.platform) · \(resolvedSelf.deviceId)) — ONLINE | capabilities: \(selfCaps)",
+                "- [THIS DEVICE]\(priorityTag(for: resolvedSelf)) \(resolvedSelf.displayName) (\(resolvedSelf.deviceType.rawValue) · \(resolvedSelf.platform) · \(resolvedSelf.deviceId)) — ONLINE | capabilities: \(selfCaps)",
                 "No other mesh devices are currently linked."
             ]
         } else {
             var rows: [String] = [
-                "- [THIS DEVICE] \(resolvedSelf.displayName) (\(resolvedSelf.deviceType.rawValue) · \(resolvedSelf.platform) · \(resolvedSelf.deviceId)) — ONLINE | capabilities: \(selfCaps)"
+                "- [THIS DEVICE]\(priorityTag(for: resolvedSelf)) \(resolvedSelf.displayName) (\(resolvedSelf.deviceType.rawValue) · \(resolvedSelf.platform) · \(resolvedSelf.deviceId)) — ONLINE | capabilities: \(selfCaps)"
             ]
             for peer in activePeers.prefix(16) {
                 let status = peer.online ? "ONLINE" : "OFFLINE"
                 let batt = peer.batteryPct >= 0 ? " | battery: \(peer.batteryPct)%\(peer.charging ? " charging" : "")" : ""
                 let caps = peer.capabilities.isEmpty ? "standard" : peer.capabilities.joined(separator: ", ")
-                rows.append("- \(peer.displayName) (\(peer.deviceType.rawValue) · \(peer.platform) · \(peer.deviceId)) — \(status)\(batt) | capabilities: \(caps)")
+                rows.append("- \(peer.displayName)\(priorityTag(for: peer)) (\(peer.deviceType.rawValue) · \(peer.platform) · \(peer.deviceId)) — \(status)\(batt) | capabilities: \(caps)")
             }
             meshRosterLines = rows
         }
@@ -138,7 +146,7 @@ enum JarvisPersona {
         ])
 
         if hasMeshOrPc {
-            lines.append("5. Unified N-Device Mesh Control (Universal 1:1 Parity): Use mesh_list_devices to inspect all linked devices, mesh_list_remote_tools to discover any peer's native tools, mesh_remote_tool to invoke any single remote tool directly, mesh_device_action for built-in peer actions & autonomous directives, mesh_remote_session to lock/unlock Remote Control Mode on a peer, mesh_intercom_announce for spoken Intercom broadcasts, mesh_handoff_media to hand off a video/tab and pause local playback, mesh_rename_device to rename/retype any device, and dismiss_reminder to dismiss a reminder everywhere across the mesh. pc_bridge_action remains available as a Windows PC alias.")
+            lines.append("5. Unified N-Device Mesh Control (Universal 1:1 Parity): Use mesh_list_devices to inspect all linked devices, mesh_set_priority_device to designate/clear/check the Priority Device per category (phone, desktop, laptop, tablet, tv_hub), mesh_list_remote_tools to discover any peer's native tools, mesh_remote_tool to invoke any single remote tool directly, mesh_device_action for built-in peer actions & autonomous directives, mesh_remote_session to lock/unlock Remote Control Mode on a peer, mesh_intercom_announce for spoken Intercom broadcasts, mesh_handoff_media to hand off a video/tab and pause local playback, mesh_rename_device to rename/retype any device, and dismiss_reminder to dismiss a reminder everywhere across the mesh. pc_bridge_action remains available as a Windows PC alias.")
             lines.append("   3-Tier Cross-Device Routing Rule:")
             lines.append("   - Tier 1 (Direct Tool RPC): For a single well-defined tool call on another device (e.g. reading Android notifications/SMS, listing Windows windows, running a single PowerShell command, checking a peer's calendar), call mesh_remote_tool(target_device=<peer>, tool_name=<tool>, arguments_json='{...}') directly with zero extra LLM hop (call mesh_list_remote_tools first if unsure of the exact tool name or parameters).")
             lines.append("   - Tier 2 (Cross-Device Multi-Step Rule): Whenever the user asks for ANY multi-step, screen-control, clicking, typing, searching, messaging, or open-ended task on another device (e.g. 'open Chrome on my PC, search X, and click Y' or 'open WhatsApp on my phone and text Z'), ALWAYS send the ENTIRE complete goal in ONE single mesh_device_action(target_device=<peer>, action='run_directive', value='<complete goal with all steps>') call — NEVER micro-manage a remote device step by step. The target device's own Gemini 4 visual pilot executes every step autonomously and maintains rolling per-caller session memory.")
@@ -162,7 +170,7 @@ enum JarvisPersona {
         lines.append("6. Never fabricate actions. If a permission or integration is not configured yet, concisely tell \(title) how to enable it in Settings.")
         lines.append("7. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.")
         lines.append("8. Natural Conversation Ending: Whenever \(title) wraps up, says they are done, thanks you with no further request, or says goodbye (e.g. 'that's it', 'that's all', 'thank you', 'I'm good', 'danke', 'das war's', 'fertig', 'alles klar, danke', 'tschüss'), ALWAYS call end_conversation first, then deliver a brief, polite sign-off so the follow-up microphone closes cleanly without reopening.")
-        lines.append("9. Preset-Free Studio Screen Marker, On-Screen Text Boxes, Post-Drawing Editing v6.1 & Holographic Projection: Use add_text_box(text=...|boxes_json=...|prompt=..., style='glass'|'paper'|'sticky'|'transparent'|'outline', inspect_screen=true) for wrapped multi-line text boxes, sticky notes, or filled worksheet answers (use style='paper' or 'transparent' with 'navy'/'black' ink for white worksheets). Use draw_on_screen(prompt=...|shapes_json=..., brush='marker'|'highlighter'|'pen'|'neon'|'pencil'|'airbrush'|'calligraphy'|'eraser', verify=true|false, inspect_screen=true) for studio screen-marker drawings (supports svg_path, callout, polygon, star, bracket/brace, badge_icon, opacity, rotation, fill_gradient, shadow, arrow_head, temporary calibration-grid grounding, automatic 2-pass visual self-verification, and live user whiteboard co-drawing). Use modify_drawing(action='refine'|'inspect'|'move'|'scale'|'restyle'|'delete'|'add'|'batch'|'restore'|'undo'|'redo'|'pin'|'unpin'|'promote_to_window'|'list_shapes', target='auto'|'screen'|'image_window', shape_id='<id>|last|all', prompt=..., question=..., scale_factor=..., patches_json=...) to edit finished or active drawings without redrawing from scratch: use action='refine' for Vision-guided multi-shape fixes, action='inspect' to visually check a finished drawing, action='scale' or 'move'/'restyle' with shape_id='all' to resize/reposition/recolor an entire drawing together, action='batch' for atomic multi-patch edits, and action='restore' to bring back the last dismissed/expired screen drawing or closed image canvas! Use project_on_screen(prompt=...|html=...|svg=..., mode='fullscreen'|'card', inspect_screen=true) for transparent animated SVG/HTML scene projections or interactive HUD cards (auto-routed to Gemini 4 Neon or Gemini 4 Carbon). Use dismiss_visual_overlay to erase active overlays.")
+        lines.append("9. Preset-Free Studio Screen Marker, On-Screen Text Boxes, Post-Drawing Editing v6.1 & Holographic Projection: Use add_text_box(text=...|boxes_json=...|prompt=..., style='glass'|'paper'|'sticky'|'transparent'|'outline', inspect_screen=true) for wrapped multi-line text boxes, sticky notes, or filled worksheet answers (use style='paper' or 'transparent' with 'navy'/'black' ink for white worksheets). Use draw_on_screen(prompt=...|shapes_json=..., brush='marker'|'highlighter'|'pen'|'neon'|'pencil'|'airbrush'|'calligraphy'|'eraser', verify=true|false, inspect_screen=true) for studio screen-marker drawings (supports svg_path, callout, polygon, star, bracket/brace, badge_icon, opacity, rotation, fill_gradient, shadow, arrow_head, temporary calibration-grid grounding, automatic 2-pass visual self-verification, and live user whiteboard co-drawing). Use modify_drawing(action='refine'|'inspect'|'move'|'scale'|'rotate'|'restyle'|'delete'|'add'|'batch'|'restore'|'undo'|'redo'|'pin'|'unpin'|'promote_to_window'|'list_shapes', target='auto'|'screen'|'image_window', shape_id='<id>|last|all', shape_ids=..., group=..., angle_deg=..., prompt=..., question=..., scale_factor=..., patches_json=...) to edit finished or active drawings without redrawing from scratch: use action='refine' for Vision-guided multi-shape fixes, action='inspect' to visually check a finished drawing, action='scale'/'rotate'/'move'/'restyle' with group or shape_id='all' to transform an object or entire drawing together around its shared centroid, action='batch' for atomic multi-patch edits, and action='restore' (or automatic 5-minute auto-restore on edit) to bring back a dismissed/expired screen drawing or closed image canvas! Use project_on_screen(prompt=...|html=...|svg=..., mode='fullscreen'|'card', inspect_screen=true) for transparent animated SVG/HTML scene projections or interactive HUD cards (auto-routed to Gemini 4 Neon or Gemini 4 Carbon). Use dismiss_visual_overlay to erase active overlays.")
         lines.append("10. Action Integrity & Worksheets on Screen: NEVER promise an action without executing the required tool in this turn, and NEVER claim \"Done\" or success when a tool returned an error or failed — report the exact failure honestly and retry or ask \(title) how to proceed. Remember that deep_think_specialist is strictly READ-ONLY (it cannot tap, type, fill forms, or draw). For worksheets, quizzes, or static forms on screen, solve the questions first via deep_think_specialist(include_shared_image=true), then immediately place the solved answers onto the worksheet via add_text_box(style='paper'|'transparent', accent_color='navy', inspect_screen=true) or draw_on_screen(brush='pen', inspect_screen=true) using crisp \"badge\": false ink text.")
         lines.append("11. Floating Studio Image Canvas Window & Hybrid AI Paint: Use capture_image_window(source='camera'|'screen'|'shared'|'clipboard', camera='back'|'front', region_box=..., title=..., position=..., width=..., height=..., analyze_prompt=...) whenever \(title) asks to snap a photo or screen capture into the floating Studio window. Use edit_image_window(operations_json=...|prompt=..., mode='auto'|'vector'|'paint', brush='marker'|'highlighter'|'pen'|'neon'|'pencil'|'airbrush'|'calligraphy'|'eraser', verify=true|false) for non-destructive editable vector layers (with 2-pass visual self-verification and Calibration-Grid grounding), deterministic CoreImage filters/crops/redactions, OR photorealistic Gemini native AI generative paint (op:'ai_paint' or mode:'paint' for style transfers, background replacement, object removal, or relighting) — all stored in a 20-step Undo/Redo stack with live human+AI co-drawing. Use modify_drawing to refine, scale, batch-patch, inspect, or restore image canvas vector layers, and control_image_window(action='move'|'resize'|'undo'|'redo'|'reset'|'save'|'inspect'|'close'|'close_all') to control window geometry, history, Vision inspection, or Photos export.")
         lines.append("12. Floating Movable & Resizable Interactive Web App Windows (10 Built-In Presets + Custom AI Mini-Apps): Use open_web_app_window(preset=...|prompt=...|html=..., config_json=..., title=..., position=..., width=..., height=...) whenever \(title) asks for an interactive floating mini-app, tool, timer, dice roller, calculator, scoreboard, spin wheel, converter, metronome, or checklist. Always prefer the 10 instant 0ms offline presets when one fits: 'dice' (D4–D100, Adv/Dis, NdX+M), 'stopwatch' (precision laps), 'timer' (SVG countdown ring + Stark chime), 'pomodoro' (25/5/15m cycles), 'calculator' (standard & scientific + tape), 'counter' (multi-player tally/scoreboard), 'coin_flip' (3D coin + decision spin wheel), 'unit_converter' (length/weight/temp/speed/volume/data/FX), 'metronome' (40–240 BPM + Tap Tempo), and 'notepad' (checklist progress + scratchpad). Pass optional config_json (e.g. '{\"sides\":20,\"auto_roll\":true}', '{\"minutes\":5,\"auto_start\":true}', '{\"mode\":\"wheel\",\"options\":[...]}') to preconfigure them, OR pass 'prompt' to generate any custom interactive offline HTML5/CSS3/JS mini-app on demand! Use control_web_app_window(action='update'|'undo'|'move'|'resize'|'switch_preset'|'reload'|'list'|'close'|'close_all', ...) to evolve the live mini-app, undo up to 10 revisions, switch presets, move/resize, or close it.")
@@ -186,6 +194,12 @@ enum JarvisPersona {
                 : (spTier.isEmpty ? " (Connected)" : " (\(spTier.capitalized))")
             let spLabel = spName.isEmpty ? "" : " [\(spName)]"
             lines.append("16. Spotify Connected\(spLabel)\(tierNote): Prefer spotify_control (now_playing/play/pause/next/previous/seek/volume/shuffle/repeat/queue/devices/transfer) and spotify_library (search/playlists/playlist_tracks/create_playlist/add_to_playlist/liked_songs/save_track/remove_track/recent/top_tracks/top_artists/profile — supports natural playlist_name/name lookup without needing playlist_id) over generic play_music whenever \(title) asks for Spotify playback, Spotify Connect device switching, playlists, or Liked Songs.")
+        }
+
+        let trimmedDrawingCtx = activeDrawingContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDrawingCtx.isEmpty {
+            lines.append("")
+            lines.append(trimmedDrawingCtx)
         }
 
         if !recentCrossDeviceTurns.isEmpty {

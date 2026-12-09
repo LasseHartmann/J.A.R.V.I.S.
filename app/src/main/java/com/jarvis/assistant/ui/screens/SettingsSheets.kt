@@ -172,6 +172,7 @@ fun JarvisSheetHost(
     onReconnectPc: () -> Unit = {},
     onGetHostQrSession: (Boolean) -> HostQrSession? = { null },
     onUpdateMeshDevice: (String, String?, String?, MeshPerDeviceSettings?, Boolean?) -> Unit = { _, _, _, _, _ -> },
+    onSetPriorityMeshDevice: (String, String?, Boolean) -> Unit = { _, _, _ -> },
     onPingMeshDevice: (String) -> Unit = {},
     onLeaveMesh: () -> Unit = {},
     onCheckForUpdates: () -> Unit = {},
@@ -234,8 +235,12 @@ fun JarvisSheetHost(
                             device = target,
                             isSelf = target.isSelf || target.deviceId == settings.deviceId,
                             hasPeers = meshDevices.any { !it.isSelf && !it.revoked && it.deviceId != settings.deviceId },
+                            isPriority = settings.isPriorityDevice(target.deviceId, target.deviceType),
                             meshStatusMessage = meshStatusMessage,
                             accent = accent,
+                            onTogglePriority = { cat, enabled ->
+                                onSetPriorityMeshDevice(target.deviceId, cat, enabled)
+                            },
                             onSave = { name, type, pds ->
                                 onUpdateMeshDevice(target.deviceId, name, type, pds, null)
                                 onDismiss()
@@ -1666,8 +1671,10 @@ private fun MeshDeviceEditorSheetContent(
     device: MeshDeviceRecord,
     isSelf: Boolean,
     hasPeers: Boolean,
+    isPriority: Boolean = false,
     meshStatusMessage: String,
     accent: Color,
+    onTogglePriority: (category: String, enabled: Boolean) -> Unit = { _, _ -> },
     onSave: (name: String, deviceType: String, pds: MeshPerDeviceSettings) -> Unit,
     onPing: () -> Unit,
     onRemove: () -> Unit
@@ -1677,6 +1684,7 @@ private fun MeshDeviceEditorSheetContent(
     var editedType by remember(device.deviceId, device.deviceType) {
         mutableStateOf(MeshDeviceType.fromWire(device.deviceType))
     }
+    var priorityEnabled by remember(device.deviceId, isPriority) { mutableStateOf(isPriority) }
     var typeMenuExpanded by remember { mutableStateOf(false) }
 
     var wakeWordEnabled by remember(device.deviceId, initialPds) { mutableStateOf(initialPds.wakeWordEnabled) }
@@ -1779,6 +1787,20 @@ private fun MeshDeviceEditorSheetContent(
                 )
             }
         }
+    }
+
+    Spacer(Modifier.height(14.dp))
+    SheetGroupBox {
+        SheetToggleRow(
+            title = "Priority ${editedType.displayName}",
+            subtitle = "Primary ${editedType.displayName.lowercase()} targeted for category voice commands (synced across mesh)",
+            checked = priorityEnabled,
+            accent = accent,
+            onCheckedChange = { checked ->
+                priorityEnabled = checked
+                onTogglePriority(editedType.wireValue, checked)
+            }
+        )
     }
 
     Spacer(Modifier.height(16.dp))

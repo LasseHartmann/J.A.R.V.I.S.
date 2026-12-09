@@ -17,7 +17,7 @@ import kotlin.math.sin
  * Pure-JVM surgical patch applied to an active screen drawing or floating image canvas vector layer.
  */
 data class DrawingShapePatch(
-    val action: String, // "move", "scale", "restyle", "delete", "add"
+    val action: String, // "move", "scale", "rotate", "restyle", "delete", "add"
     val shapeId: String = "",
     val dx: Float? = null,
     val dy: Float? = null,
@@ -33,7 +33,10 @@ data class DrawingShapePatch(
     val text: String? = null,
     val title: String? = null,
     val label: String? = null,
-    val shapeJson: JSONObject? = null
+    val shapeJson: JSONObject? = null,
+    val shapeIds: List<String> = emptyList(),
+    val group: String? = null,
+    val angleDeg: Float? = null
 )
 
 /**
@@ -367,10 +370,47 @@ object DrawingStudioHelper {
         }
     }
 
+    fun parseShapeIdsList(raw: Any?): List<String> {
+        val out = LinkedHashSet<String>()
+        when (raw) {
+            null, JSONObject.NULL -> Unit
+            is JSONArray -> {
+                for (i in 0 until raw.length()) {
+                    val s = raw.optString(i, "").trim()
+                    if (s.isNotEmpty()) out.add(s)
+                }
+            }
+            is Iterable<*> -> {
+                raw.forEach { item ->
+                    val s = item?.toString()?.trim().orEmpty()
+                    if (s.isNotEmpty()) out.add(s)
+                }
+            }
+            is String -> {
+                val t = raw.trim()
+                if (t.startsWith("[")) {
+                    val arr = runCatching { JSONArray(t) }.getOrNull()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val s = arr.optString(i, "").trim()
+                            if (s.isNotEmpty()) out.add(s)
+                        }
+                    }
+                } else if (t.isNotEmpty()) {
+                    t.split(',', ';').forEach { part ->
+                        val s = part.trim()
+                        if (s.isNotEmpty()) out.add(s)
+                    }
+                }
+            }
+        }
+        return out.toList()
+    }
+
     fun parsePatchObject(obj: JSONObject): DrawingShapePatch? {
         val action = obj.optString("action", "").ifBlank { obj.optString("op", "") }
             .trim().lowercase(Locale.US).replace('-', '_')
-        if (action !in setOf("move", "scale", "restyle", "delete", "add")) return null
+        if (action !in setOf("move", "scale", "rotate", "restyle", "delete", "add")) return null
 
         fun optD(vararg keys: String): Double? {
             for (k in keys) {
@@ -397,6 +437,17 @@ object DrawingStudioHelper {
             return null
         }
 
+        val rawShapeIds = when {
+            obj.has("shape_ids") && !obj.isNull("shape_ids") -> parseShapeIdsList(obj.opt("shape_ids"))
+            obj.has("shapeIds") && !obj.isNull("shapeIds") -> parseShapeIdsList(obj.opt("shapeIds"))
+            else -> emptyList()
+        }
+        val explicitAngleDeg = optD("angle_deg", "angleDeg", "delta_angle", "degrees", "angle_delta")?.toFloat()
+        val explicitRotation = optD("rotation")?.toFloat()
+        val fallbackAngle = optD("angle")?.toFloat()
+        val angleDeg = explicitAngleDeg ?: if (action == "rotate" && explicitRotation == null) fallbackAngle else null
+        val rotation = explicitRotation ?: if (action != "rotate") fallbackAngle else null
+
         val shapeJson = obj.optJSONObject("shape") ?: if (action == "add" && (obj.has("type") || obj.has("points") || obj.has("text"))) obj else null
         return DrawingShapePatch(
             action = action,
@@ -410,12 +461,15 @@ object DrawingStudioHelper {
             brush = optS("brush"),
             strokeWidth = optD("stroke_width", "strokeWidth")?.toFloat()?.coerceIn(1f, 56f),
             opacity = optD("opacity")?.toFloat()?.coerceIn(0.05f, 1f),
-            rotation = optD("rotation", "angle")?.toFloat(),
+            rotation = rotation,
             fill = if (obj.has("fill") && !obj.isNull("fill")) obj.optBoolean("fill") else null,
             text = optS("text"),
             title = optS("title"),
             label = optS("label"),
-            shapeJson = shapeJson
+            shapeJson = shapeJson,
+            shapeIds = rawShapeIds,
+            group = optS("group", "group_id", "groupId"),
+            angleDeg = angleDeg
         )
     }
 
@@ -611,6 +665,448 @@ object DrawingStudioHelper {
         return sb.toString()
     }
 
+    /**
+     * Rotates a point `(x, y)` clockwise by `angleDeg` around pivot `(px, py)` in screen-space coordinates.
+     */
+    private fun rotatePoint01(x: Float, y: Float, cosA: Float, sinA: Float, px: Float, py: Float): Pair<Float, Float> {
+        val dx = x - px
+        val dy = y - py
+        val nx = (px + dx * cosA - dy * sinA).coerceIn(0f, 1f)
+        val ny = (py + dx * sinA + dy * cosA).coerceIn(0f, 1f)
+        return nx to ny
+    }
+
+    /**
+     * Rigidly rotates an SVG path string in `0..1000` (or `0..1`) space clockwise by [angleDeg]
+     * around normalized pivot `(pivotX01, pivotY01)`.
+     */
+    fun rotateSvgPath(d: String, angleDeg: Float, pivotX01: Float, pivotY01: Float): String {
+        if (abs(angleDeg) < 0.001f) return d
+        val cmds = SvgPathHelper.tokenizeSvgPath(d)
+        if (cmds.isEmpty()) return d
+        var maxAbs = 0f
+        for (c in cmds) for (v in c.args) maxAbs = max(maxAbs, abs(v))
+        val coordScale = if (maxAbs > 1.0f) 1000f else 1f
+        val px = pivotX01 * coordScale
+        val py = pivotY01 * coordScale
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val cosA = cos(rad).toFloat()
+        val sinA = sin(rad).toFloat()
+
+        fun rot(x: Float, y: Float): Pair<Float, Float> {
+            val dx = x - px
+            val dy = y - py
+            val nx = (px + dx * cosA - dy * sinA).coerceIn(0f, coordScale)
+            val ny = (py + dx * sinA + dy * cosA).coerceIn(0f, coordScale)
+            return nx to ny
+        }
+
+        fun fmt(v: Float): String = if (coordScale > 1f) v.coerceIn(0f, 1000f).roundToInt().toString()
+        else String.format(Locale.US, "%.4f", v.coerceIn(0f, 1f))
+
+        var curX = 0f
+        var curY = 0f
+        var startX = 0f
+        var startY = 0f
+        val sb = StringBuilder()
+
+        fun appendPair(p: Pair<Float, Float>) {
+            sb.append(' ').append(fmt(p.first)).append(' ').append(fmt(p.second))
+        }
+
+        for (c in cmds) {
+            if (sb.isNotEmpty()) sb.append(' ')
+            val a = c.args
+            when (c.cmd) {
+                'M' -> {
+                    curX = a[0]; curY = a[1]; startX = curX; startY = curY
+                    sb.append('M'); appendPair(rot(curX, curY))
+                }
+                'm' -> {
+                    curX += a[0]; curY += a[1]; startX = curX; startY = curY
+                    sb.append('M'); appendPair(rot(curX, curY))
+                }
+                'L' -> {
+                    curX = a[0]; curY = a[1]
+                    sb.append('L'); appendPair(rot(curX, curY))
+                }
+                'l' -> {
+                    curX += a[0]; curY += a[1]
+                    sb.append('L'); appendPair(rot(curX, curY))
+                }
+                'H' -> {
+                    curX = a[0]
+                    sb.append('L'); appendPair(rot(curX, curY))
+                }
+                'h' -> {
+                    curX += a[0]
+                    sb.append('L'); appendPair(rot(curX, curY))
+                }
+                'V' -> {
+                    curY = a[0]
+                    sb.append('L'); appendPair(rot(curX, curY))
+                }
+                'v' -> {
+                    curY += a[0]
+                    sb.append('L'); appendPair(rot(curX, curY))
+                }
+                'T' -> {
+                    curX = a[0]; curY = a[1]
+                    sb.append('T'); appendPair(rot(curX, curY))
+                }
+                't' -> {
+                    curX += a[0]; curY += a[1]
+                    sb.append('T'); appendPair(rot(curX, curY))
+                }
+                'Q', 'S' -> {
+                    val p1 = rot(a[0], a[1])
+                    curX = a[2]; curY = a[3]
+                    val p2 = rot(curX, curY)
+                    sb.append(c.cmd); appendPair(p1); appendPair(p2)
+                }
+                'q', 's' -> {
+                    val p1 = rot(curX + a[0], curY + a[1])
+                    curX += a[2]; curY += a[3]
+                    val p2 = rot(curX, curY)
+                    sb.append(c.cmd.uppercaseChar()); appendPair(p1); appendPair(p2)
+                }
+                'C' -> {
+                    val p1 = rot(a[0], a[1])
+                    val p2 = rot(a[2], a[3])
+                    curX = a[4]; curY = a[5]
+                    val p3 = rot(curX, curY)
+                    sb.append('C'); appendPair(p1); appendPair(p2); appendPair(p3)
+                }
+                'c' -> {
+                    val p1 = rot(curX + a[0], curY + a[1])
+                    val p2 = rot(curX + a[2], curY + a[3])
+                    curX += a[4]; curY += a[5]
+                    val p3 = rot(curX, curY)
+                    sb.append('C'); appendPair(p1); appendPair(p2); appendPair(p3)
+                }
+                'Z', 'z' -> {
+                    curX = startX; curY = startY
+                    sb.append('Z')
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Rigidly rotates a [DrawShape] clockwise by [angleDeg] around normalized pivot `(pivotX01, pivotY01)`.
+     * - Vertex/endpoint shapes (`freehand`, `polygon`, `star`, `line`, `arrow`, `bracket`, `brace`, `svg_path`):
+     *   rotate all vertices/endpoints/SVG control points directly.
+     * - Box/center shapes (`rect`, `circle`, `text`, `textbox`, `callout`, `badge_icon`):
+     *   rotate the shape center around `(pivotX01, pivotY01)` AND add [angleDeg] to `shape.rotation`.
+     */
+    fun rotateDrawShape(shape: DrawShape, angleDeg: Float, pivotX01: Float, pivotY01: Float): DrawShape {
+        if (abs(angleDeg) < 0.001f) return shape
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val cosA = cos(rad).toFloat()
+        val sinA = sin(rad).toFloat()
+        fun rp(x: Float, y: Float): Pair<Float, Float> = rotatePoint01(x, y, cosA, sinA, pivotX01, pivotY01)
+
+        return when (shape.type) {
+            "freehand", "polygon", "star" -> {
+                val rotPts = shape.points.map { (x, y) -> rp(x, y) }
+                val (nx1, ny1) = if (shape.x1 != 0f || shape.y1 != 0f) rp(shape.x1, shape.y1) else shape.x1 to shape.y1
+                shape.copy(points = rotPts, x1 = nx1, y1 = ny1)
+            }
+            "line", "arrow", "bracket", "brace" -> {
+                val (nx1, ny1) = rp(shape.x1, shape.y1)
+                val (nx2, ny2) = rp(shape.x2, shape.y2)
+                shape.copy(x1 = nx1, y1 = ny1, x2 = nx2, y2 = ny2)
+            }
+            "rect" -> {
+                val cx = (shape.x1 + shape.x2) * 0.5f
+                val cy = (shape.y1 + shape.y2) * 0.5f
+                val (ncx, ncy) = rp(cx, cy)
+                val dx = ncx - cx
+                val dy = ncy - cy
+                shape.copy(
+                    x1 = (shape.x1 + dx).coerceIn(0f, 1f),
+                    y1 = (shape.y1 + dy).coerceIn(0f, 1f),
+                    x2 = (shape.x2 + dx).coerceIn(0f, 1f),
+                    y2 = (shape.y2 + dy).coerceIn(0f, 1f),
+                    rotation = shape.rotation + angleDeg
+                )
+            }
+            "textbox" -> {
+                val b = computeDrawShapeBounds01(shape)
+                val cx = (b[0] + b[2]) * 0.5f
+                val cy = (b[1] + b[3]) * 0.5f
+                val (ncx, ncy) = rp(cx, cy)
+                val dx = ncx - cx
+                val dy = ncy - cy
+                shape.copy(
+                    x1 = (shape.x1 + dx).coerceIn(0f, 1f),
+                    y1 = (shape.y1 + dy).coerceIn(0f, 1f),
+                    x2 = if (shape.x2 > 0f) (shape.x2 + dx).coerceIn(0f, 1f) else shape.x2,
+                    y2 = if (shape.y2 > 0f) (shape.y2 + dy).coerceIn(0f, 1f) else shape.y2,
+                    rotation = shape.rotation + angleDeg
+                )
+            }
+            "callout" -> {
+                val b = computeDrawShapeBounds01(shape)
+                val cx = (b[0] + b[2]) * 0.5f
+                val cy = (b[1] + b[3]) * 0.5f
+                val (ncx, ncy) = rp(cx, cy)
+                val dx = ncx - cx
+                val dy = ncy - cy
+                val (ntx, nty) = if (!shape.tailX.isNaN() && !shape.tailY.isNaN()) {
+                    rp(shape.tailX, shape.tailY)
+                } else {
+                    Float.NaN to Float.NaN
+                }
+                shape.copy(
+                    x1 = (shape.x1 + dx).coerceIn(0f, 1f),
+                    y1 = (shape.y1 + dy).coerceIn(0f, 1f),
+                    x2 = if (shape.x2 > 0f) (shape.x2 + dx).coerceIn(0f, 1f) else shape.x2,
+                    y2 = if (shape.y2 > 0f) (shape.y2 + dy).coerceIn(0f, 1f) else shape.y2,
+                    tailX = ntx,
+                    tailY = nty,
+                    rotation = shape.rotation + angleDeg
+                )
+            }
+            "circle", "text", "badge_icon" -> {
+                val (nx, ny) = rp(shape.x1, shape.y1)
+                shape.copy(x1 = nx, y1 = ny, rotation = shape.rotation + angleDeg)
+            }
+            "svg_path" -> shape.copy(svgPath = rotateSvgPath(shape.svgPath, angleDeg, pivotX01, pivotY01))
+            else -> {
+                val (nx, ny) = rp(shape.x1, shape.y1)
+                shape.copy(x1 = nx, y1 = ny, rotation = shape.rotation + angleDeg)
+            }
+        }
+    }
+
+    fun rotateNormalizedShape(shape: NormalizedCanvasShape, angleDeg: Float, pivotX01: Float, pivotY01: Float): NormalizedCanvasShape {
+        if (abs(angleDeg) < 0.001f) return shape
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val cosA = cos(rad).toFloat()
+        val sinA = sin(rad).toFloat()
+        fun rp(x: Float, y: Float): Pair<Float, Float> = rotatePoint01(x, y, cosA, sinA, pivotX01, pivotY01)
+
+        return when (shape.type) {
+            "freehand", "polygon", "star" -> {
+                val rotPts = shape.points.map { (x, y) -> rp(x, y) }
+                val (nx1, ny1) = if (shape.x1 != 0f || shape.y1 != 0f) rp(shape.x1, shape.y1) else shape.x1 to shape.y1
+                shape.copy(points = rotPts, x1 = nx1, y1 = ny1)
+            }
+            "line", "arrow", "bracket", "brace" -> {
+                val (nx1, ny1) = rp(shape.x1, shape.y1)
+                val (nx2, ny2) = rp(shape.x2, shape.y2)
+                shape.copy(x1 = nx1, y1 = ny1, x2 = nx2, y2 = ny2)
+            }
+            "rect", "rounded_rect" -> {
+                val cx = (shape.x1 + shape.x2) * 0.5f
+                val cy = (shape.y1 + shape.y2) * 0.5f
+                val (ncx, ncy) = rp(cx, cy)
+                val dx = ncx - cx
+                val dy = ncy - cy
+                shape.copy(
+                    x1 = (shape.x1 + dx).coerceIn(0f, 1f),
+                    y1 = (shape.y1 + dy).coerceIn(0f, 1f),
+                    x2 = (shape.x2 + dx).coerceIn(0f, 1f),
+                    y2 = (shape.y2 + dy).coerceIn(0f, 1f),
+                    rotation = shape.rotation + angleDeg
+                )
+            }
+            "textbox" -> {
+                val b = computeNormalizedShapeBounds01(shape)
+                val cx = (b[0] + b[2]) * 0.5f
+                val cy = (b[1] + b[3]) * 0.5f
+                val (ncx, ncy) = rp(cx, cy)
+                val dx = ncx - cx
+                val dy = ncy - cy
+                shape.copy(
+                    x1 = (shape.x1 + dx).coerceIn(0f, 1f),
+                    y1 = (shape.y1 + dy).coerceIn(0f, 1f),
+                    x2 = if (shape.x2 > 0f) (shape.x2 + dx).coerceIn(0f, 1f) else shape.x2,
+                    y2 = if (shape.y2 > 0f) (shape.y2 + dy).coerceIn(0f, 1f) else shape.y2,
+                    rotation = shape.rotation + angleDeg
+                )
+            }
+            "callout" -> {
+                val b = computeNormalizedShapeBounds01(shape)
+                val cx = (b[0] + b[2]) * 0.5f
+                val cy = (b[1] + b[3]) * 0.5f
+                val (ncx, ncy) = rp(cx, cy)
+                val dx = ncx - cx
+                val dy = ncy - cy
+                val (ntx, nty) = if (!shape.tailX.isNaN() && !shape.tailY.isNaN()) {
+                    rp(shape.tailX, shape.tailY)
+                } else {
+                    Float.NaN to Float.NaN
+                }
+                shape.copy(
+                    x1 = (shape.x1 + dx).coerceIn(0f, 1f),
+                    y1 = (shape.y1 + dy).coerceIn(0f, 1f),
+                    x2 = if (shape.x2 > 0f) (shape.x2 + dx).coerceIn(0f, 1f) else shape.x2,
+                    y2 = if (shape.y2 > 0f) (shape.y2 + dy).coerceIn(0f, 1f) else shape.y2,
+                    tailX = ntx,
+                    tailY = nty,
+                    rotation = shape.rotation + angleDeg
+                )
+            }
+            "circle", "ellipse", "text", "badge_icon" -> {
+                val (nx, ny) = rp(shape.x1, shape.y1)
+                shape.copy(x1 = nx, y1 = ny, rotation = shape.rotation + angleDeg)
+            }
+            "svg_path" -> shape.copy(svgPath = rotateSvgPath(shape.svgPath, angleDeg, pivotX01, pivotY01))
+            else -> {
+                val (nx, ny) = rp(shape.x1, shape.y1)
+                shape.copy(x1 = nx, y1 = ny, rotation = shape.rotation + angleDeg)
+            }
+        }
+    }
+
+    /**
+     * Multi-target shape index resolver supporting:
+     * 1. `"all"` / `"*"` -> every shape
+     * 2. Explicit `shapeIds` (or comma-separated `shapeId`) -> exact union of matched indices
+     * 3. Explicit `group` -> every shape in that semantic group / prefix / token
+     * 4. Exact single `id` match -> single shape
+     * 5. Semantic group / prefix (`"${q}_"`) / token (`"_${q}_"`, `"_${q}"`) / substring match -> ALL matching shapes!
+     */
+    fun findMatchingIndices(
+        size: Int,
+        idAt: (Int) -> String,
+        groupAt: (Int) -> String,
+        labelAt: (Int) -> String,
+        shapeId: String = "",
+        shapeIds: List<String> = emptyList(),
+        group: String? = null
+    ): List<Int> {
+        if (size <= 0) return emptyList()
+        if (isAllShapeTarget(shapeId) || isAllShapeTarget(group) || shapeIds.any { isAllShapeTarget(it) }) {
+            return (0 until size).toList()
+        }
+
+        // Explicit multi-ID union (either shapeIds list or comma-separated shapeId)
+        val multiTokens = LinkedHashSet<String>()
+        shapeIds.forEach { raw -> raw.trim().takeIf { it.isNotEmpty() }?.let { multiTokens.add(it) } }
+        if (shapeId.contains(',')) {
+            shapeId.split(',').forEach { part ->
+                part.trim().takeIf { it.isNotEmpty() }?.let { multiTokens.add(it) }
+            }
+        }
+        if (multiTokens.isNotEmpty()) {
+            val matched = LinkedHashSet<Int>()
+            for (tok in multiTokens) {
+                val cleanTok = tok.lowercase(Locale.US)
+                val sanTok = ShapeIdGenerator.sanitizeId(cleanTok).ifBlank { cleanTok }
+                var foundExact = false
+                for (i in 0 until size) {
+                    if (idAt(i).equals(cleanTok, ignoreCase = true)) {
+                        matched.add(i)
+                        foundExact = true
+                    }
+                }
+                if (!foundExact) {
+                    for (i in 0 until size) {
+                        val g = groupAt(i)
+                        val id = idAt(i)
+                        if (g.equals(cleanTok, true) || g.equals(sanTok, true) ||
+                            id.startsWith("${sanTok}_", true) ||
+                            id.contains("_${sanTok}_", true) ||
+                            id.endsWith("_${sanTok}", true)
+                        ) {
+                            matched.add(i)
+                        }
+                    }
+                }
+            }
+            return matched.sorted()
+        }
+
+        fun matchSemanticPool(rawQuery: String): List<Int> {
+            val q = rawQuery.trim().lowercase(Locale.US)
+            if (q.isEmpty()) return emptyList()
+            val qSan = ShapeIdGenerator.sanitizeId(q).ifBlank { q }
+
+            val groupOrToken = mutableListOf<Int>()
+            for (i in 0 until size) {
+                val id = idAt(i)
+                val g = groupAt(i)
+                if (g.equals(q, ignoreCase = true) ||
+                    g.equals(qSan, ignoreCase = true) ||
+                    id.equals(q, ignoreCase = true) ||
+                    id.equals(qSan, ignoreCase = true) ||
+                    id.startsWith("${qSan}_", ignoreCase = true) ||
+                    id.contains("_${qSan}_", ignoreCase = true) ||
+                    id.endsWith("_${qSan}", ignoreCase = true)
+                ) {
+                    groupOrToken.add(i)
+                }
+            }
+            if (groupOrToken.isNotEmpty()) return groupOrToken
+
+            val substring = mutableListOf<Int>()
+            for (i in 0 until size) {
+                val idL = idAt(i).lowercase(Locale.US)
+                val lblL = labelAt(i).lowercase(Locale.US)
+                val grpL = groupAt(i).lowercase(Locale.US)
+                if (idL.contains(q) || lblL.contains(q) || grpL.contains(q) ||
+                    (qSan != q && (idL.contains(qSan) || grpL.contains(qSan)))
+                ) {
+                    substring.add(i)
+                }
+            }
+            return substring
+        }
+
+        val cleanGroup = group?.trim().orEmpty()
+        if (cleanGroup.isNotEmpty()) {
+            val byGroup = matchSemanticPool(cleanGroup)
+            if (byGroup.isNotEmpty()) return byGroup
+        }
+
+        val cleanId = shapeId.trim().lowercase(Locale.US)
+        if (cleanId.isEmpty()) {
+            return if (cleanGroup.isNotEmpty()) emptyList() else listOf(size - 1)
+        }
+
+        // Exact single id match
+        for (i in 0 until size) {
+            if (idAt(i).equals(cleanId, ignoreCase = true)) return listOf(i)
+        }
+
+        // Semantic group / prefix / token / substring match -> ALL matching indices!
+        return matchSemanticPool(cleanId)
+    }
+
+    fun findMatchingDrawIndices(
+        list: List<DrawShape>,
+        shapeId: String = "",
+        shapeIds: List<String> = emptyList(),
+        group: String? = null
+    ): List<Int> = findMatchingIndices(
+        size = list.size,
+        idAt = { list[it].id },
+        groupAt = { list[it].group },
+        labelAt = { list[it].label },
+        shapeId = shapeId,
+        shapeIds = shapeIds,
+        group = group
+    )
+
+    fun findMatchingNormalizedIndices(
+        list: List<NormalizedCanvasShape>,
+        shapeId: String = "",
+        shapeIds: List<String> = emptyList(),
+        group: String? = null
+    ): List<Int> = findMatchingIndices(
+        size = list.size,
+        idAt = { list[it].id },
+        groupAt = { list[it].group },
+        labelAt = { list[it].label },
+        shapeId = shapeId,
+        shapeIds = shapeIds,
+        group = group
+    )
+
     fun applyPatchesToDrawShapes(
         existing: List<DrawShape>,
         patches: List<DrawingShapePatch>,
@@ -620,17 +1116,6 @@ object DrawingStudioHelper {
         val list = existing.toMutableList()
         val usedIds = list.mapNotNull { it.id.takeIf(String::isNotBlank) }.toMutableSet()
         var applied = 0
-
-        fun findIdx(shapeId: String): Int {
-            val clean = shapeId.trim().lowercase(Locale.US)
-            if (clean.isEmpty()) return if (list.isNotEmpty()) list.lastIndex else -1
-            val exact = list.indexOfFirst { it.id.equals(clean, ignoreCase = true) }
-            if (exact >= 0) return exact
-            return list.indexOfFirst {
-                it.id.lowercase(Locale.US).contains(clean) ||
-                    it.label.lowercase(Locale.US).contains(clean)
-            }
-        }
 
         fun restyleOne(cur: DrawShape, patch: DrawingShapePatch): DrawShape = cur.copy(
             color = patch.color?.let { VisualOverlayParser.normalizeAccentColor(it) } ?: cur.color,
@@ -645,95 +1130,76 @@ object DrawingStudioHelper {
         )
 
         for (patch in patches) {
-            val applyToAll = isAllShapeTarget(patch.shapeId)
             when (patch.action) {
                 "delete" -> {
-                    if (applyToAll) {
-                        if (list.isNotEmpty()) {
-                            applied += list.size
-                            list.clear()
-                        }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
+                    val indices = findMatchingDrawIndices(list, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        for (idx in indices.sortedDescending()) {
                             list.removeAt(idx)
-                            applied++
                         }
+                        applied += indices.size
                     }
                 }
                 "move" -> {
-                    if (applyToAll) {
-                        if (list.isNotEmpty()) {
-                            val (dx, dy) = if (patch.x != null || patch.y != null) {
-                                val combined = computeCombinedDrawBounds01(list)
-                                val cx = (combined[0] + combined[2]) * 0.5f
-                                val cy = (combined[1] + combined[3]) * 0.5f
-                                (if (patch.x != null) patch.x - cx else 0f) to (if (patch.y != null) patch.y - cy else 0f)
-                            } else {
-                                (patch.dx ?: 0f) to (patch.dy ?: 0f)
-                            }
-                            for (i in list.indices) {
-                                list[i] = translateDrawShape(list[i], dx, dy)
-                            }
-                            applied += list.size
+                    val indices = findMatchingDrawIndices(list, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        val matchedShapes = indices.map { list[it] }
+                        val (dx, dy) = if (patch.x != null || patch.y != null) {
+                            val combined = computeCombinedDrawBounds01(matchedShapes)
+                            val cx = (combined[0] + combined[2]) * 0.5f
+                            val cy = (combined[1] + combined[3]) * 0.5f
+                            (if (patch.x != null) patch.x - cx else 0f) to (if (patch.y != null) patch.y - cy else 0f)
+                        } else {
+                            (patch.dx ?: 0f) to (patch.dy ?: 0f)
                         }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
-                            val cur = list[idx]
-                            val moved = if (patch.x != null || patch.y != null) {
-                                moveDrawShapeTo(cur, patch.x, patch.y)
-                            } else {
-                                translateDrawShape(cur, patch.dx ?: 0f, patch.dy ?: 0f)
-                            }
-                            list[idx] = moved
-                            applied++
+                        for (idx in indices) {
+                            list[idx] = translateDrawShape(list[idx], dx, dy)
                         }
+                        applied += indices.size
                     }
                 }
                 "scale" -> {
                     val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: continue
-                    if (applyToAll) {
-                        if (list.isNotEmpty()) {
-                            val combined = computeCombinedDrawBounds01(list)
-                            val cx = (combined[0] + combined[2]) * 0.5f
-                            val cy = (combined[1] + combined[3]) * 0.5f
-                            for (i in list.indices) {
-                                list[i] = scaleDrawShape(list[i], factor, cx, cy)
-                            }
-                            applied += list.size
+                    val indices = findMatchingDrawIndices(list, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        val combined = computeCombinedDrawBounds01(indices.map { list[it] })
+                        val cx = (combined[0] + combined[2]) * 0.5f
+                        val cy = (combined[1] + combined[3]) * 0.5f
+                        for (idx in indices) {
+                            list[idx] = scaleDrawShape(list[idx], factor, cx, cy)
                         }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
-                            val cur = list[idx]
-                            val b = computeDrawShapeBounds01(cur)
-                            val cx = (b[0] + b[2]) * 0.5f
-                            val cy = (b[1] + b[3]) * 0.5f
-                            list[idx] = scaleDrawShape(cur, factor, cx, cy)
-                            applied++
+                        applied += indices.size
+                    }
+                }
+                "rotate" -> {
+                    val indices = findMatchingDrawIndices(list, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        val matchedShapes = indices.map { list[it] }
+                        val deltaDeg = patch.angleDeg
+                            ?: patch.rotation?.let { absTarget -> absTarget - matchedShapes.first().rotation }
+                            ?: continue
+                        val combined = computeCombinedDrawBounds01(matchedShapes)
+                        val cx = (combined[0] + combined[2]) * 0.5f
+                        val cy = (combined[1] + combined[3]) * 0.5f
+                        for (idx in indices) {
+                            list[idx] = rotateDrawShape(list[idx], deltaDeg, cx, cy)
                         }
+                        applied += indices.size
                     }
                 }
                 "restyle" -> {
-                    if (applyToAll) {
-                        if (list.isNotEmpty()) {
-                            for (i in list.indices) {
-                                list[i] = restyleOne(list[i], patch)
-                            }
-                            applied += list.size
-                        }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
+                    val indices = findMatchingDrawIndices(list, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        for (idx in indices) {
                             list[idx] = restyleOne(list[idx], patch)
-                            applied++
                         }
+                        applied += indices.size
                     }
                 }
                 "add" -> {
                     val sObj = patch.shapeJson ?: continue
                     val parsed = VisualOverlayParser.parseDrawShapes(JSONArray().put(sObj).toString(), defaultBrush)
+                    val fallbackGroup = patch.group?.let { ShapeIdGenerator.sanitizeId(it) }.orEmpty()
                     for (s in parsed) {
                         if (list.size >= VisualOverlayParser.MAX_DRAW_SHAPES) break
                         val uniqueId = ShapeIdGenerator.ensureSemanticId(
@@ -744,7 +1210,8 @@ object DrawingStudioHelper {
                             title = s.title,
                             existingIds = usedIds
                         )
-                        list.add(s.copy(id = uniqueId, delayMs = 0L))
+                        val resolvedGroup = s.group.ifBlank { fallbackGroup }
+                        list.add(s.copy(id = uniqueId, delayMs = 0L, group = resolvedGroup))
                         applied++
                     }
                 }
@@ -971,7 +1438,8 @@ object DrawingStudioHelper {
         innerRadiusRatio = s.innerRadiusRatio,
         bracketStyle = s.bracketStyle,
         bracketSide = s.bracketSide,
-        icon = s.icon
+        icon = s.icon,
+        group = s.group
     )
 
     /**
@@ -998,6 +1466,7 @@ object DrawingStudioHelper {
             .put("arrow_head", s.arrowHead)
 
         if (s.label.isNotBlank()) obj.put("label", s.label)
+        if (s.group.isNotBlank()) obj.put("group", s.group)
         if (s.text.isNotBlank()) obj.put("text", s.text)
         if (s.title.isNotBlank()) obj.put("title", s.title)
         if (s.fillGradientStart.isNotBlank() && s.fillGradientEnd.isNotBlank()) {
@@ -1203,7 +1672,7 @@ object DrawingStudioHelper {
 
     /**
      * Applies a list of [DrawingShapePatch]es onto a list of vector-layer `JSONObject`s.
-     * Supports single-shape targeting AND `shape_id="all"` group `move`, `scale`, `restyle`, and `delete`.
+     * Supports single-shape, semantic group, multi-ID, AND `shape_id="all"` `move`, `scale`, `rotate`, `restyle`, and `delete`.
      */
     fun applyPatchesToVectorLayerJson(
         existingLayers: List<JSONObject>,
@@ -1215,92 +1684,71 @@ object DrawingStudioHelper {
         val usedIds = normalized.mapNotNull { it.id.takeIf(String::isNotBlank) }.toMutableSet()
         var applied = 0
 
-        fun findIdx(shapeId: String): Int {
-            val clean = shapeId.trim().lowercase(Locale.US)
-            if (clean.isEmpty()) return if (normalized.isNotEmpty()) normalized.lastIndex else -1
-            val exact = normalized.indexOfFirst { it.id.equals(clean, ignoreCase = true) }
-            if (exact >= 0) return exact
-            return normalized.indexOfFirst {
-                it.id.lowercase(Locale.US).contains(clean) ||
-                    it.label.lowercase(Locale.US).contains(clean)
-            }
-        }
-
         for (patch in patches) {
-            val applyToAll = isAllShapeTarget(patch.shapeId)
             when (patch.action) {
                 "delete" -> {
-                    if (applyToAll) {
-                        if (normalized.isNotEmpty()) {
-                            applied += normalized.size
-                            normalized.clear()
-                        }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
+                    val indices = findMatchingNormalizedIndices(normalized, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        for (idx in indices.sortedDescending()) {
                             normalized.removeAt(idx)
-                            applied++
                         }
+                        applied += indices.size
                     }
                 }
                 "move" -> {
-                    if (applyToAll) {
-                        if (normalized.isNotEmpty()) {
-                            val (dx, dy) = if (patch.x != null || patch.y != null) {
-                                val combined = computeCombinedNormalizedBounds01(normalized)
-                                val cx = (combined[0] + combined[2]) * 0.5f
-                                val cy = (combined[1] + combined[3]) * 0.5f
-                                (if (patch.x != null) patch.x - cx else 0f) to (if (patch.y != null) patch.y - cy else 0f)
-                            } else {
-                                (patch.dx ?: 0f) to (patch.dy ?: 0f)
-                            }
-                            for (i in normalized.indices) {
-                                normalized[i] = translateNormalizedShape(normalized[i], dx, dy)
-                            }
-                            applied += normalized.size
+                    val indices = findMatchingNormalizedIndices(normalized, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        val matched = indices.map { normalized[it] }
+                        val (dx, dy) = if (patch.x != null || patch.y != null) {
+                            val combined = computeCombinedNormalizedBounds01(matched)
+                            val cx = (combined[0] + combined[2]) * 0.5f
+                            val cy = (combined[1] + combined[3]) * 0.5f
+                            (if (patch.x != null) patch.x - cx else 0f) to (if (patch.y != null) patch.y - cy else 0f)
+                        } else {
+                            (patch.dx ?: 0f) to (patch.dy ?: 0f)
                         }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
-                            normalized[idx] = applyPatchToNormalizedShape(normalized[idx], patch)
-                            applied++
+                        for (idx in indices) {
+                            normalized[idx] = translateNormalizedShape(normalized[idx], dx, dy)
                         }
+                        applied += indices.size
                     }
                 }
                 "scale" -> {
                     val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: continue
-                    if (applyToAll) {
-                        if (normalized.isNotEmpty()) {
-                            val combined = computeCombinedNormalizedBounds01(normalized)
-                            val cx = (combined[0] + combined[2]) * 0.5f
-                            val cy = (combined[1] + combined[3]) * 0.5f
-                            for (i in normalized.indices) {
-                                normalized[i] = scaleNormalizedShape(normalized[i], factor, cx, cy)
-                            }
-                            applied += normalized.size
+                    val indices = findMatchingNormalizedIndices(normalized, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        val combined = computeCombinedNormalizedBounds01(indices.map { normalized[it] })
+                        val cx = (combined[0] + combined[2]) * 0.5f
+                        val cy = (combined[1] + combined[3]) * 0.5f
+                        for (idx in indices) {
+                            normalized[idx] = scaleNormalizedShape(normalized[idx], factor, cx, cy)
                         }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
-                            normalized[idx] = applyPatchToNormalizedShape(normalized[idx], patch)
-                            applied++
+                        applied += indices.size
+                    }
+                }
+                "rotate" -> {
+                    val indices = findMatchingNormalizedIndices(normalized, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        val matched = indices.map { normalized[it] }
+                        val deltaDeg = patch.angleDeg
+                            ?: patch.rotation?.let { absTarget -> absTarget - matched.first().rotation }
+                            ?: continue
+                        val combined = computeCombinedNormalizedBounds01(matched)
+                        val cx = (combined[0] + combined[2]) * 0.5f
+                        val cy = (combined[1] + combined[3]) * 0.5f
+                        for (idx in indices) {
+                            normalized[idx] = rotateNormalizedShape(normalized[idx], deltaDeg, cx, cy)
                         }
+                        applied += indices.size
                     }
                 }
                 "restyle" -> {
-                    if (applyToAll) {
-                        if (normalized.isNotEmpty()) {
-                            for (i in normalized.indices) {
-                                normalized[i] = applyPatchToNormalizedShape(normalized[i], patch)
-                            }
-                            applied += normalized.size
-                        }
-                    } else {
-                        val idx = findIdx(patch.shapeId)
-                        if (idx >= 0) {
+                    val indices = findMatchingNormalizedIndices(normalized, patch.shapeId, patch.shapeIds, patch.group)
+                    if (indices.isNotEmpty()) {
+                        for (idx in indices) {
                             normalized[idx] = applyPatchToNormalizedShape(normalized[idx], patch)
-                            applied++
                         }
+                        applied += indices.size
                     }
                 }
                 "add" -> {
@@ -1315,13 +1763,217 @@ object DrawingStudioHelper {
                             title = parsed.title,
                             existingIds = usedIds
                         )
-                        normalized.add(parsed.copy(id = uid))
+                        val fallbackGroup = patch.group?.let { ShapeIdGenerator.sanitizeId(it) }.orEmpty()
+                        normalized.add(parsed.copy(id = uid, group = parsed.group.ifBlank { fallbackGroup }))
                         applied++
                     }
                 }
             }
         }
         return normalized.map { normalizedShapeToVectorJson(it) } to applied
+    }
+
+    /**
+     * Compact Vision serializer (~50% smaller JSON) stripping default fields
+     * (`smooth=true`, `opacity=1`, `rotation=0`, `fill=false`, `dashed=false`, `shadow=false`, `delayMs=0`)
+     * and emitting integer `0..1000` coordinates for high-speed Vision refine prompts.
+     */
+    fun serializeShapesCompactForVision(shapes: List<DrawShape>): String {
+        val arr = JSONArray()
+        fun to1000(v: Float): Int = (v.coerceIn(0f, 1f) * 1000f).roundToInt()
+        for (s in shapes) {
+            val obj = JSONObject()
+                .put("type", s.type)
+                .put("id", s.id)
+                .put("color", s.color)
+            if (s.group.isNotBlank()) obj.put("group", s.group)
+            if (s.brush != DrawBrush.MARKER) obj.put("brush", s.brush.wireName)
+            if (abs(s.strokeWidth - s.brush.defaultStrokeDp) > 0.25f) {
+                obj.put("stroke_width", s.strokeWidth.roundToInt())
+            }
+            if (s.fill) obj.put("fill", true)
+            if (s.dashed) obj.put("dashed", true)
+            if (s.shadow) obj.put("shadow", true)
+            if (s.type == "freehand" && !s.smooth) obj.put("smooth", false)
+            if (s.type == "freehand" && s.closed) obj.put("closed", true)
+            if (abs(s.opacity - 1f) > 0.01f) obj.put("opacity", ((s.opacity * 100f).roundToInt() / 100.0))
+            if (abs(s.rotation) > 0.1f) obj.put("rotation", s.rotation.roundToInt())
+            if (s.label.isNotBlank()) obj.put("label", s.label)
+            if (s.text.isNotBlank()) obj.put("text", s.text)
+            if (s.title.isNotBlank()) obj.put("title", s.title)
+
+            when (s.type) {
+                "freehand", "polygon", "star" -> {
+                    val pts = JSONArray()
+                    for ((px, py) in s.points) {
+                        pts.put(JSONArray().put(to1000(px)).put(to1000(py)))
+                    }
+                    obj.put("points", pts)
+                }
+                "line", "arrow" -> {
+                    obj.put("x1", to1000(s.x1)).put("y1", to1000(s.y1))
+                    obj.put("x2", to1000(s.x2)).put("y2", to1000(s.y2))
+                    if (s.type == "arrow" && s.curve != 0f) obj.put("curve", ((s.curve * 100f).roundToInt() / 100.0))
+                    if (s.type == "arrow" && s.arrowHead != "single") obj.put("arrow_head", s.arrowHead)
+                }
+                "rect" -> {
+                    obj.put("x1", to1000(s.x1)).put("y1", to1000(s.y1))
+                    obj.put("x2", to1000(s.x2)).put("y2", to1000(s.y2))
+                }
+                "circle" -> {
+                    obj.put("x", to1000(s.x1)).put("y", to1000(s.y1))
+                    obj.put("rx", to1000(s.rx)).put("ry", to1000(s.ry))
+                }
+                "textbox" -> {
+                    obj.put("x1", to1000(s.x1)).put("y1", to1000(s.y1))
+                    obj.put("x2", to1000(s.x2))
+                    if (s.y2 > s.y1) obj.put("y2", to1000(s.y2))
+                    if (s.boxStyle != TextBoxStyle.GLASS) obj.put("box_style", s.boxStyle.wireName)
+                }
+                "callout" -> {
+                    obj.put("x1", to1000(s.x1)).put("y1", to1000(s.y1))
+                    obj.put("x2", to1000(s.x2))
+                    if (s.y2 > s.y1) obj.put("y2", to1000(s.y2))
+                    if (!s.tailX.isNaN() && !s.tailY.isNaN()) {
+                        obj.put("tx", to1000(s.tailX)).put("ty", to1000(s.tailY))
+                    }
+                }
+                "bracket", "brace" -> {
+                    obj.put("x1", to1000(s.x1)).put("y1", to1000(s.y1))
+                    obj.put("x2", to1000(s.x2)).put("y2", to1000(s.y2))
+                    obj.put("style", s.bracketStyle)
+                    if (s.bracketSide != "auto") obj.put("side", s.bracketSide)
+                }
+                "badge_icon" -> {
+                    obj.put("x", to1000(s.x1)).put("y", to1000(s.y1))
+                    obj.put("rx", to1000(s.rx))
+                    obj.put("icon", s.icon)
+                }
+                "text" -> {
+                    obj.put("x", to1000(s.x1)).put("y", to1000(s.y1))
+                }
+                "svg_path" -> {
+                    obj.put("svg_path", s.svgPath)
+                }
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    fun serializeNormalizedShapesCompactForVision(shapes: List<NormalizedCanvasShape>): String =
+        serializeShapesCompactForVision(shapes.map { normalizedShapeToDrawShape(it) })
+
+    fun normalizedShapeToDrawShape(s: NormalizedCanvasShape): DrawShape = DrawShape(
+        type = when (s.type) {
+            "rounded_rect" -> "rect"
+            "ellipse" -> "circle"
+            else -> s.type
+        },
+        points = s.points,
+        x1 = s.x1,
+        y1 = s.y1,
+        x2 = s.x2,
+        y2 = s.y2,
+        rx = s.rx,
+        ry = s.ry,
+        cornerRadius = s.cornerRadius,
+        curve = s.curve,
+        text = s.text,
+        label = s.label,
+        color = s.color,
+        strokeWidth = s.strokeWidth,
+        brush = s.brush,
+        smooth = s.smooth,
+        closed = s.closed,
+        fill = s.fill,
+        dashed = s.dashed,
+        badge = s.badge,
+        textSizeSp = (s.fontSize / 1.35f).coerceIn(10f, 44f),
+        svgPath = s.svgPath,
+        title = s.title,
+        boxStyle = s.boxStyle,
+        textAlign = s.textAlign,
+        id = s.id,
+        opacity = s.opacity,
+        rotation = s.rotation,
+        fillGradientStart = s.fillGradientStart,
+        fillGradientEnd = s.fillGradientEnd,
+        gradientType = s.gradientType,
+        shadow = s.shadow,
+        arrowHead = s.arrowHead,
+        tailX = s.tailX,
+        tailY = s.tailY,
+        tailStyle = s.tailStyle,
+        sides = s.sides,
+        innerRadiusRatio = s.innerRadiusRatio,
+        bracketStyle = s.bracketStyle,
+        bracketSide = s.bracketSide,
+        icon = s.icon,
+        group = s.group
+    )
+
+    /**
+     * Compact ~45-90 token summary of an active (or recently archived) drawing for system-prompt
+     * injection. Returns empty string when [shapes] is empty (zero idle token cost).
+     */
+    fun formatActiveDrawingContext(
+        overlayId: String,
+        title: String,
+        shapes: List<DrawShape>,
+        pinned: Boolean = false,
+        archivedSecondsAgo: Long? = null,
+        surface: String = "screen"
+    ): String {
+        if (shapes.isEmpty()) return ""
+        val idKey = if (surface == "image_window") "window_id" else "overlay_id"
+        val stateLabel = if (archivedSecondsAgo != null) {
+            "archived ${archivedSecondsAgo}s ago (auto-restores on edit)"
+        } else {
+            "active"
+        }
+        val titlePart = title.trim().take(48).takeIf { it.isNotEmpty() }?.let { " Title: \"$it\"" }.orEmpty()
+
+        // Infer shared prefix groups for shapes without an explicit group tag
+        val prefixCounts = HashMap<String, Int>()
+        for (s in shapes) {
+            if (s.group.isBlank()) {
+                val p = s.id.substringBeforeLast('_', "").trim()
+                if (p.length >= 2) {
+                    prefixCounts[p] = (prefixCounts[p] ?: 0) + 1
+                }
+            }
+        }
+
+        val grouped = LinkedHashMap<String, MutableList<DrawShape>>()
+        val maxListed = 16
+        for (s in shapes.take(maxListed)) {
+            val inferred = s.group.ifBlank {
+                val p = s.id.substringBeforeLast('_', "").trim()
+                if (p.length >= 2 && (prefixCounts[p] ?: 0) >= 2) p else ""
+            }
+            grouped.getOrPut(inferred) { mutableListOf() }.add(s)
+        }
+
+        val groupParts = grouped.entries.map { (grp, items) ->
+            val desc = items.joinToString(", ") { s ->
+                val b = computeDrawShapeBounds01(s)
+                val cx = ((b[0] + b[2]) * 500f).roundToInt().coerceIn(0, 1000)
+                val cy = ((b[1] + b[3]) * 500f).roundToInt().coerceIn(0, 1000)
+                val w = ((b[2] - b[0]) * 1000f).roundToInt().coerceAtLeast(1)
+                val h = ((b[3] - b[1]) * 1000f).roundToInt().coerceAtLeast(1)
+                val rotPart = if (abs(s.rotation) >= 1f) ",r${s.rotation.roundToInt()}" else ""
+                "${s.id}(${s.type},${s.color},@${cx},${cy},${w}x${h}$rotPart)"
+            }
+            if (grp.isNotBlank()) "$grp:[$desc]" else desc
+        }
+        val extra = if (shapes.size > maxListed) ", +${shapes.size - maxListed} more" else ""
+
+        return buildString {
+            appendLine("- Surface: $surface [$idKey=$overlayId, $stateLabel, pinned=$pinned]$titlePart")
+            appendLine("- Groups/Shapes (0..1000): ${groupParts.joinToString("; ")}$extra")
+            append("- Edit rule: Use modify_drawing (NEVER redraw from scratch) to move, scale, rotate, restyle, delete, add, or refine this drawing (target whole objects via group=\"...\", shape_id=\"<prefix>\", shape_ids, or shape_id=\"all\").")
+        }
     }
 
     /**

@@ -250,9 +250,290 @@ _DIRECT_DRAW_REMOTE_RE = re.compile(
     re.IGNORECASE,
 )
 _DIRECT_DRAW_DE_RE = re.compile(
-    r"\b(?:zeichne|skizziere|male|gib|dem|der|ihm|ihr|einen|eine|zylinder|hut|schnurrbart|monokel|sonnenbrille|krone|umkreise|unterstreiche|markiere|auf)\b",
+    r"\b(?:zeichne|skizziere|male|gib|dem|der|ihm|ihr|einen|eine|zylinder|hut|schnurrbart|monokel|sonnenbrille|krone|umkreise|unterstreiche|markiere|auf|mach|verschieb|dreh|kipp|größer|groesser|kleiner|links|rechts|oben|unten|höher|hoeher|tiefer|rot|blau|grün|gruen|gelb|weiß|weiss|schwarz|lila|türkis|tuerkis|rückgängig|rueckgaengig|anpinnen|entferne|ändere|aendere|korrigiere|noch|auch)\b",
     re.IGNORECASE,
 )
+
+# Strictly guard drawing edit reflexes against non-drawing system/app nouns
+_NON_DRAWING_EDIT_NOUNS_RE = re.compile(
+    r"\b(?:volume|loudness|lautst[aä]rke|sound|audio|ton|music|musik|song|track|lied|titel|"
+    r"brightness|helligkeit|font|schrift(?:gr[oö]ße|groesse)?|window|fenster|tab|browser|app|"
+    r"note|notes|notiz(?:en)?|pc|computer|rechner|laptop|desktop|phone|handy|tablet|ipad|iphone|"
+    r"monitor|camera|kamera|speaker|mic|microphone|mikrofon|timer|alarm|wecker|reminder|erinnerung|"
+    r"calendar|kalender|email|mail|gmail|whatsapp|spotify|google(?:\s+keep)?|docs|sheets|slides|drive|"
+    r"file|datei|folder|ordner|light|lights|licht|lamp|lampe|tv|alexa|echo|wifi|bluetooth|"
+    r"playlist|shopping|task|todo|protocol|memory)\b",
+    re.IGNORECASE,
+)
+
+_DRAW_EDIT_COMPOUND_RE = re.compile(r"\b(?:and|then|und|dann|danach)\b", re.IGNORECASE)
+
+_DRAW_EDIT_PIN_RE = re.compile(
+    r"^(?:pin(?:\s+(?:it|that|this|the\s+drawing))?|keep\s+(?:it|that|this|the\s+drawing)\s+(?:on\s+screen|up|visible)|"
+    r"keep\s+on\s+screen|anpinnen|pinnen|fixieren|pin\s+es\s+an|lass\s+(?:es|das)\s+auf\s+dem\s+bildschirm|"
+    r"auf\s+dem\s+bildschirm\s+lassen)$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_UNPIN_RE = re.compile(
+    r"^(?:unpin(?:\s+(?:it|that|this|the\s+drawing))?|entpinnen|losl[oö]sen|nicht\s+mehr\s+anpinnen)$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_UNDO_RE = re.compile(
+    r"^(?:undo(?:\s+(?:that|it|last|drawing|stroke))?|r[uü]ckg[aä]ngig(?:\s+machen)?|"
+    r"mach(?:e)?\s+(?:das|es)\s+r[uü]ckg[aä]ngig|letzten\s+schritt\s+r[uü]ckg[aä]ngig)$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_REDO_RE = re.compile(
+    r"^(?:redo(?:\s+(?:that|it|last|drawing|stroke))?|wiederholen|schritt\s+wiederholen)$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_BIGGER_RE = re.compile(
+    r"^(?:(?:make\s+(?:it|that|this|the\s+drawing)\s+)?(?P<mod>a\s+(?:tiny\s+)?(?:bit|little)|slightly|much|way|a\s+lot|ein\s+bisschen|etwas|leicht|viel|deutlich|stark)?\s*(?:bigger|larger)|"
+    r"(?:enlarge|scale\s+up)(?:\s+(?:it|that|this|the\s+drawing))?|"
+    r"(?:mach(?:e)?\s+(?:es|das|die\s+zeichnung)\s+)?(?P<mod_de>ein\s+bisschen|etwas|leicht|viel|deutlich|stark)?\s*(?:gr[oö]ßer|groesser)|"
+    r"vergr[oö]ßer(?:e|n)?(?:\s+(?:es|das|die\s+zeichnung))?)$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_SMALLER_RE = re.compile(
+    r"^(?:(?:make\s+(?:it|that|this|the\s+drawing)\s+)?(?P<mod>a\s+(?:tiny\s+)?(?:bit|little)|slightly|much|way|a\s+lot|ein\s+bisschen|etwas|leicht|viel|deutlich|stark)?\s*(?:smaller|tinier)|"
+    r"(?:shrink|scale\s+down)(?:\s+(?:it|that|this|the\s+drawing))?|"
+    r"(?:mach(?:e)?\s+(?:es|das|die\s+zeichnung)\s+)?(?P<mod_de>ein\s+bisschen|etwas|leicht|viel|deutlich|stark)?\s*kleiner|"
+    r"verkleiner(?:e|n)?(?:\s+(?:es|das|die\s+zeichnung))?)$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_MOVE_RE = re.compile(
+    r"^(?:(?P<verb>move|shift|nudge|slide|push|verschieb(?:e)?|schieb(?:e)?|r[uü]ck(?:e)?)\s+(?:(?:it|that|this|the\s+drawing|es|das|die\s+zeichnung)\s+)?)?"
+    r"(?:(?P<mod>a\s+(?:tiny\s+)?(?:bit|little)|slightly|much|way|far|a\s+lot|ein\s+(?:bisschen|st[uü]ck)|etwas|leicht|viel|weit|deutlich|stark|weiter)\s+)?"
+    r"(?:(?P<prep>to\s+the|nach)\s+)?"
+    r"(?P<dir>upwards|up|higher|downwards|down|lower|left|right|oben|hoch|h[oö]her|unten|runter|tiefer|links|rechts)$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_ROTATE_RE = re.compile(
+    r"^(?:rotate|tilt|turn|angle|dreh(?:e)?|kipp(?:e)?|neig(?:e)?)\s+"
+    r"(?:(?:it|that|this|the\s+drawing|es|das|die\s+zeichnung)\s+)?"
+    r"(?:(?:(?:(?:by|um)\s+)?(?P<deg1>\d{1,3})\s*(?:deg|degrees|grad)\s+)|(?:(?P<mod>a\s+(?:tiny\s+)?(?:bit|little)|slightly|much|more|ein\s+bisschen|etwas|leicht|viel|deutlich|stark|weiter)\s+))?"
+    r"(?:(?:to\s+the|nach)\s+)?"
+    r"(?P<dir>left|right|counter-?clockwise|anti-?clockwise|ccw|clockwise|cw|links|rechts|gegen\s+den\s+uhrzeigersinn|im\s+uhrzeigersinn)"
+    r"(?:\s+(?:by\s+|um\s+)?(?P<deg2>\d{1,3})\s*(?:deg|degrees|grad)?)?$",
+    re.IGNORECASE,
+)
+_DRAW_EDIT_COLOR_MAP: dict[str, str] = {
+    "red": "red",
+    "rot": "red",
+    "blue": "blue",
+    "blau": "blue",
+    "cyan": "cyan",
+    "türkis": "cyan",
+    "tuerkis": "cyan",
+    "green": "emerald",
+    "emerald": "emerald",
+    "grün": "emerald",
+    "gruen": "emerald",
+    "yellow": "yellow",
+    "gelb": "yellow",
+    "gold": "amber",
+    "golden": "amber",
+    "amber": "amber",
+    "bernstein": "amber",
+    "white": "white",
+    "weiß": "white",
+    "weiss": "white",
+    "black": "black",
+    "schwarz": "black",
+    "purple": "#a855f7",
+    "violet": "#a855f7",
+    "lila": "#a855f7",
+    "violett": "#a855f7",
+    "pink": "pink",
+    "magenta": "pink",
+    "rosa": "pink",
+    "orange": "#f97316",
+}
+_DRAW_EDIT_COLOR_NAMES = "|".join(sorted(_DRAW_EDIT_COLOR_MAP.keys(), key=len, reverse=True))
+_DRAW_EDIT_RECOLOR_RE = re.compile(
+    rf"^(?:(?:make|color|colour|recolor|paint|turn|change)\s+(?:it|that|this|the\s+drawing)(?:\s+(?:color|to))?\s+|"
+    rf"(?:mach(?:e)?|f[aä]rb(?:e)?|[aä]nder(?:e)?)\s+(?:es|das|die\s+zeichnung)(?:\s+(?:in|zu|auf))?\s+)"
+    rf"(?P<color>{_DRAW_EDIT_COLOR_NAMES})$",
+    re.IGNORECASE,
+)
+
+_DRAW_OBJECT_NOUN_PART = (
+    r"(?:top\s*hat|chop\s*hat|hat|brim|band|ribbon|crown|mustache|moustache|monocle|sunglasses|glasses|"
+    r"beard|bowtie|bow\s*tie|cape|wings|halo|horns|googly\s*eyes|eyes|smiley|smile|eyebrows|scarf|tie|"
+    r"helmet|party\s*hat|santa\s*hat|cowboy\s*hat|feather|arrow|circle|box|line|label|text|stroke|"
+    r"drawing|sketch|position|alignment|zylinder|hut|schnurrbart|monokel|sonnenbrille|brille|krone|"
+    r"bart|fliege|fl[uü]gel|heiligenschein|h[oö]rner|schal|helm|feder|pfeil|kreis|linie|zeichnung|skizze)"
+)
+_DRAW_ADDITIVE_REFINE_RE = re.compile(
+    rf"^(?:(?:now|also|and\s+now|jetzt|auch|noch)\s+)?"
+    rf"(?:add|put|place|f[uü]ge(?:\s+noch)?|mach(?:e)?\s+noch|"
+    rf"give\s+(?:it|him|her|the\s+\w+(?:\s+\w+)?|that\s+\w+|this\s+\w+)(?:\s+(?:also|now))?|"
+    rf"gib\s+(?:ihm|ihr|dem\s+\w+|der\s+\w+)(?:\s+(?:noch|auch))?)\s+"
+    rf"(?:(?:a|an|some|the|another|einen|eine|ein|noch\s+einen|noch\s+eine|noch\s+ein)\s+)?"
+    rf"{_DRAW_OBJECT_NOUN_PART}\b",
+    re.IGNORECASE,
+)
+_DRAW_TARGETED_REFINE_RE = re.compile(
+    rf"^(?:fix|adjust|align|reposition|tweak|refine|improve|change|replace|turn|swap|remove|delete|erase|"
+    rf"korrigier(?:e)?|verbesser(?:e)?|richte|[aä]nder(?:e)?|ersetz(?:e)?|entfern(?:e)?|l[oö]sch(?:e)?)\s+"
+    rf"(?:(?:the|its|his|her|that|this|den|die|das|seinen|seine|ihren|ihre)\s+)?"
+    rf"(?:{_DRAW_OBJECT_NOUN_PART}|position|alignment)\b",
+    re.IGNORECASE,
+)
+_DRAW_FRESH_START_RE = re.compile(
+    r"\b(?:start\s+over|brand\s+new|from\s+scratch|new\s+drawing|neu\s+anfangen|von\s+vorne)\b",
+    re.IGNORECASE,
+)
+
+
+def _step_magnitude(mod: str | None, small: float, normal: float, big: float) -> float:
+    m = (mod or "").strip().lower()
+    if not m:
+        return normal
+    if any(k in m for k in ("bit", "little", "slightly", "tiny", "bisschen", "etwas", "leicht", "stück", "stueck")):
+        return small
+    if any(k in m for k in ("much", "way", "far", "lot", "viel", "weit", "deutlich", "stark")):
+        return big
+    return normal
+
+
+def _match_active_drawing_edit_reflex(
+    raw_text: str,
+    norm: str,
+    title: str,
+    language_mode: str,
+) -> LocalReflexMatch | None:
+    """
+    Context-gated <5 ms EN + DE drawing edit reflexes and additive-safe refine routing.
+    ONLY called when a drawing is currently active or archived within the 5-min auto-restore window.
+    """
+    low = norm.lower()
+    if not low or len(low) > 160 or "?" in raw_text:
+        return None
+    if _DIRECT_DRAW_REMOTE_RE.search(low) or _NON_DRAWING_EDIT_NOUNS_RE.search(low):
+        return None
+    if _DRAW_FRESH_START_RE.search(low):
+        return None
+
+    detected = "de" if _DIRECT_DRAW_DE_RE.search(low) else "en"
+    lang = _resolve_reply_lang(detected, language_mode)
+    done_reply = f"Erledigt, {title}." if lang == "de" else f"Done, {title}."
+
+    # 1) Instant undo / redo / pin / unpin (<5 ms)
+    if _DRAW_EDIT_UNDO_RE.match(norm):
+        return LocalReflexMatch("draw_undo", lang, "modify_drawing", {"action": "undo"}, done_reply)
+    if _DRAW_EDIT_REDO_RE.match(norm):
+        return LocalReflexMatch("draw_redo", lang, "modify_drawing", {"action": "redo"}, done_reply)
+    if _DRAW_EDIT_PIN_RE.match(norm):
+        reply = f"Zeichnung angepinnt, {title}." if lang == "de" else f"Drawing pinned, {title}."
+        return LocalReflexMatch("draw_pin", lang, "modify_drawing", {"action": "pin"}, reply)
+    if _DRAW_EDIT_UNPIN_RE.match(norm):
+        reply = f"Fixierung aufgehoben, {title}." if lang == "de" else f"Drawing unpinned, {title}."
+        return LocalReflexMatch("draw_unpin", lang, "modify_drawing", {"action": "unpin"}, reply)
+
+    # Reject compound instructions ("make it bigger and red") from simple single-op reflexes
+    if not _DRAW_EDIT_COMPOUND_RE.search(low) and "screen" not in low and "bildschirm" not in low:
+        # 2) Scale bigger / smaller (<5 ms)
+        m_big = _DRAW_EDIT_BIGGER_RE.match(norm)
+        if m_big:
+            sf = _step_magnitude(m_big.group("mod") or m_big.group("mod_de"), 1.15, 1.25, 1.5)
+            return LocalReflexMatch(
+                "draw_scale_up",
+                lang,
+                "modify_drawing",
+                {"action": "scale", "shape_id": "all", "scale_factor": sf},
+                done_reply,
+            )
+        m_small = _DRAW_EDIT_SMALLER_RE.match(norm)
+        if m_small:
+            sf = _step_magnitude(m_small.group("mod") or m_small.group("mod_de"), 0.87, 0.8, 0.65)
+            return LocalReflexMatch(
+                "draw_scale_down",
+                lang,
+                "modify_drawing",
+                {"action": "scale", "shape_id": "all", "scale_factor": sf},
+                done_reply,
+            )
+
+        # 3) Move up / down / left / right (<5 ms)
+        m_move = _DRAW_EDIT_MOVE_RE.match(norm)
+        if m_move:
+            verb = m_move.group("verb")
+            mod = m_move.group("mod")
+            prep = m_move.group("prep")
+            direction = m_move.group("dir").lower()
+            is_comparative = direction in ("higher", "lower", "höher", "hoeher", "tiefer")
+            # Guard bare single words like "right" / "up" / "left" / "down" unless verb/modifier/prep/comparative is present
+            if verb or mod or prep or is_comparative:
+                step = _step_magnitude(mod, 35.0, 70.0, 120.0)
+                dx, dy = 0.0, 0.0
+                if direction in ("up", "upwards", "higher", "oben", "hoch", "höher", "hoeher"):
+                    dy = -step
+                elif direction in ("down", "downwards", "lower", "unten", "runter", "tiefer"):
+                    dy = step
+                elif direction in ("left", "links"):
+                    dx = -step
+                elif direction in ("right", "rechts"):
+                    dx = step
+                return LocalReflexMatch(
+                    "draw_move",
+                    lang,
+                    "modify_drawing",
+                    {"action": "move", "shape_id": "all", "dx": dx, "dy": dy},
+                    done_reply,
+                )
+
+        # 4) Rotate / tilt left / right (<5 ms)
+        m_rot = _DRAW_EDIT_ROTATE_RE.match(norm)
+        if m_rot:
+            deg_str = m_rot.group("deg1") or m_rot.group("deg2")
+            if deg_str:
+                deg = max(1.0, min(180.0, float(int(deg_str))))
+            else:
+                deg = _step_magnitude(m_rot.group("mod"), 8.0, 15.0, 30.0)
+            direction = m_rot.group("dir").lower()
+            is_left = any(k in direction for k in ("left", "counter", "anti", "ccw", "links", "gegen"))
+            signed_deg = -deg if is_left else deg
+            return LocalReflexMatch(
+                "draw_rotate",
+                lang,
+                "modify_drawing",
+                {"action": "rotate", "shape_id": "all", "angle_deg": signed_deg},
+                done_reply,
+            )
+
+        # 5) Recolor (<5 ms)
+        m_col = _DRAW_EDIT_RECOLOR_RE.match(norm)
+        if m_col:
+            color_key = m_col.group("color").lower()
+            color_val = _DRAW_EDIT_COLOR_MAP.get(color_key)
+            if color_val:
+                return LocalReflexMatch(
+                    "draw_recolor",
+                    lang,
+                    "modify_drawing",
+                    {"action": "restyle", "shape_id": "all", "color": color_val},
+                    done_reply,
+                )
+
+    # 6) Additive & targeted visual edit phrases -> route to modify_drawing(action='refine') preserving existing shapes!
+    if _DRAW_ADDITIVE_REFINE_RE.search(low) or _DRAW_TARGETED_REFINE_RE.search(low):
+        clean_prompt = re.sub(
+            r"^(?:hey jarvis|ok jarvis|okay jarvis|hallo jarvis|jarvis)[,!.?\s]+",
+            "",
+            raw_text.strip(),
+            flags=re.IGNORECASE,
+        )
+        clean_prompt = re.sub(r"\bchop\s+hat\b", "top hat", clean_prompt, flags=re.IGNORECASE).strip() or raw_text.strip()
+        return LocalReflexMatch(
+            intent="modify_drawing_refine",
+            language=lang,
+            tool_name="modify_drawing",
+            tool_args={"action": "refine", "prompt": clean_prompt},
+            reply=done_reply,
+        )
+
+    return None
 
 
 def _match_direct_draw_reflex(
@@ -298,10 +579,14 @@ def match_local_reflex(
     text: str,
     user_title: str = "Sir",
     language_mode: str = "BILINGUAL_EN_DE",
+    has_active_drawing: bool = False,
+    has_recent_archived_drawing: bool = False,
 ) -> LocalReflexMatch | None:
     """
     Matches unambiguous Tier 0 EN/DE commands without invoking any cloud LLM.
     Returns None if the prompt is compound, cross-device, or requires LLM reasoning.
+    When `has_active_drawing` or `has_recent_archived_drawing` is True, unlocks context-gated
+    <5 ms drawing edit reflexes and additive-safe `modify_drawing(action='refine')` routing.
     """
     if not text or len(text) > 160:
         return None
@@ -310,8 +595,25 @@ def match_local_reflex(
         return None
     title = (user_title or "Sir").strip() or "Sir"
 
+    if has_active_drawing or has_recent_archived_drawing:
+        edit_hit = _match_active_drawing_edit_reflex(text, norm, title, language_mode)
+        if edit_hit is not None:
+            return edit_hit
+
     draw_hit = _match_direct_draw_reflex(text, norm, title, language_mode)
     if draw_hit is not None:
+        if (has_active_drawing or has_recent_archived_drawing) and re.search(
+            r"\b(?:also|now|too|add|another|more|auch|noch|dazu|hinzu)\b",
+            norm,
+            re.IGNORECASE,
+        ):
+            return LocalReflexMatch(
+                intent="modify_drawing_refine",
+                language=draw_hit.language,
+                tool_name="modify_drawing",
+                tool_args={"action": "refine", "prompt": draw_hit.tool_args["prompt"]},
+                reply=draw_hit.reply,
+            )
         return draw_hit
 
     if len(norm) > 90:

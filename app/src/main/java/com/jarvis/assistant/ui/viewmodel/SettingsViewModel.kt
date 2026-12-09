@@ -274,6 +274,18 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setMeshPriorityDevice(deviceId: String, category: String? = null, enabled: Boolean = true) {
+        viewModelScope.launch {
+            val (_, msg) = container.pcLinkClient.setPriorityDevice(
+                deviceId = deviceId,
+                category = category,
+                enabled = enabled
+            )
+            _meshStatusMessage.value = msg
+            JarvisHudWidgetProvider.requestUpdate(getApplication())
+        }
+    }
+
     fun leaveMesh() {
         container.pcLinkClient.leaveMeshCleanly()
         _meshStatusMessage.value = "Left mesh cleanly."

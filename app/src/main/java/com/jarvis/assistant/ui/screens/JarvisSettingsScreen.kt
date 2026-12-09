@@ -32,6 +32,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -122,6 +123,7 @@ fun JarvisSettingsScreen(
     onReconnectPc: () -> Unit = {},
     onGetHostQrSession: (Boolean) -> HostQrSession? = { null },
     onUpdateMeshDevice: (String, String?, String?, MeshPerDeviceSettings?, Boolean?) -> Unit = { _, _, _, _, _ -> },
+    onSetPriorityMeshDevice: (String, String?, Boolean) -> Unit = { _, _, _ -> },
     onPingMeshDevice: (String) -> Unit = {},
     onLeaveMesh: () -> Unit = {},
     onClearMeshStatus: () -> Unit = {},
@@ -567,11 +569,16 @@ fun JarvisSettingsScreen(
             }
 
             SettingsGroup(title = "Mesh Devices · $headerSuffix") {
+                val selfIsPriority = settings.isPriorityDevice(selfRecord.deviceId, selfRecord.deviceType)
                 // This Device card at top
                 MeshDeviceRow(
                     device = selfRecord,
                     isSelf = true,
+                    isPriority = selfIsPriority,
                     accent = accent,
+                    onTogglePriority = {
+                        onSetPriorityMeshDevice(selfRecord.deviceId, selfRecord.deviceType, !selfIsPriority)
+                    },
                     onClick = {
                         onClearMeshStatus()
                         selectedMeshDeviceId = selfRecord.deviceId
@@ -603,11 +610,16 @@ fun JarvisSettingsScreen(
                     }
                 } else {
                     remoteDevices.forEachIndexed { idx, peer ->
+                        val peerIsPriority = settings.isPriorityDevice(peer.deviceId, peer.deviceType)
                         MeshDeviceRow(
                             device = peer,
                             isSelf = false,
                             isControlled = activeRemoteTarget?.deviceId == peer.deviceId,
+                            isPriority = peerIsPriority,
                             accent = accent,
+                            onTogglePriority = {
+                                onSetPriorityMeshDevice(peer.deviceId, peer.deviceType, !peerIsPriority)
+                            },
                             onClick = {
                                 onClearMeshStatus()
                                 selectedMeshDeviceId = peer.deviceId
@@ -844,6 +856,7 @@ fun JarvisSettingsScreen(
             onReconnectPc = onReconnectPc,
             onGetHostQrSession = onGetHostQrSession,
             onUpdateMeshDevice = onUpdateMeshDevice,
+            onSetPriorityMeshDevice = onSetPriorityMeshDevice,
             onPingMeshDevice = onPingMeshDevice,
             onLeaveMesh = onLeaveMesh,
             onCheckForUpdates = onCheckForUpdates,
@@ -1514,7 +1527,9 @@ private fun MeshDeviceRow(
     device: MeshDeviceRecord,
     isSelf: Boolean,
     isControlled: Boolean = false,
+    isPriority: Boolean = false,
     accent: Color,
+    onTogglePriority: () -> Unit = {},
     onClick: () -> Unit
 ) {
     val typeLabel = MeshDeviceType.fromWire(device.deviceType).displayName
@@ -1554,7 +1569,7 @@ private fun MeshDeviceRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 Surface(
                     color = if (isSelf || isControlled) accent.copy(alpha = 0.16f) else JarvisPalette.Elevated,
                     shape = RoundedCornerShape(8.dp),
@@ -1572,6 +1587,34 @@ private fun MeshDeviceRow(
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                     )
                 }
+                if (isPriority) {
+                    Spacer(Modifier.width(5.dp))
+                    Surface(
+                        color = accent.copy(alpha = 0.20f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.6.dp, accent.copy(alpha = 0.72f))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = JarvisIcons.StarFilled,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(10.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "PRIORITY",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = accent,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(2.dp))
             Text(
@@ -1586,7 +1629,18 @@ private fun MeshDeviceRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Spacer(Modifier.width(6.dp))
+        IconButton(
+            onClick = onTogglePriority,
+            modifier = Modifier.size(34.dp)
+        ) {
+            Icon(
+                imageVector = if (isPriority) JarvisIcons.StarFilled else JarvisIcons.Star,
+                contentDescription = if (isPriority) "Remove priority $typeLabel" else "Set as priority $typeLabel",
+                tint = if (isPriority) accent else JarvisPalette.TextTertiary,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        Spacer(Modifier.width(2.dp))
         Icon(
             imageVector = JarvisIcons.ChevronRight,
             contentDescription = null,

@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
                         onReconnectPc = viewModel::reconnectPcLink,
                         onGetHostQrSession = viewModel::getHostQrSession,
                         onUpdateMeshDevice = viewModel::updateMeshDevice,
+                        onSetPriorityMeshDevice = viewModel::setMeshPriorityDevice,
                         onPingMeshDevice = viewModel::pingMeshDevice,
                         onLeaveMesh = viewModel::leaveMesh,
                         onClearMeshStatus = viewModel::clearMeshStatusMessage,

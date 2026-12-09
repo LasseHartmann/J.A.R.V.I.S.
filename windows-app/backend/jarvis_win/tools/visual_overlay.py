@@ -35,7 +35,7 @@ from typing import Any, Awaitable, Callable
 
 from PIL import Image
 
-from ..agent.model_router import route_model_for_task
+from ..agent.model_router import FAST_VISION_MODEL, route_model_for_task
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
 from .drawing_primitives import (
     BRUSH_DEFAULT_STROKE_WIDTHS,
@@ -54,13 +54,16 @@ from .drawing_primitives import (
     build_verification_prompt,
     coerce_optional_bool,
     ensure_semantic_shape_ids,
+    format_active_drawing_context,
     normalize_fill_gradient,
     overlay_calibration_grid_jpeg,
     overlay_calibration_grid_pil,
     parse_verification_response,
     point_near_shape_norm,
     regular_polygon_points,
+    serialize_shapes_compact_for_vision,
     should_verify_drawing,
+    slugify_shape_id,
     star_polygon_points,
     summarize_shapes_brief,
 )
@@ -83,11 +86,16 @@ VALID_STREAMING_STATUSES: tuple[str, ...] = ("", "scanning", "drawing", "refinin
 STREAM_COALESCE_INTERVAL_SEC = 0.045
 DRAW_CAPTURE_MAX_WIDTH = 1024
 DRAW_CAPTURE_JPEG_QUALITY = 74
+AUTO_RESTORE_WINDOW_MS = 300_000
+CLEAN_BG_CACHE_TTL_MS = 45_000
+CLEAN_BG_CACHE_MAX_WIDTH = 768
+CLEAN_BG_CACHE_JPEG_QUALITY = 65
 VALID_PROJECT_MODES: tuple[str, ...] = ("fullscreen", "card")
 VALID_COMPLEXITY_CHOICES: tuple[str, ...] = ("auto", "simple", "complex", "frontier")
 VALID_MODIFY_ACTIONS: tuple[str, ...] = (
     "move",
     "scale",
+    "rotate",
     "restyle",
     "delete",
     "add",
@@ -101,6 +109,30 @@ VALID_MODIFY_ACTIONS: tuple[str, ...] = (
     "unpin",
     "promote_to_window",
     "list_shapes",
+)
+_AUTO_RESTORE_EDIT_ACTIONS: frozenset[str] = frozenset(
+    {"move", "scale", "rotate", "restyle", "delete", "add", "batch", "refine", "inspect", "pin"}
+)
+_RESCAN_PROMPT_RE = re.compile(
+    r"\b(?:re-?scan|screen\s+changed|fresh\s+screenshot|new\s+screenshot|rescan|"
+    r"neu\s+scannen|bildschirm\s+(?:ge[aä]ndert|neu)|aktualisier\w*)\b",
+    re.IGNORECASE,
+)
+_REFINE_COMPLEX_RE = re.compile(
+    r"\b(?:worksheet|arbeitsblatt|diagram|diagramm|flowchart|flussdiagramm|"
+    r"schematic|circuit|schaltkreis|blueprint|anatomy|anatomie|mind\s*map|infographic)\b",
+    re.IGNORECASE,
+)
+_REFINE_MINIMAL_TWEAK_RE = re.compile(
+    r"\b(?:move|shift|nudge|slide|higher|lower|left|right|up|down|bigger|larger|smaller|shrink|"
+    r"tilt|rotate|angle|turn|recolor|color|colour|delete|remove|erase|darker|brighter|thicker|thinner|"
+    r"verschieb|schieb|h[oö]her|tiefer|links|rechts|oben|unten|gr[oö]ßer|groesser|kleiner|dreh|kipp|farbe|entfern|l[oö]sch)\b",
+    re.IGNORECASE,
+)
+_REFINE_REDESIGN_RE = re.compile(
+    r"\b(?:add|draw|sketch|give|put|place|create|replace\s+with|turn\s+.*into|change\s+.*to\s+a|"
+    r"zeichne|f[uü]ge|hinzu|gib|setz|mach\s+.*zu\s+ein|ersetz)\b",
+    re.IGNORECASE,
 )
 VALID_MODIFY_TARGETS: tuple[str, ...] = ("auto", "screen", "image_window")
 
@@ -456,6 +488,7 @@ def _normalize_single_shape(
     dashed = _coerce_bool(raw.get("dashed"), False)
     label = str(raw.get("label") or "").strip()[:120]
     explicit_id = str(raw.get("id") or "").strip()[:64]
+    explicit_group = str(raw.get("group") or "").strip()[:48]
 
     opacity_in = _coerce_float(raw.get("opacity"))
     opacity_val = round(_clamp(opacity_in, 0.05, 1.0), 3) if opacity_in is not None else None
@@ -471,6 +504,8 @@ def _normalize_single_shape(
     def _finalize(shape: dict[str, Any]) -> dict[str, Any]:
         if explicit_id:
             shape["id"] = explicit_id
+        if explicit_group:
+            shape["group"] = slugify_shape_id(explicit_group, explicit_group)
         shape["brush"] = brush
         shape["delay_ms"] = delay_ms
         if opacity_val is not None:
@@ -1321,6 +1356,11 @@ class VisualOverlayManager:
         self._redo_stack: list[list[dict[str, Any]]] = []
         self._last_archived_draw_overlay: dict[str, Any] | None = None
         self._last_archived_at_ms: int = 0
+        self._last_archived_draw_at_ms: int = 0
+        self._cached_clean_bg_jpeg: bytes | None = None
+        self._cached_clean_bg_at_ms: int = 0
+        self._cached_clean_bg_fg_title: str = ""
+        self._cached_clean_bg_monitor_index: int = 0
 
     @property
     def has_archived_drawing(self) -> bool:
@@ -1332,11 +1372,167 @@ class VisualOverlayManager:
         with self._lock:
             return self._last_archived_at_ms
 
+    def has_active_drawing(self) -> bool:
+        with self._lock:
+            self._prune_expired_locked()
+            return any(ov.get("kind") == "draw" and bool(ov.get("shapes")) for ov in self._overlays)
+
+    def has_recent_archived_drawing(self, window_ms: int = AUTO_RESTORE_WINDOW_MS) -> bool:
+        with self._lock:
+            self._prune_expired_locked()
+            if self._last_archived_draw_overlay is None:
+                return False
+            arch_ts = int(self._last_archived_draw_at_ms or self._last_archived_at_ms or 0)
+            if arch_ts <= 0:
+                return False
+            return (int(time.time() * 1000) - arch_ts) <= int(window_ms)
+
+    async def ensure_active_or_auto_restore(
+        self,
+        overlay_id: str | None = None,
+        *,
+        window_ms: int = AUTO_RESTORE_WINDOW_MS,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Returns `(active_draw_overlay, was_auto_restored)`, silently restoring `<5m` archived drawings."""
+        ov = self.get_latest_draw_overlay(overlay_id)
+        if ov is not None:
+            return ov, False
+        if not self.has_recent_archived_drawing(window_ms=window_ms):
+            return None, False
+        with self._lock:
+            arch = self._last_archived_draw_overlay
+            if overlay_id and arch is not None and str(arch.get("id") or "") != str(overlay_id).strip():
+                return None, False
+        restored = await self.restore_last_drawing()
+        if restored is not None:
+            return restored, True
+        return None, False
+
+    def set_cached_clean_bg(
+        self,
+        image_or_jpeg: bytes | Image.Image,
+        *,
+        fg_window_title: str = "",
+        monitor_index: int = 0,
+        captured_at_ms: int | None = None,
+    ) -> None:
+        """Caches one lightweight 768px @ 65% clean background JPEG for fast zero-flicker refine."""
+        jpg_bytes: bytes | None = None
+        try:
+            if isinstance(image_or_jpeg, Image.Image):
+                img = image_or_jpeg.convert("RGB")
+            else:
+                img = Image.open(io.BytesIO(image_or_jpeg)).convert("RGB")
+            if img.width > CLEAN_BG_CACHE_MAX_WIDTH:
+                ratio = CLEAN_BG_CACHE_MAX_WIDTH / float(img.width)
+                img = img.resize(
+                    (CLEAN_BG_CACHE_MAX_WIDTH, max(1, int(round(img.height * ratio)))),
+                    Image.Resampling.LANCZOS,
+                )
+            jpg_bytes = _encode_pil_jpeg_sync(img, quality=CLEAN_BG_CACHE_JPEG_QUALITY)
+        except Exception:
+            if isinstance(image_or_jpeg, (bytes, bytearray)):
+                jpg_bytes = bytes(image_or_jpeg)
+        if not jpg_bytes:
+            return
+        ts = int(captured_at_ms if captured_at_ms is not None else time.time() * 1000)
+        with self._lock:
+            self._cached_clean_bg_jpeg = jpg_bytes
+            self._cached_clean_bg_at_ms = ts
+            self._cached_clean_bg_fg_title = str(fg_window_title or "").strip()
+            self._cached_clean_bg_monitor_index = max(0, int(monitor_index or 0))
+
+    def get_cached_clean_bg(
+        self,
+        *,
+        fg_window_title: str = "",
+        monitor_index: int = 0,
+        ttl_ms: int = CLEAN_BG_CACHE_TTL_MS,
+    ) -> bytes | None:
+        """Returns cached clean background JPEG if fresh (<= ttl_ms) and foreground window/monitor match."""
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            if self._cached_clean_bg_jpeg is None:
+                return None
+            if (now_ms - self._cached_clean_bg_at_ms) > int(ttl_ms):
+                self._clear_cached_clean_bg_locked()
+                return None
+            if (
+                monitor_index >= 1
+                and self._cached_clean_bg_monitor_index >= 1
+                and int(monitor_index) != self._cached_clean_bg_monitor_index
+            ):
+                return None
+            cur_fg = str(fg_window_title or "").strip().lower()
+            cached_fg = self._cached_clean_bg_fg_title.strip().lower()
+            if cur_fg and cached_fg and cur_fg != cached_fg:
+                return None
+            return self._cached_clean_bg_jpeg
+
+    def _clear_cached_clean_bg_locked(self) -> None:
+        self._cached_clean_bg_jpeg = None
+        self._cached_clean_bg_at_ms = 0
+        self._cached_clean_bg_fg_title = ""
+        self._cached_clean_bg_monitor_index = 0
+
+    def clear_cached_clean_bg(self) -> None:
+        with self._lock:
+            self._clear_cached_clean_bg_locked()
+
+    def active_drawing_prompt_summary(self, canvas_manager: Any = None) -> str:
+        """
+        Builds a compact `## Active Drawing Surface` block ONLY when a drawing is active
+        or archived within `AUTO_RESTORE_WINDOW_MS` (5 min). Returns "" when idle (0 idle tokens).
+        """
+        ov = self.get_latest_draw_overlay(None)
+        if ov is not None and (ov.get("shapes") or []):
+            return format_active_drawing_context(
+                str(ov.get("id") or "draw"),
+                str(ov.get("title") or ""),
+                list(ov.get("shapes") or []),
+                pinned=bool(ov.get("pinned")),
+                archived_seconds_ago=None,
+                surface="screen",
+            )
+        if canvas_manager is not None:
+            try:
+                sess = canvas_manager.get_session(None)
+            except Exception:
+                sess = None
+            if sess is not None and getattr(sess, "vector_layers", None):
+                bounds = getattr(sess, "bounds", {}) or {}
+                return format_active_drawing_context(
+                    str(sess.window_id),
+                    str(getattr(sess, "title", "") or ""),
+                    list(sess.vector_layers),
+                    pinned=bool(bounds.get("pinned")),
+                    archived_seconds_ago=None,
+                    surface="image_window",
+                )
+        with self._lock:
+            self._prune_expired_locked()
+            arch = self._last_archived_draw_overlay
+            arch_ts = int(self._last_archived_draw_at_ms or self._last_archived_at_ms or 0)
+            if arch is not None and arch_ts > 0 and (arch.get("shapes") or []):
+                age_ms = int(time.time() * 1000) - arch_ts
+                if age_ms <= AUTO_RESTORE_WINDOW_MS:
+                    return format_active_drawing_context(
+                        str(arch.get("id") or "draw"),
+                        str(arch.get("title") or ""),
+                        list(arch.get("shapes") or []),
+                        pinned=False,
+                        archived_seconds_ago=max(0, int(age_ms // 1000)),
+                        surface="screen",
+                    )
+        return ""
+
     def _archive_draw_overlays_locked(self, overlays: list[dict[str, Any]]) -> None:
         for ov in reversed(overlays):
             if ov.get("kind") == "draw" and (ov.get("shapes") or []):
                 self._last_archived_draw_overlay = copy.deepcopy(ov)
-                self._last_archived_at_ms = int(time.time() * 1000)
+                now_ms = int(time.time() * 1000)
+                self._last_archived_at_ms = now_ms
+                self._last_archived_draw_at_ms = now_ms
                 return
 
     @property
@@ -1450,6 +1646,8 @@ class VisualOverlayManager:
             self._archive_draw_overlays_locked(expired_items)
         if removed_any:
             self._overlays = kept
+            if not any(ov.get("kind") == "draw" for ov in self._overlays):
+                self._clear_cached_clean_bg_locked()
         return removed_any
 
     def _snapshot_locked(self) -> list[dict[str, Any]]:
@@ -1518,6 +1716,8 @@ class VisualOverlayManager:
                 self._archive_draw_overlays_locked(expired_target)
             self._overlays = [ov for ov in self._overlays if ov["id"] != overlay_id]
             self._expires_mono.pop(overlay_id, None)
+            if not any(ov.get("kind") == "draw" for ov in self._overlays):
+                self._clear_cached_clean_bg_locked()
             pruned_others = self._prune_expired_locked()
             removed = (len(self._overlays) != before) or pruned_others
             snapshot = self._snapshot_locked()
@@ -1885,6 +2085,12 @@ class VisualOverlayManager:
             self._push_history_locked()
             target["shapes"] = updated_shapes
             tid = target["id"]
+            if not target.get("pinned") and float(target.get("duration_sec") or 0.0) > 0.0:
+                refreshed_dur = max(float(target.get("duration_sec") or DEFAULT_DRAW_DURATION_SEC), DEFAULT_DRAW_DURATION_SEC)
+                now_ms = int(time.time() * 1000)
+                target["duration_sec"] = round(refreshed_dur, 3)
+                target["expires_at_ms"] = int(now_ms + round(refreshed_dur * 1000))
+                self._arm_timer_locked(tid, refreshed_dur)
             snapshot = self._snapshot_locked()
             updated_entry = next((s for s in snapshot if s["id"] == tid), copy.deepcopy(target))
 
@@ -2050,6 +2256,8 @@ class VisualOverlayManager:
                 self._cancel_bg_refine_locked(None)
                 self._overlays.clear()
                 self._expires_mono.clear()
+            if not any(ov.get("kind") == "draw" for ov in self._overlays):
+                self._clear_cached_clean_bg_locked()
             snapshot = self._snapshot_locked()
 
         await self._broadcast(snapshot)
@@ -2104,6 +2312,8 @@ class VisualOverlayManager:
             self._redo_stack.clear()
             self._last_archived_draw_overlay = None
             self._last_archived_at_ms = 0
+            self._last_archived_draw_at_ms = 0
+            self._clear_cached_clean_bg_locked()
 
 
 def _build_routed_gemini_client(ctx: ToolContext, model: str, thinking_level: str) -> Any:
@@ -2347,7 +2557,12 @@ async def _capture_protected_screen_images(
     return gridded, raw_caps, None
 
 
-async def _capture_protected_screens(raw_monitor: str, purpose: str) -> tuple[list[tuple[str, bytes]], str | None]:
+async def _capture_protected_screens(
+    raw_monitor: str,
+    purpose: str,
+    *,
+    max_width: int = 1600,
+) -> tuple[list[tuple[str, bytes]], str | None]:
     """Captures monitor screenshots with Jarvis Privacy Shield protection."""
     active_title = await asyncio.to_thread(get_foreground_window_title)
     if is_window_privacy_protected(active_title):
@@ -2356,7 +2571,7 @@ async def _capture_protected_screens(raw_monitor: str, purpose: str) -> tuple[li
             f"{purpose} blocked by Jarvis Privacy Shield on sensitive window '{active_title}'.",
         )
 
-    captures = await asyncio.to_thread(capture_monitors_jpeg_sync, raw_monitor or "all", 1600)
+    captures = await asyncio.to_thread(capture_monitors_jpeg_sync, raw_monitor or "all", max_width)
     if not captures:
         if not await asyncio.to_thread(is_desktop_interactive):
             return (
@@ -2646,7 +2861,7 @@ def _build_marker_artist_prompt(user_prompt: str, default_brush: str, has_screen
         "- ALWAYS emit \"monitor_number\" and \"title\" FIRST before \"shapes\":[...] so streaming locks onto the right monitor before shape #1.\n"
         "- Use INTEGER 0..1000 coordinates ONLY (never decimals like 412.67; x: left->right, y: top->bottom).\n"
         "- OMIT default fields to keep output ultra-compact: never output smooth:true, opacity:1.0, rotation:0, shadow:false, closed:false, fill:false, dashed:false, arrow_head:'single', or delay_ms (computed client-side).\n"
-        "- Use 1 to 48 shapes total and up to 32 points per smooth freehand curve; give shapes descriptive semantic `id`s.\n"
+        "- Use 1 to 48 shapes total and up to 32 points per smooth freehand curve; give shapes descriptive semantic `id`s and a shared `group` tag on multi-part objects (e.g. `\"group\":\"top_hat\"` on crown, band, and brim).\n"
         "- Available brushes: 'marker', 'highlighter', 'pen', 'neon', 'pencil', 'airbrush', 'calligraphy'.\n"
         "- Optional non-default styling: opacity (0.05..0.95), rotation (deg), fill_gradient ([c1,c2]), shadow:true, arrow_head ('double'|'hollow'|'dot').\n"
         "- Allowed named colors: theme, amber, cyan, emerald, red, yellow, pink, white, black, navy, blue (or #RRGGBB hex).\n"
@@ -3074,6 +3289,7 @@ class DrawOnScreenTool(JarvisTool):
                 )
 
             inspect_screen = _coerce_bool(args.get("inspect_screen"), default=True)
+            active_title = ""
             if inspect_screen:
                 active_title = await asyncio.to_thread(get_foreground_window_title)
                 if is_window_privacy_protected(active_title):
@@ -3296,6 +3512,20 @@ class DrawOnScreenTool(JarvisTool):
                         "dismissed_mid_stream": True,
                         "active_count": len(manager.active_items()),
                     },
+                )
+
+            if raw_captures:
+                chosen_raw = raw_captures[0][1]
+                if monitor_index >= 1:
+                    for lbl_raw, img_raw in raw_captures:
+                        if _extract_monitor_index_from_label(lbl_raw) == monitor_index:
+                            chosen_raw = img_raw
+                            break
+                await asyncio.to_thread(
+                    manager.set_cached_clean_bg,
+                    chosen_raw,
+                    fg_window_title=active_title,
+                    monitor_index=monitor_index,
                 )
 
             if needs_verify:
@@ -4002,27 +4232,57 @@ def _parse_patches_payload(raw_patches: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _encode_composite_with_ticks_jpeg(img: Image.Image) -> bytes:
+def _encode_composite_with_ticks_jpeg(
+    img: Image.Image,
+    *,
+    max_width: int = CLEAN_BG_CACHE_MAX_WIDTH,
+    quality: int = CLEAN_BG_CACHE_JPEG_QUALITY,
+) -> bytes:
     comp = img.convert("RGB")
-    if comp.width > DRAW_CAPTURE_MAX_WIDTH:
-        ratio = DRAW_CAPTURE_MAX_WIDTH / float(comp.width)
-        comp = comp.resize((DRAW_CAPTURE_MAX_WIDTH, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
+    if comp.width > max_width:
+        ratio = max_width / float(comp.width)
+        comp = comp.resize((max_width, max(1, int(comp.height * ratio))), Image.Resampling.LANCZOS)
     ticked = overlay_calibration_grid_pil(comp, light_ticks_only=True)
-    return _encode_pil_jpeg_sync(ticked, quality=DRAW_CAPTURE_JPEG_QUALITY)
+    return _encode_pil_jpeg_sync(ticked, quality=quality)
+
+
+def active_drawing_prompt_summary(
+    visual_manager: VisualOverlayManager | None,
+    canvas_manager: Any | None = None,
+) -> str:
+    """Module-level helper returning the active/recent-archived drawing prompt summary, or "" when idle."""
+    if visual_manager is not None:
+        return visual_manager.active_drawing_prompt_summary(canvas_manager=canvas_manager)
+    if canvas_manager is not None:
+        try:
+            sess = canvas_manager.get_session(None)
+        except Exception:
+            sess = None
+        if sess is not None and getattr(sess, "vector_layers", None):
+            bounds = getattr(sess, "bounds", {}) or {}
+            return format_active_drawing_context(
+                str(sess.window_id),
+                str(getattr(sess, "title", "") or ""),
+                list(sess.vector_layers),
+                pinned=bool(bounds.get("pinned")),
+                archived_seconds_ago=None,
+                surface="image_window",
+            )
+    return ""
 
 
 class ModifyDrawingTool(JarvisTool):
-    """v6.1 Unified Post-Drawing Studio Editor for BOTH live screen drawings and floating Image Canvas windows."""
+    """v6.9 Unified High-Speed Post-Drawing Studio Editor for BOTH live screen drawings and floating Image Canvas windows."""
 
     spec = ToolSpec(
         name="modify_drawing",
         description=(
-            "Surgically edits, scales, batches, restores, or Vision-refines existing vector drawings on EITHER the live screen overlay "
+            "Surgically edits, scales, rigidly rotates, batches, restores, or Vision-refines existing vector drawings on EITHER the live screen overlay "
             "OR an open floating Image Canvas window without redrawing from scratch: "
-            "move/scale/restyle a specific `shape_id` OR the entire drawing (`shape_id='all'`), delete or add shapes, "
-            "apply multi-shape `batch` patches atomically, run Vision-guided post-drawing `refine` (composites the finished drawing "
-            "with live background + edge ticks and applies Gemini Vision's surgical multi-shape patch list in ONE undoable step), "
-            "`inspect` the finished drawing visually to check alignment/errors, `restore` the last dismissed/expired/closed drawing, "
+            "move/scale/rotate/restyle a specific `shape_id`, semantic `group`, `shape_ids` list, OR the entire drawing (`shape_id='all'`), delete or add shapes, "
+            "apply multi-shape `batch` patches atomically, run fast Vision-guided post-drawing `refine` (composites the finished drawing "
+            "onto the cached or live background + edge ticks and applies Gemini Vision's surgical multi-shape patch list in ONE undoable step), "
+            "`inspect` the finished drawing visually to check alignment/errors, `restore` (or auto-restore <5m archived drawings on edit), "
             "undo/redo, pin/unpin, list_shapes, or promote_to_window."
         ),
         risk_level=RiskLevel.SAFE,
@@ -4043,7 +4303,22 @@ class ModifyDrawingTool(JarvisTool):
             ToolParam(
                 "shape_id",
                 "string",
-                "Semantic shape ID (e.g. 'top_hat_brim', 'arrow_1') OR 'all' to move/scale/restyle/delete the entire drawing as a group.",
+                "Semantic shape ID, shared prefix (e.g. 'hat' matches hat_crown/hat_band/hat_brim), comma-separated IDs, OR 'all' to edit the entire drawing as a group.",
+            ),
+            ToolParam(
+                "shape_ids",
+                "string",
+                "Optional JSON array or comma-separated list of shape IDs to transform together rigidly as a group.",
+            ),
+            ToolParam(
+                "group",
+                "string",
+                "Optional semantic group tag (e.g. 'top_hat', 'mustache') to move/scale/rotate/restyle/delete all shapes in that group together.",
+            ),
+            ToolParam(
+                "angle_deg",
+                "number",
+                "Relative rotation delta in degrees for action='rotate' (+ clockwise, - counter-clockwise) around the shape/group centroid.",
             ),
             ToolParam(
                 "prompt",
@@ -4063,7 +4338,7 @@ class ModifyDrawingTool(JarvisTool):
             ToolParam(
                 "patches_json",
                 "string",
-                'JSON array of surgical patch objects applied atomically in ONE undoable step for action=\'batch\': [{"op":"move|scale|restyle|delete|add|replace_all", ...}].',
+                'JSON array of surgical patch objects applied atomically in ONE undoable step for action=\'batch\': [{"op":"move|scale|rotate|restyle|delete|add|replace_all", ...}].',
             ),
             ToolParam("dx", "number", "Relative horizontal delta in 0..1000 coordinates for action='move'."),
             ToolParam("dy", "number", "Relative vertical delta in 0..1000 coordinates for action='move'."),
@@ -4073,7 +4348,7 @@ class ModifyDrawingTool(JarvisTool):
             ToolParam("brush", "string", "New brush style for action='restyle'.", enum=list(VALID_BRUSHES)),
             ToolParam("stroke_width", "number", "New stroke width (1..64) for action='restyle'."),
             ToolParam("opacity", "number", "New opacity (0.05..1.0) for action='restyle'."),
-            ToolParam("rotation", "number", "New rotation in degrees for action='restyle'."),
+            ToolParam("rotation", "number", "Absolute rotation angle in degrees for action='rotate' or action='restyle'."),
             ToolParam("fill", "string", "Fill toggle ('true'/'false') or fill color for action='restyle'."),
             ToolParam("text", "string", "Updated text/label content for action='restyle'."),
             ToolParam("shapes_json", "string", "JSON array/object of new shape(s) to add when action='add'."),
@@ -4152,19 +4427,49 @@ class ModifyDrawingTool(JarvisTool):
         self,
         ov: dict[str, Any],
         purpose: str,
+        *,
+        vm: VisualOverlayManager | None = None,
+        prompt: str = "",
     ) -> tuple[bytes | None, str | None]:
         mon_idx = int(ov.get("monitor_index") or 0)
         mon_sel = str(mon_idx) if mon_idx >= 1 else "primary"
-        captures, cap_err = await _capture_protected_screens(mon_sel, purpose)
-        if cap_err or not captures:
-            return None, cap_err or "Could not capture screen for post-drawing inspection."
+        force_rescan = bool(prompt and _RESCAN_PROMPT_RE.search(prompt))
+        base_jpg: bytes | None = None
 
-        base_jpg = captures[0][1]
-        if mon_idx >= 1:
-            for lbl, jpg in captures:
-                if _extract_monitor_index_from_label(lbl) == mon_idx:
-                    base_jpg = jpg
-                    break
+        if vm is not None and not force_rescan:
+            fg_title = await asyncio.to_thread(get_foreground_window_title)
+            if is_window_privacy_protected(fg_title):
+                return None, f"{purpose} blocked by Jarvis Privacy Shield on sensitive window '{fg_title}'."
+            base_jpg = vm.get_cached_clean_bg(
+                fg_window_title=fg_title,
+                monitor_index=mon_idx,
+                ttl_ms=CLEAN_BG_CACHE_TTL_MS,
+            )
+
+        if base_jpg is None:
+            fg_title = await asyncio.to_thread(get_foreground_window_title)
+            captures, cap_err = await _capture_protected_screens(
+                mon_sel,
+                purpose,
+                max_width=CLEAN_BG_CACHE_MAX_WIDTH,
+            )
+            if cap_err or not captures:
+                return None, cap_err or "Could not capture screen for post-drawing inspection."
+
+            base_jpg = captures[0][1]
+            if mon_idx >= 1:
+                for lbl, jpg in captures:
+                    if _extract_monitor_index_from_label(lbl) == mon_idx:
+                        base_jpg = jpg
+                        break
+            if vm is not None and base_jpg:
+                await asyncio.to_thread(
+                    vm.set_cached_clean_bg,
+                    base_jpg,
+                    fg_window_title=fg_title,
+                    monitor_index=mon_idx,
+                )
+
         shapes = list(ov.get("shapes") or [])
         default_brush = str(ov.get("brush") or "marker")
 
@@ -4176,7 +4481,11 @@ class ModifyDrawingTool(JarvisTool):
             from .image_canvas import render_vector_layers_onto_image
 
             comp, _ = render_vector_layers_onto_image(base_img, shapes, default_brush=default_brush)
-            return _encode_composite_with_ticks_jpeg(comp)
+            return _encode_composite_with_ticks_jpeg(
+                comp,
+                max_width=CLEAN_BG_CACHE_MAX_WIDTH,
+                quality=CLEAN_BG_CACHE_JPEG_QUALITY,
+            )
 
         jpg_out = await asyncio.to_thread(_compose)
         if not jpg_out:
@@ -4193,29 +4502,50 @@ class ModifyDrawingTool(JarvisTool):
         surface_label: str,
         ctx: ToolContext,
         apply_fn: Callable[[list[dict[str, Any]]], Awaitable[tuple[dict[str, Any] | None, list[str], str | None]]],
+        vm: VisualOverlayManager | None = None,
+        overlay_id: str | None = None,
+        complexity: str = "auto",
     ) -> ToolResult:
         if not ctx.settings_store.current.gemini_api_key.strip():
             return ToolResult.fail("Gemini API key is required for Vision-guided modify_drawing(action='refine').")
 
-        route = route_model_for_task(
-            prompt,
-            ctx.settings_store.current,
-            task_kind="draw",
-        )
-        refine_thinking = "LOW" if ("neon" in route.model.lower() or "carbon" in route.model.lower()) else route.thinking_level
-        client = _build_routed_gemini_client(ctx, route.model, refine_thinking)
+        comp_norm = str(complexity or "auto").strip().lower()
+        is_complex_refine = comp_norm in ("complex", "frontier") or bool(_REFINE_COMPLEX_RE.search(prompt or ""))
+        if is_complex_refine:
+            route = route_model_for_task(
+                prompt,
+                ctx.settings_store.current,
+                task_kind="draw",
+                requested_complexity="frontier" if comp_norm == "frontier" else "complex",
+            )
+            refine_model = route.model
+            refine_thinking = "LOW"
+        else:
+            refine_model = FAST_VISION_MODEL
+            is_simple_tweak = bool(_REFINE_MINIMAL_TWEAK_RE.search(prompt or "")) and not bool(
+                _REFINE_REDESIGN_RE.search(prompt or "")
+            )
+            refine_thinking = "MINIMAL" if is_simple_tweak else "LOW"
+
+        client = _build_routed_gemini_client(ctx, refine_model, refine_thinking)
         vision_prompt = build_post_edit_refine_prompt(prompt, shapes, surface_label=surface_label)
+
+        if target == "screen" and vm is not None and overlay_id:
+            await vm.finish_streaming_overlay(overlay_id, streaming_status="refining")
         try:
             raw_resp = await _invoke_vision_artist(
                 client,
                 [(f"Current {surface_label.title()} Composite", composite_jpg)],
                 vision_prompt,
                 "You are J.A.R.V.I.S. Post-Drawing Vision Refinement Editor. Return strictly valid single-line JSON only.",
-                max_output_tokens=4096,
+                max_output_tokens=2048,
                 response_mime_type="application/json",
             )
         except Exception as exc:
-            return ToolResult.fail(f"Vision refinement failed ({route.model}): {exc}")
+            return ToolResult.fail(f"Vision refinement failed ({refine_model}): {exc}")
+        finally:
+            if target == "screen" and vm is not None and overlay_id:
+                await vm.finish_streaming_overlay(overlay_id, streaming_status="")
 
         parsed = _parse_json_object(raw_resp)
         vision_note = ""
@@ -4227,7 +4557,7 @@ class ModifyDrawingTool(JarvisTool):
 
         if not patches:
             return ToolResult.fail(
-                f"Vision refinement ({route.model}) returned no applicable shape patches for '{prompt[:80]}'."
+                f"Vision refinement ({refine_model}) returned no applicable shape patches for '{prompt[:80]}'."
             )
 
         updated_obj, applied, err = await apply_fn(patches)
@@ -4243,12 +4573,13 @@ class ModifyDrawingTool(JarvisTool):
         note_part = f" ({vision_note})" if vision_note else ""
         key_name = "canvas" if target == "image_window" else "overlay"
         return ToolResult.ok(
-            f"Refined {surface_label} via {route.model}: {', '.join(applied)}{note_part}. Shapes: {brief}.",
+            f"Refined {surface_label} via {refine_model}: {', '.join(applied)}{note_part}. Shapes: {brief}.",
             data={
                 "target": target,
                 key_name: updated_obj,
                 "applied": applied,
-                "model_used": route.model,
+                "model_used": refine_model,
+                "thinking_level": refine_thinking,
                 "summary": vision_note or None,
                 "shape_ids": [str(s.get("id") or "") for s in updated_shapes],
             },
@@ -4454,6 +4785,13 @@ class ModifyDrawingTool(JarvisTool):
         if vm is None:
             return ToolResult.fail("Visual overlay manager is not initialized.")
 
+        # Silently auto-restore a <5m archived screen drawing on edit actions!
+        auto_restored = False
+        if action in _AUTO_RESTORE_EDIT_ACTIONS:
+            ov_active, auto_restored = await vm.ensure_active_or_auto_restore(overlay_id)
+            if auto_restored and ov_active is not None and not overlay_id:
+                overlay_id = str(ov_active.get("id") or "") or None
+
         if action == "list_shapes":
             ov = vm.get_latest_draw_overlay(overlay_id)
             if ov is None:
@@ -4482,7 +4820,7 @@ class ModifyDrawingTool(JarvisTool):
                 return ToolResult.fail(err or "Could not update screen overlay pin state.")
             return ToolResult.ok(
                 f"{'Pinned' if action == 'pin' else 'Unpinned'} screen overlay '{entry['id']}' (duration_sec={entry['duration_sec']}).",
-                data={"target": "screen", "overlay": entry, "active_count": len(items)},
+                data={"target": "screen", "overlay": entry, "active_count": len(items), "auto_restored": auto_restored},
             )
 
         if action == "batch":
@@ -4495,7 +4833,7 @@ class ModifyDrawingTool(JarvisTool):
             brief = summarize_shapes_brief(entry.get("shapes") or [])
             return ToolResult.ok(
                 f"Applied batch edits to screen overlay '{entry['id']}': {', '.join(applied)}. Shapes: {brief}.",
-                data={"target": "screen", "overlay": entry, "applied": applied},
+                data={"target": "screen", "overlay": entry, "applied": applied, "auto_restored": auto_restored},
             )
 
         if action == "refine":
@@ -4507,11 +4845,16 @@ class ModifyDrawingTool(JarvisTool):
                 return ToolResult.fail(
                     "No active screen drawing overlay found to refine (call modify_drawing(action='restore') if it recently closed)."
                 )
-            comp_jpg, comp_err = await self._build_screen_composite_jpeg(ov, "Post-drawing visual refinement")
+            comp_jpg, comp_err = await self._build_screen_composite_jpeg(
+                ov,
+                "Post-drawing visual refinement",
+                vm=vm,
+                prompt=prompt_val,
+            )
             if comp_err or not comp_jpg:
                 return ToolResult.fail(comp_err or "Could not capture screen composite for refinement.")
             ov_id = ov["id"]
-            return await self._run_vision_refine(
+            res_ref = await self._run_vision_refine(
                 target="screen",
                 prompt=prompt_val,
                 shapes=copy.deepcopy(ov.get("shapes") or []),
@@ -4519,7 +4862,13 @@ class ModifyDrawingTool(JarvisTool):
                 surface_label="screen overlay",
                 ctx=ctx,
                 apply_fn=lambda patches: vm.modify_shapes(ov_id, patches),
+                vm=vm,
+                overlay_id=ov_id,
+                complexity=str(args.get("complexity") or "auto"),
             )
+            if res_ref.data is not None and auto_restored:
+                res_ref.data["auto_restored"] = True
+            return res_ref
 
         if action == "inspect":
             q_val = str(args.get("question") or args.get("prompt") or "").strip() or (
@@ -4530,7 +4879,12 @@ class ModifyDrawingTool(JarvisTool):
                 return ToolResult.fail(
                     "No active screen drawing overlay found to inspect (call modify_drawing(action='restore') if it recently closed)."
                 )
-            comp_jpg, comp_err = await self._build_screen_composite_jpeg(ov, "Post-drawing visual inspection")
+            comp_jpg, comp_err = await self._build_screen_composite_jpeg(
+                ov,
+                "Post-drawing visual inspection",
+                vm=vm,
+                prompt=q_val,
+            )
             if comp_err or not comp_jpg:
                 return ToolResult.fail(comp_err or "Could not capture screen composite for inspection.")
             return await self._run_vision_inspect(
@@ -4544,34 +4898,50 @@ class ModifyDrawingTool(JarvisTool):
 
         patch = self._build_patch_from_args(action, args)
         if patch is None:
-            return ToolResult.fail(f"Action '{action}' requires valid parameters (e.g. shape_id, scale_factor, or shapes_json).")
+            return ToolResult.fail(f"Action '{action}' requires valid parameters (e.g. shape_id, group, shape_ids, scale_factor, angle_deg, or shapes_json).")
         entry, applied, err = await vm.modify_shapes(overlay_id, [patch])
         if err or entry is None:
             return ToolResult.fail(err or "Could not modify screen drawing.")
         brief = summarize_shapes_brief(entry.get("shapes") or [])
         return ToolResult.ok(
             f"Modified screen overlay '{entry['id']}': {', '.join(applied)}. Shapes: {brief}.",
-            data={"target": "screen", "overlay": entry, "applied": applied},
+            data={"target": "screen", "overlay": entry, "applied": applied, "auto_restored": auto_restored},
         )
 
     @staticmethod
     def _build_patch_from_args(action: str, args: dict[str, Any]) -> dict[str, Any] | None:
         shape_id = str(args.get("shape_id") or "").strip()
+        shape_ids = args.get("shape_ids")
+        group = str(args.get("group") or "").strip()
+        has_selector = bool(shape_id or group or (shape_ids is not None and str(shape_ids).strip()))
+
+        def _attach_selectors(patch: dict[str, Any], *, default_all: bool = False) -> dict[str, Any]:
+            if shape_id:
+                patch["shape_id"] = shape_id
+            elif default_all and not group and not (shape_ids is not None and str(shape_ids).strip()):
+                patch["shape_id"] = "all"
+            if shape_ids is not None and str(shape_ids).strip():
+                patch["shape_ids"] = shape_ids
+            if group:
+                patch["group"] = group
+            return patch
+
         if action == "delete":
-            if not shape_id:
+            if not has_selector:
                 return None
-            return {"action": "delete", "shape_id": shape_id}
+            return _attach_selectors({"action": "delete"})
         if action == "move":
-            if not shape_id:
+            if not has_selector:
                 return None
-            return {
-                "action": "move",
-                "shape_id": shape_id,
-                "dx": _coerce_float(args.get("dx")),
-                "dy": _coerce_float(args.get("dy")),
-                "x": _coerce_float(args.get("x")),
-                "y": _coerce_float(args.get("y")),
-            }
+            return _attach_selectors(
+                {
+                    "action": "move",
+                    "dx": _coerce_float(args.get("dx")),
+                    "dy": _coerce_float(args.get("dy")),
+                    "x": _coerce_float(args.get("x")),
+                    "y": _coerce_float(args.get("y")),
+                }
+            )
         if action == "scale":
             sf = _coerce_float(
                 args.get("scale_factor")
@@ -4582,15 +4952,28 @@ class ModifyDrawingTool(JarvisTool):
             )
             if sf is None or sf <= 0.0:
                 return None
-            return {
-                "action": "scale",
-                "shape_id": shape_id or "all",
-                "scale_factor": sf,
-            }
-        if action == "restyle":
-            if not shape_id:
+            return _attach_selectors({"action": "scale", "scale_factor": sf}, default_all=True)
+        if action == "rotate":
+            ang = _coerce_float(
+                args.get("angle_deg")
+                if args.get("angle_deg") is not None
+                else args.get("degrees")
+                if args.get("degrees") is not None
+                else args.get("angle")
+            )
+            abs_rot = _coerce_float(args.get("rotation"))
+            if ang is None and abs_rot is None:
                 return None
-            patch: dict[str, Any] = {"action": "restyle", "shape_id": shape_id}
+            patch_r: dict[str, Any] = {"action": "rotate"}
+            if ang is not None:
+                patch_r["angle_deg"] = ang
+            if abs_rot is not None:
+                patch_r["rotation"] = abs_rot
+            return _attach_selectors(patch_r, default_all=True)
+        if action == "restyle":
+            if not has_selector:
+                return None
+            patch: dict[str, Any] = _attach_selectors({"action": "restyle"})
             for k in ("color", "brush", "stroke_width", "opacity", "rotation", "text", "label", "title", "arrow_head"):
                 if args.get(k) is not None:
                     patch[k] = args[k]

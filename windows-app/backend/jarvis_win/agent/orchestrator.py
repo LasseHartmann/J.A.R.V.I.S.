@@ -77,16 +77,22 @@ def filter_active_tool_specs(
     settings: JarvisWinSettings,
     *,
     phone_linked: bool = False,
+    has_recent_archived_drawing: bool = False,
 ) -> list[ToolSpec]:
     """
     Dynamically filters tool declarations exposed to the LLM so disconnected integrations
-    (unlinked phone, Google Workspace, Spotify) incur ZERO token overhead.
+    (unlinked phone, Google Workspace, Spotify) incur ZERO token overhead while keeping
+    drawing tools armed whenever a drawing is active or recently archived (<5 min).
     """
     google_connected = bool(settings.is_google_workspace_connected())
     spotify_connected = bool(settings.is_spotify_connected())
+    drawing_tools = {"draw_on_screen", "modify_drawing", "add_text_box", "dismiss_visual_overlay"}
     filtered: list[ToolSpec] = []
     for sp in all_specs:
         name = sp.name
+        if has_recent_archived_drawing and name in drawing_tools:
+            filtered.append(sp)
+            continue
         if not phone_linked and name.startswith("phone_"):
             continue
         if not google_connected and name.startswith("google_"):
@@ -225,10 +231,40 @@ class JarvisOrchestrator:
         self._end_conversation_requested: bool = False
         self._lock = asyncio.Lock()
         self._reminder_task: asyncio.Task | None = None
+        self.visual_manager: Any = None
         self.image_canvas_manager: Any = None
         self.web_app_manager: Any = None
         self.notes_manager: Any = None
         self.last_assistant_reply: str = ""
+
+    def _get_drawing_context_flags(self) -> tuple[bool, bool, str]:
+        """Returns `(has_active_drawing, has_recent_archived_drawing, active_drawing_prompt_summary)`."""
+        vm = self.visual_manager
+        cm = self.image_canvas_manager
+        has_active = False
+        has_recent_arch = False
+        if vm is not None:
+            try:
+                has_active = bool(vm.has_active_drawing())
+                has_recent_arch = bool(vm.has_recent_archived_drawing())
+            except Exception:
+                pass
+        if not has_active and cm is not None:
+            try:
+                sess = cm.get_session(None)
+                if sess is not None and getattr(sess, "vector_layers", None):
+                    has_active = True
+            except Exception:
+                pass
+        summary = ""
+        if has_active or has_recent_arch:
+            try:
+                from ..tools.visual_overlay import active_drawing_prompt_summary
+
+                summary = active_drawing_prompt_summary(vm, cm)
+            except Exception:
+                summary = ""
+        return has_active, has_recent_arch, summary
 
     def request_end_conversation(self) -> None:
         """Marks the current voice conversation to close cleanly after the spoken sign-off."""
@@ -1013,6 +1049,7 @@ class JarvisOrchestrator:
         if s.conversation_continuity_enabled and self._phone_hub:
             cross_device_ctx = self._phone_hub.get_recent_cross_device_context(max_age_sec=1800.0)
 
+        _has_active_draw, has_recent_arch_draw, active_draw_ctx = self._get_drawing_context_flags()
         live_prompt = build_system_prompt(
             s,
             self._telemetry_provider(),
@@ -1023,6 +1060,7 @@ class JarvisOrchestrator:
             mesh_devices=mesh_devices,
             cross_device_history=cross_device_ctx,
             for_live_audio=True,
+            active_drawing_context=active_draw_ctx,
         )
         remote_state = self.get_remote_session_state()
         if remote_state.get("active") and remote_state.get("target_device_id"):
@@ -1036,7 +1074,12 @@ class JarvisOrchestrator:
                 f"(in which case call mesh_remote_session(action='stop'))."
             )
         all_specs = self._registry.specs()
-        eligible_specs = filter_active_tool_specs(all_specs, s, phone_linked=phone_linked)
+        eligible_specs = filter_active_tool_specs(
+            all_specs,
+            s,
+            phone_linked=phone_linked,
+            has_recent_archived_drawing=has_recent_arch_draw,
+        )
         live_tools = select_live_tools(eligible_specs)
         tool_ctx = ToolContext(
             settings_store=self._settings_store,
@@ -1262,8 +1305,15 @@ class JarvisOrchestrator:
             or ";" in effective_text
             or len(effective_text.strip()) > 42
         )
+        has_active_draw, has_recent_arch_draw, active_draw_ctx = self._get_drawing_context_flags()
         if audio_wav is None and not matched_protocol and not skip_reflex_remote and user_text.strip():
-            reflex = match_local_reflex(user_text, user_title=s.user_title, language_mode=s.language_mode)
+            reflex = match_local_reflex(
+                user_text,
+                user_title=s.user_title,
+                language_mode=s.language_mode,
+                has_active_drawing=has_active_draw,
+                has_recent_archived_drawing=has_recent_arch_draw,
+            )
             if reflex is not None:
                 self._sound_fx.play(StarkCue.EXECUTE)
                 reply = await execute_local_reflex(reflex, self._registry, tool_ctx, user_title=s.user_title)
@@ -1419,9 +1469,15 @@ class JarvisOrchestrator:
             phone_linked=phone_linked,
             mesh_devices=mesh_devices,
             cross_device_history=cross_device_ctx,
+            active_drawing_context=active_draw_ctx,
         )
         all_specs = self._registry.specs()
-        tool_specs = filter_active_tool_specs(all_specs, s, phone_linked=phone_linked)
+        tool_specs = filter_active_tool_specs(
+            all_specs,
+            s,
+            phone_linked=phone_linked,
+            has_recent_archived_drawing=has_recent_arch_draw,
+        )
 
         final_reply = ""
         speech_session: SpeechStreamSession | None = None

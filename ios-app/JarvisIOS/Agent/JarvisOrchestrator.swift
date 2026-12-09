@@ -512,6 +512,7 @@ final class JarvisOrchestrator: ObservableObject {
             MeshListRemoteToolsTool(),
             MeshRemoteSessionTool(),
             MeshRenameDeviceTool(),
+            MeshSetPriorityDeviceTool(),
             MeshIntercomAnnounceTool(),
             MeshHandoffMediaTool(),
             PcBridgeActionTool()
@@ -1194,6 +1195,16 @@ final class JarvisOrchestrator: ObservableObject {
         var next = prev
         mutate(&next)
         next.maxAgentSteps = JarvisSettings.clampAgentSteps(next.maxAgentSteps)
+        if prev.deviceType != next.deviceType, !next.deviceId.isEmpty {
+            var pMap = JarvisSettings.normalizePriorityDevices(next.priorityDevices)
+            if pMap[prev.deviceType.rawValue] == next.deviceId {
+                pMap.removeValue(forKey: prev.deviceType.rawValue)
+                if pMap[next.deviceType.rawValue] == nil {
+                    pMap[next.deviceType.rawValue] = next.deviceId
+                }
+                next.priorityDevices = pMap
+            }
+        }
         settings = next
         keychain.saveSettings(next)
 
@@ -1227,6 +1238,7 @@ final class JarvisOrchestrator: ObservableObject {
             || prev.spotifyClientId != next.spotifyClientId
             || prev.spotifyAccountName != next.spotifyAccountName
             || prev.spotifyProductTier != next.spotifyProductTier
+            || prev.priorityDevices != next.priorityDevices
 
         let selfProfileChanged = prev.deviceName != next.deviceName
             || prev.deviceType != next.deviceType
@@ -2027,6 +2039,7 @@ final class JarvisOrchestrator: ObservableObject {
             ? pcLink.loadRecentCrossDeviceTurns(withinMinutes: 30.0)
             : []
 
+        let activeDrawingCtx = visualOverlayStore.activeDrawingContextSummary(canvasStore: imageCanvasStore)
         let livePrompt = JarvisPersona.buildSystemPrompt(
             settings: settings,
             deviceContext: devSnap.summary,
@@ -2039,7 +2052,8 @@ final class JarvisOrchestrator: ObservableObject {
             recentCrossDeviceTurns: crossDeviceContext,
             forLiveAudio: true,
             googleConnected: registry.isGoogleWorkspaceConnected,
-            spotifyConnected: registry.isSpotifyConnected
+            spotifyConnected: registry.isSpotifyConnected,
+            activeDrawingContext: activeDrawingCtx
         )
 
         let turnSettings = settings
@@ -2232,7 +2246,14 @@ final class JarvisOrchestrator: ObservableObject {
                 replyBox.get()
             },
             imageCanvasStore: imageCanvasStore,
-            webAppStore: webAppStore
+            webAppStore: webAppStore,
+            meshPriorityHandler: { [weak self] action, target, category in
+                let result = linkRef.handlePriorityCommand(action: action, targetDevice: target, category: category)
+                await MainActor.run { [weak self] in
+                    self?.refreshMeshDevices()
+                }
+                return result
+            }
         )
     }
 
@@ -2602,6 +2623,7 @@ final class JarvisOrchestrator: ObservableObject {
         let crossDeviceContext: [MeshConversationTurn] = (turnMessages.count <= 1 && settings.conversationContinuityEnabled)
             ? pcLink.loadRecentCrossDeviceTurns(withinMinutes: 30.0)
             : []
+        let activeDrawingCtx = visualOverlayStore.activeDrawingContextSummary(canvasStore: imageCanvasStore)
         let systemPrompt = JarvisPersona.buildSystemPrompt(
             settings: settings,
             deviceContext: devSnap.summary,
@@ -2613,7 +2635,8 @@ final class JarvisOrchestrator: ObservableObject {
             meshDevices: meshDevices,
             recentCrossDeviceTurns: crossDeviceContext,
             googleConnected: registry.isGoogleWorkspaceConnected,
-            spotifyConnected: registry.isSpotifyConnected
+            spotifyConnected: registry.isSpotifyConnected,
+            activeDrawingContext: activeDrawingCtx
         )
         let specs = registry.activeSpecs()
         let turnSettings = settings

@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from ..agent.persona import detect_spoken_language
-from ..config import DEVICE_TYPES
+from ..config import DEVICE_TYPES, normalize_priority_devices
+from ..link.phone_hub import _normalize_device_type_hint
 from .base import JarvisTool, RiskLevel, ToolContext, ToolParam, ToolResult, ToolSpec
 from .telemetry import get_foreground_window_title
 from .windows_vision import capture_monitors_jpeg_sync, is_window_privacy_protected
@@ -101,12 +102,20 @@ def get_active_browser_url_sync() -> str | None:
 # --- Unified N-Device Mesh Tools (v5.0.0) ---
 
 
+def _format_priority_fallback_note(meta: dict[str, Any], chosen_label: str) -> str:
+    fb_name = meta.get("fallback_from_priority_name")
+    if not fb_name:
+        return ""
+    cat = str(meta.get("priority_category") or "device")
+    return f" (Note: priority {cat} '{fb_name}' is offline; routed to '{chosen_label}')"
+
+
 class MeshListDevicesTool(JarvisTool):
     spec = ToolSpec(
         name="mesh_list_devices",
         description=(
             "Lists this device ([THIS DEVICE]) and all devices registered in the J.A.R.V.I.S. mesh, "
-            "including display name, device_type, platform, live online/offline status, battery, and capabilities."
+            "including display name, priority status ([PRIORITY <TYPE>]), device_type, platform, live online/offline status, battery, and capabilities."
         ),
         risk_level=RiskLevel.SAFE,
         params=[],
@@ -120,6 +129,11 @@ class MeshListDevicesTool(JarvisTool):
         lines: list[str] = []
         for dev in devices:
             tag = " [THIS DEVICE]" if dev.get("is_self") else ""
+            prio_tag = (
+                f" [PRIORITY {str(dev.get('priority_category') or dev.get('device_type') or 'DEVICE').upper()}]"
+                if dev.get("is_priority")
+                else ""
+            )
             status = "ONLINE" if dev.get("online") else "OFFLINE"
             batt = ""
             if dev.get("battery_pct") is not None:
@@ -127,7 +141,7 @@ class MeshListDevicesTool(JarvisTool):
                 batt = f" | Battery {dev['battery_pct']}%{chg}"
             caps = ", ".join(dev.get("capabilities") or []) or "general"
             lines.append(
-                f"{dev['display_name']}{tag} ({dev['device_type']}, {dev['platform']}, {status}{batt}, id={dev['device_id']}) — capabilities: {caps}"
+                f"{dev['display_name']}{tag}{prio_tag} ({dev['device_type']}, {dev['platform']}, {status}{batt}, id={dev['device_id']}) — capabilities: {caps}"
             )
         return ToolResult.ok("\n".join(lines) if lines else "No devices registered.", data={"devices": devices})
 
@@ -197,7 +211,7 @@ class MeshDeviceActionTool(JarvisTool):
                 {"target_device": target_str, "url": args.get("value") or "", "pause_local": True}, ctx
             )
 
-        targets = hub.resolve_target_devices(target_str)
+        targets, resolve_meta = hub.resolve_target_devices_with_meta(target_str)
         if not targets:
             return ToolResult.fail(f"No mesh device matched '{target_str}'. Use mesh_list_devices to view available devices.")
 
@@ -273,7 +287,18 @@ class MeshDeviceActionTool(JarvisTool):
                 last_data = data
             results.append(f"[{label}] {out}" if len(targets) > 1 else out)
 
-        return ToolResult(success=any_ok, output="\n".join(results), data=last_data)
+        out_text = "\n".join(results)
+        if any_ok and targets:
+            chosen_lbl = str(targets[0].get("display_name") or targets[0].get("device_id"))
+            note = _format_priority_fallback_note(resolve_meta, chosen_lbl)
+            if note and note not in out_text:
+                out_text += note
+        elif not any_ok and resolve_meta.get("offline_priority_name"):
+            cat = str(resolve_meta.get("priority_category") or "device")
+            off_name = str(resolve_meta["offline_priority_name"])
+            if off_name.lower() not in out_text.lower():
+                out_text = f"Priority {cat} '{off_name}' is currently offline. {out_text}".strip()
+        return ToolResult(success=any_ok, output=out_text, data=last_data)
 
 
 class MeshRenameDeviceTool(JarvisTool):
@@ -331,6 +356,114 @@ class MeshRenameDeviceTool(JarvisTool):
             f"Updated device '{updated['display_name']}' (type={updated['device_type']}, id={updated['device_id']}) and synced across mesh.",
             data={"device": updated},
         )
+
+
+class MeshSetPriorityDeviceTool(JarvisTool):
+    spec = ToolSpec(
+        name="mesh_set_priority_device",
+        description=(
+            "Sets, clears, or checks the Priority Device per category (phone, desktop, laptop, tablet, tv_hub, other) "
+            "across the entire J.A.R.V.I.S. mesh via encrypted global config sync, so category commands like "
+            "'ring my phone' or 'open Chrome on my PC' always target the chosen primary device deterministically."
+        ),
+        risk_level=RiskLevel.SAFE,
+        params=[
+            ToolParam(
+                "action",
+                "string",
+                "Action: 'set' (promote a device to priority), 'clear' (remove priority for a device/category), or 'status' (show current priority devices).",
+                required=True,
+                enum=["set", "clear", "status"],
+            ),
+            ToolParam(
+                "target_device",
+                "string",
+                "Target device name, device_id, 'self', or category (required for action='set'; optional for action='clear').",
+            ),
+            ToolParam(
+                "category",
+                "string",
+                "Optional device category override (defaults to the matched device's device_type).",
+                enum=list(DEVICE_TYPES),
+            ),
+        ],
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        hub = ctx.phone_hub
+        if hub is None:
+            return ToolResult.fail("Mesh hub is unavailable.")
+        act = str(args.get("action") or "status").strip().lower()
+        target_str = str(args.get("target_device") or "").strip()
+        raw_cat = str(args.get("category") or "").strip().lower() or None
+
+        if act == "status":
+            prio = normalize_priority_devices(ctx.settings_store.current.priority_devices)
+            if not prio:
+                return ToolResult.ok(
+                    "No priority mesh devices are configured yet.",
+                    data={"priority_devices": {}},
+                )
+            by_id = {d["device_id"]: d for d in hub.list_mesh_devices_with_status()}
+            lines: list[str] = []
+            for cat, did in prio.items():
+                dev = by_id.get(did)
+                if dev:
+                    st = "ONLINE" if dev.get("online") else "OFFLINE"
+                    lines.append(f"- Priority {cat}: {dev['display_name']} ({st}, id={did})")
+                else:
+                    lines.append(f"- Priority {cat}: {did}")
+            return ToolResult.ok("\n".join(lines), data={"priority_devices": prio})
+
+        if act == "set":
+            if not target_str:
+                return ToolResult.fail("target_device is required when action='set'.")
+            targets = hub.resolve_target_devices(target_str)
+            if not targets:
+                return ToolResult.fail(
+                    f"No mesh device matched '{target_str}'. Use mesh_list_devices to inspect registered devices."
+                )
+            dev = targets[0]
+            try:
+                res = await hub.set_priority_device(dev["device_id"], category=raw_cat, enabled=True)
+            except ValueError as exc:
+                return ToolResult.fail(str(exc))
+            cat_label = str(res.get("category") or dev.get("device_type") or "device")
+            return ToolResult.ok(
+                f"Set '{dev['display_name']}' as Priority {cat_label} and synced across the mesh.",
+                data=res,
+            )
+
+        if act == "clear":
+            try:
+                if raw_cat:
+                    res = await hub.set_priority_device(None, category=raw_cat, enabled=False)
+                    return ToolResult.ok(f"Cleared Priority {raw_cat} across the mesh.", data=res)
+                if target_str:
+                    low_t = target_str.lower()
+                    if low_t in ("pc", "computer", "windows"):
+                        await hub.set_priority_device(None, category="desktop", enabled=False)
+                        res = await hub.set_priority_device(None, category="laptop", enabled=False)
+                        return ToolResult.ok("Cleared Priority PC (desktop/laptop) across the mesh.", data=res)
+                    norm_cat = _normalize_device_type_hint(low_t)
+                    if norm_cat:
+                        res = await hub.set_priority_device(None, category=norm_cat, enabled=False)
+                        return ToolResult.ok(f"Cleared Priority {norm_cat} across the mesh.", data=res)
+                    targets = hub.resolve_target_devices(target_str)
+                    if not targets:
+                        return ToolResult.fail(f"No mesh device matched '{target_str}'.")
+                    dev = targets[0]
+                    res = await hub.set_priority_device(dev["device_id"], category=None, enabled=False)
+                    return ToolResult.ok(
+                        f"Cleared priority status for '{dev['display_name']}' across the mesh.",
+                        data=res,
+                    )
+                res = await hub.set_priority_device(None, category=None, enabled=False)
+                return ToolResult.ok("Cleared all priority mesh devices across the mesh.", data=res)
+            except ValueError as exc:
+                return ToolResult.fail(str(exc))
+
+        return ToolResult.fail(f"Unsupported mesh_set_priority_device action '{act}'. Use 'set', 'clear', or 'status'.")
 
 
 class MeshIntercomAnnounceTool(JarvisTool):
@@ -406,7 +539,7 @@ class MeshHandoffMediaTool(JarvisTool):
         elif not url.startswith(("http://", "https://")):
             url = "https://" + url
 
-        targets = hub.resolve_target_devices(target_str)
+        targets, resolve_meta = hub.resolve_target_devices_with_meta(target_str)
         if not targets:
             return ToolResult.fail(f"No mesh device matched '{target_str}'.")
 
@@ -428,7 +561,10 @@ class MeshHandoffMediaTool(JarvisTool):
 
         prefix = "Paused local playback and handed off " if pause_local else "Handed off "
         if any_ok:
-            return ToolResult.ok(f"{prefix}{url}: " + " | ".join(results))
+            note = _format_priority_fallback_note(
+                resolve_meta, str(targets[0].get("display_name") or targets[0].get("device_id"))
+            )
+            return ToolResult.ok(f"{prefix}{url}: " + " | ".join(results) + note)
         return ToolResult.fail(" | ".join(results))
 
 
@@ -489,7 +625,7 @@ class MeshRemoteTool(JarvisTool):
                 return ToolResult.fail("arguments_json must be a JSON object.")
             parsed_args = decoded
 
-        targets = hub.resolve_target_devices(target_str)
+        targets, resolve_meta = hub.resolve_target_devices_with_meta(target_str)
         if not targets:
             return ToolResult.fail(f"No mesh device matched '{target_str}'. Use mesh_list_devices to view available devices.")
 
@@ -504,6 +640,10 @@ class MeshRemoteTool(JarvisTool):
             ok, out, data = await hub.execute_local_action("invoke_tool", payload)
         else:
             ok, out, data = await hub.relay_to_device(dev["device_id"], "invoke_tool", payload, timeout_sec=35.0)
+        if ok:
+            note = _format_priority_fallback_note(resolve_meta, str(dev.get("display_name") or dev["device_id"]))
+            if note and note not in out:
+                out += note
         return ToolResult(success=ok, output=out, data=data)
 
 
@@ -632,12 +772,13 @@ class PhoneGetStatusTool(JarvisTool):
             return ToolResult.fail("No smartphone is currently connected. Scan the QR code in Jarvis Settings to link.")
         target = str(args.get("target_device") or "").strip()
         if target:
-            matches = hub.resolve_target_devices(target)
+            matches, resolve_meta = hub.resolve_target_devices_with_meta(target)
             if matches:
                 d = matches[0]
                 status = "ONLINE" if d.get("online") else "OFFLINE"
                 batt = f" | Battery {d['battery_pct']}%" if d.get("battery_pct") is not None else ""
-                return ToolResult.ok(f"{d['display_name']} ({d['device_type']}, {d['platform']}) {status}{batt}", data=d)
+                note = _format_priority_fallback_note(resolve_meta, str(d.get("display_name") or d["device_id"]))
+                return ToolResult.ok(f"{d['display_name']} ({d['device_type']}, {d['platform']}) {status}{batt}{note}", data=d)
         return ToolResult.ok(hub.phone_status_summary(), data=hub.phone_status)
 
 
@@ -826,6 +967,7 @@ class PhoneBeamScreenshotTool(JarvisTool):
 
         mon = str(args.get("monitor") or "primary").strip().lower()
         target = str(args.get("target_device") or "").strip() or None
+        targets_fb, resolve_meta = hub.resolve_target_devices_with_meta(target)
         caps = await asyncio.to_thread(capture_monitors_jpeg_sync, mon, 1600)
         if not caps:
             return ToolResult.fail("Could not capture desktop screen.")
@@ -848,7 +990,9 @@ class PhoneBeamScreenshotTool(JarvisTool):
             if not ok:
                 return ToolResult.fail(msg)
             sent_names.append(fname)
-        return ToolResult.ok(f"Beamed desktop screenshot ({', '.join(sent_names)}) to your linked device.")
+        chosen_lbl = str(targets_fb[0].get("display_name") or targets_fb[0].get("device_id")) if targets_fb else "linked device"
+        note = _format_priority_fallback_note(resolve_meta, chosen_lbl)
+        return ToolResult.ok(f"Beamed desktop screenshot ({', '.join(sent_names)}) to your linked device.{note}")
 
 
 class PhoneBeamFileTool(JarvisTool):
@@ -913,6 +1057,7 @@ class PhoneCameraPeekTool(JarvisTool):
         q = str(args.get("question") or "Describe what the phone camera sees.").strip()
         lens = str(args.get("lens") or "back").strip().lower()
         target = str(args.get("target_device") or "").strip() or None
+        targets_fb, resolve_meta = hub.resolve_target_devices_with_meta(target)
         ok, msg, data = await hub.relay_to_device(target, "camera_peek", {"question": q, "lens": lens}, timeout_sec=30.0)
         if not ok:
             return ToolResult.fail(msg)
@@ -920,7 +1065,9 @@ class PhoneCameraPeekTool(JarvisTool):
         if jpg_b64 and ctx.settings_store.current.gemini_api_key.strip():
             jpg = base64.b64decode(jpg_b64)
             ans = await ctx.gemini_factory().analyze_image(jpg, f"Captured from linked device ({lens} camera). Question: {q}")
-            return ToolResult.ok(ans)
+            chosen_lbl = str(targets_fb[0].get("display_name") or targets_fb[0].get("device_id")) if targets_fb else "linked device"
+            note = _format_priority_fallback_note(resolve_meta, chosen_lbl)
+            return ToolResult.ok(ans + note)
         return ToolResult.ok(msg)
 
 
@@ -960,6 +1107,7 @@ def phone_relay_tools() -> list[JarvisTool]:
         MeshListRemoteToolsTool(),
         MeshRemoteSessionTool(),
         MeshRenameDeviceTool(),
+        MeshSetPriorityDeviceTool(),
         MeshIntercomAnnounceTool(),
         MeshHandoffMediaTool(),
         PhoneGetStatusTool(),

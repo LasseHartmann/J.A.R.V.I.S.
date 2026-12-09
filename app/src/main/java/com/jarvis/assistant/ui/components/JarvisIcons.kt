@@ -387,4 +387,40 @@ object JarvisIcons {
             }
         }
     }
+
+    val Star: ImageVector by lazy {
+        strokeIcon("Star") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 3.2f)
+                lineTo(14.7f, 8.7f)
+                lineTo(20.8f, 9.6f)
+                lineTo(16.4f, 13.9f)
+                lineTo(17.4f, 20f)
+                lineTo(12f, 17.1f)
+                lineTo(6.6f, 20f)
+                lineTo(7.6f, 13.9f)
+                lineTo(3.2f, 9.6f)
+                lineTo(9.3f, 8.7f)
+                close()
+            }
+        }
+    }
+
+    val StarFilled: ImageVector by lazy {
+        strokeIcon("StarFilled") {
+            path(fill = stroke, pathFillType = PathFillType.NonZero) {
+                moveTo(12f, 2.8f)
+                lineTo(14.9f, 8.6f)
+                lineTo(21.2f, 9.5f)
+                lineTo(16.6f, 14f)
+                lineTo(17.7f, 20.3f)
+                lineTo(12f, 17.3f)
+                lineTo(6.3f, 20.3f)
+                lineTo(7.4f, 14f)
+                lineTo(2.8f, 9.5f)
+                lineTo(9.1f, 8.6f)
+                close()
+            }
+        }
+    }
 }

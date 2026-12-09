@@ -31,6 +31,7 @@ enum class ToolDomain {
  */
 data class ActiveUiDomains(
     val hasVisualOverlay: Boolean = false,
+    val hasRecentArchivedDrawing: Boolean = false,
     val hasImageCanvas: Boolean = false,
     val hasWebAppWindow: Boolean = false,
     val hasNoteWindow: Boolean = false,
@@ -166,6 +167,7 @@ object ToolContextRouter {
             "mesh_list_remote_tools",
             "mesh_remote_session",
             "mesh_rename_device",
+            "mesh_set_priority_device",
             "mesh_intercom_announce",
             "mesh_handoff_media",
             "pc_bridge_action",
@@ -266,6 +268,7 @@ object ToolContextRouter {
             "pc", "computer", "laptop", "desktop", "windows", "ipad", "tablet", "mac", "mesh",
             "other device", "all devices", "intercom", "broadcast", "announce", "handoff", "hand off",
             "remote control", "control my", "switch back", "stop controlling", "devices", "paired",
+            "priority", "primary", "preferred", "default phone", "default pc", "haupt", "priorität", "prioritaet", "bevorzugt",
             "rechner", "gerät", "geraet", "geräte", "geraete", "durchsage", "fernsteuerung",
             "übergeben", "uebergeben", "auf meinem", "am pc"
         ),
@@ -323,8 +326,10 @@ object ToolContextRouter {
 
     private val followUpCues = listOf(
         "it", "that", "this", "undo", "redo", "bigger", "smaller", "move", "resize",
+        "tilt", "rotate", "recolor", "refine",
         "change", "edit", "delete", "remove", "close", "save", "pin", "unpin", "restore",
-        "es", "das", "dies", "größer", "groesser", "kleiner", "verschieb", "änder", "aender",
+        "es", "das", "dies", "größer", "groesser", "kleiner", "verschieb", "dreh", "färb", "faerb",
+        "änder", "aender",
         "lösch", "loesch", "schließ", "schliess", "speicher", "rückgängig", "rueckgaengig"
     )
 
@@ -356,7 +361,7 @@ object ToolContextRouter {
         val matched = LinkedHashSet<ToolDomain>()
 
         // 1. Active floating UI / remote-control continuity
-        if (uiState.hasVisualOverlay) matched.add(ToolDomain.DRAWING)
+        if (uiState.hasVisualOverlay || uiState.hasRecentArchivedDrawing) matched.add(ToolDomain.DRAWING)
         if (uiState.hasImageCanvas) matched.add(ToolDomain.IMAGE_CANVAS)
         if (uiState.hasWebAppWindow) matched.add(ToolDomain.WEB_APP)
         if (uiState.hasNoteWindow) matched.add(ToolDomain.SMART_NOTES)

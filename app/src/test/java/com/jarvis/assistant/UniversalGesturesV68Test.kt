@@ -520,8 +520,8 @@ class UniversalGesturesV68Test {
 
         // Wiring & version 6.8.3 / build 52
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.8.3\""))
-        assertTrue(gradleSrc.contains("?: 52"))
+        assertTrue(gradleSrc.contains("\"6.9.0\""))
+        assertTrue(gradleSrc.contains("?: 53"))
 
         val regSrc = File("src/main/java/com/jarvis/assistant/tools/ToolRegistry.kt").readText()
         assertTrue(regSrc.contains("DragAndDropTool(settingsProvider, prepareScreenForPilot)"))

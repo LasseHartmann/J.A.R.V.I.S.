@@ -43,6 +43,7 @@ from ..config import (
     decode_mesh_secret,
     generate_mesh_id,
     generate_mesh_secret,
+    normalize_priority_devices,
     sanitize_device_name,
 )
 from .arbitration import WakeArbitrator, WakeClaim
@@ -246,6 +247,7 @@ def _normalize_device_type_hint(hint: str) -> str | None:
         "handy": "phone",
         "mobile": "phone",
         "cell": "phone",
+        "iphone": "phone",
         "ipad": "tablet",
         "tab": "tablet",
         "notebook": "laptop",
@@ -255,6 +257,108 @@ def _normalize_device_type_hint(hint: str) -> str | None:
         "hub": "tv_hub",
     }
     return aliases.get(low)
+
+
+_PLURAL_CATEGORY_MAP: dict[str, str] = {
+    "all phones": "phone",
+    "phones": "phone",
+    "every phone": "phone",
+    "all mobiles": "phone",
+    "mobiles": "phone",
+    "alle handys": "phone",
+    "handys": "phone",
+    "all smartphones": "phone",
+    "smartphones": "phone",
+    "all iphones": "phone",
+    "iphones": "phone",
+    "all tablets": "tablet",
+    "tablets": "tablet",
+    "every tablet": "tablet",
+    "all ipads": "tablet",
+    "ipads": "tablet",
+    "alle tablets": "tablet",
+    "all pcs": "pc",
+    "pcs": "pc",
+    "every pc": "pc",
+    "all computers": "pc",
+    "computers": "pc",
+    "all desktops": "desktop",
+    "desktops": "desktop",
+    "alle pcs": "pc",
+    "alle computer": "pc",
+    "all laptops": "laptop",
+    "laptops": "laptop",
+    "every laptop": "laptop",
+    "alle laptops": "laptop",
+    "all tvs": "tv_hub",
+    "tvs": "tv_hub",
+    "every tv": "tv_hub",
+    "all tv_hubs": "tv_hub",
+    "tv_hubs": "tv_hub",
+    "alle tvs": "tv_hub",
+}
+
+_SINGULAR_MODIFIER_PREFIXES: tuple[str, ...] = (
+    "my ",
+    "the ",
+    "mein ",
+    "meine ",
+    "meinen ",
+    "meinem ",
+    "priority ",
+    "primary ",
+    "default ",
+    "preferred ",
+    "haupt ",
+    "haupt-",
+)
+
+_SINGULAR_CATEGORY_TOKENS: frozenset[str] = frozenset(
+    {
+        "phone",
+        "mobile",
+        "handy",
+        "smartphone",
+        "cell",
+        "iphone",
+        "android",
+        "tablet",
+        "ipad",
+        "tab",
+        "pc",
+        "computer",
+        "windows",
+        "desktop",
+        "workstation",
+        "laptop",
+        "notebook",
+        "macbook",
+        "tv",
+        "tv_hub",
+        "hub",
+        "other",
+    }
+)
+
+
+def _strip_target_modifiers(low: str) -> str:
+    """Strips leading English/German possessives & priority modifiers cleanly for singular category matching."""
+    cur = low.strip()
+    changed = True
+    while changed and cur:
+        changed = False
+        for pref in _SINGULAR_MODIFIER_PREFIXES:
+            if cur.startswith(pref):
+                rest = cur[len(pref) :].strip()
+                if rest:
+                    cur = rest
+                    changed = True
+                    break
+    if cur.startswith("haupt") and len(cur) > 5:
+        tail = cur[5:].lstrip("-_ ")
+        if tail in _SINGULAR_CATEGORY_TOKENS:
+            return tail
+    return cur
 
 
 def compute_clipboard_sha256(text: str) -> str:
@@ -377,11 +481,23 @@ class PhoneLinkHub:
         return dict(self._phone_status)
 
     def _primary_ws(self) -> Any:
+        if not self._companions:
+            return None
+        prio = normalize_priority_devices(self._settings_store.current.priority_devices)
+        prio_phone_id = prio.get("phone")
+        if prio_phone_id:
+            ws = self._find_socket_by_device_id(prio_phone_id)
+            if ws is not None:
+                return ws
+        for cat in DEVICE_TYPES:
+            pid = prio.get(cat)
+            if pid and pid != prio_phone_id:
+                ws = self._find_socket_by_device_id(pid)
+                if ws is not None:
+                    return ws
         if self._active_ws is not None and self._active_ws in self._companions:
             return self._active_ws
-        if self._companions:
-            return next(reversed(self._companions))
-        return None
+        return next(reversed(self._companions))
 
     # --- Loop-Free Message Deduplication & Envelope Helpers ---
 
@@ -700,6 +816,7 @@ class PhoneLinkHub:
             or s.google_refresh_token.strip()
             or s.spotify_client_id.strip()
             or s.spotify_refresh_token.strip()
+            or bool(s.priority_devices)
             or s.mesh_global_config_updated_at_ms > 0
         )
         if not has_any_custom:
@@ -738,6 +855,7 @@ class PhoneLinkHub:
                 "pc_bridge_token": secrets.token_urlsafe(32),
                 "mesh_id": generate_mesh_id(),
                 "mesh_secret": generate_mesh_secret(),
+                "priority_devices": {},
             }
         )
         self.publish_self_device(bump_updated_at=True)
@@ -826,14 +944,30 @@ class PhoneLinkHub:
         return out
 
     def list_mesh_devices_with_status(self) -> list[dict[str, Any]]:
-        """Returns Self + all registered non-revoked mesh devices annotated with live online status."""
+        """Returns Self + all registered non-revoked mesh devices annotated with live online & priority status."""
         if self._sync.db.get_mesh_device(self.self_device_id) is None:
             self.publish_self_device(bump_updated_at=False)
 
         db_devices = self._sync.db.list_mesh_devices(include_revoked=False)
         live_by_id = self._connected_device_map()
+        prio_map = normalize_priority_devices(self._settings_store.current.priority_devices)
         seen_ids: set[str] = set()
         result: list[dict[str, Any]] = []
+
+        def _annotate_priority(item: dict[str, Any]) -> None:
+            did_local = str(item.get("device_id") or "").strip()
+            dtype_local = str(item.get("device_type") or "").strip().lower()
+            prio_cat: str | None = None
+            if did_local:
+                if dtype_local in prio_map and prio_map[dtype_local] == did_local:
+                    prio_cat = dtype_local
+                else:
+                    for cat_k, pid_v in prio_map.items():
+                        if pid_v == did_local:
+                            prio_cat = cat_k
+                            break
+            item["is_priority"] = prio_cat is not None
+            item["priority_category"] = prio_cat
 
         for dev in db_devices:
             did = dev["device_id"]
@@ -852,6 +986,7 @@ class PhoneLinkHub:
                     item["network"] = live["network"]
                 if live.get("last_seen_ms"):
                     item["last_seen_ms"] = max(int(item.get("last_seen_ms") or 0), int(live["last_seen_ms"]))
+            _annotate_priority(item)
             result.append(item)
 
         # Include any connected legacy companion sockets that did not provide a formal v5 device_id
@@ -861,50 +996,124 @@ class PhoneLinkHub:
                 continue
             synth_id = did or f"legacy_peer_{idx}"
             seen_ids.add(synth_id)
-            result.append(
-                {
-                    "device_id": synth_id,
-                    "display_name": str(info.get("device_name") or "Companion"),
-                    "device_type": str(info.get("device_type") or "phone"),
-                    "platform": str(info.get("platform") or "android"),
-                    "capabilities": list(info.get("capabilities") or []),
-                    "lan_urls": [],
-                    "vpn_urls": [],
-                    "per_device_settings": {},
-                    "battery_pct": info.get("battery_pct"),
-                    "charging": info.get("charging"),
-                    "app_version": str(info.get("app_version") or ""),
-                    "last_seen_ms": int(info.get("last_seen_ms") or 0),
-                    "updated_at_ms": int(info.get("last_seen_ms") or 0),
-                    "revoked": 0,
-                    "is_self": False,
-                    "online": True,
-                }
-            )
+            synth_item: dict[str, Any] = {
+                "device_id": synth_id,
+                "display_name": str(info.get("device_name") or "Companion"),
+                "device_type": str(info.get("device_type") or "phone"),
+                "platform": str(info.get("platform") or "android"),
+                "capabilities": list(info.get("capabilities") or []),
+                "lan_urls": [],
+                "vpn_urls": [],
+                "per_device_settings": {},
+                "battery_pct": info.get("battery_pct"),
+                "charging": info.get("charging"),
+                "app_version": str(info.get("app_version") or ""),
+                "last_seen_ms": int(info.get("last_seen_ms") or 0),
+                "updated_at_ms": int(info.get("last_seen_ms") or 0),
+                "revoked": 0,
+                "is_self": False,
+                "online": True,
+            }
+            _annotate_priority(synth_item)
+            result.append(synth_item)
 
         result.sort(
             key=lambda d: (
                 0 if d.get("is_self") else 1,
                 0 if d.get("online") else 1,
+                0 if d.get("is_priority") else 1,
                 str(d.get("display_name") or "").lower(),
             )
         )
         return result
 
-    def resolve_target_devices(self, target: str | None) -> list[dict[str, Any]]:
+    def resolve_target_devices_with_meta(self, target: str | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """
-        Resolves a target string ('self', 'all', 'others', device_id, display_name substring,
-        device_type, or platform) into matching mesh device records.
+        Unified O(N) priority-aware target resolver returning `(matched_devices, meta)`.
+        `meta` carries `fallback_from_priority_name`, `offline_priority_name`, and `priority_category`.
         """
         devices = self.list_mesh_devices_with_status()
         self_list = [d for d in devices if d.get("is_self")]
         peers = [d for d in devices if not d.get("is_self")]
         online_peers = [d for d in peers if d.get("online")]
+        prio_map = normalize_priority_devices(self._settings_store.current.priority_devices)
+        self_type = str(self._settings_store.current.device_type or "desktop").strip().lower()
+        meta: dict[str, Any] = {
+            "fallback_from_priority_name": None,
+            "offline_priority_name": None,
+            "priority_category": None,
+        }
+
+        def _select_single_winner(
+            candidates: list[dict[str, Any]],
+            prio_categories: tuple[str, ...],
+        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            if not candidates:
+                return [], meta
+            offline_prio: dict[str, Any] | None = None
+            offline_prio_cat: str | None = None
+            for cat in prio_categories:
+                pid = prio_map.get(cat)
+                if not pid:
+                    continue
+                match = next((d for d in candidates if d["device_id"] == pid), None)
+                if match is not None:
+                    if match.get("online"):
+                        meta["priority_category"] = cat
+                        return [match], meta
+                    if offline_prio is None:
+                        offline_prio = match
+                        offline_prio_cat = cat
+
+            online_cands = [d for d in candidates if d.get("online")]
+            if online_cands:
+                prefer_non_self = self_type not in prio_categories
+                online_cands.sort(
+                    key=lambda d: (
+                        0 if (not prefer_non_self or not d.get("is_self")) else 1,
+                        -int(d.get("last_seen_ms") or 0),
+                        str(d.get("device_id") or ""),
+                    )
+                )
+                if offline_prio is not None:
+                    meta["fallback_from_priority_name"] = str(
+                        offline_prio.get("display_name") or offline_prio["device_id"]
+                    )
+                    meta["priority_category"] = offline_prio_cat or prio_categories[0]
+                return [online_cands[0]], meta
+
+            if offline_prio is not None:
+                meta["offline_priority_name"] = str(offline_prio.get("display_name") or offline_prio["device_id"])
+                meta["priority_category"] = offline_prio_cat or prio_categories[0]
+                return [offline_prio], meta
+
+            ordered = sorted(
+                candidates,
+                key=lambda d: (-int(d.get("last_seen_ms") or 0), str(d.get("device_id") or "")),
+            )
+            return [ordered[0]], meta
 
         raw = (target or "").strip()
         low = raw.lower()
+
+        # 5A) Blank default target (legacy phone_* tools): priority phone -> other online phone -> primary ws -> online peer -> offline priority phone
         if not low:
-            # Default backward-compatible behavior: primary connected peer
+            prio_phone_id = prio_map.get("phone")
+            prio_phone_dev = next((d for d in peers if d["device_id"] == prio_phone_id), None) if prio_phone_id else None
+            if prio_phone_dev is not None and prio_phone_dev.get("online"):
+                meta["priority_category"] = "phone"
+                return [prio_phone_dev], meta
+
+            online_phones = [d for d in online_peers if str(d.get("device_type") or "").lower() == "phone"]
+            if online_phones:
+                online_phones.sort(key=lambda d: (-int(d.get("last_seen_ms") or 0), str(d.get("device_id") or "")))
+                if prio_phone_dev is not None:
+                    meta["fallback_from_priority_name"] = str(
+                        prio_phone_dev.get("display_name") or prio_phone_dev["device_id"]
+                    )
+                    meta["priority_category"] = "phone"
+                return [online_phones[0]], meta
+
             primary = self._primary_ws()
             if primary is not None:
                 p_info = self._companions.get(primary, {})
@@ -912,61 +1121,260 @@ class PhoneLinkHub:
                 if p_id:
                     for d in peers:
                         if d["device_id"] == p_id:
-                            return [d]
+                            if prio_phone_dev is not None and d["device_id"] != prio_phone_id:
+                                meta["fallback_from_priority_name"] = str(
+                                    prio_phone_dev.get("display_name") or prio_phone_dev["device_id"]
+                                )
+                                meta["priority_category"] = "phone"
+                            return [d], meta
                 p_name = str(p_info.get("device_name") or "").strip().lower()
                 if p_name:
                     for d in online_peers:
-                        if d["display_name"].lower() == p_name:
-                            return [d]
-            return online_peers[:1] or peers[:1]
+                        if str(d.get("display_name") or "").lower() == p_name:
+                            if prio_phone_dev is not None and d["device_id"] != prio_phone_id:
+                                meta["fallback_from_priority_name"] = str(
+                                    prio_phone_dev.get("display_name") or prio_phone_dev["device_id"]
+                                )
+                                meta["priority_category"] = "phone"
+                            return [d], meta
 
+            if online_peers:
+                online_sorted = sorted(
+                    online_peers,
+                    key=lambda d: (
+                        0 if d.get("is_priority") else 1,
+                        -int(d.get("last_seen_ms") or 0),
+                        str(d.get("device_id") or ""),
+                    ),
+                )
+                if prio_phone_dev is not None:
+                    meta["fallback_from_priority_name"] = str(
+                        prio_phone_dev.get("display_name") or prio_phone_dev["device_id"]
+                    )
+                    meta["priority_category"] = "phone"
+                return [online_sorted[0]], meta
+
+            if prio_phone_dev is not None:
+                meta["offline_priority_name"] = str(prio_phone_dev.get("display_name") or prio_phone_dev["device_id"])
+                meta["priority_category"] = "phone"
+                return [prio_phone_dev], meta
+
+            return peers[:1], meta
+
+        # 1) Special keywords
         if low in ("self", "this", "this device", "here", "local", "me"):
-            return self_list
+            return self_list, meta
 
         if low in ("all", "everywhere", "*"):
-            # Include self + all online peers (or all registered if none online)
-            return self_list + (online_peers if online_peers else peers)
+            return self_list + (online_peers if online_peers else peers), meta
 
-        if low in ("others", "other", "remote", "all_others"):
-            return online_peers if online_peers else peers
+        if low in ("others", "other", "remote", "all_others", "other devices", "peers"):
+            return (online_peers if online_peers else peers), meta
 
-        # 1) Exact device_id match
+        # 2) Plural category broadcast selectors ("all phones", "phones", "alle handys", "all tablets", "all pcs", ...)
+        plural_cat = _PLURAL_CATEGORY_MAP.get(low)
+        if plural_cat is not None:
+            if plural_cat == "pc":
+                matches = [
+                    d
+                    for d in devices
+                    if str(d.get("device_type") or "").lower() in ("desktop", "laptop")
+                    or str(d.get("platform") or "").lower() == "windows"
+                ]
+            else:
+                matches = [d for d in devices if str(d.get("device_type") or "").lower() == plural_cat]
+            if matches:
+                online_m = [d for d in matches if d.get("online")]
+                return (online_m or matches), meta
+            return [], meta
+
+        # 3) Exact device_id match
         for d in devices:
-            if d["device_id"].lower() == low:
-                return [d]
+            if str(d.get("device_id") or "").lower() == low:
+                return [d], meta
 
-        # 2) Exact display_name match (case-insensitive)
+        # 4) Exact display_name match (case-insensitive; tie-break: online priority > online > offline priority)
         exact_name = [d for d in devices if str(d.get("display_name") or "").strip().lower() == low]
         if exact_name:
-            online_m = [d for d in exact_name if d.get("online")]
-            return online_m or exact_name
+            exact_name.sort(
+                key=lambda d: (
+                    0 if (d.get("online") and d.get("is_priority")) else 1,
+                    0 if d.get("online") else 1,
+                    0 if d.get("is_priority") else 1,
+                    -int(d.get("last_seen_ms") or 0),
+                    str(d.get("device_id") or ""),
+                )
+            )
+            return [exact_name[0]], meta
 
-        # 3) Device type match (including friendly aliases like 'ipad' -> 'tablet', 'pc' -> desktop/laptop)
-        if low in ("pc", "computer", "windows"):
+        # 5B) Singular category / platform selector (stripping leading possessives/modifiers)
+        stripped = _strip_target_modifiers(low)
+        if stripped != low:
+            # Also allow exact display_name match after stripping "my "/"the " (e.g. "my Pixel 9")
+            exact_stripped = [d for d in devices if str(d.get("display_name") or "").strip().lower() == stripped]
+            if exact_stripped:
+                exact_stripped.sort(
+                    key=lambda d: (
+                        0 if (d.get("online") and d.get("is_priority")) else 1,
+                        0 if d.get("online") else 1,
+                        0 if d.get("is_priority") else 1,
+                        -int(d.get("last_seen_ms") or 0),
+                        str(d.get("device_id") or ""),
+                    )
+                )
+                return [exact_stripped[0]], meta
+
+        if stripped in ("pc", "computer", "windows"):
             pc_matches = [
-                d for d in devices if d.get("device_type") in ("desktop", "laptop") or d.get("platform") == "windows"
+                d
+                for d in devices
+                if str(d.get("device_type") or "").lower() in ("desktop", "laptop")
+                or str(d.get("platform") or "").lower() == "windows"
             ]
             if pc_matches:
-                # Prefer non-self online if asking from another, or self if self is the only PC
-                return pc_matches[:1]
-        norm_type = _normalize_device_type_hint(low)
-        if norm_type:
-            type_matches = [d for d in devices if str(d.get("device_type") or "").lower() == norm_type]
-            if type_matches:
-                online_m = [d for d in type_matches if d.get("online")]
-                return online_m or type_matches
+                return _select_single_winner(pc_matches, ("desktop", "laptop"))
+        elif stripped == "iphone":
+            ios_phones = [
+                d
+                for d in devices
+                if str(d.get("device_type") or "").lower() == "phone"
+                and (
+                    str(d.get("platform") or "").lower() == "ios"
+                    or "iphone" in str(d.get("display_name") or "").lower()
+                )
+            ]
+            cands = ios_phones or [d for d in devices if str(d.get("device_type") or "").lower() == "phone"]
+            if cands:
+                return _select_single_winner(cands, ("phone",))
+        elif stripped == "android":
+            android_devs = [d for d in devices if str(d.get("platform") or "").lower() == "android"]
+            cands = android_devs or [d for d in devices if str(d.get("device_type") or "").lower() == "phone"]
+            if cands:
+                return _select_single_winner(cands, ("phone",))
+        elif stripped == "ipad":
+            ipad_devs = [
+                d
+                for d in devices
+                if str(d.get("device_type") or "").lower() == "tablet"
+                and (
+                    str(d.get("platform") or "").lower() in ("ios", "ipados", "ipad")
+                    or "ipad" in str(d.get("display_name") or "").lower()
+                )
+            ]
+            cands = ipad_devs or [d for d in devices if str(d.get("device_type") or "").lower() == "tablet"]
+            if cands:
+                return _select_single_winner(cands, ("tablet",))
+        else:
+            norm_type = _normalize_device_type_hint(stripped)
+            if norm_type:
+                type_matches = [d for d in devices if str(d.get("device_type") or "").lower() == norm_type]
+                if type_matches:
+                    return _select_single_winner(type_matches, (norm_type,))
 
-        # 4) Substring match on display_name or platform (preferring online peers)
+        # 6) Substring match on display_name or platform (sorted by online+priority > online > priority > shortest name)
+        sub_query = stripped if stripped else low
         sub_matches = [
             d
             for d in devices
-            if low in str(d.get("display_name") or "").lower() or low in str(d.get("platform") or "").lower()
+            if low in str(d.get("display_name") or "").lower()
+            or low in str(d.get("platform") or "").lower()
+            or (
+                sub_query != low
+                and (
+                    sub_query in str(d.get("display_name") or "").lower()
+                    or sub_query in str(d.get("platform") or "").lower()
+                )
+            )
         ]
         if sub_matches:
+            sub_matches.sort(
+                key=lambda d: (
+                    0 if (d.get("online") and d.get("is_priority")) else 1,
+                    0 if d.get("online") else 1,
+                    0 if d.get("is_priority") else 1,
+                    len(str(d.get("display_name") or "")),
+                    str(d.get("device_id") or ""),
+                )
+            )
             online_m = [d for d in sub_matches if d.get("online")]
-            return online_m or sub_matches
+            return (online_m or sub_matches), meta
 
-        return []
+        return [], meta
+
+    def resolve_target_devices(self, target: str | None) -> list[dict[str, Any]]:
+        """
+        Resolves a target string ('self', 'all', 'others', plural categories, device_id,
+        display_name, singular category/platform, or substring) into matching mesh device records.
+        """
+        resolved, _meta = self.resolve_target_devices_with_meta(target)
+        return resolved
+
+    async def set_priority_device(
+        self,
+        device_id: str | None,
+        category: str | None = None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Sets or clears the priority device for a category, syncs encrypted mesh_global_config, and notifies UI."""
+        s = self._settings_store.current
+        prio = normalize_priority_devices(s.priority_devices)
+        did = str(device_id or "").strip()
+        raw_cat = str(category or "").strip().lower()
+        norm_cat: str | None = None
+        if raw_cat:
+            if raw_cat in ("pc", "computer", "windows"):
+                norm_cat = None
+            else:
+                norm_cat = _normalize_device_type_hint(raw_cat)
+                if norm_cat is None:
+                    raise ValueError(
+                        f"Invalid priority category '{category}'. Must be one of {', '.join(DEVICE_TYPES)}."
+                    )
+
+        dev_record: dict[str, Any] | None = None
+        if did:
+            devices = self.list_mesh_devices_with_status()
+            dev_record = next((d for d in devices if d["device_id"] == did), None)
+            if dev_record is None and enabled:
+                raise ValueError(f"Mesh device '{did}' not found.")
+
+        if norm_cat is None and dev_record is not None:
+            dt = str(dev_record.get("device_type") or "").strip().lower()
+            norm_cat = dt if dt in DEVICE_TYPES else "other"
+        elif norm_cat is None and raw_cat in ("pc", "computer", "windows"):
+            norm_cat = "desktop"
+
+        if enabled:
+            if not did or dev_record is None:
+                raise ValueError("device_id is required when enabling a priority device.")
+            assert norm_cat is not None
+            prio[norm_cat] = did
+        else:
+            if norm_cat:
+                if not did or prio.get(norm_cat) == did:
+                    prio.pop(norm_cat, None)
+            elif did:
+                for cat_k in [k for k, v in prio.items() if v == did]:
+                    prio.pop(cat_k, None)
+            else:
+                prio.clear()
+
+        self._settings_store.update({"priority_devices": prio})
+        await self.publish_local_global_config(broadcast=True)
+        self._rebuild_phone_status()
+        devices_out = self.list_mesh_devices_with_status()
+        pub_settings = self._settings_store.current.public_dict()
+        await self._emit_ui({"type": "settings", "settings": pub_settings})
+        await self._emit_ui({"type": "phone_status", "status": self.phone_status})
+        await self._emit_ui({"type": "mesh_devices_updated", "devices": devices_out})
+        return {
+            "priority_devices": dict(self._settings_store.current.priority_devices),
+            "category": norm_cat,
+            "device_id": did or None,
+            "enabled": bool(enabled),
+            "devices": devices_out,
+            "settings": pub_settings,
+        }
 
     def mesh_roster_prompt_summary(self) -> tuple[str, str]:
         """Builds concise Self & Connected Mesh Devices summaries for LLM persona injection."""
@@ -974,8 +1382,13 @@ class PhoneLinkHub:
         s = self._settings_store.current
         self_dev = next((d for d in devices if d.get("is_self")), None)
         self_caps = (self_dev or {}).get("capabilities") or WINDOWS_CAPABILITIES
+        self_prio_tag = (
+            f" [PRIORITY {str(self_dev.get('priority_category') or s.device_type).upper()}]"
+            if (self_dev and self_dev.get("is_priority"))
+            else ""
+        )
         self_lines = [
-            f"- Name: {s.device_name} [THIS DEVICE]",
+            f"- Name: {s.device_name} [THIS DEVICE]{self_prio_tag}",
             f"- Type: {s.device_type} | Platform: windows | Device ID: {s.device_id} | Mesh ID: {s.mesh_id}",
             f"- Capabilities: {', '.join(self_caps)}",
         ]
@@ -987,13 +1400,18 @@ class PhoneLinkHub:
             p_lines: list[str] = []
             for d in peers:
                 status = "ONLINE" if d.get("online") else "OFFLINE"
+                prio_tag = (
+                    f" [PRIORITY {str(d.get('priority_category') or d.get('device_type') or 'DEVICE').upper()}]"
+                    if d.get("is_priority")
+                    else ""
+                )
                 batt = ""
                 if d.get("battery_pct") is not None:
                     chg = " charging" if d.get("charging") else ""
                     batt = f", battery {d['battery_pct']}%{chg}"
                 caps = ", ".join(d.get("capabilities") or []) or "general"
                 p_lines.append(
-                    f"- {d['display_name']} ({d['device_type']}, {d['platform']}, {status}{batt}, id={d['device_id']}) — capabilities: {caps}"
+                    f"- {d['display_name']}{prio_tag} ({d['device_type']}, {d['platform']}, {status}{batt}, id={d['device_id']}) — capabilities: {caps}"
                 )
             peers_block = "\n".join(p_lines)
         return "\n".join(self_lines), peers_block
@@ -1010,6 +1428,8 @@ class PhoneLinkHub:
         if device_type is not None and device_type.strip() and device_type.strip() not in DEVICE_TYPES:
             raise ValueError(f"Invalid device_type '{device_type}'. Must be one of {', '.join(DEVICE_TYPES)}.")
         clean_name = sanitize_device_name(display_name) if display_name is not None and display_name.strip() else None
+        prev_rec = self._sync.db.get_mesh_device(device_id)
+        old_type = str((prev_rec or {}).get("device_type") or "").strip().lower()
 
         updated = self._sync.db.update_mesh_device_profile(
             device_id=device_id,
@@ -1057,6 +1477,25 @@ class PhoneLinkHub:
                 task = self._outbound_tasks.pop(device_id, None)
                 if task and not task.done():
                     task.cancel()
+
+        # Maintain priority_devices consistency on revoke or device_type change
+        prio = normalize_priority_devices(self._settings_store.current.priority_devices)
+        prio_changed = False
+        if int(updated.get("revoked") or 0) == 1:
+            for cat_k in [k for k, v in prio.items() if v == device_id]:
+                prio.pop(cat_k, None)
+                prio_changed = True
+        else:
+            new_type = str(updated.get("device_type") or "").strip().lower()
+            if old_type and new_type and old_type != new_type and prio.get(old_type) == device_id:
+                prio.pop(old_type, None)
+                if new_type in DEVICE_TYPES and new_type not in prio:
+                    prio[new_type] = device_id
+                prio_changed = True
+        if prio_changed:
+            self._settings_store.update({"priority_devices": prio})
+            await self.publish_local_global_config(broadcast=False)
+            await self._emit_ui({"type": "settings", "settings": self._settings_store.current.public_dict()})
 
         self._rebuild_phone_status()
         await self._emit_ui({"type": "phone_status", "status": self.phone_status})
@@ -1494,6 +1933,7 @@ class PhoneLinkHub:
             "spotify_refresh_token": "spotify_refresh_token",
             "spotify_account_name": "spotify_account_name",
             "spotify_product_tier": "spotify_product_tier",
+            "priority_devices": "priority_devices",
             "device_name": "paired_phone_name",
         }
         cur_before = self._settings_store.current
@@ -1619,6 +2059,7 @@ class PhoneLinkHub:
             pc_payload["spotify_account_name"] = cur.spotify_account_name
         if cur.spotify_product_tier:
             pc_payload["spotify_product_tier"] = cur.spotify_product_tier
+        pc_payload["priority_devices"] = normalize_priority_devices(cur.priority_devices)
         pc_iv, pc_ct = encrypt_bootstrap_bundle(sess.ephemeral_key_bytes, pc_payload)
 
         # Clear single-use pairing key after successful bidirectional exchange
@@ -1740,8 +2181,12 @@ class PhoneLinkHub:
             if adopted.get("mesh_token"):
                 patch["pc_bridge_token"] = str(adopted["mesh_token"])
             for k in GLOBAL_CONFIG_KEYS:
-                val = adopted.get(k)
-                if val is not None and val != "":
+                if k not in adopted or adopted[k] is None:
+                    continue
+                val = adopted[k]
+                if k == "priority_devices":
+                    patch[k] = normalize_priority_devices(val)
+                elif val != "":
                     patch[k] = val
             if adopted.get("host_device_name"):
                 patch["paired_phone_name"] = str(adopted["host_device_name"])
@@ -2173,29 +2618,33 @@ class PhoneLinkHub:
         return ok, msg
 
     def _pick_relay_target(self, target_hint: str | None = None) -> tuple[Any, str | None]:
-        """Returns (socket_or_None, target_device_id_or_None)."""
+        """Returns (socket_or_None, target_device_id_or_None) using unified priority resolution."""
         hint = (target_hint or "").strip()
         if hint:
-            # Direct socket check by device_id or name first
             sock = self._find_socket_by_device_id(hint)
             if sock is not None:
                 return sock, str(self._companions[sock].get("device_id") or hint)
-            low = hint.lower()
-            norm_type = _normalize_device_type_hint(low)
-            for ws, info in reversed(list(self._companions.items())):
-                if low in str(info.get("device_name") or "").lower():
-                    return ws, str(info.get("device_id") or "") or None
-                if norm_type and str(info.get("device_type") or "").lower() == norm_type:
-                    return ws, str(info.get("device_id") or "") or None
-            # Check CRDT roster for a non-directly-connected peer reachable via multi-hop forwarding
-            resolved = self.resolve_target_devices(hint)
+            resolved, _meta = self.resolve_target_devices_with_meta(hint)
             for dev in resolved:
                 if not dev.get("is_self"):
-                    sock = self._find_socket_by_device_id(dev["device_id"])
+                    did = str(dev.get("device_id") or "").strip()
+                    sock = self._find_socket_by_device_id(did)
                     if sock is not None:
-                        return sock, dev["device_id"]
-                    return None, dev["device_id"]
+                        return sock, did
+                    if did.startswith("legacy_peer_"):
+                        dname = str(dev.get("display_name") or "").strip().lower()
+                        for ws, info in self._companions.items():
+                            if str(info.get("device_name") or "").strip().lower() == dname:
+                                return ws, str(info.get("device_id") or "") or None
+                    return None, did or None
             return None, None
+        resolved, _meta = self.resolve_target_devices_with_meta(None)
+        for dev in resolved:
+            if not dev.get("is_self"):
+                did = str(dev.get("device_id") or "").strip()
+                sock = self._find_socket_by_device_id(did)
+                if sock is not None:
+                    return sock, did
         primary = self._primary_ws()
         if primary is not None:
             return primary, str(self._companions[primary].get("device_id") or "") or None
@@ -2215,16 +2664,33 @@ class PhoneLinkHub:
         Executes locally if targeting Self; sends directly if connected; multi-hop forwards otherwise.
         For `run_directive`, uses a 95s idle timeout (reset on every inbound `relay_progress`) with a 180s hard cap.
         """
-        if target_device:
-            resolved = self.resolve_target_devices(target_device)
-            if len(resolved) == 1 and resolved[0].get("is_self"):
-                return await self.execute_local_action(action, payload)
+        resolved, resolve_meta = self.resolve_target_devices_with_meta(target_device)
+        if target_device and len(resolved) == 1 and resolved[0].get("is_self"):
+            ok_loc, out_loc, data_loc = await self.execute_local_action(action, payload)
+            fb_name = resolve_meta.get("fallback_from_priority_name")
+            if ok_loc and fb_name:
+                cat = resolve_meta.get("priority_category") or "device"
+                out_loc = f"{out_loc} (Note: priority {cat} '{fb_name}' is offline; routed to '{resolved[0]['display_name']}')"
+            return ok_loc, out_loc, data_loc
 
+        chosen_dev = next((d for d in resolved if not d.get("is_self")), None)
         target_ws, target_id = self._pick_relay_target(target_device)
         if target_ws is None and not (target_id and self._companions):
+            off_prio = resolve_meta.get("offline_priority_name")
+            if off_prio:
+                cat = resolve_meta.get("priority_category") or "device"
+                return False, f"Priority {cat} '{off_prio}' is currently offline.", None
             if target_device:
                 return False, f"Target mesh device '{target_device}' is offline or not connected.", None
             return False, "No companion device is connected.", None
+
+        def _append_fallback_note(res: tuple[bool, str, dict[str, Any] | None]) -> tuple[bool, str, dict[str, Any] | None]:
+            fb_name = resolve_meta.get("fallback_from_priority_name")
+            if fb_name and chosen_dev is not None and res[0]:
+                cat = resolve_meta.get("priority_category") or "device"
+                chosen_name = str(chosen_dev.get("display_name") or target_id or "peer")
+                return res[0], f"{res[1]} (Note: priority {cat} '{fb_name}' is offline; routed to '{chosen_name}')", res[2]
+            return res
 
         rid = f"rel_{uuid.uuid4().hex[:10]}"
         loop = asyncio.get_running_loop()
@@ -2259,7 +2725,7 @@ class PhoneLinkHub:
         try:
             while True:
                 if fut.done():
-                    return fut.result()
+                    return _append_fallback_note(fut.result())
                 now = time.monotonic()
                 last_act = self._pending_relay_activity.get(rid, started)
                 rem_idle = idle_timeout - (now - last_act)
@@ -2276,7 +2742,7 @@ class PhoneLinkHub:
                 slice_sec = min(wait_for, 0.25)
                 done, _ = await asyncio.wait({fut}, timeout=slice_sec)
                 if done:
-                    return fut.result()
+                    return _append_fallback_note(fut.result())
         finally:
             self._pending_relay_activity.pop(rid, None)
 
@@ -2340,22 +2806,30 @@ class PhoneLinkHub:
             self._rebuild_phone_status()
 
         # 2) Check if newer encrypted mesh_global_config arrived -> decrypt with mesh_secret & apply!
+        priority_changed = False
         if counts.get("global_config", 0) > 0:
             gc = self._sync.db.get_mesh_global_config()
             if gc and gc.get("iv") and gc.get("ciphertext"):
                 try:
                     plain = decrypt_global_config(self._settings_store.current.mesh_secret, gc["iv"], gc["ciphertext"])
                     cur = self._settings_store.current
+                    prev_prio = normalize_priority_devices(cur.priority_devices)
                     g_patch: dict[str, Any] = {"mesh_global_config_updated_at_ms": int(gc["updated_at_ms"])}
                     for k in GLOBAL_CONFIG_KEYS:
                         if k not in plain or plain[k] is None:
                             continue
                         val = plain[k]
+                        if k == "priority_devices":
+                            g_patch[k] = normalize_priority_devices(val)
+                            continue
                         # Protect non-empty local secrets from accidental blank wipe
                         if k in SECRET_FIELDS and val == "" and getattr(cur, k, ""):
                             continue
                         g_patch[k] = val
                     self._settings_store.update(g_patch)
+                    if "priority_devices" in g_patch and g_patch["priority_devices"] != prev_prio:
+                        priority_changed = True
+                        self._rebuild_phone_status()
                     settings_changed = True
                 except Exception as exc:
                     log.warning("Could not decrypt incoming mesh_global_config: %s", exc)
@@ -2364,7 +2838,7 @@ class PhoneLinkHub:
         if emit_ui:
             if settings_changed:
                 await self._emit_ui({"type": "settings", "settings": self._settings_store.current.public_dict()})
-            if counts.get("devices", 0) > 0:
+            if counts.get("devices", 0) > 0 or priority_changed:
                 await self._emit_ui({"type": "phone_status", "status": self.phone_status})
                 await self._emit_ui({"type": "mesh_devices_updated", "devices": self.list_mesh_devices_with_status()})
             if counts.get("reminders", 0) > 0:

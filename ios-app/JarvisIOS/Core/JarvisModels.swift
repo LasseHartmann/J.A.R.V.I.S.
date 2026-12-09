@@ -487,7 +487,7 @@ enum DeviceType: String, Codable, CaseIterable, Identifiable, Sendable {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "desktop", "pc", "workstation": return .desktop
         case "laptop", "notebook": return .laptop
-        case "phone", "iphone", "smartphone", "mobile": return .phone
+        case "phone", "iphone", "smartphone", "mobile", "handy": return .phone
         case "tablet", "ipad": return .tablet
         case "tv_hub", "tvhub", "tv": return .tvHub
         default: return DeviceType(rawValue: raw.lowercased()) ?? .other
@@ -642,7 +642,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
     var batteryPct: Int = -1
     var charging: Bool = false
     var online: Bool = false
-    var appVersion: String = "6.8.3"
+    var appVersion: String = "6.9.0"
     var lastSeenMs: Int64 = 0
     var updatedAtMs: Int64 = 0
     var revoked: Bool = false
@@ -677,7 +677,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct: Int = -1,
         charging: Bool = false,
         online: Bool = false,
-        appVersion: String = "6.8.3",
+        appVersion: String = "6.9.0",
         lastSeenMs: Int64 = 0,
         updatedAtMs: Int64 = 0,
         revoked: Bool = false
@@ -718,7 +718,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
         batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
         charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
-        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "6.8.3"
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "6.9.0"
         lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
         updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         if let b = try? c.decode(Bool.self, forKey: .revoked) {
@@ -799,7 +799,7 @@ struct MeshDeviceRecord: Codable, Identifiable, Equatable, Sendable {
             batteryPct: batt,
             charging: boolVal("charging"),
             online: boolVal("online"),
-            appVersion: (dict["app_version"] as? String) ?? "6.8.3",
+            appVersion: (dict["app_version"] as? String) ?? "6.9.0",
             lastSeenMs: int64Val("last_seen_ms"),
             updatedAtMs: int64Val("updated_at_ms"),
             revoked: boolVal("revoked")
@@ -992,6 +992,21 @@ struct JarvisSettings: Codable, Equatable, Sendable {
     var spotifyAccountName: String = ""
     var spotifyProductTier: String = ""
 
+    // Mesh Priority Devices per category (v6.9.0) — synced atomically in encrypted mesh_global_config
+    var priorityDevices: [String: String] = [:]
+
+    static func normalizePriorityDevices(_ raw: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (rawKey, rawVal) in raw {
+            let cleanKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanVal = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanKey.isEmpty, !cleanVal.isEmpty else { continue }
+            let canonicalKey = DeviceType.fromWire(cleanKey).rawValue
+            out[canonicalKey] = cleanVal
+        }
+        return out
+    }
+
     enum CodingKeys: String, CodingKey {
         case provider, geminiModel, thinkingLevel, autoEscalateStrongModel, strongModel
         case liveVoiceModeEnabled, liveVoiceModel
@@ -1004,6 +1019,7 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         case maxAgentSteps, costCurrency, notesAutoShowWindow, jarvisEnabled
         case googleClientId, googleAccountEmail, googleNotesDriveSyncEnabled, googleWorkspaceEnterpriseKeep
         case spotifyClientId, spotifyAccountName, spotifyProductTier
+        case priorityDevices
     }
 
     init() {}
@@ -1072,6 +1088,8 @@ struct JarvisSettings: Codable, Equatable, Sendable {
         spotifyClientId = try c.decodeIfPresent(String.self, forKey: .spotifyClientId) ?? ""
         spotifyAccountName = try c.decodeIfPresent(String.self, forKey: .spotifyAccountName) ?? ""
         spotifyProductTier = try c.decodeIfPresent(String.self, forKey: .spotifyProductTier) ?? ""
+        let decodedPriority = try c.decodeIfPresent([String: String].self, forKey: .priorityDevices) ?? [:]
+        priorityDevices = Self.normalizePriorityDevices(decodedPriority)
     }
 
     func resolveVoice(for language: SpokenLanguage) -> VoiceProfile {

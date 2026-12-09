@@ -211,6 +211,12 @@ class MeshDevicePingRequest(BaseModel):
     device_id: str
 
 
+class MeshPriorityRequest(BaseModel):
+    device_id: str | None = None
+    category: str | None = None
+    enabled: bool = True
+
+
 class MeshJoinRequest(BaseModel):
     uri: str
 
@@ -2233,7 +2239,26 @@ def create_app(
             "ok": True,
             "mesh_id": cur.mesh_id,
             "self_device_id": cur.device_id,
+            "priority_devices": dict(cur.priority_devices),
             "devices": runtime.phone_hub.list_mesh_devices_with_status(),
+        }
+
+    @app.post("/ui/mesh/priority")
+    async def ui_mesh_priority(body: MeshPriorityRequest, request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        try:
+            res = await runtime.phone_hub.set_priority_device(
+                device_id=body.device_id,
+                category=body.category,
+                enabled=body.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "ok": True,
+            "devices": res["devices"],
+            "priority_devices": res["priority_devices"],
+            "settings": res["settings"],
         }
 
     @app.post("/ui/mesh/device/update")

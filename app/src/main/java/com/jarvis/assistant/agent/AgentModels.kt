@@ -553,6 +553,7 @@ data class JarvisSettings(
     val hyperIslandReplaceOverlays: Boolean = true,
     val jarvisBallHomeScreenOnly: Boolean = true,
     val meshGlobalConfigUpdatedAtMs: Long = 0L,
+    val priorityDevices: Map<String, String> = emptyMap(),
     // Google Workspace (Free Personal + Optional Enterprise Keep) & Spotify Web API (v6.7.0)
     val googleClientId: String = "",
     val googleClientSecret: String = "",
@@ -572,6 +573,15 @@ data class JarvisSettings(
     fun effectiveMeshToken(): String = pcBridgeToken.trim().ifBlank { meshSecret.trim() }
 
     fun effectiveDeviceName(): String = deviceName.trim().ifBlank { "Android Device" }
+
+    fun priorityDeviceIdFor(deviceType: String): String? =
+        priorityDevices[MeshDeviceType.normalizeWire(deviceType)]?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun isPriorityDevice(deviceId: String, deviceType: String): Boolean {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty()) return false
+        return priorityDeviceIdFor(deviceType)?.equals(cleanId, ignoreCase = true) == true
+    }
 
     fun resolveVoiceForLanguage(lang: SpokenLanguage): JarvisVoiceProfile =
         if (lang == SpokenLanguage.GERMAN) voiceProfileDe else voiceProfileEn

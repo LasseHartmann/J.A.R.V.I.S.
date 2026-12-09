@@ -198,7 +198,8 @@ data class DrawShape(
     val innerRadiusRatio: Float = 0.45f,
     val bracketStyle: String = "curly",
     val bracketSide: String = "auto",
-    val icon: String = ""
+    val icon: String = "",
+    val group: String = ""
 )
 
 data class SvgPathCommand(
@@ -1150,6 +1151,7 @@ object VisualOverlayParser {
         val shadow = obj.optBoolean("shadow", false)
         val arrowHead = DrawingStudioHelper.normalizeArrowHead(firstStr("arrow_head", "arrowHead", "head_style"))
         val rawId = firstStr("id", "shape_id", "shapeId", "name")
+        val rawGroup = ShapeIdGenerator.sanitizeId(firstStr("group", "group_id", "groupId"))
         fun resolveId(txt: String = "", ttl: String = ""): String = ShapeIdGenerator.ensureSemanticId(
             rawId = rawId,
             type = canonicalType,
@@ -1187,7 +1189,7 @@ object VisualOverlayParser {
         fun norm(v: Double): Float = (v / geomScale).toFloat().coerceIn(0f, 1f)
         fun normSize(v: Double): Float = (abs(v) / geomScale).toFloat().coerceIn(0.005f, 1f)
 
-        return when (canonicalType) {
+        val parsedShape: DrawShape? = when (canonicalType) {
             "freehand" -> {
                 if (pts.size < 2 && target.isBlank() && fromTarget.isBlank() && toTarget.isBlank()) return null
                 DrawShape(
@@ -1724,6 +1726,7 @@ object VisualOverlayParser {
 
             else -> null
         }
+        return parsedShape?.let { if (rawGroup.isNotBlank()) it.copy(group = rawGroup) else it }
     }
 }
 
@@ -1759,7 +1762,13 @@ class JarvisVisualOverlayManager(
     private val bgRefineJobs = mutableMapOf<String, Job>()
 
     private var _lastArchivedDrawItem: VisualOverlayItem? = null
+    private var _lastArchivedDrawAtMs: Long = 0L
     val lastArchivedDrawItem: VisualOverlayItem? get() = synchronized(lock) { _lastArchivedDrawItem }
+    val lastArchivedDrawAtMs: Long get() = synchronized(lock) { _lastArchivedDrawAtMs }
+
+    private var cachedCleanScreenJpeg: ByteArray? = null
+    private var cachedCleanCapturedAtMs: Long = 0L
+    private var cachedCleanForegroundPkg: String = ""
 
     private val whiteboardPalette = listOf("amber", "red", "cyan", "emerald", "yellow", "pink", "white", "black")
     @Volatile
@@ -1868,6 +1877,168 @@ class JarvisVisualOverlayManager(
         val lastDraw = candidates.lastOrNull { it.kind == VisualOverlayKind.DRAW && it.shapes.isNotEmpty() }
         if (lastDraw != null) {
             _lastArchivedDrawItem = lastDraw
+            _lastArchivedDrawAtMs = clock()
+        }
+    }
+
+    /**
+     * Caches a single lightweight clean screen JPEG (768px @ 65%, ~45-80 KB) for instant
+     * flicker-free `modify_drawing(action="refine")` reuse within [CLEAN_SCREEN_CACHE_TTL_MS].
+     */
+    fun cacheCleanScreenJpeg(
+        jpeg: ByteArray?,
+        foregroundPkg: String = "",
+        capturedAtMs: Long = clock()
+    ) {
+        synchronized(lock) {
+            if (jpeg == null || jpeg.isEmpty()) {
+                cachedCleanScreenJpeg = null
+                cachedCleanCapturedAtMs = 0L
+                cachedCleanForegroundPkg = ""
+            } else {
+                cachedCleanScreenJpeg = jpeg
+                cachedCleanCapturedAtMs = capturedAtMs
+                cachedCleanForegroundPkg = normalizeAppForegroundPackage(foregroundPkg)
+            }
+        }
+    }
+
+    fun getCachedCleanScreenJpeg(
+        currentForegroundPkg: String = "",
+        nowMs: Long = clock()
+    ): ByteArray? = synchronized(lock) {
+        val jpeg = cachedCleanScreenJpeg ?: return@synchronized null
+        val ageMs = nowMs - cachedCleanCapturedAtMs
+        if (jpeg.isEmpty() || ageMs < 0L || ageMs > CLEAN_SCREEN_CACHE_TTL_MS) {
+            cachedCleanScreenJpeg = null
+            cachedCleanCapturedAtMs = 0L
+            cachedCleanForegroundPkg = ""
+            return@synchronized null
+        }
+        val cleanCur = normalizeAppForegroundPackage(currentForegroundPkg)
+        if (cachedCleanForegroundPkg.isNotEmpty() && cleanCur.isNotEmpty() && cachedCleanForegroundPkg != cleanCur) {
+            return@synchronized null
+        }
+        jpeg
+    }
+
+    private fun normalizeAppForegroundPackage(rawPkg: String): String {
+        val clean = rawPkg.trim()
+        if (clean.isEmpty()) return ""
+        val lower = clean.lowercase()
+        // Transient overlay, HyperIsland, IME, and SystemUI focus packages must not falsely
+        // invalidate the 45s clean-background cache while the underlying app hasn't changed.
+        if (lower == "com.jarvis.assistant" ||
+            lower == "com.android.systemui" ||
+            lower == "miui.systemui.plugin" ||
+            lower == "com.miui.systemui" ||
+            lower == "com.xiaomi.xmsf" ||
+            lower.contains("inputmethod") ||
+            lower.endsWith(".systemui")
+        ) {
+            return ""
+        }
+        return clean
+    }
+
+    fun clearCachedCleanScreenJpeg() {
+        synchronized(lock) {
+            cachedCleanScreenJpeg = null
+            cachedCleanCapturedAtMs = 0L
+            cachedCleanForegroundPkg = ""
+        }
+    }
+
+    fun hasRecentArchivedDrawing(nowMs: Long = clock()): Boolean = synchronized(lock) {
+        val hasActive = _activeOverlays.value.any { it.kind == VisualOverlayKind.DRAW && it.shapes.isNotEmpty() }
+        if (hasActive) return@synchronized false
+        val archived = _lastArchivedDrawItem ?: return@synchronized false
+        if (archived.shapes.isEmpty() || _lastArchivedDrawAtMs <= 0L) return@synchronized false
+        val ageMs = nowMs - _lastArchivedDrawAtMs
+        ageMs in 0L..AUTO_RESTORE_WINDOW_MS
+    }
+
+    /**
+     * Returns the active `DRAW` overlay if one exists, OR silently auto-restores a recently archived
+     * screen drawing (within [AUTO_RESTORE_WINDOW_MS] = 5 min) so edits never hit an expiry cliff.
+     * Returns Pair(overlayItem, wasAutoRestored).
+     */
+    fun ensureActiveOrAutoRestoreDrawing(overlayId: String? = null): Pair<VisualOverlayItem?, Boolean> {
+        val cleanId = overlayId?.trim().orEmpty()
+        val nowMs = clock()
+        synchronized(lock) {
+            val existing = _activeOverlays.value.lastOrNull { item ->
+                item.kind == VisualOverlayKind.DRAW &&
+                    item.shapes.isNotEmpty() &&
+                    (cleanId.isEmpty() || item.id == cleanId)
+            }
+            if (existing != null) {
+                return existing to false
+            }
+            val archived = _lastArchivedDrawItem?.takeIf { it.shapes.isNotEmpty() } ?: return null to false
+            if (cleanId.isNotEmpty() && archived.id != cleanId) return null to false
+            val ageMs = nowMs - _lastArchivedDrawAtMs
+            if (_lastArchivedDrawAtMs <= 0L || ageMs !in 0L..AUTO_RESTORE_WINDOW_MS) {
+                return null to false
+            }
+        }
+        val restored = restoreLastDrawing()
+        return restored to (restored != null)
+    }
+
+    fun setStatusHint(overlayId: String? = null, status: String): VisualOverlayItem? {
+        val cleanId = overlayId?.trim().orEmpty().ifBlank {
+            _activeOverlays.value.lastOrNull { it.kind == VisualOverlayKind.DRAW }?.id.orEmpty()
+        }
+        if (cleanId.isEmpty()) return null
+        return updateStreamingStatus(cleanId, status)
+    }
+
+    /**
+     * Compact active/recently-archived drawing context block for system prompt injection.
+     * Returns `""` when idle (0 idle tokens!).
+     */
+    fun buildActiveDrawingContextSummary(imageCanvasManager: ImageCanvasManager? = null): String {
+        val nowMs = clock()
+        val activeDraws = _activeOverlays.value.filter { it.kind == VisualOverlayKind.DRAW && it.shapes.isNotEmpty() }
+        if (activeDraws.isNotEmpty()) {
+            val latest = activeDraws.last()
+            val allShapes = activeDraws.flatMap { it.shapes }
+            return DrawingStudioHelper.formatActiveDrawingContext(
+                overlayId = latest.id,
+                title = latest.title,
+                shapes = allShapes,
+                pinned = activeDraws.any { it.pinned },
+                archivedSecondsAgo = null,
+                surface = "screen"
+            )
+        }
+        val canvasSnap = imageCanvasManager?.currentSnapshot()
+        if (canvasSnap != null) {
+            val canvasShapes = imageCanvasManager.listVectorShapes()
+            if (canvasShapes.isNotEmpty()) {
+                return DrawingStudioHelper.formatActiveDrawingContext(
+                    overlayId = canvasSnap.windowId,
+                    title = canvasSnap.title,
+                    shapes = canvasShapes.map { DrawingStudioHelper.normalizedShapeToDrawShape(it) },
+                    pinned = true,
+                    archivedSecondsAgo = null,
+                    surface = "image_window"
+                )
+            }
+        }
+        synchronized(lock) {
+            val archived = _lastArchivedDrawItem?.takeIf { it.shapes.isNotEmpty() } ?: return ""
+            val ageMs = nowMs - _lastArchivedDrawAtMs
+            if (_lastArchivedDrawAtMs <= 0L || ageMs !in 0L..AUTO_RESTORE_WINDOW_MS) return ""
+            return DrawingStudioHelper.formatActiveDrawingContext(
+                overlayId = archived.id,
+                title = archived.title,
+                shapes = archived.shapes,
+                pinned = archived.pinned,
+                archivedSecondsAgo = (ageMs / 1000L).coerceAtLeast(0L),
+                surface = "screen"
+            )
         }
     }
 
@@ -1929,6 +2100,7 @@ class JarvisVisualOverlayManager(
                 cancelBackgroundRefineLocked(dropped.id)
                 if (dropped.kind == VisualOverlayKind.DRAW && dropped.shapes.isNotEmpty()) {
                     _lastArchivedDrawItem = dropped
+                    _lastArchivedDrawAtMs = nowMs
                 }
             }
 
@@ -2007,6 +2179,7 @@ class JarvisVisualOverlayManager(
                 cancelBackgroundRefineLocked(dropped.id)
                 if (dropped.kind == VisualOverlayKind.DRAW && dropped.shapes.isNotEmpty()) {
                     _lastArchivedDrawItem = dropped
+                    _lastArchivedDrawAtMs = nowMs
                 }
             }
             _activeOverlays.value = baseList.toList()
@@ -2431,34 +2604,59 @@ class JarvisVisualOverlayManager(
             val mutable = before.toMutableList()
             var totalApplied = 0
             for (patch in patches) {
-                val applyToAllLayers = cleanId.isEmpty() && DrawingStudioHelper.isAllShapeTarget(patch.shapeId) && drawIndices.size > 1
+                val applyToAllLayers = cleanId.isEmpty() &&
+                    (DrawingStudioHelper.isAllShapeTarget(patch.shapeId) ||
+                        DrawingStudioHelper.isAllShapeTarget(patch.group) ||
+                        patch.shapeIds.any { DrawingStudioHelper.isAllShapeTarget(it) }) &&
+                    drawIndices.size > 1
                 if (applyToAllLayers) {
                     val allShapes = drawIndices.flatMap { mutable[it].shapes }
                     if (allShapes.isNotEmpty()) {
-                        val effectivePatch = if ((patch.action == "move" && (patch.x != null || patch.y != null)) || patch.action == "scale") {
+                        val effectivePatch = if ((patch.action == "move" && (patch.x != null || patch.y != null)) ||
+                            patch.action == "scale" || patch.action == "rotate"
+                        ) {
                             val combined = DrawingStudioHelper.computeCombinedDrawBounds01(allShapes)
                             val cx = (combined[0] + combined[2]) * 0.5f
                             val cy = (combined[1] + combined[3]) * 0.5f
-                            if (patch.action == "move") {
-                                patch.copy(
+                            when (patch.action) {
+                                "move" -> patch.copy(
                                     x = null,
                                     y = null,
                                     dx = if (patch.x != null) patch.x - cx else 0f,
                                     dy = if (patch.y != null) patch.y - cy else 0f
                                 )
-                            } else {
-                                // Scale each layer around the shared combined bounding-box center
-                                val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: 1f
-                                for (idx in drawIndices) {
-                                    val item = mutable[idx]
-                                    if (item.shapes.isEmpty()) continue
-                                    val scaled = item.shapes.map { DrawingStudioHelper.scaleDrawShape(it, factor, cx, cy) }
-                                    totalApplied += scaled.size
-                                    val nextExpires = if (item.pinned || item.durationSec <= 0f) 0L
-                                    else nowMs + (item.durationSec * 1000f).toLong().coerceAtLeast(1L)
-                                    mutable[idx] = item.copy(shapes = scaled, expiresAtMs = nextExpires)
+                                "scale" -> {
+                                    // Scale each layer around the shared combined bounding-box center
+                                    val factor = patch.scaleFactor?.coerceIn(0.1f, 5.0f) ?: 1f
+                                    for (idx in drawIndices) {
+                                        val item = mutable[idx]
+                                        if (item.shapes.isEmpty()) continue
+                                        val scaled = item.shapes.map { DrawingStudioHelper.scaleDrawShape(it, factor, cx, cy) }
+                                        totalApplied += scaled.size
+                                        val nextExpires = if (item.pinned || item.durationSec <= 0f) 0L
+                                        else nowMs + (item.durationSec * 1000f).toLong().coerceAtLeast(1L)
+                                        mutable[idx] = item.copy(shapes = scaled, expiresAtMs = nextExpires)
+                                    }
+                                    continue
                                 }
-                                continue
+                                else -> {
+                                    // Rotate each layer rigidly around the shared combined bounding-box center
+                                    val deltaDeg = patch.angleDeg
+                                        ?: patch.rotation?.let { absTarget -> absTarget - allShapes.first().rotation }
+                                        ?: 0f
+                                    if (abs(deltaDeg) >= 0.001f) {
+                                        for (idx in drawIndices) {
+                                            val item = mutable[idx]
+                                            if (item.shapes.isEmpty()) continue
+                                            val rotated = item.shapes.map { DrawingStudioHelper.rotateDrawShape(it, deltaDeg, cx, cy) }
+                                            totalApplied += rotated.size
+                                            val nextExpires = if (item.pinned || item.durationSec <= 0f) 0L
+                                            else nowMs + (item.durationSec * 1000f).toLong().coerceAtLeast(1L)
+                                            mutable[idx] = item.copy(shapes = rotated, expiresAtMs = nextExpires)
+                                        }
+                                    }
+                                    continue
+                                }
                             }
                         } else patch
 
@@ -2483,13 +2681,16 @@ class JarvisVisualOverlayManager(
                 val targetIdx = when {
                     cleanId.isNotEmpty() -> drawIndices.first()
                     patch.action == "add" -> drawIndices.last()
-                    patch.shapeId.isNotBlank() && !DrawingStudioHelper.isAllShapeTarget(patch.shapeId) -> drawIndices.lastOrNull { idx ->
-                        mutable[idx].shapes.any { s ->
-                            s.id.equals(patch.shapeId, ignoreCase = true) ||
-                                s.id.contains(patch.shapeId, ignoreCase = true) ||
-                                s.label.contains(patch.shapeId, ignoreCase = true)
-                        }
-                    } ?: drawIndices.last()
+                    patch.shapeId.isNotBlank() || patch.shapeIds.isNotEmpty() || !patch.group.isNullOrBlank() -> {
+                        drawIndices.lastOrNull { idx ->
+                            DrawingStudioHelper.findMatchingDrawIndices(
+                                list = mutable[idx].shapes,
+                                shapeId = patch.shapeId,
+                                shapeIds = patch.shapeIds,
+                                group = patch.group
+                            ).isNotEmpty()
+                        } ?: drawIndices.last()
+                    }
                     else -> drawIndices.last()
                 }
                 val item = mutable[targetIdx]
@@ -2616,6 +2817,9 @@ class JarvisVisualOverlayManager(
                 _activeOverlays.value = after
                 if (after.none { it.kind == VisualOverlayKind.DRAW }) {
                     _whiteboardMode.value = false
+                    cachedCleanScreenJpeg = null
+                    cachedCleanCapturedAtMs = 0L
+                    cachedCleanForegroundPkg = ""
                 }
             }
             return removed
@@ -2632,6 +2836,9 @@ class JarvisVisualOverlayManager(
             expiryJobs.clear()
             cancelBackgroundRefineLocked(null)
             _whiteboardMode.value = false
+            cachedCleanScreenJpeg = null
+            cachedCleanCapturedAtMs = 0L
+            cachedCleanForegroundPkg = ""
             if (count > 0) {
                 archiveDrawOverlayLocked(before)
                 if (before.any { it.kind == VisualOverlayKind.DRAW }) {
@@ -2658,6 +2865,9 @@ class JarvisVisualOverlayManager(
             }
             val removed = before.size - after.size
             _whiteboardMode.value = false
+            cachedCleanScreenJpeg = null
+            cachedCleanCapturedAtMs = 0L
+            cachedCleanForegroundPkg = ""
             if (removed > 0) {
                 archiveDrawOverlayLocked(removedItems)
                 pushUndoSnapshotLocked(before)
@@ -2702,6 +2912,11 @@ class JarvisVisualOverlayManager(
             if (removed > 0) {
                 archiveDrawOverlayLocked(expiredItems)
                 _activeOverlays.value = after
+                if (after.none { it.kind == VisualOverlayKind.DRAW }) {
+                    cachedCleanScreenJpeg = null
+                    cachedCleanCapturedAtMs = 0L
+                    cachedCleanForegroundPkg = ""
+                }
             }
             return removed
         }
@@ -3160,6 +3375,8 @@ class JarvisVisualOverlayManager(
         const val DEFAULT_DRAW_DURATION_SEC = 60f
         const val MIN_DURATION_SEC = 0f
         const val MAX_DURATION_SEC = 180f
+        const val AUTO_RESTORE_WINDOW_MS = 300_000L
+        const val CLEAN_SCREEN_CACHE_TTL_MS = 45_000L
     }
 }
 

@@ -1065,6 +1065,36 @@ export const HudView: React.FC = () => {
     showToast(res.message || (res.ok ? `Pinged ${name}.` : `Could not ping ${name}.`));
   };
 
+  const handleTogglePriorityDevice = async (dev: MeshDevice) => {
+    const currentlyPriority = Boolean(dev.is_priority);
+    const cat = (dev.priority_category || dev.device_type || "other").toString();
+    const res = await api<{
+      ok?: boolean;
+      detail?: string;
+      devices?: MeshDevice[];
+      priority_devices?: Record<string, string>;
+      settings?: JarvisSettings;
+    }>("/ui/mesh/priority", {
+      method: "POST",
+      body: JSON.stringify({
+        device_id: dev.device_id,
+        category: cat,
+        enabled: !currentlyPriority,
+      }),
+    });
+    if (res.ok) {
+      if (Array.isArray(res.devices)) setMeshDevices(res.devices);
+      if (res.settings) setSettings(res.settings);
+      showToast(
+        !currentlyPriority
+          ? `${dev.display_name} set as Priority ${formatDeviceTypeLabel(cat)} & synced.`
+          : `Cleared Priority status for ${dev.display_name}.`
+      );
+    } else {
+      showToast(res.detail || "Could not update priority device.");
+    }
+  };
+
   const handleJoinMeshSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const uri = joinUriDraft.trim();
@@ -1558,6 +1588,16 @@ export const HudView: React.FC = () => {
                         revoked: 0,
                         is_self: true,
                         online: true,
+                        is_priority: Boolean(
+                          settings.priority_devices &&
+                            Object.values(settings.priority_devices).includes(settings.device_id)
+                        ),
+                        priority_category:
+                          (settings.priority_devices &&
+                            Object.entries(settings.priority_devices).find(
+                              ([, pid]) => pid === settings.device_id
+                            )?.[0]) ||
+                          null,
                       }
                     : null);
                 const peerDevices = meshDevices.filter(
@@ -1608,6 +1648,11 @@ export const HudView: React.FC = () => {
                             <span className="mesh-dot online" />
                             {renderDeviceIcon(selfTypeDraft || selfDevice.device_type)}
                             <span className="mesh-chip accent">THIS DEVICE</span>
+                            {selfDevice.is_priority && (
+                              <span className="mesh-chip accent" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                <Star size={10} fill="currentColor" /> PRIORITY
+                              </span>
+                            )}
                             <span className="mesh-chip">Windows</span>
                             {selfDevice.battery_pct != null && (
                               <span className="mesh-chip">
@@ -1618,13 +1663,28 @@ export const HudView: React.FC = () => {
                               {selfDevice.device_id}
                             </span>
                           </div>
-                          <button
-                            className="btn"
-                            onClick={() => openDeviceEditDrawer(selfDevice)}
-                            style={{ padding: "6px 11px", fontSize: 12 }}
-                          >
-                            <Pencil size={13} /> {editingDeviceId === selfDevice.device_id ? "Close" : "Settings"}
-                          </button>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <button
+                              className={`btn ${selfDevice.is_priority ? "btn-primary" : ""}`}
+                              onClick={() => void handleTogglePriorityDevice(selfDevice)}
+                              title={
+                                selfDevice.is_priority
+                                  ? `Remove Priority ${formatDeviceTypeLabel(selfDevice.priority_category || selfDevice.device_type)}`
+                                  : `Set as Priority ${formatDeviceTypeLabel(selfTypeDraft || selfDevice.device_type)}`
+                              }
+                              style={{ padding: "6px 11px", fontSize: 12 }}
+                            >
+                              <Star size={13} fill={selfDevice.is_priority ? "currentColor" : "none"} />{" "}
+                              {selfDevice.is_priority ? "Priority" : "Set Priority"}
+                            </button>
+                            <button
+                              className="btn"
+                              onClick={() => openDeviceEditDrawer(selfDevice)}
+                              style={{ padding: "6px 11px", fontSize: 12 }}
+                            >
+                              <Pencil size={13} /> {editingDeviceId === selfDevice.device_id ? "Close" : "Settings"}
+                            </button>
+                          </div>
                         </div>
 
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -1767,6 +1827,11 @@ export const HudView: React.FC = () => {
                                 <div style={{ minWidth: 0 }}>
                                   <div style={{ fontSize: 13.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                     <span>{dev.display_name}</span>
+                                    {dev.is_priority && (
+                                      <span className="mesh-chip accent" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                        <Star size={10} fill="currentColor" /> PRIORITY
+                                      </span>
+                                    )}
                                     <span className="mesh-chip">{formatDeviceTypeLabel(dev.device_type)}</span>
                                     <span className="mesh-chip">{dev.platform}</span>
                                     {dev.battery_pct != null && (
@@ -1781,6 +1846,19 @@ export const HudView: React.FC = () => {
                                 </div>
                               </div>
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                <button
+                                  className={`btn ${dev.is_priority ? "btn-primary" : ""}`}
+                                  style={{ padding: "6px 10px", fontSize: 12 }}
+                                  title={
+                                    dev.is_priority
+                                      ? `Remove Priority ${formatDeviceTypeLabel(dev.priority_category || dev.device_type)}`
+                                      : `Set as Priority ${formatDeviceTypeLabel(dev.device_type)}`
+                                  }
+                                  onClick={() => void handleTogglePriorityDevice(dev)}
+                                >
+                                  <Star size={13} fill={dev.is_priority ? "currentColor" : "none"} />{" "}
+                                  {dev.is_priority ? "Priority" : "Set Priority"}
+                                </button>
                                 <button
                                   className="btn"
                                   style={{ padding: "6px 10px", fontSize: 12 }}

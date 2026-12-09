@@ -21,7 +21,8 @@ object JarvisPersona {
         activeDomains: Set<ToolDomain>? = null,
         compactForLive: Boolean = false,
         googleWorkspaceConnected: Boolean = false,
-        spotifyConnected: Boolean = false
+        spotifyConnected: Boolean = false,
+        activeDrawingContext: String = ""
     ): String {
         val nowStr = SimpleDateFormat("EEEE, yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
         val title = settings.userTitle.ifBlank { "Sir" }
@@ -123,8 +124,11 @@ object JarvisPersona {
                 appendLine(languageRule)
             }
             appendLine()
+            val selfPriorityTag = if (settings.isPriorityDevice(selfDeviceId, selfDeviceType)) {
+                " [PRIORITY ${selfDeviceType.uppercase()}]"
+            } else ""
             appendLine("## Current Device (Self)")
-            appendLine("- Name: $selfDeviceName")
+            appendLine("- Name: $selfDeviceName$selfPriorityTag")
             appendLine("- Type: $selfDeviceType")
             appendLine("- Platform: android")
             appendLine("- Device ID: $selfDeviceId")
@@ -141,6 +145,10 @@ object JarvisPersona {
             } else {
                 remotePeers.forEach { peer ->
                     val status = if (peer.online) "ONLINE" else "OFFLINE"
+                    val peerTypeWire = MeshDeviceType.normalizeWire(peer.deviceType)
+                    val peerPriorityTag = if (settings.isPriorityDevice(peer.deviceId, peerTypeWire)) {
+                        " [PRIORITY ${peerTypeWire.uppercase()}]"
+                    } else ""
                     val batt = if (peer.batteryPct in 0..100) {
                         val chg = if (peer.charging) ", charging" else ""
                         " | battery: ${peer.batteryPct}%$chg"
@@ -148,7 +156,7 @@ object JarvisPersona {
                     val caps = if (peer.capabilities.isNotEmpty()) {
                         " | capabilities: ${peer.capabilities.joinToString(", ")}"
                     } else ""
-                    appendLine("- ${peer.displayName} [${peer.deviceType} / ${peer.platform}] — $status (id: ${peer.deviceId}$batt$caps)")
+                    appendLine("- ${peer.displayName} [${peer.deviceType} / ${peer.platform}] — $status$peerPriorityTag (id: ${peer.deviceId}$batt$caps)")
                 }
             }
             if (activeRemoteTarget != null) {
@@ -156,6 +164,11 @@ object JarvisPersona {
                 appendLine("## Active Remote Control Mode")
                 appendLine("- You are currently controlling '${activeRemoteTarget.second}' (id: ${activeRemoteTarget.first}).")
                 appendLine("- Route ALL user commands directly to '${activeRemoteTarget.second}' using mesh_remote_tool(target_device='${activeRemoteTarget.first}', ...) or mesh_device_action(target_device='${activeRemoteTarget.first}', action='run_directive', value=...), UNLESS the user says 'stop controlling', 'switch back', 'exit remote', 'zurück zu diesem Gerät', or 'Fernsteuerung beenden' — in which case call mesh_remote_session(action='stop').")
+            }
+            if (activeDrawingContext.isNotBlank()) {
+                appendLine()
+                appendLine("## Active Drawing Surface")
+                appendLine(activeDrawingContext.trim())
             }
             appendLine()
             appendLine("## Operating Doctrine for Device Control")
@@ -166,7 +179,7 @@ object JarvisPersona {
                 appendLine("4. Smart Notes: Use take_note(mode='auto'|'append'|'adapt'|'create'|'replace', source='text'|'screen'|'camera'|'clipboard'|'last_reply') and manage_notes for structured notes/checklists/screen captures.")
                 if (hasMeshPeers) {
                     val pcAliasHint = if (pcLinked) " or pc_bridge_action" else ""
-                    appendLine("5. Mesh: Use mesh_list_devices, mesh_remote_tool (direct RPC), mesh_device_action(action='run_directive', value='<full goal>') for multi-step remote tasks, mesh_remote_session for continuous remote control, and mesh_intercom_announce$pcAliasHint. On CONFIRMATION_REQUIRED [confirm_id=...], ask $title and call confirm_action with '<id>:approve' or '<id>:deny'.")
+                    appendLine("5. Mesh: Use mesh_list_devices, mesh_set_priority_device (set/clear/status primary device per category), mesh_remote_tool (direct RPC), mesh_device_action(action='run_directive', value='<full goal>') for multi-step remote tasks, mesh_remote_session for continuous remote control, and mesh_intercom_announce$pcAliasHint. On CONFIRMATION_REQUIRED [confirm_id=...], ask $title and call confirm_action with '<id>:approve' or '<id>:deny'.")
                 }
                 if (googleWorkspaceConnected) {
                     appendLine("6. Google Workspace (Connected): Use google_gmail, google_calendar, google_drive (including action='sync_notes' for bidirectional 'J.A.R.V.I.S. Notes' sync), google_docs, google_sheets, google_slides, google_tasks, google_contacts, and google_keep (action='export_note' sends any note directly into the Google Keep app). When $title says 'put this into Google Docs', 'add this to my docs', or 'save what's on screen to a doc', NEVER look for or open the Google Docs app on screen — call google_docs(action='create'|'append', title=..., source='screen') directly (or read the screen via analyze_screen_vision and pass content=...). google_docs, google_sheets, google_slides, google_tasks, google_calendar, google_gmail, and spotify_library all accept natural title/name/query lookup without needing raw IDs first.")
@@ -218,7 +231,7 @@ object JarvisPersona {
                     } else ""
                     val meshPart = if (hasMeshPeers && hasMeshDomain) {
                         val pcAliasHint = if (pcLinked) " (legacy alias pc_bridge_action is also available for Windows PC actions)" else ""
-                        " Use mesh_list_devices to inspect all devices in the user's J.A.R.V.I.S. Mesh, mesh_intercom_announce(target_device, message) for spoken intercom broadcasts, mesh_handoff_media(target_device, url?) to move videos/pages across devices while pausing local playback, and mesh_rename_device to rename or reclassify any device$pcAliasHint. 3-Tier Cross-Device Routing Doctrine: " +
+                        " Use mesh_list_devices to inspect all devices in the user's J.A.R.V.I.S. Mesh, mesh_set_priority_device(action='set'|'clear'|'status', target_device?, category?) to manage primary/priority devices per category, mesh_intercom_announce(target_device, message) for spoken intercom broadcasts, mesh_handoff_media(target_device, url?) to move videos/pages across devices while pausing local playback, and mesh_rename_device to rename or reclassify any device$pcAliasHint. 3-Tier Cross-Device Routing Doctrine: " +
                             "(Tier 1 — Direct Remote Tool RPC) Use mesh_remote_tool(target_device, tool_name, arguments_json?) to invoke ANY specific tool on another device directly with zero extra LLM hop (call mesh_list_remote_tools(target_device, filter?) first if unsure of exact tool names or parameters). " +
                             "(Tier 2 — Autonomous Multi-Step Delegation) For ANY multi-step, screen-control, clicking, typing, searching, messaging, or complicated task on another device (e.g. 'open Chrome on my PC, search X, and click Y' or 'on my iPad create a reminder and open Z'), ALWAYS delegate the ENTIRE complete goal in ONE single mesh_device_action(target_device=<peer>, action='run_directive', value='<complete goal with all steps>') call — NEVER micro-manage a remote device step by step; the target device's own Gemini 4 pilot executes every step autonomously and returns the full result. " +
                             "(Tier 3 — Remote Control Mode) Use mesh_remote_session(action='start'|'stop'|'status', target_device=...) when the user wants to control another device continuously across multiple commands (auto-returns to this device after 10 min idle or on 'stop controlling' / 'switch back' / 'exit remote'). " +

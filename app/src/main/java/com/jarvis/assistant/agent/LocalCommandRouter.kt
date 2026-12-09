@@ -13,7 +13,11 @@ data class LocalCommandPlan(
 
 object LocalCommandRouter {
 
-    fun match(rawInput: String, languageOverride: SpokenLanguage? = null): LocalCommandPlan? {
+    fun match(
+        rawInput: String,
+        languageOverride: SpokenLanguage? = null,
+        uiState: ActiveUiDomains = ActiveUiDomains()
+    ): LocalCommandPlan? {
         val text = rawInput.trim()
         if (text.isBlank()) return null
         val lower = text.lowercase(Locale.ROOT)
@@ -30,6 +34,10 @@ object LocalCommandRouter {
 
         // Built-in offline protocols work in both English & German
         matchBuiltInProtocolOffline(lower, de)?.let { return it }
+
+        // Context-gated <5 ms deterministic drawing edit reflexes + additive-safe Vision refine (v6.9.0):
+        // Strictly active ONLY when a screen drawing, recently archived (<5m) drawing, or image canvas exists.
+        matchActiveDrawingEditReflex(text, lower, de, uiState)?.let { return it }
 
         // Instant 0-LLM-hop Screen-Draw Reflex (v6.8.2): routes unmistakable on-screen drawing/accessory
         // requests ("Give the car a top hat", "Sketch a mustache and monocle on him", "Circle the button")
@@ -545,6 +553,289 @@ object LocalCommandRouter {
                     if (de) "Hier sind deine Benachrichtigungen, $title:\n${res.output}"
                     else "Here is your notification feed, $title:\n${res.output}"
                 } else res.output
+            }
+        }
+
+        return null
+    }
+
+    private val NON_DRAWING_NOUN_REGEX = Regex(
+        "\\b(?:volume|lautstärke|lautstaerke|louder|quieter|lauter|leiser|brightness|helligkeit|" +
+            "font|schrift|schriftgröße|schriftgroesse|window|fenster|note|notes|notiz|notizen|" +
+            "pc|computer|rechner|phone|handy|tablet|ipad|laptop|desktop|music|musik|song|track|lied|" +
+            "alarm|wecker|timer|light|lights|licht|lichter|lamp|lampe|tv|fernseher|app|browser|" +
+            "email|e-mail|mail|whatsapp|spotify|calendar|kalender|flashlight|torch|taschenlampe|" +
+            "google\\s+keep|google\\s+docs|docs|sheets|slides|drive)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val DRAWING_COLOR_MAP = mapOf(
+        "red" to "red", "rot" to "red",
+        "blue" to "blue", "blau" to "blue",
+        "cyan" to "cyan", "türkis" to "cyan", "tuerkis" to "cyan", "frost" to "cyan",
+        "green" to "emerald", "emerald" to "emerald", "grün" to "emerald", "gruen" to "emerald",
+        "yellow" to "yellow", "gelb" to "yellow",
+        "gold" to "amber", "amber" to "amber", "orange" to "amber",
+        "white" to "white", "weiß" to "white", "weiss" to "white",
+        "black" to "black", "schwarz" to "black",
+        "purple" to "#A855F7", "violet" to "#A855F7", "lila" to "#A855F7", "violett" to "#A855F7",
+        "pink" to "pink", "magenta" to "pink", "rosa" to "pink"
+    )
+
+    private fun matchActiveDrawingEditReflex(
+        rawText: String,
+        lower: String,
+        de: Boolean,
+        uiState: ActiveUiDomains
+    ): LocalCommandPlan? {
+        val hasOverlayOrArchived = uiState.hasVisualOverlay || uiState.hasRecentArchivedDrawing
+        val hasAnyDrawing = hasOverlayOrArchived || uiState.hasImageCanvas
+        if (!hasAnyDrawing) return null
+        if (lower.length < 3 || lower.length > 180) return null
+        if (lower.contains("?") || isRemoteOrEcosystemCommand(lower)) return null
+
+        // Never intercept full clear/erase/dismiss/restore drawing commands (handled by dedicated rules)
+        if (lower in setOf(
+                "clear screen", "clear the screen", "clear drawing", "clear the drawing", "clear markings",
+                "clear overlay", "clear overlays", "erase drawing", "erase the drawing",
+                "dismiss overlay", "dismiss drawing", "remove drawing", "remove the drawing",
+                "delete drawing", "delete the drawing", "remove overlay",
+                "restore drawing", "restore the drawing", "bring back the drawing", "bring back my drawing",
+                "reopen drawing",
+                "bildschirm löschen", "bildschirm loeschen", "zeichnung löschen", "zeichnung loeschen",
+                "zeichnung entfernen", "overlay schließen", "overlay schliessen",
+                "overlay löschen", "overlay loeschen", "markierungen löschen", "markierungen loeschen",
+                "zeichnung wiederherstellen", "hol die zeichnung zurück", "hol die zeichnung zurueck",
+                "zeichnung zurückholen", "zeichnung zurueckholen"
+            )
+        ) {
+            return null
+        }
+
+        // Strict guardrail: never hijack non-drawing commands (volume, brightness, font, window, note, pc, phone, etc.)
+        if (NON_DRAWING_NOUN_REGEX.containsMatchIn(lower)) return null
+
+        val isMultiClause = lower.contains(" and ") || lower.contains(" then ") ||
+            lower.contains(" und ") || lower.contains(" dann ")
+
+        // 1. Instant Lifecycle reflexes (<5 ms, strictly when visual overlay is live)
+        if (uiState.hasVisualOverlay && !isMultiClause) {
+            if (lower in setOf(
+                    "undo", "undo that", "undo last", "rückgängig", "rueckgaengig",
+                    "mach das rückgängig", "mach das rueckgaengig"
+                )
+            ) {
+                return single("modify_drawing", JSONObject().put("action", "undo")) { res, title ->
+                    if (res.success) {
+                        if (de) "Rückgängig gemacht, $title." else "Undone, $title."
+                    } else res.output
+                }
+            }
+            if (lower in setOf("redo", "redo that", "wiederholen", "nochmal machen")) {
+                return single("modify_drawing", JSONObject().put("action", "redo")) { res, title ->
+                    if (res.success) {
+                        if (de) "Wiederhergestellt, $title." else "Redone, $title."
+                    } else res.output
+                }
+            }
+            if (lower in setOf(
+                    "pin it", "pin drawing", "pin the drawing", "keep it on screen", "keep it",
+                    "keep the drawing", "keep drawing on screen",
+                    "fixier es", "anpinnen", "zeichnung anpinnen", "lass es auf dem bildschirm"
+                )
+            ) {
+                return single("modify_drawing", JSONObject().put("action", "pin")) { res, title ->
+                    if (res.success) {
+                        if (de) "Zeichnung fixiert, $title." else "Drawing pinned on screen, $title."
+                    } else res.output
+                }
+            }
+            if (lower in setOf(
+                    "unpin it", "unpin drawing", "unpin the drawing", "unpin",
+                    "loslösen", "losloesen", "nicht mehr anpinnen"
+                )
+            ) {
+                return single("modify_drawing", JSONObject().put("action", "unpin")) { res, title ->
+                    if (res.success) {
+                        if (de) "Fixierung aufgehoben, $title." else "Drawing unpinned, $title."
+                    } else res.output
+                }
+            }
+        }
+
+        // 2. Instant Deterministic Whole-Drawing Transforms (<5 ms, 0 LLM calls)
+        if (!isMultiClause) {
+            val isSlight = Regex("\\b(?:a bit|a little|slightly|tiny bit|etwas|bisschen|ein bisschen|leicht)\\b").containsMatchIn(lower)
+            val isLarge = Regex("\\b(?:much|way|a lot|far|significantly|viel|deutlich|weit|stark)\\b").containsMatchIn(lower)
+
+            // 2a. Scale (EN + DE)
+            val scaleUpRegex = Regex(
+                "^(?:please\\s+|can you\\s+)?(?:(?:make|scale|enlarge|mach|mache|skaliere)\\s+(?:it|that|the drawing|drawing|es|das|die zeichnung)\\s+)?(?:(?:a bit|a little|slightly|much|way|a lot|etwas|ein bisschen|bisschen|viel|deutlich)\\s+)?(?:bigger|larger|up|größer|groesser)(?:\\s+please)?$"
+            )
+            val scaleDownRegex = Regex(
+                "^(?:please\\s+|can you\\s+)?(?:(?:make|scale|shrink|mach|mache|skaliere)\\s+(?:it|that|the drawing|drawing|es|das|die zeichnung)\\s+)?(?:(?:a bit|a little|slightly|much|way|a lot|etwas|ein bisschen|bisschen|viel|deutlich)\\s+)?(?:smaller|down|kleiner)(?:\\s+please)?$"
+            )
+            if (lower != "up" && lower != "down") {
+                if (scaleUpRegex.matches(lower) && (lower.contains("bigger") || lower.contains("larger") || lower.contains("größer") || lower.contains("groesser") || lower.contains("enlarge") || lower.contains("scale"))) {
+                    val factor = when {
+                        isSlight -> 1.15
+                        isLarge -> 1.45
+                        else -> 1.25
+                    }
+                    return single(
+                        "modify_drawing",
+                        JSONObject().put("action", "scale").put("shape_id", "all").put("scale_factor", factor)
+                    ) { res, title ->
+                        if (res.success) {
+                            if (de) "Vergrößert, $title." else "Scaled up, $title."
+                        } else res.output
+                    }
+                }
+                if (scaleDownRegex.matches(lower) && (lower.contains("smaller") || lower.contains("kleiner") || lower.contains("shrink") || lower.contains("scale"))) {
+                    val factor = when {
+                        isSlight -> 0.88
+                        isLarge -> 0.65
+                        else -> 0.8
+                    }
+                    return single(
+                        "modify_drawing",
+                        JSONObject().put("action", "scale").put("shape_id", "all").put("scale_factor", factor)
+                    ) { res, title ->
+                        if (res.success) {
+                            if (de) "Verkleinert, $title." else "Scaled down, $title."
+                        } else res.output
+                    }
+                }
+            }
+
+            // 2b. Move (EN + DE)
+            val moveRegex = Regex(
+                "^(?:please\\s+)?(?:(?:move|shift|nudge|verschieb(?:e)?|schieb(?:e)?)\\s+(?:it|that|the drawing|drawing|es|das|die zeichnung)\\s+)?(?:(?:a bit|a little|slightly|much|way|far|etwas|ein bisschen|bisschen|viel|weit|weiter)\\s+)?(?:(?:to the|nach)\\s+)?(up|down|left|right|higher|lower|oben|unten|links|rechts|höher|hoeher|tiefer)$"
+            )
+            val moveMatch = moveRegex.find(lower)
+            if (moveMatch != null) {
+                val dir = moveMatch.groupValues[1]
+                // Require either an explicit verb/modifier or unambiguous relative keyword (higher/lower/höher/tiefer/nach ...)
+                val hasVerbOrRel = lower.contains("move") || lower.contains("shift") || lower.contains("nudge") ||
+                    lower.contains("schieb") || lower.contains("nach ") || isSlight || isLarge ||
+                    dir in setOf("higher", "lower", "höher", "hoeher", "tiefer")
+                if (hasVerbOrRel) {
+                    val mag = when {
+                        isSlight -> 35
+                        isLarge -> 120
+                        else -> 70
+                    }
+                    val (dx, dy) = when (dir) {
+                        "up", "higher", "oben", "höher", "hoeher" -> 0 to -mag
+                        "down", "lower", "unten", "tiefer" -> 0 to mag
+                        "left", "links" -> -mag to 0
+                        else -> mag to 0
+                    }
+                    return single(
+                        "modify_drawing",
+                        JSONObject().put("action", "move").put("shape_id", "all").put("dx", dx).put("dy", dy)
+                    ) { res, title ->
+                        if (res.success) {
+                            if (de) "Verschoben, $title." else "Moved, $title."
+                        } else res.output
+                    }
+                }
+            }
+
+            // 2c. Rotate / Tilt (EN + DE)
+            val rotRegex = Regex(
+                "^(?:please\\s+)?(?:rotate|tilt|turn|dreh(?:e)?|kipp(?:e)?)(?:\\s+(?:it|that|the drawing|drawing|es|das|die zeichnung))?(?:\\s+(?:a bit|a little|slightly|more|etwas|ein bisschen|bisschen|leicht|mehr))?(?:\\s+(\\d{1,3})\\s*(?:deg|degree|degrees|grad))?(?:\\s+(?:to the|nach))?\\s+(left|right|clockwise|counterclockwise|counter-clockwise|links|rechts)(?:\\s+(?:by\\s+)?(\\d{1,3})\\s*(?:deg|degree|degrees|grad))?$"
+            )
+            val rotMatch = rotRegex.find(lower)
+            if (rotMatch != null) {
+                val dir = rotMatch.groupValues[2]
+                val explicitDeg = (rotMatch.groupValues[1].ifBlank { rotMatch.groupValues[3] }).toIntOrNull()
+                val baseDeg = explicitDeg?.coerceIn(1, 180) ?: when {
+                    isSlight -> 10
+                    isLarge -> 30
+                    else -> 15
+                }
+                val signedDeg = if (dir in setOf("left", "links", "counterclockwise", "counter-clockwise")) -baseDeg else baseDeg
+                return single(
+                    "modify_drawing",
+                    JSONObject().put("action", "rotate").put("shape_id", "all").put("angle_deg", signedDeg)
+                ) { res, title ->
+                    if (res.success) {
+                        if (de) "Gedreht, $title." else "Rotated, $title."
+                    } else res.output
+                }
+            }
+
+            // 2d. Restyle Color (EN + DE)
+            val colorNames = DRAWING_COLOR_MAP.keys.joinToString("|") { Regex.escape(it) }
+            val colorRegex = Regex(
+                "^(?:please\\s+)?(?:make|turn|color|colour|recolor|change|mach|mache|färb(?:e)?|faerb(?:e)?)\\s+(?:it|that|the drawing|drawing|es|das|die zeichnung)(?:\\s+(?:to|in|into|auf))?\\s+($colorNames)$"
+            )
+            val colorMatch = colorRegex.find(lower)
+            if (colorMatch != null) {
+                val rawColor = colorMatch.groupValues[1]
+                val mappedColor = DRAWING_COLOR_MAP[rawColor]
+                if (mappedColor != null) {
+                    return single(
+                        "modify_drawing",
+                        JSONObject().put("action", "restyle").put("shape_id", "all").put("color", mappedColor)
+                    ) { res, title ->
+                        if (res.success) {
+                            if (de) "Farbe geändert, $title." else "Updated color to $rawColor, $title."
+                        } else res.output
+                    }
+                }
+            }
+        }
+
+        // 3. Additive & Visual Refinement Reflex (when active or <5m archived screen drawing exists):
+        //    Routes straight to modify_drawing(action="refine", prompt=...) at t=0ms, PRESERVING existing shapes!
+        if (hasOverlayOrArchived) {
+            val refineNonDrawingExclusions = Regex(
+                "\\b(?:stop|pause|resume|play|reminder|reminders|erinnerung|erinnerungen|" +
+                    "notification|notifications|benachrichtigung|voice|stimme|language|sprache|" +
+                    "theme|setting|settings|einstellung|einstellungen|wifi|wi-fi|wlan|bluetooth|" +
+                    "dnd|silent|vibrate|mute|unmute|screenshot|battery|akku|time|uhrzeit|date|datum|" +
+                    "weather|wetter|contact|kontakt|message|nachricht|call|anruf|sms)\\b",
+                RegexOption.IGNORE_CASE
+            )
+            val additiveCue = Regex(
+                "^(?:please\\s+)?(?:(?:also|now)\\s+(?:add|give|draw|sketch|put|place)|add\\s+(?:a|an|some|the)?\\s*\\w+|" +
+                    "(?:mach(?:e)?|gib|zeichne|füge|fuege|setz(?:e)?)\\s+(?:ihm\\s+|ihr\\s+|es\\s+)?(?:noch|auch)\\b|" +
+                    "(?:und\\s+)?noch\\s+(?:ein|eine|einen)\\b)"
+            ).containsMatchIn(lower) ||
+                (Regex("\\b(?:too|as well|dazu|hinzu)\\b").containsMatchIn(lower) &&
+                    Regex("\\b(?:add|give|put|draw|sketch|mach|gib|zeichne|setz)\\b").containsMatchIn(lower))
+
+            val directVisualEditCue = !refineNonDrawingExclusions.containsMatchIn(lower) && (
+                Regex(
+                    "^(?:please\\s+)?(?:fix|adjust|tweak|refine|edit|improve|change|replace|remove|delete|move|shift|tilt|rotate|recolor|" +
+                        "korrigier(?:e)?|bearbeite|ändere|aendere|ersetze|entferne|verschieb(?:e)?|dreh(?:e)?|kipp(?:e)?)\\s+" +
+                        "(?:the|this|that|it|my|den|die|das|es|meine)\\b"
+                ).containsMatchIn(lower) ||
+                    Regex(
+                        "^(?:please\\s+)?(?:turn|mach(?:e)?)\\s+(?:the|this|that|it|den|die|das)\\s+[a-z0-9äöüß]+(?:\\s+[a-z0-9äöüß]+){0,3}\\s+(?:into|to|zu|in)\\b"
+                    ).containsMatchIn(lower) ||
+                    Regex(
+                        "^(?:please\\s+)?(?:make|mach(?:e)?)\\s+(?:the|den|die|das)\\s+[a-z0-9äöüß]+\\b"
+                    ).containsMatchIn(lower)
+                )
+
+            if (additiveCue || directVisualEditCue) {
+                val cleanPrompt = rawText.trim()
+                    .replace(Regex("^(?:hey jarvis|ok jarvis|okay jarvis|hallo jarvis|jarvis)[,!.?\\s]+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("\\bchop\\s+hat\\b", RegexOption.IGNORE_CASE), "top hat")
+                    .trim()
+                    .ifBlank { rawText.trim() }
+
+                return single(
+                    "modify_drawing",
+                    JSONObject().put("action", "refine").put("prompt", cleanPrompt)
+                ) { res, title ->
+                    if (res.success) {
+                        if (de) "Erledigt, $title." else "Done, $title."
+                    } else res.output
+                }
             }
         }
 

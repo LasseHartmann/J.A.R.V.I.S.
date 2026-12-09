@@ -339,6 +339,92 @@ object MeshCrypto {
         put("spotify_refresh_token", settings.spotifyRefreshToken)
         put("spotify_account_name", settings.spotifyAccountName)
         put("spotify_product_tier", settings.spotifyProductTier)
+        put("priority_devices", priorityDevicesToJson(settings.priorityDevices))
+    }
+
+    fun normalizePriorityDevices(raw: Map<String, String>): Map<String, String> {
+        if (raw.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in raw) {
+            val cleanKey = k.trim()
+            val cleanVal = v.trim()
+            if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) {
+                out[MeshDeviceType.normalizeWire(cleanKey)] = cleanVal
+            }
+        }
+        return out
+    }
+
+    fun priorityDevicesToJson(map: Map<String, String>): JSONObject {
+        val obj = JSONObject()
+        val normalized = normalizePriorityDevices(map)
+        for ((k, v) in normalized) {
+            obj.put(k, v)
+        }
+        return obj
+    }
+
+    fun parsePriorityDevicesJson(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val rawKey = keys.next().orEmpty().trim()
+            if (rawKey.isEmpty() || obj.isNull(rawKey)) continue
+            val rawVal = obj.optString(rawKey, "").trim()
+            if (rawVal.isEmpty()) continue
+            out[MeshDeviceType.normalizeWire(rawKey)] = rawVal
+        }
+        return out
+    }
+
+    fun parsePriorityDevicesJsonString(raw: String?): Map<String, String> {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return emptyMap()
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyMap()
+        return parsePriorityDevicesJson(obj)
+    }
+
+    /**
+     * Pure-Kotlin helper that cleans up priority device slots when a device is revoked or changes device_type.
+     * - If revoked == true: removes every category entry pointing to [deviceId].
+     * - If newDeviceType != null: if [deviceId] was priority for a different old category, removes it from the
+     *   old category and migrates it to [newDeviceType] when [newDeviceType] has no existing priority device.
+     */
+    fun prunePriorityDevicesForDevice(
+        current: Map<String, String>,
+        deviceId: String,
+        newDeviceType: String? = null,
+        revoked: Boolean = false
+    ): Map<String, String> {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty() || current.isEmpty()) return normalizePriorityDevices(current)
+        val out = LinkedHashMap(normalizePriorityDevices(current))
+        if (revoked) {
+            val it = out.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value.equals(cleanId, ignoreCase = true)) {
+                    it.remove()
+                }
+            }
+            return out
+        }
+        if (newDeviceType != null) {
+            val normNew = MeshDeviceType.normalizeWire(newDeviceType)
+            var wasPriorityInOtherCategory = false
+            val it = out.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.value.equals(cleanId, ignoreCase = true) && entry.key != normNew) {
+                    it.remove()
+                    wasPriorityInOtherCategory = true
+                }
+            }
+            if (wasPriorityInOtherCategory && !out.containsKey(normNew)) {
+                out[normNew] = cleanId
+            }
+        }
+        return out
     }
 
     fun applyGlobalConfigPlaintext(
@@ -436,6 +522,17 @@ object MeshCrypto {
         } else {
             current.googleWorkspaceEnterpriseKeep
         }
+        val priorityDevices = if (
+            plaintext.has("priority_devices") && !plaintext.isNull("priority_devices")
+        ) {
+            when (val rawPriority = plaintext.opt("priority_devices")) {
+                is JSONObject -> parsePriorityDevicesJson(rawPriority)
+                is String -> parsePriorityDevicesJsonString(rawPriority)
+                else -> current.priorityDevices
+            }
+        } else {
+            current.priorityDevices
+        }
 
         return current.copy(
             provider = provider,
@@ -466,6 +563,7 @@ object MeshCrypto {
             costCurrency = costCurrency,
             notesAutoShowWindow = notesAutoShowWindow,
             meshGlobalConfigUpdatedAtMs = maxOf(current.meshGlobalConfigUpdatedAtMs, updatedAtMs),
+            priorityDevices = priorityDevices,
             googleClientId = optKey("google_client_id", current.googleClientId),
             googleClientSecret = optKey("google_client_secret", current.googleClientSecret),
             googleRefreshToken = optKey("google_refresh_token", current.googleRefreshToken),
@@ -516,7 +614,8 @@ object MeshCrypto {
             prev.spotifyClientId != next.spotifyClientId ||
             prev.spotifyRefreshToken != next.spotifyRefreshToken ||
             prev.spotifyAccountName != next.spotifyAccountName ||
-            prev.spotifyProductTier != next.spotifyProductTier
+            prev.spotifyProductTier != next.spotifyProductTier ||
+            normalizePriorityDevices(prev.priorityDevices) != normalizePriorityDevices(next.priorityDevices)
 
     fun hasPerDeviceSettingsDifference(prev: JarvisSettings, next: JarvisSettings): Boolean =
         prev.deviceName != next.deviceName ||

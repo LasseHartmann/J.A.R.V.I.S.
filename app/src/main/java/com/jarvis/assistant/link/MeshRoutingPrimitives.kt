@@ -1,5 +1,6 @@
 package com.jarvis.assistant.link
 
+import com.jarvis.assistant.agent.MeshCrypto
 import com.jarvis.assistant.agent.MeshDeviceRecord
 import com.jarvis.assistant.agent.MeshDeviceType
 import com.jarvis.assistant.services.ScreenTreeSerializer
@@ -8,6 +9,7 @@ import java.net.NetworkInterface
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.LinkedHashMap
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -308,74 +310,326 @@ class MeshClipboardGuard(
 }
 
 /**
- * Resolves a human or LLM target_device selector across the unified N-device mesh.
+ * Target resolution result carrying matched devices plus optional transparent fallback metadata
+ * when a category's priority device is offline.
+ */
+data class MeshResolveResult(
+    val targets: List<MeshDeviceRecord>,
+    val fallbackFromPriorityName: String? = null,
+    val offlinePriorityName: String? = null
+)
+
+/**
+ * Resolves a human or LLM target_device selector across the unified N-device mesh in O(N) (<0.05 ms).
  */
 object MeshTargetResolver {
+
+    private val PLURAL_PHONE_SELECTORS = setOf(
+        "all phones", "phones", "every phone", "all mobiles", "alle handys", "handys", "all smartphones"
+    )
+    private val PLURAL_TABLET_SELECTORS = setOf(
+        "all tablets", "tablets", "all ipads", "ipads", "alle tablets", "every tablet"
+    )
+    private val PLURAL_PC_SELECTORS = setOf(
+        "all pcs", "pcs", "all computers", "computers", "alle pcs", "alle computer", "every pc", "every computer"
+    )
+    private val PLURAL_DESKTOP_SELECTORS = setOf(
+        "all desktops", "desktops", "alle desktops"
+    )
+    private val PLURAL_LAPTOP_SELECTORS = setOf(
+        "all laptops", "laptops", "all notebooks", "notebooks", "alle laptops"
+    )
+    private val PLURAL_TV_SELECTORS = setOf(
+        "all tvs", "tvs", "all tv hubs", "alle fernseher"
+    )
+
+    private val STRIP_LEADING_MODIFIERS = listOf(
+        "my ", "the ", "a ", "mein ", "meine ", "meinem ", "meinen ", "meiner ",
+        "priority ", "primary ", "default ", "preferred ", "main ",
+        "haupt ", "haupt-", "priorität ", "prioritaet ", "bevorzugtes ", "bevorzugter ", "bevorzugte "
+    )
+
+    private val OTHER_PREFIXES = listOf("other ", "another ", "anderes ", "andere ", "anderen ", "anderem ")
 
     fun resolve(
         selector: String,
         selfDeviceId: String,
-        devices: List<MeshDeviceRecord>
-    ): List<MeshDeviceRecord> {
-        val active = devices.filter { !it.revoked }
-        val q = selector.trim().lowercase()
-        if (q.isEmpty()) return emptyList()
+        devices: List<MeshDeviceRecord>,
+        priorityDevices: Map<String, String> = emptyMap()
+    ): List<MeshDeviceRecord> = resolveWithMeta(selector, selfDeviceId, devices, priorityDevices).targets
 
-        // Special keywords
-        if (q in setOf("self", "this", "this device", "local", "here", "current", "current device")) {
-            return active.filter { it.deviceId == selfDeviceId }
+    fun resolveWithMeta(
+        selector: String,
+        selfDeviceId: String,
+        devices: List<MeshDeviceRecord>,
+        priorityDevices: Map<String, String> = emptyMap()
+    ): MeshResolveResult {
+        val active = devices.filter { !it.revoked }
+        val q = selector.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty() || active.isEmpty()) return MeshResolveResult(emptyList())
+
+        val normPriority = MeshCrypto.normalizePriorityDevices(priorityDevices)
+        fun isSelfRec(d: MeshDeviceRecord): Boolean = d.isSelf || (selfDeviceId.isNotBlank() && d.deviceId == selfDeviceId)
+        fun isPriorityRec(d: MeshDeviceRecord): Boolean {
+            val typeWire = MeshDeviceType.normalizeWire(d.deviceType)
+            val pid = normPriority[typeWire] ?: return false
+            return pid.equals(d.deviceId, ignoreCase = true)
         }
-        if (q in setOf("all", "everyone", "every device", "all devices", "*")) {
-            return active
+
+        // 1. Special keywords
+        if (q in setOf("self", "this", "this device", "local", "here", "current", "current device")) {
+            return MeshResolveResult(active.filter { isSelfRec(it) })
+        }
+        if (q in setOf("all", "everyone", "every device", "all devices", "everywhere", "*")) {
+            return MeshResolveResult(active)
         }
         if (q in setOf("others", "other", "other devices", "peers", "remote")) {
-            return active.filter { it.deviceId != selfDeviceId }
+            return MeshResolveResult(active.filter { !isSelfRec(it) })
         }
 
-        // 1. Exact device_id match
-        active.firstOrNull { it.deviceId.equals(q, ignoreCase = true) }?.let { return listOf(it) }
-
-        // 2. Exact display_name match (case-insensitive)
-        active.firstOrNull { it.displayName.trim().equals(q, ignoreCase = true) }?.let { return listOf(it) }
-
-        // 3. Substring display_name match (prefer online devices first)
-        val byName = active.filter { it.displayName.lowercase().contains(q) }
-            .sortedByDescending { it.online }
-        if (byName.isNotEmpty()) return listOf(byName.first())
-
-        // 4. Device type match (or natural alias like "pc", "windows", "ipad", "android")
-        val normalizedType = when (q) {
-            "pc", "computer", "workstation" -> MeshDeviceType.DESKTOP.wireValue
-            "notebook", "macbook" -> MeshDeviceType.LAPTOP.wireValue
-            "ipad", "tab" -> MeshDeviceType.TABLET.wireValue
-            "mobile", "handy", "smartphone", "iphone" -> MeshDeviceType.PHONE.wireValue
-            "tv", "hub", "tv hub" -> MeshDeviceType.TV_HUB.wireValue
-            else -> MeshDeviceType.entries.firstOrNull {
-                it.wireValue == q || it.displayName.equals(q, ignoreCase = true)
-            }?.wireValue
+        // 2. Plural category broadcast selectors -> fan out to ALL matching active devices (online preferred if any online)
+        val pluralPool: List<MeshDeviceRecord>? = when (q) {
+            in PLURAL_PHONE_SELECTORS -> active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.PHONE.wireValue }
+            in PLURAL_TABLET_SELECTORS -> active.filter {
+                MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.TABLET.wireValue ||
+                    it.platform.equals("ipados", ignoreCase = true)
+            }
+            in PLURAL_PC_SELECTORS -> active.filter {
+                val t = MeshDeviceType.normalizeWire(it.deviceType)
+                t == MeshDeviceType.DESKTOP.wireValue || t == MeshDeviceType.LAPTOP.wireValue ||
+                    it.platform.equals("windows", ignoreCase = true)
+            }
+            in PLURAL_DESKTOP_SELECTORS -> active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.DESKTOP.wireValue }
+            in PLURAL_LAPTOP_SELECTORS -> active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.LAPTOP.wireValue }
+            in PLURAL_TV_SELECTORS -> active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.TV_HUB.wireValue }
+            else -> null
+        }
+        if (pluralPool != null) {
+            if (pluralPool.isEmpty()) return MeshResolveResult(emptyList())
+            val preferred = pluralPool.filter { it.online }.ifEmpty { pluralPool }
+            val ordered = preferred.sortedWith(
+                compareByDescending<MeshDeviceRecord> { isPriorityRec(it) }
+                    .thenByDescending { it.lastSeenMs }
+                    .thenBy { it.deviceId }
+            )
+            return MeshResolveResult(ordered)
         }
 
-        if (normalizedType != null) {
-            val byType = active.filter { MeshDeviceType.normalizeWire(it.deviceType) == normalizedType }
-                .sortedWith(compareByDescending<MeshDeviceRecord> { it.online }.thenByDescending { it.lastSeenMs })
-            if (byType.isNotEmpty()) return listOf(byType.first())
-            // Alias fallback: "pc" matches laptop if no desktop registered
-            if (q in setOf("pc", "computer")) {
-                val winOrLaptop = active.filter {
-                    it.platform.equals("windows", ignoreCase = true) ||
-                        it.deviceType.equals("laptop", ignoreCase = true)
-                }.sortedByDescending { it.online }
-                if (winOrLaptop.isNotEmpty()) return listOf(winOrLaptop.first())
+        // 3. Exact device_id match (case-insensitive) — always beats priority
+        active.firstOrNull { it.deviceId.equals(q, ignoreCase = true) }?.let {
+            return MeshResolveResult(listOf(it))
+        }
+
+        // 4. Exact displayName match (case-insensitive; if multiple share name, prefer online priority > online > offline priority)
+        val exactNames = active.filter { it.displayName.trim().equals(q, ignoreCase = true) }
+        if (exactNames.isNotEmpty()) {
+            val best = exactNames.sortedWith(
+                compareByDescending<MeshDeviceRecord> { it.online && isPriorityRec(it) }
+                    .thenByDescending { it.online }
+                    .thenByDescending { isPriorityRec(it) }
+                    .thenByDescending { it.lastSeenMs }
+                    .thenBy { it.deviceId }
+            ).first()
+            return MeshResolveResult(listOf(best))
+        }
+
+        // 5. Category / platform match (strip leading possessives/modifiers like "my ", "the ", "mein ", "priority ", "haupt")
+        var stripped = q
+        var callerAskedOther = false
+        var progress = true
+        while (progress) {
+            progress = false
+            for (prefix in STRIP_LEADING_MODIFIERS) {
+                if (stripped.startsWith(prefix) && stripped.length > prefix.length) {
+                    stripped = stripped.removePrefix(prefix).trimStart()
+                    progress = true
+                    break
+                }
+            }
+            if (!progress) {
+                for (prefix in OTHER_PREFIXES) {
+                    if (stripped.startsWith(prefix) && stripped.length > prefix.length) {
+                        stripped = stripped.removePrefix(prefix).trimStart()
+                        callerAskedOther = true
+                        progress = true
+                        break
+                    }
+                }
+            }
+            if (!progress && stripped.startsWith("haupt") && stripped.length > 5) {
+                stripped = stripped.removePrefix("haupt").trimStart('-', ' ')
+                progress = true
             }
         }
 
-        // 5. Platform match (e.g., "windows", "ipados", "ios", "android")
-        val byPlatform = active.filter {
-            it.platform.equals(q, ignoreCase = true) ||
-                (q == "ipad" && it.platform.equals("ipados", ignoreCase = true))
-        }.sortedWith(compareByDescending<MeshDeviceRecord> { it.online }.thenBy { it.deviceId == selfDeviceId })
-        if (byPlatform.isNotEmpty()) return listOf(byPlatform.first())
+        val selfType = active.firstOrNull { isSelfRec(it) }?.let { MeshDeviceType.normalizeWire(it.deviceType) }
 
-        return emptyList()
+        fun selectSingleFromCategory(
+            candidates: List<MeshDeviceRecord>,
+            priorityTypesOrder: List<String>
+        ): MeshResolveResult {
+            if (candidates.isEmpty()) return MeshResolveResult(emptyList())
+            var priorityRec: MeshDeviceRecord? = null
+            for (pType in priorityTypesOrder) {
+                val pid = normPriority[pType] ?: continue
+                val found = candidates.firstOrNull { it.deviceId.equals(pid, ignoreCase = true) }
+                if (found != null) {
+                    priorityRec = found
+                    break
+                }
+            }
+            // If caller specifically said "other phone", exclude self if non-self candidates exist
+            val pool = if (callerAskedOther) {
+                candidates.filter { !isSelfRec(it) }.ifEmpty { candidates }
+            } else {
+                candidates
+            }
+            val effectivePriority = priorityRec?.takeIf { !callerAskedOther || !isSelfRec(it) }
+
+            // a) Online Priority device for that category
+            if (effectivePriority != null && effectivePriority.online) {
+                return MeshResolveResult(listOf(effectivePriority))
+            }
+
+            // b) Online fallback device
+            val onlinePool = pool.filter { it.online }
+            if (onlinePool.isNotEmpty()) {
+                val callerDifferentType = selfType != null && selfType !in priorityTypesOrder
+                val preferNonSelf = callerAskedOther || callerDifferentType
+                val winner = onlinePool.sortedWith(
+                    compareByDescending<MeshDeviceRecord> { if (preferNonSelf) !isSelfRec(it) else false }
+                        .thenByDescending { it.lastSeenMs }
+                        .thenBy { it.deviceId }
+                ).first()
+                val fallbackNoticeName = if (effectivePriority != null && !effectivePriority.online) {
+                    effectivePriority.displayName
+                } else null
+                return MeshResolveResult(
+                    targets = listOf(winner),
+                    fallbackFromPriorityName = fallbackNoticeName
+                )
+            }
+
+            // c) Offline Priority device
+            if (effectivePriority != null) {
+                return MeshResolveResult(
+                    targets = listOf(effectivePriority),
+                    offlinePriorityName = effectivePriority.displayName
+                )
+            }
+
+            // d) Highest lastSeenMs offline candidate
+            val offlineWinner = pool.sortedWith(
+                compareByDescending<MeshDeviceRecord> { it.lastSeenMs }
+                    .thenBy { it.deviceId }
+            ).first()
+            return MeshResolveResult(listOf(offlineWinner))
+        }
+
+        val categoryMatch: MeshResolveResult? = when (stripped) {
+            "phone", "mobile", "handy", "smartphone" -> {
+                val pool = active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.PHONE.wireValue }
+                if (pool.isNotEmpty()) selectSingleFromCategory(pool, listOf(MeshDeviceType.PHONE.wireValue)) else null
+            }
+            "iphone" -> {
+                val iosPhones = active.filter {
+                    MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.PHONE.wireValue &&
+                        it.platform.equals("ios", ignoreCase = true)
+                }
+                val pool = iosPhones.ifEmpty {
+                    active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.PHONE.wireValue }
+                }
+                if (pool.isNotEmpty()) selectSingleFromCategory(pool, listOf(MeshDeviceType.PHONE.wireValue)) else null
+            }
+            "android" -> {
+                val androidPhones = active.filter {
+                    it.platform.equals("android", ignoreCase = true) &&
+                        MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.PHONE.wireValue
+                }
+                val pool = androidPhones.ifEmpty {
+                    active.filter { it.platform.equals("android", ignoreCase = true) }
+                }
+                if (pool.isNotEmpty()) {
+                    selectSingleFromCategory(pool, listOf(MeshDeviceType.PHONE.wireValue, MeshDeviceType.TABLET.wireValue))
+                } else null
+            }
+            "tablet", "tab" -> {
+                val pool = active.filter {
+                    MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.TABLET.wireValue ||
+                        it.platform.equals("ipados", ignoreCase = true)
+                }
+                if (pool.isNotEmpty()) selectSingleFromCategory(pool, listOf(MeshDeviceType.TABLET.wireValue)) else null
+            }
+            "ipad" -> {
+                val ipads = active.filter { it.platform.equals("ipados", ignoreCase = true) }
+                val pool = ipads.ifEmpty {
+                    active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.TABLET.wireValue }
+                }
+                if (pool.isNotEmpty()) selectSingleFromCategory(pool, listOf(MeshDeviceType.TABLET.wireValue)) else null
+            }
+            "pc", "computer", "workstation", "rechner" -> {
+                val pool = active.filter {
+                    val t = MeshDeviceType.normalizeWire(it.deviceType)
+                    t == MeshDeviceType.DESKTOP.wireValue || t == MeshDeviceType.LAPTOP.wireValue ||
+                        it.platform.equals("windows", ignoreCase = true)
+                }
+                if (pool.isNotEmpty()) {
+                    selectSingleFromCategory(pool, listOf(MeshDeviceType.DESKTOP.wireValue, MeshDeviceType.LAPTOP.wireValue))
+                } else null
+            }
+            "windows" -> {
+                val winPool = active.filter { it.platform.equals("windows", ignoreCase = true) }
+                val pool = winPool.ifEmpty {
+                    active.filter {
+                        val t = MeshDeviceType.normalizeWire(it.deviceType)
+                        t == MeshDeviceType.DESKTOP.wireValue || t == MeshDeviceType.LAPTOP.wireValue
+                    }
+                }
+                if (pool.isNotEmpty()) {
+                    selectSingleFromCategory(pool, listOf(MeshDeviceType.DESKTOP.wireValue, MeshDeviceType.LAPTOP.wireValue))
+                } else null
+            }
+            "desktop" -> {
+                val pool = active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.DESKTOP.wireValue }
+                if (pool.isNotEmpty()) selectSingleFromCategory(pool, listOf(MeshDeviceType.DESKTOP.wireValue)) else null
+            }
+            "laptop", "notebook", "macbook" -> {
+                val pool = active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.LAPTOP.wireValue }
+                if (pool.isNotEmpty()) selectSingleFromCategory(pool, listOf(MeshDeviceType.LAPTOP.wireValue)) else null
+            }
+            "tv", "hub", "tv_hub", "tv hub", "fernseher" -> {
+                val pool = active.filter { MeshDeviceType.normalizeWire(it.deviceType) == MeshDeviceType.TV_HUB.wireValue }
+                if (pool.isNotEmpty()) selectSingleFromCategory(pool, listOf(MeshDeviceType.TV_HUB.wireValue)) else null
+            }
+            "ios", "ipados", "macos" -> {
+                val pool = active.filter { it.platform.equals(stripped, ignoreCase = true) }
+                if (pool.isNotEmpty()) {
+                    val pTypes = when (stripped) {
+                        "ios" -> listOf(MeshDeviceType.PHONE.wireValue)
+                        "ipados" -> listOf(MeshDeviceType.TABLET.wireValue)
+                        else -> listOf(MeshDeviceType.LAPTOP.wireValue, MeshDeviceType.DESKTOP.wireValue)
+                    }
+                    selectSingleFromCategory(pool, pTypes)
+                } else null
+            }
+            else -> null
+        }
+        if (categoryMatch != null) return categoryMatch
+
+        // 6. Substring displayName match: sort by (online && isPriority) desc, online desc, isPriority desc, displayName.length asc
+        val byName = active.filter {
+            it.displayName.lowercase(Locale.ROOT).contains(q) ||
+                (stripped != q && stripped.isNotEmpty() && it.displayName.lowercase(Locale.ROOT).contains(stripped))
+        }.sortedWith(
+            compareByDescending<MeshDeviceRecord> { it.online && isPriorityRec(it) }
+                .thenByDescending { it.online }
+                .thenByDescending { isPriorityRec(it) }
+                .thenBy { it.displayName.length }
+                .thenByDescending { it.lastSeenMs }
+                .thenBy { it.deviceId }
+        )
+        if (byName.isNotEmpty()) return MeshResolveResult(listOf(byName.first()))
+
+        return MeshResolveResult(emptyList())
     }
 }

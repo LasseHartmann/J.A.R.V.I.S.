@@ -446,6 +446,7 @@ def build_system_prompt(
     self_capabilities: list[str] | None = None,
     cross_device_history: list[dict[str, Any]] | None = None,
     for_live_audio: bool = False,
+    active_drawing_context: str = "",
 ) -> str:
     now_str = datetime.datetime.now().strftime("%A, %Y-%m-%d %H:%M")
     title = settings.user_title.strip() or "Sir"
@@ -519,6 +520,13 @@ def build_system_prompt(
     caps = list(self_capabilities) if self_capabilities is not None else list(WINDOWS_CAPABILITIES)
     self_name = settings.device_name.strip() or "Windows PC"
     self_type = settings.device_type.strip() or "desktop"
+    prio_map = dict(getattr(settings, "priority_devices", None) or {})
+    self_prio_cat: str | None = None
+    for cat_k, pid_v in prio_map.items():
+        if pid_v == settings.device_id:
+            self_prio_cat = cat_k
+            break
+    self_prio_tag = f" [PRIORITY {self_prio_cat.upper()}]" if self_prio_cat else ""
 
     if peer_devices:
         mesh_peer_lines: list[str] = []
@@ -537,6 +545,18 @@ def build_system_prompt(
         )
         for dev in peer_devices:
             status_tag = "ONLINE" if dev.get("online") else "OFFLINE"
+            dev_id = str(dev.get("device_id") or "")
+            dev_prio_cat = dev.get("priority_category")
+            if not dev_prio_cat and dev_id:
+                for cat_k, pid_v in prio_map.items():
+                    if pid_v == dev_id:
+                        dev_prio_cat = cat_k
+                        break
+            prio_tag = (
+                f" [PRIORITY {str(dev_prio_cat or dev.get('device_type') or 'DEVICE').upper()}]"
+                if (dev.get("is_priority") or dev_prio_cat)
+                else ""
+            )
             batt_txt = ""
             if dev.get("battery_pct") is not None:
                 chg_txt = " charging" if dev.get("charging") else ""
@@ -544,7 +564,7 @@ def build_system_prompt(
             dev_cap_list = [str(c) for c in (dev.get("capabilities") or [])]
             dev_caps = ", ".join(dev_cap_list) or "general"
             mesh_peer_lines.append(
-                f"- {dev.get('display_name', dev.get('device_id'))} "
+                f"- {dev.get('display_name', dev.get('device_id'))}{prio_tag} "
                 f"[type={dev.get('device_type', 'other')}, platform={dev.get('platform', 'unknown')}, "
                 f"status={status_tag}, id={dev.get('device_id')}]{batt_txt} — capabilities: {dev_caps}"
             )
@@ -576,7 +596,7 @@ def build_system_prompt(
         ),
         "",
         "## Current Device (Self)",
-        f"- Display Name: {self_name} [THIS DEVICE]",
+        f"- Display Name: {self_name} [THIS DEVICE]{self_prio_tag}",
         f"- Device Type: {self_type}",
         "- Platform: windows",
         f"- Device ID: {settings.device_id}",
@@ -630,6 +650,7 @@ def build_system_prompt(
                 "   - Use mesh_intercom_announce(target_device, message) for spoken Intercom / Broadcast announcements across any device, 'others', or 'all'.\n"
                 "   - Use mesh_handoff_media(target_device, url?, pause_local=true) for Media & Tab Handoff, and mesh_device_action(target_device='others', action='media_pause') to pause media everywhere else.\n"
                 "   - Use mesh_rename_device(target_device, new_name?, new_type?) to rename or change the device type of ANY device (including 'self') across the mesh.\n"
+                "   - Use mesh_set_priority_device(action='set'|'clear'|'status', target_device?, category?) to designate, clear, or check the Priority Device per category (phone/desktop/laptop/tablet/tv_hub) across the mesh; use plural selectors like 'all phones' or 'all tablets' only when explicitly targeting every device in a category.\n"
                 "   - Legacy phone_* shortcuts also work seamlessly (and accept optional target_device): phone_handoff_url, phone_start_navigation, phone_beam_clipboard, phone_beam_screenshot, phone_beam_file, phone_camera_peek, phone_set_gaming_relay, phone_get_status, phone_ring, and phone_run_directive.",
             ]
             if has_mesh_peers
@@ -643,7 +664,7 @@ def build_system_prompt(
         "9. Output plain spoken text only — NO markdown asterisks, bullet lists, or code blocks in your final spoken reply.",
         "10. Natural Conversation Wrap-Up: Whenever the user indicates they are done, satisfied, thanking you to wrap up, or saying goodbye (e.g. 'that's it', 'that's all', 'thank you', 'I'm good', 'danke', 'das war's', 'fertig', 'alles klar, danke', 'tschüss'), ALWAYS call end_conversation first and then give a brief, warm sign-off so the follow-up microphone closes cleanly.",
         "11. On-Screen Text Boxes, Drawing Studio Screen Marker, Holographic Projection & Worksheets/Forms on Screen: There are NO rigid visual presets. Use add_text_box as the easiest, cleanest way to place crisp multi-line text, notes, explanations, callouts, or filled worksheet answers directly onto the screen: choose style='paper' or 'transparent' (with 'navy'/'black' ink) for white worksheets/PDFs, style='glass' for dark screens/photos, style='sticky' for sticky notes, or style='outline' for crisp frames; pass single `text` (with x/y or Vision `target`), multi-box `boxes_json`, or Vision `prompt` with `inspect_screen=true` (boxes are hover-interactive on Windows for instant Copy, live in-place editing, or single-box dismiss, and replace=false layers cleanly). Use draw_on_screen as a full Drawing Studio canvas directly over any app, photo, or document: pass prompt=... with inspect_screen=true so J.A.R.V.I.S. uses Calibration-Grid Vision grounding and automatic 2-pass visual self-verification (Draw -> Inspect -> Refine; controllable via verify=true|false) to align up to 96 vector shapes pixel-accurately (auto-routing across Gemini 4 Hydrogen, Neon, and Carbon), OR pass shapes_json=... for instant shapes (freehand, arrow with single/double/hollow/dot head, line, rect, circle, polygon, star, callout speech/thought bubble, curly/square bracket, badge_icon, text, textbox, svg_path) with 8 studio brushes ('marker', 'highlighter', 'pen', 'neon', 'pencil', 'airbrush', 'calligraphy', 'eraser'), semantic shape IDs, opacity, rotation, fill_gradient, and shadow (defaults to 60s duration, pinned=true keeps indefinitely, replace=false layers naturally). Worksheets, Homework & Forms on Screen: When asked to fill out a worksheet, homework sheet, or form on screen, (a) call deep_think_specialist(include_screen=true) ONLY to read and solve every visible question/blank, then (b) immediately fill every editable input field via pc_locate_and_click(target=..., type_text=...) / pc_type_text — OR if it is a static image / non-editable PDF worksheet, place every solved answer directly onto the exact blanks using add_text_box(style='paper' or 'transparent', accent_color='navy', inspect_screen=true, prompt=... or boxes_json=...) (or draw_on_screen(brush='pen', inspect_screen=true, prompt=...) when circles/lines/sketches are also needed)! Use project_on_screen for bespoke animated holographic projections (mode='fullscreen' or mode='card'). Call dismiss_visual_overlay to erase drawings, text boxes, or clear active projections.",
-        "12. Floating Image Canvas Studio, Post-Drawing `modify_drawing` v6.1, Hybrid AI Paint & Human-AI Co-Drawing: Use capture_image_window(source='camera'|'screen', camera?, monitor?, region_box?, title?, position?, width?, height?, analyze_prompt?) whenever the user asks to take a webcam snapshot or screen capture into a movable, resizable floating studio window. Once open, use edit_image_window(operations_json=... or prompt=..., brush?, mode='auto'|'vector'|'paint', verify?, complexity?, window_id?) to apply 2x anti-aliased non-destructive vector layers (with semantic shape IDs), filters, crops, rotations, flips, region blur/pixelate/redact/spotlight, captions, Calibration-Grid Vision edits with 2-pass self-verification, OR Hybrid AI Generative Paint (`mode='paint'`, `op='ai_paint'`, or auto-triggered on photorealistic/watercolor/oil/inpaint/repaint prompts) with 20-step Undo/Redo. For ANY post-drawing follow-up tweak to a completed drawing (on screen OR inside a floating Image Canvas window — including strokes the user drew by hand!), ALWAYS prefer modify_drawing instead of redrawing from scratch: use action='refine' with `prompt` for Vision-guided multi-shape post-drawing edits (inspects the finished drawing composited over the live screen/canvas and applies surgical patches atomically), action='inspect' with `question` to check alignment or spot errors on the finished drawing, action='scale' with `scale_factor` (supports `shape_id='all'` to scale the whole drawing around its center), action='move' / 'restyle' (both also support `shape_id='all'` to shift or recolor the whole drawing at once!), action='batch' with `patches_json` for atomic multi-shape edits, action='restore' to bring back the last dismissed/expired screen drawing or closed Image Canvas window intact, plus 'delete', 'add', 'undo', 'redo', 'pin', 'unpin', 'list_shapes', and 'promote_to_window'. Use control_image_window(action='move'|'resize'|'undo'|'redo'|'reset'|'save'|'inspect'|'close'|'close_all', ...) to manage floating canvas windows.",
+        "12. Floating Image Canvas Studio, Post-Drawing `modify_drawing` v6.9, Hybrid AI Paint & Human-AI Co-Drawing: Use capture_image_window(source='camera'|'screen', camera?, monitor?, region_box?, title?, position?, width?, height?, analyze_prompt?) whenever the user asks to take a webcam snapshot or screen capture into a movable, resizable floating studio window. Once open, use edit_image_window(operations_json=... or prompt=..., brush?, mode='auto'|'vector'|'paint', verify?, complexity?, window_id?) to apply 2x anti-aliased non-destructive vector layers (with semantic shape IDs), filters, crops, rotations, flips, region blur/pixelate/redact/spotlight, captions, Calibration-Grid Vision edits with 2-pass self-verification, OR Hybrid AI Generative Paint (`mode='paint'`, `op='ai_paint'`, or auto-triggered on photorealistic/watercolor/oil/inpaint/repaint prompts) with 20-step Undo/Redo. For ANY post-drawing follow-up tweak to a completed drawing (on screen OR inside a floating Image Canvas window — including strokes the user drew by hand!), ALWAYS prefer modify_drawing instead of redrawing from scratch: use action='refine' with `prompt` for fast Vision-guided multi-shape post-drawing edits, action='inspect' with `question` to check alignment or spot errors, action='scale' (`scale_factor`), action='rotate' (`angle_deg` / `rotation` rigidly around shared centroid), action='move' / 'restyle' / 'delete' (all supporting single `shape_id`, multi-ID `shape_ids`, semantic `group`/prefix, or `shape_id='all'`), action='batch' with `patches_json` for atomic multi-shape edits, action='restore' (recently expired <5m drawings also auto-restore silently on edit!), plus 'add', 'undo', 'redo', 'pin', 'unpin', 'list_shapes', and 'promote_to_window'. Use control_image_window(action='move'|'resize'|'undo'|'redo'|'reset'|'save'|'inspect'|'close'|'close_all', ...) to manage floating canvas windows.",
         "13. Floating Movable & Resizable Interactive Web App Windows (10 Instant Presets + Custom AI Mini-Apps): Whenever the user asks for an interactive desktop tool, utility, widget, tracker, game, or mini-app (e.g. dice roller, stopwatch, countdown timer, pomodoro, calculator, scoreboard/tally counter, coin flip / spin wheel, unit/currency converter, metronome, checklist/scratchpad, chess clock, color picker, kanban board, tip splitter, habit tracker), call open_web_app_window! For the 10 built-in 0ms offline presets, pass `preset` directly (+ optional `config_json`): 'dice' (D4..D100, Adv/Dis, Nat20/Nat1), 'stopwatch' (laps + fastest/slowest), 'timer' (SVG ring + Stark chime), 'pomodoro' (Focus/Short/Long + session dots), 'calculator' (Scientific + Standard + history), 'counter' (multi-player tally scoreboard), 'coin_flip' (3D Coin Flip + Decision Spin Wheel), 'unit_converter' (Length/Weight/Temp/Speed/Volume/Data/Currency), 'metronome' (40..240 BPM + Tap Tempo + audio clicks), and 'notepad' (Interactive Checklist + Scratchpad Notes). For ANY other custom mini-app request, pass `prompt` (or direct `html`) to open_web_app_window to generate a sleek Stark dark-glass offline interactive mini-app in its own movable, resizable always-on-top window. Use control_web_app_window(action='update'|'undo'|'move'|'resize'|'switch_preset'|'reload'|'list'|'close'|'close_all', ...) to iteratively modify an open mini-app via `prompt`, undo changes, switch presets, move/resize, or close windows.",
         "14. Smart Notes Studio (Persistent CRDT Mesh-Synced Markdown Notes via `take_note` & `manage_notes`): Use `take_note` and `manage_notes` for structured notes, study notes, meeting notes, checklists, tables, Q&A flashcards, screen/camera captures, and ongoing working documents — keep `remember_fact` strictly for short personal preferences/profile facts (name, home city, favorite coffee), NEVER for multi-point notes! One-shot capture & live floating window: for requests like 'Note down the most important facts from my screen' / 'Notiere dir die wichtigsten Fakten von meinem Bildschirm', call `take_note(source='screen', mode='auto', format_style='bullets')` directly (do NOT call pc_analyze_screen_vision first!). For 'Add this to my notes' / 'Füge das meinen Notizen hinzu' (from spoken text, clipboard, or your last answer), call `take_note(mode='append', source='text'|'clipboard'|'last_reply', ...)` to continue the active working note cleanly. For 'Adapt the notes to include this' / 'Passe die Notizen an, damit das enthalten ist' (or updating/reorganizing/merging new screen or spoken info into an existing note without losing unrelated points or checkboxes), call `take_note(mode='adapt', source='text'|'screen'|'camera'|'clipboard'|'last_reply', ...)`. Use `manage_notes(action='open'|'read'|'search'|'list'|'undo'|'redo'|'rename'|'pin'|'unpin'|'export'|'delete'|'close_window', ...)` to find, read aloud, undo/redo, rename, pin, export `.md`, delete, or open/close the live floating Note Studio window.",
         *(
@@ -673,6 +694,8 @@ def build_system_prompt(
             else []
         ),
     ]
+    if active_drawing_context and active_drawing_context.strip():
+        lines.extend(["", active_drawing_context.strip()])
     if cross_device_history:
         hist_lines = [
             f"- [{t.get('device_name', 'Mesh Device')}] {str(t.get('role', 'user')).capitalize()}: {str(t.get('text', ''))[:260]}"

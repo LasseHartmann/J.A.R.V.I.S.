@@ -518,11 +518,25 @@ def should_verify_drawing(
     return False
 
 
+def _round_coord_int(val: Any) -> Any:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return int(round(val))
+    if isinstance(val, (list, tuple)):
+        return [_round_coord_int(x) for x in val]
+    return val
+
+
 def compact_shapes_for_vision(shapes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Builds a compact JSON-serializable summary of current shapes for Vision critique/refinement."""
     compact_shapes: list[dict[str, Any]] = []
+    coord_keys = {"x", "y", "width", "height", "rx", "ry", "radius", "from", "to", "tail", "points", "size", "stroke_width"}
     for sh in shapes[:MAX_DRAW_SHAPES]:
         brief: dict[str, Any] = {"id": sh.get("id", ""), "type": sh.get("type", "")}
+        grp = str(sh.get("group") or "").strip()
+        if grp:
+            brief["group"] = grp
         for k in (
             "brush",
             "color",
@@ -545,18 +559,108 @@ def compact_shapes_for_vision(shapes: list[dict[str, Any]]) -> list[dict[str, An
             "opacity",
             "rotation",
             "fill",
+            "dashed",
+            "shadow",
+            "closed",
+            "arrow_head",
             "icon",
         ):
-            if k in sh and sh[k] not in (None, "", []):
-                val = sh[k]
-                if k == "points" and isinstance(val, list) and len(val) > 8:
-                    brief[k] = [val[0], val[len(val) // 2], val[-1]]
-                elif k == "d" and isinstance(val, str) and len(val) > 120:
-                    brief[k] = val[:120] + "..."
-                else:
-                    brief[k] = val
+            if k not in sh or sh[k] in (None, "", []):
+                continue
+            val = sh[k]
+            # Strip redundant default values to shrink Vision prompt tokens ~50%
+            if k == "brush" and str(val).strip().lower() == "marker":
+                continue
+            if k == "opacity" and isinstance(val, (int, float)) and abs(float(val) - 1.0) < 1e-3:
+                continue
+            if k == "rotation" and isinstance(val, (int, float)) and abs(float(val) % 360.0) < 0.05:
+                continue
+            if k in ("fill", "dashed", "shadow", "closed") and val is False:
+                continue
+            if k == "arrow_head" and str(val).strip().lower() == "single":
+                continue
+            if k == "points" and isinstance(val, list):
+                pts_src = [val[0], val[len(val) // 2], val[-1]] if len(val) > 8 else val
+                brief[k] = _round_coord_int(pts_src)
+            elif k == "d" and isinstance(val, str) and len(val) > 120:
+                brief[k] = val[:120] + "..."
+            elif k in coord_keys:
+                brief[k] = _round_coord_int(val)
+            else:
+                brief[k] = val
         compact_shapes.append(brief)
     return compact_shapes
+
+
+def serialize_shapes_compact_for_vision(shapes: list[dict[str, Any]]) -> str:
+    """Serializes shapes into a compact minified JSON string with integer 0..1000 coords and defaults stripped."""
+    return json.dumps(compact_shapes_for_vision(shapes), ensure_ascii=False, separators=(",", ":"))
+
+
+def format_active_drawing_context(
+    overlay_id: str,
+    title: str,
+    shapes: list[dict[str, Any]],
+    *,
+    pinned: bool = False,
+    archived_seconds_ago: int | None = None,
+    surface: str = "screen",
+) -> str:
+    """
+    Formats a compact (~60 tokens) `## Active Drawing Surface` prompt block for active or recently
+    archived drawings. Returns empty string when idle (0 idle tokens).
+    """
+    if not shapes:
+        return ""
+    status = (
+        f"archived {max(0, int(archived_seconds_ago))}s ago, auto-restores on edit"
+        if archived_seconds_ago is not None
+        else "active"
+    )
+    pinned_str = "true" if pinned else "false"
+    title_part = f' Title: "{title.strip()[:80]}"' if (title or "").strip() else ""
+
+    def _shape_token(sh: dict[str, Any]) -> str:
+        sid = str(sh.get("id") or "shape")
+        st = str(sh.get("type") or "shape")
+        col = str(sh.get("color") or "theme")
+        bb = compute_shape_bbox_norm(sh)
+        if bb is not None:
+            cx = int(round((bb[0] + bb[2]) / 2.0))
+            cy = int(round((bb[1] + bb[3]) / 2.0))
+            bw = int(round(max(1.0, bb[2] - bb[0])))
+            bh = int(round(max(1.0, bb[3] - bb[1])))
+            pos = f",@{cx},{cy},{bw}x{bh}"
+        else:
+            pos = ""
+        rot = _coerce_float(sh.get("rotation"), 0.0) or 0.0
+        rot_s = f",rot={int(round(rot))}" if abs(rot % 360.0) > 0.5 else ""
+        return f"{sid}({st},{col}{pos}{rot_s})"
+
+    grouped: dict[str, list[str]] = {}
+    ungrouped: list[str] = []
+    for sh in shapes[:24]:
+        tok = _shape_token(sh)
+        grp = str(sh.get("group") or "").strip()
+        if grp:
+            grouped.setdefault(grp, []).append(tok)
+        else:
+            ungrouped.append(tok)
+
+    parts: list[str] = []
+    for grp, toks in grouped.items():
+        parts.append(f"{grp}:[{', '.join(toks)}]")
+    if ungrouped:
+        parts.extend(ungrouped)
+    if len(shapes) > 24:
+        parts.append(f"+{len(shapes) - 24} more")
+
+    return (
+        "## Active Drawing Surface\n"
+        f"- Surface: {surface} [overlay_id={overlay_id}, {status}, pinned={pinned_str}]{title_part}\n"
+        f"- Groups/Shapes (0..1000): {', '.join(parts)}\n"
+        "- Edit rule: Use modify_drawing (NEVER redraw from scratch) to move, scale, rotate, restyle, delete, add, or refine this drawing. Target multi-part objects by `group`, `shape_ids`, or shared prefix `shape_id`."
+    )
 
 
 def build_verification_prompt(
@@ -566,8 +670,7 @@ def build_verification_prompt(
     surface_label: str = "screen",
 ) -> str:
     """Builds the Pass 2 visual critique & surgical patch prompt for Gemini Vision."""
-    compact_shapes = compact_shapes_for_vision(shapes)
-    shapes_json = json.dumps(compact_shapes, ensure_ascii=False, separators=(",", ":"))
+    shapes_json = serialize_shapes_compact_for_vision(shapes)
     return (
         f"Visual Self-Verification Pass (Pass 2) for {surface_label} drawing.\n"
         f"Original User Request: {user_prompt}\n"
@@ -581,14 +684,15 @@ def build_verification_prompt(
         "Return ONLY ONE single-line minified JSON object (NO markdown fences):\n"
         '- If the drawing already looks accurate, well-aligned, and legible: {"ok":true}\n'
         '- If adjustments are needed: {"ok":false,"issues":"brief note","patches":[...]}\n'
-        "Supported patch objects inside 'patches' (shape_id may be a specific shape id OR \"all\"):\n"
-        '  {"op":"move","shape_id":"<id or all>","dx":20,"dy":-15}  (or absolute "x":...,"y":...)\n'
-        '  {"op":"scale","shape_id":"<id or all>","scale_factor":1.25}\n'
-        '  {"op":"restyle","shape_id":"<id or all>","color":"cyan","stroke_width":7,"opacity":0.9,"text":"...","brush":"marker"}\n'
-        '  {"op":"delete","shape_id":"<id>"}\n'
+        "Supported patch objects inside 'patches' (target via shape_id, group, shape_ids, or \"all\"):\n"
+        '  {"op":"move","shape_id":"<id|prefix|all>","group":"<optional>","dx":20,"dy":-15}  (or absolute "x":...,"y":...)\n'
+        '  {"op":"scale","shape_id":"<id|prefix|all>","group":"<optional>","scale_factor":1.25}\n'
+        '  {"op":"rotate","shape_id":"<id|prefix|all>","group":"<optional>","angle_deg":15}\n'
+        '  {"op":"restyle","shape_id":"<id|prefix|all>","group":"<optional>","color":"cyan","stroke_width":7,"opacity":0.9,"text":"...","brush":"marker"}\n'
+        '  {"op":"delete","shape_id":"<id|prefix>"}\n'
         '  {"op":"add","shape":{...}}\n'
         '  {"op":"replace_all","shapes":[...]}\n'
-        "Prefer small targeted 'move'/'scale'/'restyle'/'delete'/'add' patches over 'replace_all'. Keep response compact."
+        "Prefer small targeted 'move'/'scale'/'rotate'/'restyle'/'delete'/'add' patches over 'replace_all'. Keep response compact."
     )
 
 
@@ -599,8 +703,7 @@ def build_post_edit_refine_prompt(
     surface_label: str = "screen overlay",
 ) -> str:
     """Builds the Vision-guided post-drawing refinement prompt for `modify_drawing(action='refine')`."""
-    compact_shapes = compact_shapes_for_vision(shapes)
-    shapes_json = json.dumps(compact_shapes, ensure_ascii=False, separators=(",", ":"))
+    shapes_json = serialize_shapes_compact_for_vision(shapes)
     return (
         f"Vision-Guided Post-Drawing Edit Request for {surface_label}.\n"
         f"User Edit Instruction: {user_prompt}\n"
@@ -611,14 +714,15 @@ def build_post_edit_refine_prompt(
         "everything else in the drawing.\n\n"
         "Return ONLY ONE single-line minified JSON object (NO markdown fences):\n"
         '{"summary":"brief note of changes","patches":[...]}\n'
-        "Supported patch operations inside 'patches' (use shape_id=\"all\" to shift/scale/recolor the entire drawing as a group):\n"
-        '  {"op":"move","shape_id":"<id or all>","dx":20,"dy":-15}  (or absolute "x":...,"y":...)\n'
-        '  {"op":"scale","shape_id":"<id or all>","scale_factor":1.25}\n'
-        '  {"op":"restyle","shape_id":"<id or all>","color":"cyan","stroke_width":7,"opacity":0.9,"rotation":15,"fill":true,"text":"...","brush":"marker"}\n'
-        '  {"op":"delete","shape_id":"<id>"}\n'
-        '  {"op":"add","shape":{...}}\n'
+        "Supported patch operations inside 'patches' (target by shape_id, group, shape_ids array, shared prefix, or \"all\"):\n"
+        '  {"op":"move","group":"top_hat","dx":20,"dy":-15}  (or shape_id/shape_ids, or absolute "x":...,"y":...)\n'
+        '  {"op":"scale","group":"top_hat","scale_factor":1.25}\n'
+        '  {"op":"rotate","group":"top_hat","angle_deg":-12}  (rigid rotation around shared centroid; + clockwise, - counter-clockwise)\n'
+        '  {"op":"restyle","shape_id":"<id|prefix|all>","group":"<optional>","color":"cyan","stroke_width":7,"opacity":0.9,"rotation":15,"fill":true,"text":"...","brush":"marker"}\n'
+        '  {"op":"delete","group":"<optional>","shape_id":"<id|prefix>"}\n'
+        '  {"op":"add","shape":{"id":"...","group":"...","type":"...",...}}\n'
         '  {"op":"replace_all","shapes":[...]}\n'
-        "Prefer minimal, accurate surgical patches ('move', 'scale', 'restyle', 'delete', 'add') over 'replace_all'."
+        "Prefer compact group/targeted patches ('move', 'scale', 'rotate', 'restyle', 'delete', 'add') over 'replace_all'. Keep existing shapes intact when adding new elements."
     )
 
 
@@ -629,8 +733,7 @@ def build_post_edit_inspect_prompt(
     surface_label: str = "screen overlay",
 ) -> str:
     """Builds the Vision inspection prompt for `modify_drawing(action='inspect')`."""
-    compact_shapes = compact_shapes_for_vision(shapes)
-    shapes_json = json.dumps(compact_shapes, ensure_ascii=False, separators=(",", ":"))
+    shapes_json = serialize_shapes_compact_for_vision(shapes)
     return (
         f"Post-Drawing Visual Inspection ({surface_label}).\n"
         f"Question: {question}\n"
@@ -737,6 +840,11 @@ def ensure_semantic_shape_ids(
             cid = f"{base}_{idx}"
         used.add(cid)
         sh["id"] = cid
+        raw_grp = str(sh.get("group") or "").strip()
+        if raw_grp:
+            sh["group"] = slugify_shape_id(raw_grp, raw_grp[:40])
+        elif "group" in sh:
+            sh.pop("group", None)
         out.append(sh)
     return out
 
@@ -1035,10 +1143,186 @@ def scale_svg_path_d(d: str, scale_factor: float, pivot_x: float, pivot_y: float
                 idx += 7
             else:
                 idx += 1
-        else:
-            out.append(tokens[idx])
-            idx += 1
     return " ".join(out)
+
+
+def rotate_svg_path(d: str, angle_deg: float, pivot_x: float, pivot_y: float) -> str:
+    """Rigidly rotates an SVG path `d` string in 0..1000 coordinates around `(pivot_x, pivot_y)` by `angle_deg`."""
+    tokens = _SVG_TOKEN_RE.findall(str(d or ""))
+    if not tokens:
+        return str(d or "")
+    if abs(angle_deg % 360.0) < 1e-6:
+        return str(d or "")
+
+    rad = math.radians(angle_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    def _is_cmd(tok: str) -> bool:
+        return len(tok) == 1 and tok.isalpha()
+
+    def _has_nums(idx_pos: int, count: int) -> bool:
+        if idx_pos + count > len(tokens):
+            return False
+        return all(not _is_cmd(tokens[idx_pos + k]) for k in range(count))
+
+    def _fmt(v: float) -> str:
+        return f"{round(_clamp(v, -200.0, 1200.0), 2):g}"
+
+    def _rot(x: float, y: float) -> tuple[float, float]:
+        rx = pivot_x + (x - pivot_x) * cos_a - (y - pivot_y) * sin_a
+        ry = pivot_y + (x - pivot_x) * sin_a + (y - pivot_y) * cos_a
+        return rx, ry
+
+    out: list[str] = []
+    idx = 0
+    cmd = ""
+    cur_x, cur_y = 0.0, 0.0
+    start_x, start_y = 0.0, 0.0
+    first_move_done = False
+
+    while idx < len(tokens):
+        if _is_cmd(tokens[idx]):
+            cmd = tokens[idx]
+            idx += 1
+            if cmd in ("Z", "z"):
+                out.append("Z")
+                cur_x, cur_y = start_x, start_y
+                continue
+        elif not cmd:
+            idx += 1
+            continue
+
+        if cmd in ("M", "m"):
+            if not _has_nums(idx, 2):
+                idx += 1
+                continue
+            vx, vy = float(tokens[idx]), float(tokens[idx + 1])
+            idx += 2
+            if cmd == "m" and first_move_done:
+                nx, ny = cur_x + vx, cur_y + vy
+            else:
+                nx, ny = vx, vy
+            cur_x, cur_y = nx, ny
+            start_x, start_y = nx, ny
+            first_move_done = True
+            rx, ry = _rot(nx, ny)
+            out.extend(["M", _fmt(rx), _fmt(ry)])
+            cmd = "L" if cmd == "M" else "l"
+            continue
+
+        if cmd in ("L", "l"):
+            if not _has_nums(idx, 2):
+                idx += 1
+                continue
+            vx, vy = float(tokens[idx]), float(tokens[idx + 1])
+            idx += 2
+            nx, ny = (cur_x + vx, cur_y + vy) if cmd == "l" else (vx, vy)
+            cur_x, cur_y = nx, ny
+            rx, ry = _rot(nx, ny)
+            out.extend(["L", _fmt(rx), _fmt(ry)])
+            continue
+
+        if cmd in ("H", "h"):
+            if not _has_nums(idx, 1):
+                idx += 1
+                continue
+            vx = float(tokens[idx])
+            idx += 1
+            nx = (cur_x + vx) if cmd == "h" else vx
+            cur_x = nx
+            rx, ry = _rot(cur_x, cur_y)
+            out.extend(["L", _fmt(rx), _fmt(ry)])
+            continue
+
+        if cmd in ("V", "v"):
+            if not _has_nums(idx, 1):
+                idx += 1
+                continue
+            vy = float(tokens[idx])
+            idx += 1
+            ny = (cur_y + vy) if cmd == "v" else vy
+            cur_y = ny
+            rx, ry = _rot(cur_x, cur_y)
+            out.extend(["L", _fmt(rx), _fmt(ry)])
+            continue
+
+        if cmd in ("Q", "q", "S", "s"):
+            if not _has_nums(idx, 4):
+                idx += 1
+                continue
+            v1x, v1y, v2x, v2y = (
+                float(tokens[idx]),
+                float(tokens[idx + 1]),
+                float(tokens[idx + 2]),
+                float(tokens[idx + 3]),
+            )
+            idx += 4
+            is_rel = cmd in ("q", "s")
+            p1x, p1y = (cur_x + v1x, cur_y + v1y) if is_rel else (v1x, v1y)
+            p2x, p2y = (cur_x + v2x, cur_y + v2y) if is_rel else (v2x, v2y)
+            cur_x, cur_y = p2x, p2y
+            r1x, r1y = _rot(p1x, p1y)
+            r2x, r2y = _rot(p2x, p2y)
+            out.extend([cmd.upper(), _fmt(r1x), _fmt(r1y), _fmt(r2x), _fmt(r2y)])
+            continue
+
+        if cmd in ("T", "t"):
+            if not _has_nums(idx, 2):
+                idx += 1
+                continue
+            vx, vy = float(tokens[idx]), float(tokens[idx + 1])
+            idx += 2
+            nx, ny = (cur_x + vx, cur_y + vy) if cmd == "t" else (vx, vy)
+            cur_x, cur_y = nx, ny
+            rx, ry = _rot(nx, ny)
+            out.extend(["T", _fmt(rx), _fmt(ry)])
+            continue
+
+        if cmd in ("C", "c"):
+            if not _has_nums(idx, 6):
+                idx += 1
+                continue
+            nums = [float(tokens[idx + k]) for k in range(6)]
+            idx += 6
+            is_rel = cmd == "c"
+            p1x, p1y = (cur_x + nums[0], cur_y + nums[1]) if is_rel else (nums[0], nums[1])
+            p2x, p2y = (cur_x + nums[2], cur_y + nums[3]) if is_rel else (nums[2], nums[3])
+            p3x, p3y = (cur_x + nums[4], cur_y + nums[5]) if is_rel else (nums[4], nums[5])
+            cur_x, cur_y = p3x, p3y
+            r1x, r1y = _rot(p1x, p1y)
+            r2x, r2y = _rot(p2x, p2y)
+            r3x, r3y = _rot(p3x, p3y)
+            out.extend(["C", _fmt(r1x), _fmt(r1y), _fmt(r2x), _fmt(r2y), _fmt(r3x), _fmt(r3y)])
+            continue
+
+        if cmd in ("A", "a"):
+            if not _has_nums(idx, 7):
+                idx += 1
+                continue
+            arx, ary, xrot, laf, sf_flag, vx, vy = [float(tokens[idx + k]) for k in range(7)]
+            idx += 7
+            nx, ny = (cur_x + vx, cur_y + vy) if cmd == "a" else (vx, vy)
+            cur_x, cur_y = nx, ny
+            rnx, rny = _rot(nx, ny)
+            new_xrot = round((xrot + angle_deg) % 360.0, 2)
+            out.extend(
+                [
+                    "A",
+                    f"{round(abs(arx), 2):g}",
+                    f"{round(abs(ary), 2):g}",
+                    f"{new_xrot:g}",
+                    str(int(round(laf))),
+                    str(int(round(sf_flag))),
+                    _fmt(rnx),
+                    _fmt(rny),
+                ]
+            )
+            continue
+
+        idx += 1
+
+    return " ".join(out) if out else str(d or "")
 
 
 def compute_combined_bbox_norm(shapes: list[dict[str, Any]]) -> tuple[float, float, float, float] | None:
@@ -1379,6 +1663,146 @@ def scale_shape_in_place(
     return shape
 
 
+def rotate_shape_in_place(
+    shape: dict[str, Any],
+    angle_deg: float,
+    pivot_x: float | None = None,
+    pivot_y: float | None = None,
+) -> dict[str, Any]:
+    """
+    Rigidly rotates `shape` in normalized 0..1000 coordinates around `(pivot_x, pivot_y)`
+    by `angle_deg` degrees (+ clockwise, - counter-clockwise).
+    Vertex/endpoint/SVG-path shapes rotate their geometry directly; box/center-anchored shapes
+    orbit their centers around the pivot and accumulate local `rotation`.
+    """
+    deg = _coerce_float(angle_deg, 0.0) or 0.0
+    if abs(deg % 360.0) < 1e-4:
+        return shape
+
+    if pivot_x is None or pivot_y is None:
+        bbox = compute_shape_bbox_norm(shape)
+        if bbox is not None:
+            px_def = (bbox[0] + bbox[2]) / 2.0
+            py_def = (bbox[1] + bbox[3]) / 2.0
+        else:
+            px_def = _coerce_float(shape.get("x") if shape.get("x") is not None else shape.get("cx"), 500.0) or 500.0
+            py_def = _coerce_float(shape.get("y") if shape.get("y") is not None else shape.get("cy"), 500.0) or 500.0
+        px = px_def if pivot_x is None else float(pivot_x)
+        py = py_def if pivot_y is None else float(pivot_y)
+    else:
+        px = float(pivot_x)
+        py = float(pivot_y)
+
+    rad = math.radians(deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    def _rot_pt(vx: float, vy: float) -> tuple[float, float]:
+        nx = px + (vx - px) * cos_a - (vy - py) * sin_a
+        ny = py + (vx - px) * sin_a + (vy - py) * cos_a
+        return round(_clamp(nx, 0.0, 1000.0), 2), round(_clamp(ny, 0.0, 1000.0), 2)
+
+    st = str(shape.get("type") or "").strip().lower()
+
+    # 1) Box-anchored shapes: orbit center around pivot & accumulate local rotation
+    if st in ("rect", "rounded_rect", "textbox", "callout"):
+        cx: float | None = None
+        cy: float | None = None
+        if shape.get("x") is not None and shape.get("y") is not None:
+            xv = _coerce_float(shape.get("x"))
+            yv = _coerce_float(shape.get("y"))
+            w_key = "width" if shape.get("width") is not None else ("w" if shape.get("w") is not None else None)
+            h_key = "height" if shape.get("height") is not None else ("h" if shape.get("h") is not None else None)
+            wv = _coerce_float(shape.get(w_key), 160.0) if w_key else 160.0
+            hv = _coerce_float(shape.get(h_key), 90.0) if h_key else 90.0
+            if xv is not None and yv is not None and wv is not None and hv is not None:
+                cx = xv + wv / 2.0
+                cy = yv + hv / 2.0
+        elif isinstance(shape.get("box"), (list, tuple)) and len(shape["box"]) == 4:
+            vals = [_coerce_float(v) for v in shape["box"]]
+            if all(v is not None for v in vals):
+                x1, y1, x2, y2 = [float(v) for v in vals]  # type: ignore[arg-type]
+                cx = (x1 + x2) / 2.0
+                cy = (y1 + y2) / 2.0
+        if cx is not None and cy is not None:
+            ncx, ncy = _rot_pt(cx, cy)
+            dx, dy = ncx - cx, ncy - cy
+            if abs(dx) > 1e-4 or abs(dy) > 1e-4:
+                translate_shape_in_place(shape, dx, dy)
+        cur_rot = _coerce_float(shape.get("rotation"), 0.0) or 0.0
+        shape["rotation"] = round((cur_rot + deg) % 360.0, 2)
+        return shape
+
+    # 2) Center-anchored shapes (plus polygon/star without explicit vertices)
+    has_pts = isinstance(shape.get("points"), list) and len(shape["points"]) > 0
+    if st in ("circle", "ellipse", "text", "badge_icon") or (st in ("polygon", "star") and not has_pts):
+        x_key = "x" if shape.get("x") is not None else ("cx" if shape.get("cx") is not None else None)
+        y_key = "y" if shape.get("y") is not None else ("cy" if shape.get("cy") is not None else None)
+        if x_key and y_key:
+            cx = _coerce_float(shape.get(x_key))
+            cy = _coerce_float(shape.get(y_key))
+            if cx is not None and cy is not None:
+                ncx, ncy = _rot_pt(cx, cy)
+                dx, dy = ncx - cx, ncy - cy
+                shape[x_key] = ncx
+                shape[y_key] = ncy
+                if x_key == "x" and shape.get("cx") is not None:
+                    shape["cx"] = ncx
+                if y_key == "y" and shape.get("cy") is not None:
+                    shape["cy"] = ncy
+                if isinstance(shape.get("box_2d"), (list, tuple)) and len(shape["box_2d"]) == 4:
+                    vals = [_coerce_float(v) for v in shape["box_2d"]]
+                    if all(v is not None for v in vals):
+                        ymin, xmin, ymax, xmax = [float(v) for v in vals]  # type: ignore[arg-type]
+                        shape["box_2d"] = [
+                            round(_clamp(ymin + dy, 0.0, 1000.0), 2),
+                            round(_clamp(xmin + dx, 0.0, 1000.0), 2),
+                            round(_clamp(ymax + dy, 0.0, 1000.0), 2),
+                            round(_clamp(xmax + dx, 0.0, 1000.0), 2),
+                        ]
+        cur_rot = _coerce_float(shape.get("rotation"), 0.0) or 0.0
+        shape["rotation"] = round((cur_rot + deg) % 360.0, 2)
+        return shape
+
+    # 3) Vertex / Endpoint / SVG-path shapes: directly rotate coordinates in 0..1000 space
+    if has_pts:
+        new_pts: list[list[float]] = []
+        for pt in shape["points"]:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                ptx, pty = _coerce_float(pt[0]), _coerce_float(pt[1])
+                if ptx is not None and pty is not None:
+                    rnx, rny = _rot_pt(ptx, pty)
+                    new_pts.append([rnx, rny])
+        shape["points"] = new_pts
+
+    for pt_key in ("from", "to", "tail"):
+        pt = shape.get(pt_key)
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            ptx, pty = _coerce_float(pt[0]), _coerce_float(pt[1])
+            if ptx is not None and pty is not None:
+                rnx, rny = _rot_pt(ptx, pty)
+                shape[pt_key] = [rnx, rny]
+
+    if shape.get("x") is not None and shape.get("y") is not None:
+        xv, yv = _coerce_float(shape.get("x")), _coerce_float(shape.get("y"))
+        if xv is not None and yv is not None:
+            shape["x"], shape["y"] = _rot_pt(xv, yv)
+    if shape.get("cx") is not None and shape.get("cy") is not None:
+        cxv, cyv = _coerce_float(shape.get("cx")), _coerce_float(shape.get("cy"))
+        if cxv is not None and cyv is not None:
+            shape["cx"], shape["cy"] = _rot_pt(cxv, cyv)
+
+    if st == "svg_path" and shape.get("d"):
+        shape["d"] = rotate_svg_path(str(shape["d"]), deg, px, py)
+
+    if isinstance(shape.get("box_2d"), (list, tuple)) and len(shape["box_2d"]) == 4:
+        bb_new = compute_shape_bbox_norm(shape)
+        if bb_new is not None:
+            shape["box_2d"] = [round(bb_new[1], 2), round(bb_new[0], 2), round(bb_new[3], 2), round(bb_new[2], 2)]
+
+    return shape
+
+
 def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
     vx, vy = x2 - x1, y2 - y1
     seg2 = vx * vx + vy * vy
@@ -1421,21 +1845,127 @@ def point_near_shape_norm(shape: dict[str, Any], px: float, py: float, radius: f
     return (x1 - tol) <= px <= (x2 + tol) and (y1 - tol) <= py <= (y2 + tol)
 
 
+def _parse_shape_id_list(raw_ids: Any) -> list[str]:
+    if raw_ids is None:
+        return []
+    if isinstance(raw_ids, (list, tuple, set)):
+        return [str(x).strip().lower() for x in raw_ids if str(x or "").strip()]
+    txt = str(raw_ids).strip()
+    if not txt:
+        return []
+    if txt.startswith("["):
+        try:
+            arr = json.loads(txt)
+            if isinstance(arr, list):
+                return [str(x).strip().lower() for x in arr if str(x or "").strip()]
+        except Exception:
+            pass
+    return [part.strip().lower() for part in txt.split(",") if part.strip()]
+
+
+def _match_semantic_indices(shapes: list[dict[str, Any]], query: str) -> list[int]:
+    q = str(query or "").strip().lower()
+    if not q:
+        return []
+    q_slug = slugify_shape_id(q, q)
+    q_words = q_slug.replace("_", " ")
+
+    # 1) Exact group match
+    grp_hits = [
+        i
+        for i, sh in enumerate(shapes)
+        if str(sh.get("group") or "").strip().lower() in (q, q_slug)
+    ]
+    if grp_hits:
+        return grp_hits
+
+    # 2) Semantic prefix / token / suffix / substring match across id, group, label, title
+    hits: list[int] = []
+    for i, sh in enumerate(shapes):
+        sid = str(sh.get("id") or "").strip().lower()
+        sgrp = str(sh.get("group") or "").strip().lower()
+        lbl = str(sh.get("label") or "").strip().lower()
+        ttl = str(sh.get("title") or "").strip().lower()
+        if (
+            (sgrp and (sgrp == q_slug or q_slug in sgrp))
+            or sid == q
+            or sid == q_slug
+            or sid.startswith(f"{q_slug}_")
+            or sid.endswith(f"_{q_slug}")
+            or f"_{q_slug}_" in sid
+            or q_slug in sid
+            or q in sid
+            or (lbl and (q in lbl or q_words in lbl))
+            or (ttl and (q in ttl or q_words in ttl))
+        ):
+            hits.append(i)
+    return hits
+
+
+def find_matching_shape_indices(
+    shapes: list[dict[str, Any]],
+    shape_id: str | None = None,
+    shape_ids: list[str] | str | None = None,
+    group: str | None = None,
+) -> list[int]:
+    """
+    Resolves multi-shape targets cleanly:
+      1. 'all' / '*' -> all shape indices
+      2. Explicit `shape_ids` (list or comma-separated) OR comma-separated `shape_id` -> union of matches
+      3. `group` selector -> exact group match (falling back to semantic prefix/token match)
+      4. Exact single `shape_id` match -> [idx]
+      5. Semantic group / prefix / token / substring match on `shape_id` -> ALL matching indices
+    """
+    if not shapes:
+        return []
+    sid = str(shape_id or "").strip().lower()
+    grp = str(group or "").strip().lower()
+
+    if sid in ("all", "*", "_all") or grp in ("all", "*", "_all"):
+        return list(range(len(shapes)))
+
+    explicit_list = _parse_shape_id_list(shape_ids)
+    if "," in sid:
+        for tok in _parse_shape_id_list(sid):
+            if tok not in explicit_list:
+                explicit_list.append(tok)
+
+    if explicit_list:
+        if any(tok in ("all", "*", "_all") for tok in explicit_list):
+            return list(range(len(shapes)))
+        matched_set: set[int] = set()
+        for tok in explicit_list:
+            exact = [i for i, sh in enumerate(shapes) if str(sh.get("id") or "").strip().lower() == tok]
+            if exact:
+                matched_set.update(exact)
+            else:
+                matched_set.update(_match_semantic_indices(shapes, tok))
+        return sorted(matched_set)
+
+    if grp:
+        grp_indices = _match_semantic_indices(shapes, grp)
+        if sid and sid != grp:
+            narrow = [i for i in grp_indices if str(shapes[i].get("id") or "").strip().lower() == sid]
+            if narrow:
+                return narrow
+        if grp_indices:
+            return grp_indices
+
+    if not sid:
+        return []
+
+    # Exact single shape_id match first
+    for idx, sh in enumerate(shapes):
+        if str(sh.get("id") or "").strip().lower() == sid:
+            return [idx]
+
+    # Semantic group / prefix / token / substring multi-shape match
+    return _match_semantic_indices(shapes, sid)
+
+
 def _match_shape_index(shapes: list[dict[str, Any]], shape_id: str) -> int | None:
-    target = str(shape_id or "").strip().lower()
-    if not target:
-        return None
-    for idx, sh in enumerate(shapes):
-        sid = str(sh.get("id") or "").strip().lower()
-        if sid == target:
-            return idx
-    # Fallback: partial / label match
-    for idx, sh in enumerate(shapes):
-        sid = str(sh.get("id") or "").strip().lower()
-        lbl = str(sh.get("label") or sh.get("title") or "").strip().lower()
-        if target in sid or (lbl and target in lbl):
-            return idx
-    return None
+    hits = find_matching_shape_indices(shapes, shape_id=shape_id)
+    return hits[0] if hits else None
 
 
 def _apply_restyle_to_shape(sh: dict[str, Any], raw_patch: dict[str, Any]) -> bool:
@@ -1510,9 +2040,9 @@ def apply_shape_patches(
     default_brush: str = "marker",
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
-    Applies a list of surgical shape patches (`move`, `scale`, `restyle`, `delete`, `add`, `replace_all`)
+    Applies a list of surgical shape patches (`move`, `scale`, `rotate`, `restyle`, `delete`, `add`, `replace_all`)
     to a copy of `shapes` and returns (updated_shapes, applied_summaries).
-    `move`, `scale`, `restyle`, and `delete` all support `shape_id="all"` (or `"*"`) for group operations!
+    Supports single IDs, explicit `shape_ids` lists, semantic `group`/prefix multi-shape targeting, and `"all"`.
     """
     current = [copy.deepcopy(s) for s in shapes]
     current = ensure_semantic_shape_ids(current)
@@ -1553,23 +2083,41 @@ def apply_shape_patches(
             continue
 
         sid = str(raw_patch.get("shape_id") or raw_patch.get("id") or "").strip()
-        is_all = sid.lower() in ("all", "*", "_all")
+        raw_sids = raw_patch.get("shape_ids")
+        grp = str(raw_patch.get("group") or "").strip()
+        is_all = sid.lower() in ("all", "*", "_all") or grp.lower() in ("all", "*", "_all")
 
-        if is_all:
-            if not current:
-                continue
-            if act == "delete":
-                n_del = len(current)
-                current.clear()
-                applied.append(f"delete (all {n_del} shapes)")
-                continue
-            if act == "move":
-                dx_in = _coerce_float(raw_patch.get("dx"))
-                dy_in = _coerce_float(raw_patch.get("dy"))
-                x_in = _coerce_float(raw_patch.get("x"))
-                y_in = _coerce_float(raw_patch.get("y"))
+        indices = find_matching_shape_indices(current, shape_id=sid or None, shape_ids=raw_sids, group=grp or None)
+        if not indices:
+            continue
+
+        target_shapes = [current[i] for i in indices]
+        target_label = (
+            f"all {len(indices)} shapes"
+            if is_all
+            else (
+                str(target_shapes[0].get("id") or sid or grp)
+                if len(indices) == 1
+                else f"{grp or sid or 'group'} ({len(indices)} shapes)"
+            )
+        )
+
+        if act == "delete":
+            for i in sorted(indices, reverse=True):
+                current.pop(i)
+            applied.append(f"delete ({target_label})")
+            continue
+
+        if act == "move":
+            dx_in = _coerce_float(raw_patch.get("dx"))
+            dy_in = _coerce_float(raw_patch.get("dy"))
+            x_in = _coerce_float(raw_patch.get("x"))
+            y_in = _coerce_float(raw_patch.get("y"))
+            if len(indices) == 1:
+                move_shape_to_position(target_shapes[0], dx=dx_in, dy=dy_in, x=x_in, y=y_in)
+            else:
                 if x_in is not None or y_in is not None:
-                    comb = compute_combined_bbox_norm(current)
+                    comb = compute_combined_bbox_norm(target_shapes)
                     cx = ((comb[0] + comb[2]) / 2.0) if comb is not None else 500.0
                     cy = ((comb[1] + comb[3]) / 2.0) if comb is not None else 500.0
                     calc_dx = (x_in - cx) if x_in is not None else (dx_in or 0.0)
@@ -1577,59 +2125,9 @@ def apply_shape_patches(
                 else:
                     calc_dx = dx_in or 0.0
                     calc_dy = dy_in or 0.0
-                for sh in current:
+                for sh in target_shapes:
                     translate_shape_in_place(sh, calc_dx, calc_dy)
-                applied.append(f"move (all {len(current)} shapes)")
-                continue
-            if act == "scale":
-                sf = _coerce_float(
-                    raw_patch.get("scale_factor")
-                    if raw_patch.get("scale_factor") is not None
-                    else raw_patch.get("factor")
-                    if raw_patch.get("factor") is not None
-                    else raw_patch.get("scale")
-                )
-                if sf is None or sf <= 0.0:
-                    continue
-                sf = _clamp(sf, 0.1, 5.0)
-                comb = compute_combined_bbox_norm(current)
-                cx = ((comb[0] + comb[2]) / 2.0) if comb is not None else 500.0
-                cy = ((comb[1] + comb[3]) / 2.0) if comb is not None else 500.0
-                for sh in current:
-                    scale_shape_in_place(sh, sf, pivot_x=cx, pivot_y=cy)
-                applied.append(f"scale (all {len(current)} shapes x{sf:g})")
-                continue
-            if act == "restyle":
-                any_changed = False
-                for sh in current:
-                    if _apply_restyle_to_shape(sh, raw_patch):
-                        any_changed = True
-                if any_changed:
-                    applied.append(f"restyle (all {len(current)} shapes)")
-                continue
-            continue
-
-        if not sid:
-            continue
-        idx = _match_shape_index(current, sid)
-        if idx is None:
-            continue
-
-        if act == "delete":
-            removed = current.pop(idx)
-            applied.append(f"delete ({removed.get('id', sid)})")
-            continue
-
-        if act == "move":
-            sh = current[idx]
-            move_shape_to_position(
-                sh,
-                dx=_coerce_float(raw_patch.get("dx")),
-                dy=_coerce_float(raw_patch.get("dy")),
-                x=_coerce_float(raw_patch.get("x")),
-                y=_coerce_float(raw_patch.get("y")),
-            )
-            applied.append(f"move ({sh.get('id', sid)})")
+            applied.append(f"move ({target_label})")
             continue
 
         if act == "scale":
@@ -1643,15 +2141,51 @@ def apply_shape_patches(
             if sf is None or sf <= 0.0:
                 continue
             sf = _clamp(sf, 0.1, 5.0)
-            sh = current[idx]
-            scale_shape_in_place(sh, sf)
-            applied.append(f"scale ({sh.get('id', sid)} x{sf:g})")
+            if len(indices) == 1:
+                scale_shape_in_place(target_shapes[0], sf)
+            else:
+                comb = compute_combined_bbox_norm(target_shapes)
+                cx = ((comb[0] + comb[2]) / 2.0) if comb is not None else 500.0
+                cy = ((comb[1] + comb[3]) / 2.0) if comb is not None else 500.0
+                for sh in target_shapes:
+                    scale_shape_in_place(sh, sf, pivot_x=cx, pivot_y=cy)
+            applied.append(f"scale ({target_label} x{sf:g})")
+            continue
+
+        if act == "rotate":
+            angle_delta = _coerce_float(
+                raw_patch.get("angle_deg")
+                if raw_patch.get("angle_deg") is not None
+                else raw_patch.get("degrees")
+                if raw_patch.get("degrees") is not None
+                else raw_patch.get("angle")
+            )
+            abs_rot = _coerce_float(raw_patch.get("rotation"))
+            if angle_delta is None and abs_rot is not None:
+                base_rot = _coerce_float(target_shapes[0].get("rotation"), 0.0) or 0.0
+                angle_delta = abs_rot - base_rot
+            if angle_delta is None:
+                continue
+            piv_x = _coerce_float(raw_patch.get("pivot_x"))
+            piv_y = _coerce_float(raw_patch.get("pivot_y"))
+            if piv_x is None or piv_y is None:
+                comb = compute_combined_bbox_norm(target_shapes)
+                cx = ((comb[0] + comb[2]) / 2.0) if comb is not None else 500.0
+                cy = ((comb[1] + comb[3]) / 2.0) if comb is not None else 500.0
+                piv_x = cx if piv_x is None else piv_x
+                piv_y = cy if piv_y is None else piv_y
+            for sh in target_shapes:
+                rotate_shape_in_place(sh, angle_delta, pivot_x=piv_x, pivot_y=piv_y)
+            applied.append(f"rotate ({target_label} {angle_delta:+g}deg)")
             continue
 
         if act == "restyle":
-            sh = current[idx]
-            if _apply_restyle_to_shape(sh, raw_patch):
-                applied.append(f"restyle ({sh.get('id', sid)})")
+            any_changed = False
+            for sh in target_shapes:
+                if _apply_restyle_to_shape(sh, raw_patch):
+                    any_changed = True
+            if any_changed:
+                applied.append(f"restyle ({target_label})")
             continue
 
     return current, applied

@@ -211,6 +211,9 @@ class SecureSettingsStore(context: Context) {
             hyperIslandReplaceOverlays = prefs.getBoolean(KEY_HYPER_ISLAND_REPLACE_OVERLAYS, true),
             jarvisBallHomeScreenOnly = prefs.getBoolean(KEY_JARVIS_BALL_HOME_ONLY, true),
             meshGlobalConfigUpdatedAtMs = prefs.getLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, 0L),
+            priorityDevices = MeshCrypto.parsePriorityDevicesJsonString(
+                prefs.getString(KEY_MESH_PRIORITY_DEVICES_JSON, "")
+            ),
             googleClientId = prefs.getString(KEY_GOOGLE_CLIENT_ID, "") ?: "",
             googleClientSecret = decryptSecret(prefs.getString(KEY_GOOGLE_CLIENT_SECRET, "") ?: ""),
             googleRefreshToken = decryptSecret(prefs.getString(KEY_GOOGLE_REFRESH_TOKEN, "") ?: ""),
@@ -292,6 +295,7 @@ class SecureSettingsStore(context: Context) {
             .putBoolean(KEY_HYPER_ISLAND_REPLACE_OVERLAYS, s.hyperIslandReplaceOverlays)
             .putBoolean(KEY_JARVIS_BALL_HOME_ONLY, s.jarvisBallHomeScreenOnly)
             .putLong(KEY_MESH_GLOBAL_CONFIG_UPDATED_AT, s.meshGlobalConfigUpdatedAtMs)
+            .putString(KEY_MESH_PRIORITY_DEVICES_JSON, MeshCrypto.priorityDevicesToJson(s.priorityDevices).toString())
             .putString(KEY_GOOGLE_CLIENT_ID, s.googleClientId.trim())
             .putString(KEY_GOOGLE_CLIENT_SECRET, encryptSecret(s.googleClientSecret.trim()))
             .putString(KEY_GOOGLE_REFRESH_TOKEN, encryptSecret(s.googleRefreshToken.trim()))
@@ -429,6 +433,7 @@ class SecureSettingsStore(context: Context) {
         const val KEY_HYPER_ISLAND_REPLACE_OVERLAYS = "hyper_island_replace_overlays"
         const val KEY_JARVIS_BALL_HOME_ONLY = "jarvis_ball_home_screen_only"
         private const val KEY_MESH_GLOBAL_CONFIG_UPDATED_AT = "mesh_global_config_updated_at_ms"
+        private const val KEY_MESH_PRIORITY_DEVICES_JSON = "mesh_priority_devices_json"
         private const val KEY_GOOGLE_CLIENT_ID = "google_client_id"
         private const val KEY_GOOGLE_CLIENT_SECRET = "google_client_secret"
         private const val KEY_GOOGLE_REFRESH_TOKEN = "google_refresh_token"

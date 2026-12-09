@@ -729,21 +729,28 @@ enum ImageCanvasEngine {
     }
 
     /// Composites Pass-1 `DrawShape`s onto an off-screen copy of `baseJpeg` (with light edge ticks)
-    /// for Pass-2 Gemini Vision self-verification (1024px, quality 0.74).
-    static func renderShapesForVerification(_ shapes: [DrawShape], baseJpeg: Data?) -> Data? {
+    /// for Pass-2 Gemini Vision self-verification or fast Vision `refine`.
+    static func renderShapesForVerification(
+        _ shapes: [DrawShape],
+        baseJpeg: Data?,
+        maxDim: CGFloat = 1024.0,
+        quality: CGFloat = 0.74
+    ) -> Data? {
         guard !shapes.isEmpty else { return nil }
         let baseImg: UIImage
         if let raw = baseJpeg, let decoded = UIImage(data: raw) {
-            baseImg = normalizeWorkingImage(decoded, maxDim: 1024.0)
+            baseImg = normalizeWorkingImage(decoded, maxDim: maxDim)
         } else {
-            baseImg = makeBlankCanvasImage(width: 800, height: 600)
+            let blankW = maxDim <= 800.0 ? Int(maxDim) : 800
+            let blankH = max(480, Int((Double(blankW) * 0.75).rounded()))
+            baseImg = makeBlankCanvasImage(width: blankW, height: blankH)
         }
         let vectorDicts = shapes.map { $0.toVectorDict() }
         let composited = compositeVectorLayers(vectorDicts, onto: baseImg)
         let encoded = encodeVisionJpegWithGrid(
             from: composited,
-            maxDimension: 1024.0,
-            quality: 0.74,
+            maxDimension: maxDim,
+            quality: quality,
             drawGrid: true,
             lightEdgeTicksOnly: true
         )
@@ -788,6 +795,7 @@ enum ImageCanvasEngine {
             guard isVectorDrawOperation(op) else { continue }
             let parentBrush = firstString(in: op, keys: ["brush", "brush_style"])
             let parentColor = firstString(in: op, keys: ["color", "stroke_color", "accent_color"])
+            let parentGroup = VisualOverlayParser.normalizeGroupName(firstString(in: op, keys: ["group", "group_id", "groupId", "object_group"]))
 
             var rawList: [[String: Any]] = []
             if let nested = op["shapes"] as? [Any] {
@@ -828,6 +836,11 @@ enum ImageCanvasEngine {
                     usedIds: &usedIds
                 )
                 copy["id"] = assignedId
+                let itemGroup = VisualOverlayParser.normalizeGroupName(firstString(in: copy, keys: ["group", "group_id", "groupId", "object_group"]))
+                let finalGroup = itemGroup.isEmpty ? parentGroup : itemGroup
+                if !finalGroup.isEmpty {
+                    copy["group"] = finalGroup
+                }
                 if firstString(in: copy, keys: ["shape", "type"]).isEmpty {
                     copy["shape"] = inferredShape
                 }
@@ -1208,6 +1221,96 @@ enum ImageCanvasEngine {
         return copy
     }
 
+    /// Rigidly rotates a vector layer dictionary clockwise by `angleDeg` around `(pivotX01, pivotY01)` in normalized `0..1` space.
+    /// Vertex/path layers rotate their points/SVG directly (leaving `rotation` untouched to prevent double-rotation);
+    /// box/center layers orbit their center rigidly around the pivot and accumulate `rotation`.
+    static func rotateVectorDict(
+        _ dict: [String: Any],
+        angleDeg: Double,
+        pivotX01: Double,
+        pivotY01: Double
+    ) -> [String: Any] {
+        guard angleDeg.isFinite, abs(angleDeg) >= 0.0001 else { return dict }
+        let rad = angleDeg * Double.pi / 180.0
+        let cosA = cos(rad)
+        let sinA = sin(rad)
+        let pivotX1000 = pivotX01 * 1000.0
+        let pivotY1000 = pivotY01 * 1000.0
+
+        func rotPair(_ x: Double, _ y: Double, px: Double, py: Double, maxVal: Double) -> (Double, Double) {
+            let dx = x - px
+            let dy = y - py
+            return (
+                clampDouble(px + dx * cosA - dy * sinA, min: 0.0, max: maxVal),
+                clampDouble(py + dx * sinA + dy * cosA, min: 0.0, max: maxVal)
+            )
+        }
+
+        func normDeg(_ deg: Double) -> Double {
+            var v = deg.truncatingRemainder(dividingBy: 360.0)
+            if abs(v) < 0.0001 { v = 0.0 }
+            return v
+        }
+
+        let shapeType = inferVectorShapeType(dict)
+        let isVertexPoly = (shapeType == "polygon" || shapeType == "poly" || shapeType == "triangle" || shapeType == "hexagon" || shapeType == "pentagon" || shapeType == "diamond" || shapeType == "star")
+            && (dict["points"] as? [Any])?.isEmpty == false
+        let isVertexOrPath = isVertexPoly || [
+            "freehand", "stroke", "polyline", "sketch",
+            "line", "segment", "underline", "arrow", "pointer", "vector",
+            "bracket", "brace", "curly_brace", "square_bracket",
+            "svg_path", "svg", "svgpath"
+        ].contains(shapeType)
+
+        if isVertexOrPath {
+            var copy = dict
+            if let rawPts = copy["points"] as? [Any] {
+                let unitPts = parseNormalizedPoints(rawPts, imageSize: CGSize(width: 1000.0, height: 1000.0))
+                if !unitPts.isEmpty {
+                    let rotated: [[Double]] = unitPts.map { (pt: CGPoint) -> [Double] in
+                        let (nx, ny) = rotPair(Double(pt.x), Double(pt.y), px: pivotX1000, py: pivotY1000, maxVal: 1000.0)
+                        return [nx, ny]
+                    }
+                    copy["points"] = rotated
+                }
+            }
+            if let x1 = asDouble(copy["x1"]), let y1 = asDouble(copy["y1"]),
+               let x2 = asDouble(copy["x2"]), let y2 = asDouble(copy["y2"]) {
+                let use1000 = max(max(abs(x1), abs(y1)), max(abs(x2), abs(y2))) > 1.0
+                let px = use1000 ? pivotX1000 : pivotX01
+                let py = use1000 ? pivotY1000 : pivotY01
+                let maxV = use1000 ? 1000.0 : 1.0
+                let (nx1, ny1) = rotPair(x1, y1, px: px, py: py, maxVal: maxV)
+                let (nx2, ny2) = rotPair(x2, y2, px: px, py: py, maxVal: maxV)
+                copy["x1"] = nx1
+                copy["y1"] = ny1
+                copy["x2"] = nx2
+                copy["y2"] = ny2
+            }
+            for svgKey in ["svg_path", "svgPath", "d"] {
+                if let d = copy[svgKey] as? String, !d.isEmpty {
+                    copy[svgKey] = VisualOverlayParser.rotateSvgPath(
+                        d,
+                        angleDeg: angleDeg,
+                        pivotX01: pivotX01,
+                        pivotY01: pivotY01
+                    )
+                }
+            }
+            return copy
+        }
+
+        // Box / center-defined layer: orbit center around pivot and accumulate rotation
+        let bbox = vectorLayerBoundingBox01(dict)
+        let curCx = Double(bbox.midX)
+        let curCy = Double(bbox.midY)
+        let (newCx, newCy) = rotPair(curCx, curCy, px: pivotX01, py: pivotY01, maxVal: 1.0)
+        var copy = translateVectorDict(dict, dx01: newCx - curCx, dy01: newCy - curCy)
+        let oldRot = firstDouble(in: copy, keys: ["rotation", "angle", "rotate"]) ?? 0.0
+        copy["rotation"] = normDeg(oldRot + angleDeg)
+        return copy
+    }
+
     private static func combinedVectorCenter01(of layers: [[String: Any]], indices: [Int]) -> (cx: Double, cy: Double) {
         var minX = 1.0
         var minY = 1.0
@@ -1276,7 +1379,106 @@ enum ImageCanvasEngine {
         return []
     }
 
-    /// Surgically applies `move`, `scale`, `restyle`, `delete`, `add`, or `replace_all` patches to non-destructive vector layers.
+    /// Multi-target matcher for floating canvas vector layers supporting `"all"`/`"*"`, explicit `shape_ids`,
+    /// semantic `group`, exact `id`, prefix (`q_`), token (`_q_`), suffix (`_q`), and substring matching.
+    static func findMatchingVectorIndices(
+        in layers: [[String: Any]],
+        shapeId: String = "",
+        shapeIds: [String] = [],
+        group: String = ""
+    ) -> [Int] {
+        guard !layers.isEmpty else { return [] }
+
+        let cleanId = shapeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanGroup = VisualOverlayParser.normalizeGroupName(group)
+
+        if cleanId == "all" || cleanId == "*" || cleanGroup == "all" || group.trimmingCharacters(in: .whitespacesAndNewlines) == "*" {
+            return Array(layers.indices)
+        }
+
+        func layerId(_ idx: Int) -> String {
+            firstString(in: layers[idx], keys: ["id", "shape_id"]).lowercased()
+        }
+        func layerGroup(_ idx: Int) -> String {
+            VisualOverlayParser.normalizeGroupName(firstString(in: layers[idx], keys: ["group", "group_id", "groupId", "object_group"]))
+        }
+
+        func matchSingleQuery(_ rawQ: String, preferGroup: Bool) -> [Int] {
+            let q = rawQ.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let qNorm = VisualOverlayParser.normalizeGroupName(q)
+            guard !q.isEmpty else { return [] }
+            if q == "all" || q == "*" { return Array(layers.indices) }
+            if q == "last" { return [layers.count - 1] }
+
+            if !preferGroup {
+                let exactId = layers.indices.filter { layerId($0) == q }
+                if !exactId.isEmpty { return exactId }
+            }
+
+            let exactGrp = layers.indices.filter { idx in
+                let g = layerGroup(idx)
+                return !g.isEmpty && (g == q || (!qNorm.isEmpty && g == qNorm))
+            }
+            if !exactGrp.isEmpty { return exactGrp }
+
+            if preferGroup {
+                let exactId = layers.indices.filter { layerId($0) == q || (!qNorm.isEmpty && layerId($0) == qNorm) }
+                if !exactId.isEmpty { return exactId }
+            }
+
+            let tok = qNorm.isEmpty ? q : qNorm
+            let semantic = layers.indices.filter { idx in
+                let idL = layerId(idx)
+                let gL = layerGroup(idx)
+                return idL.hasPrefix("\(tok)_")
+                    || idL.contains("_\(tok)_")
+                    || idL.hasSuffix("_\(tok)")
+                    || gL.hasPrefix("\(tok)_")
+                    || gL.contains("_\(tok)_")
+                    || gL.hasSuffix("_\(tok)")
+            }
+            if !semantic.isEmpty { return semantic }
+
+            return layers.indices.filter { idx in
+                let idL = layerId(idx)
+                let gL = layerGroup(idx)
+                let lblL = firstString(in: layers[idx], keys: ["label"]).lowercased()
+                let titleL = firstString(in: layers[idx], keys: ["title"]).lowercased()
+                return idL.contains(q)
+                    || (!tok.isEmpty && (idL.contains(tok) || gL.contains(tok)))
+                    || gL.contains(q)
+                    || lblL.contains(q)
+                    || titleL.contains(q)
+            }
+        }
+
+        if !shapeIds.isEmpty {
+            var matchedSet = Set<Int>()
+            for token in shapeIds {
+                for idx in matchSingleQuery(token, preferGroup: false) {
+                    matchedSet.insert(idx)
+                }
+            }
+            if !matchedSet.isEmpty {
+                return matchedSet.sorted()
+            }
+        }
+
+        if !cleanGroup.isEmpty {
+            let groupMatched = matchSingleQuery(cleanGroup, preferGroup: true)
+            if !groupMatched.isEmpty {
+                return groupMatched
+            }
+        }
+
+        if cleanId.isEmpty || cleanId == "last" {
+            return [layers.count - 1]
+        }
+
+        return matchSingleQuery(cleanId, preferGroup: false)
+    }
+
+    /// Surgically applies `move`, `scale`, `rotate`, `restyle`, `delete`, `add`, or `replace_all` patches to non-destructive vector layers.
     static func applyVectorPatches(
         to layers: [[String: Any]],
         patches: [[String: Any]],
@@ -1285,24 +1487,16 @@ enum ImageCanvasEngine {
         var current = layers
         var modified = 0
 
-        func matchingIndices(for rawTargetId: String) -> [Int] {
-            let clean = rawTargetId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if clean.isEmpty || clean == "last" {
-                return current.isEmpty ? [] : [current.count - 1]
-            }
-            if clean == "all" || clean == "*" {
-                return Array(current.indices)
-            }
-            let exact = current.indices.filter {
-                firstString(in: current[$0], keys: ["id", "shape_id"]).lowercased() == clean
-            }
-            if !exact.isEmpty { return exact }
-            return current.indices.filter {
-                let idL = firstString(in: current[$0], keys: ["id", "shape_id"]).lowercased()
-                let lblL = firstString(in: current[$0], keys: ["label"]).lowercased()
-                let titleL = firstString(in: current[$0], keys: ["title"]).lowercased()
-                return idL.contains(clean) || lblL.contains(clean) || titleL.contains(clean)
-            }
+        func resolveIndices(for patch: [String: Any]) -> [Int] {
+            let targetId = firstString(in: patch, keys: ["shape_id", "id", "target_id"])
+            let targetGroup = firstString(in: patch, keys: ["group", "group_id", "groupId"])
+            let targetIds = VisualOverlayParser.extractShapeIds(from: patch)
+            return findMatchingVectorIndices(
+                in: current,
+                shapeId: targetId,
+                shapeIds: targetIds,
+                group: targetGroup
+            )
         }
 
         for patch in patches {
@@ -1310,7 +1504,6 @@ enum ImageCanvasEngine {
                 .lowercased()
                 .replacingOccurrences(of: "-", with: "_")
                 .replacingOccurrences(of: " ", with: "_")
-            let targetId = firstString(in: patch, keys: ["shape_id", "id", "target_id"])
 
             switch action {
             case "replace_all", "replace":
@@ -1327,7 +1520,7 @@ enum ImageCanvasEngine {
                 }
 
             case "move", "shift", "translate":
-                let indices = matchingIndices(for: targetId)
+                let indices = resolveIndices(for: patch)
                 guard !indices.isEmpty else { continue }
                 let dxRaw = firstDouble(in: patch, keys: ["dx", "delta_x"])
                 let dyRaw = firstDouble(in: patch, keys: ["dy", "delta_y"])
@@ -1367,7 +1560,7 @@ enum ImageCanvasEngine {
                 }
 
             case "scale", "resize":
-                let indices = matchingIndices(for: targetId)
+                let indices = resolveIndices(for: patch)
                 guard !indices.isEmpty else { continue }
                 guard let rawFactor = firstDouble(in: patch, keys: ["scale_factor", "scale", "factor", "scaleFactor"]),
                       rawFactor.isFinite, rawFactor > 0.0 else { continue }
@@ -1388,8 +1581,39 @@ enum ImageCanvasEngine {
                     modified += 1
                 }
 
+            case "rotate", "tilt", "turn":
+                let indices = resolveIndices(for: patch)
+                guard !indices.isEmpty else { continue }
+                let relAngle = firstDouble(in: patch, keys: ["angle_deg", "angleDeg", "delta_deg", "degrees", "angle"])
+                let absRotation = firstDouble(in: patch, keys: ["rotation"])
+                guard relAngle != nil || absRotation != nil else { continue }
+                let groupPivot = combinedVectorCenter01(of: current, indices: indices)
+                for idx in indices {
+                    let pivotX: Double
+                    let pivotY: Double
+                    if indices.count > 1 {
+                        pivotX = groupPivot.cx
+                        pivotY = groupPivot.cy
+                    } else {
+                        let b = vectorLayerBoundingBox01(current[idx])
+                        pivotX = Double(b.midX)
+                        pivotY = Double(b.midY)
+                    }
+                    let deltaDeg: Double
+                    if let rel = relAngle {
+                        deltaDeg = rel
+                    } else if let targetRot = absRotation {
+                        let curRot = firstDouble(in: current[idx], keys: ["rotation", "angle", "rotate"]) ?? 0.0
+                        deltaDeg = targetRot - curRot
+                    } else {
+                        continue
+                    }
+                    current[idx] = rotateVectorDict(current[idx], angleDeg: deltaDeg, pivotX01: pivotX, pivotY01: pivotY)
+                    modified += 1
+                }
+
             case "restyle", "style", "update", "edit":
-                let indices = matchingIndices(for: targetId)
+                let indices = resolveIndices(for: patch)
                 guard !indices.isEmpty else { continue }
                 let colorStr = firstString(in: patch, keys: ["color", "stroke_color", "accent_color"])
                 let brushStr = firstString(in: patch, keys: ["brush", "brush_style"])
@@ -1419,7 +1643,7 @@ enum ImageCanvasEngine {
                 }
 
             case "delete", "remove", "erase":
-                let indices = Set(matchingIndices(for: targetId))
+                let indices = Set(resolveIndices(for: patch))
                 guard !indices.isEmpty else { continue }
                 let before = current.count
                 current = current.enumerated().compactMap { (pair: (offset: Int, element: [String: Any])) -> [String: Any]? in

@@ -6,6 +6,7 @@ import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.ModelRouteDecision
 import com.jarvis.assistant.agent.ModelRouter
+import com.jarvis.assistant.agent.ModelTier
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.agent.TaskKind
 import com.jarvis.assistant.agent.ThinkingLevel
@@ -962,7 +963,7 @@ class ModifyDrawingTool(
 
     override val spec = ToolSpec(
         name = "modify_drawing",
-        description = "Edit/refine an ALREADY-VISIBLE drawing (for new drawings use draw_on_screen). Supports action='refine' with natural-language 'prompt' for Vision-guided multi-shape refinement over the composited drawing, 'inspect' with 'question' to visually verify the drawing, 'move'/'scale'/'restyle' on a specific 'shape_id' OR shape_id='all' to move/scale/recolor the entire drawing together, 'batch' with 'patches_json' for atomic multi-shape edits, 'delete'/'add', 'undo'/'redo', 'pin'/'unpin', 'promote_to_window', 'restore' (brings back the last dismissed/expired/closed drawing), or 'list_shapes'.",
+        description = "Edit/refine an ALREADY-VISIBLE (or recently archived <5m) drawing (for brand-new drawings use draw_on_screen). Supports action='refine' with natural-language 'prompt' for fast Vision-guided multi-shape refinement over the composited drawing, 'inspect' with 'question' to visually verify, 'move'/'scale'/'rotate'/'restyle'/'delete' targeting a single 'shape_id', multi-ID 'shape_ids', semantic 'group' (e.g. 'top_hat'), or shape_id='all', 'batch' with 'patches_json' for atomic multi-shape edits, 'add', 'undo'/'redo', 'pin'/'unpin', 'promote_to_window', 'restore', or 'list_shapes'.",
         params = listOf(
             ToolParam(
                 name = "action",
@@ -970,7 +971,7 @@ class ModifyDrawingTool(
                 description = "Post-drawing editing action to execute.",
                 required = true,
                 enumValues = listOf(
-                    "refine", "inspect", "move", "scale", "restyle", "delete", "add", "batch",
+                    "refine", "inspect", "move", "scale", "rotate", "restyle", "delete", "add", "batch",
                     "undo", "redo", "pin", "unpin", "promote_to_window", "restore", "list_shapes"
                 )
             ),
@@ -984,7 +985,7 @@ class ModifyDrawingTool(
             ToolParam(
                 name = "prompt",
                 type = "string",
-                description = "Natural-language visual refinement instruction for action='refine' (e.g. 'shift the hat slightly higher on his head and tilt it 10 degrees', 'make all labels cyan and bigger').",
+                description = "Natural-language visual refinement instruction for action='refine' (e.g. 'shift the hat slightly higher on his head and tilt it 10 degrees', 'add a monocle', 'make all labels cyan').",
                 required = false
             ),
             ToolParam(
@@ -996,7 +997,25 @@ class ModifyDrawingTool(
             ToolParam(
                 name = "shape_id",
                 type = "string",
-                description = "Semantic shape ID to move, scale, restyle, or delete (e.g. 'top_hat_brim', 'arrow_1', 'note_1'). Use 'all' to move, scale, or restyle every shape in the finished drawing together. Omit to target the most recently drawn shape.",
+                description = "Semantic shape ID, prefix (e.g. 'hat' matches hat_crown/hat_band/hat_brim), comma-separated IDs, or 'all' to transform every shape together. Omit to target the most recently drawn shape.",
+                required = false
+            ),
+            ToolParam(
+                name = "shape_ids",
+                type = "string",
+                description = "Optional JSON array or comma-separated list of shape IDs to transform together as one rigid unit.",
+                required = false
+            ),
+            ToolParam(
+                name = "group",
+                type = "string",
+                description = "Optional semantic group tag (e.g. 'top_hat', 'mustache') to move, scale, rotate, restyle, or delete every shape in that object together.",
+                required = false
+            ),
+            ToolParam(
+                name = "angle_deg",
+                type = "number",
+                description = "Relative clockwise rotation angle in degrees for action='rotate' around the shape/group shared centroid (positive = clockwise/right, negative = counter-clockwise/left).",
                 required = false
             ),
             ToolParam(
@@ -1111,6 +1130,12 @@ class ModifyDrawingTool(
         val action = args.optString("action", "").trim().lowercase().replace('-', '_')
         val targetArg = args.optString("target", "auto").trim().lowercase().replace('-', '_')
         val shapeId = args.optString("shape_id", "").trim()
+        val shapeIds = when {
+            args.has("shape_ids") && !args.isNull("shape_ids") -> DrawingStudioHelper.parseShapeIdsList(args.opt("shape_ids"))
+            args.has("shapeIds") && !args.isNull("shapeIds") -> DrawingStudioHelper.parseShapeIdsList(args.opt("shapeIds"))
+            else -> emptyList()
+        }
+        val group = args.optString("group", "").ifBlank { args.optString("group_id", "") }.trim().takeIf { it.isNotBlank() }
         val windowId = args.optString("window_id", "").trim().takeIf { it.isNotBlank() }
         val overlayId = args.optString("overlay_id", "").trim().takeIf { it.isNotBlank() }
         val defaultBrush = DrawBrush.fromWire(args.optString("brush", ""), DrawBrush.MARKER)
@@ -1123,15 +1148,32 @@ class ModifyDrawingTool(
             return restoreArchivedDrawing(targetArg = targetArg, windowId = windowId, overlayId = overlayId)
         }
 
+        // Seamless 5-minute auto-restore on edit actions so recently expired screen drawings never hit a cliff
+        val autoRestoreActions = setOf("move", "scale", "rotate", "restyle", "delete", "add", "batch", "refine", "inspect", "pin")
+        var wasAutoRestored = false
+        if (action in autoRestoreActions &&
+            targetArg !in setOf("image_window", "window", "canvas") &&
+            windowId == null &&
+            visualOverlayManager.activeDrawShapes(overlayId).isEmpty()
+        ) {
+            val hasActiveImageCanvas = targetArg == "auto" && overlayId == null && imageCanvasManager.currentSnapshot() != null
+            if (!hasActiveImageCanvas) {
+                val (_, restored) = visualOverlayManager.ensureActiveOrAutoRestoreDrawing(overlayId)
+                wasAutoRestored = restored
+            }
+        }
+
         val resolvedTarget = resolveTarget(
             targetArg = targetArg,
             action = action,
             shapeId = shapeId,
+            shapeIds = shapeIds,
+            group = group,
             windowId = windowId,
             overlayId = overlayId
         )
 
-        return when (action) {
+        val result = when (action) {
             "refine" -> {
                 val prompt = args.optString("prompt", "").trim()
                 if (prompt.isBlank()) {
@@ -1222,8 +1264,8 @@ class ModifyDrawingTool(
                 )
             }
 
-            "move", "scale", "restyle", "delete" -> {
-                val patch = buildPatchFromArgs(action, shapeId, args)
+            "move", "scale", "rotate", "restyle", "delete" -> {
+                val patch = buildPatchFromArgs(action, shapeId, shapeIds, group, args)
                     ?: return ToolExecutionOutput(false, "Provide valid parameters for modify_drawing action='$action'.")
                 applyPatchesToTarget(
                     target = resolvedTarget,
@@ -1299,8 +1341,14 @@ class ModifyDrawingTool(
 
             else -> ToolExecutionOutput(
                 false,
-                "Unknown modify_drawing action '$action'. Supported: refine, inspect, move, scale, restyle, delete, add, batch, undo, redo, pin, unpin, promote_to_window, restore, list_shapes."
+                "Unknown modify_drawing action '$action'. Supported: refine, inspect, move, scale, rotate, restyle, delete, add, batch, undo, redo, pin, unpin, promote_to_window, restore, list_shapes."
             )
+        }
+        return if (wasAutoRestored && result.success) {
+            val enriched = (result.data ?: JSONObject()).put("auto_restored", true)
+            result.copy(data = enriched)
+        } else {
+            result
         }
     }
 
@@ -1308,6 +1356,8 @@ class ModifyDrawingTool(
         targetArg: String,
         action: String,
         shapeId: String,
+        shapeIds: List<String> = emptyList(),
+        group: String? = null,
         windowId: String?,
         overlayId: String?
     ): String {
@@ -1321,17 +1371,11 @@ class ModifyDrawingTool(
         val windowShapes = if (windowSnap != null) imageCanvasManager.listVectorShapes() else emptyList()
         val screenShapes = visualOverlayManager.activeDrawShapes()
 
-        if (shapeId.isNotBlank() && !DrawingStudioHelper.isAllShapeTarget(shapeId)) {
-            val inWindow = windowShapes.any {
-                it.id.equals(shapeId, ignoreCase = true) ||
-                    it.id.contains(shapeId, ignoreCase = true) ||
-                    it.label.contains(shapeId, ignoreCase = true)
-            }
-            val inScreen = screenShapes.any {
-                it.id.equals(shapeId, ignoreCase = true) ||
-                    it.id.contains(shapeId, ignoreCase = true) ||
-                    it.label.contains(shapeId, ignoreCase = true)
-            }
+        val hasSpecificSelector = (shapeId.isNotBlank() && !DrawingStudioHelper.isAllShapeTarget(shapeId)) ||
+            shapeIds.isNotEmpty() || !group.isNullOrBlank()
+        if (hasSpecificSelector) {
+            val inWindow = DrawingStudioHelper.findMatchingNormalizedIndices(windowShapes, shapeId, shapeIds, group).isNotEmpty()
+            val inScreen = DrawingStudioHelper.findMatchingDrawIndices(screenShapes, shapeId, shapeIds, group).isNotEmpty()
             if (inWindow && !inScreen) return "image_window"
             if (inScreen && !inWindow) return "screen"
         }
@@ -1420,7 +1464,9 @@ class ModifyDrawingTool(
     private suspend fun buildCompositeDrawingJpeg(
         target: String,
         windowId: String?,
-        overlayId: String?
+        overlayId: String?,
+        modelTier: ModelTier = ModelTier.FAST,
+        forceRescan: Boolean = false
     ): Triple<ByteArray?, String, String> {
         if (target == "image_window") {
             val snap = imageCanvasManager.currentSnapshot()
@@ -1429,16 +1475,16 @@ class ModifyDrawingTool(
                 return Triple(null, "", "No active image canvas window matched '$windowId'.")
             }
             val shapes = imageCanvasManager.listVectorShapes(windowId)
-            val shapesJson = JSONArray().apply {
-                snap.vectorLayers.forEach { put(it) }
-            }.toString()
-            val baseJpeg = ImageCanvasEngine.encodeJpegForVision(snap.rasterBaseBytes) ?: snap.rasterBaseBytes
-            val currentJpeg = ImageCanvasEngine.encodeJpegForVision(snap.currentBytes) ?: snap.currentBytes
-            val composite = if (shapes.isNotEmpty()) {
-                ImageCanvasEngine.renderShapesPreviewForVerification(baseJpeg, shapes)
-                    ?: ImageCanvasEngine.overlayCalibrationGridJpeg(currentJpeg, lightEdgeTicksOnly = true)
-            } else {
-                ImageCanvasEngine.overlayCalibrationGridJpeg(currentJpeg, lightEdgeTicksOnly = true)
+            val shapesJson = DrawingStudioHelper.serializeNormalizedShapesCompactForVision(shapes)
+            val composite = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val baseJpeg = ImageCanvasEngine.encodeJpegForVision(snap.rasterBaseBytes) ?: snap.rasterBaseBytes
+                val currentJpeg = ImageCanvasEngine.encodeJpegForVision(snap.currentBytes) ?: snap.currentBytes
+                if (shapes.isNotEmpty()) {
+                    ImageCanvasEngine.renderShapesPreviewForVerification(baseJpeg, shapes)
+                        ?: ImageCanvasEngine.overlayCalibrationGridJpeg(currentJpeg, lightEdgeTicksOnly = true)
+                } else {
+                    ImageCanvasEngine.overlayCalibrationGridJpeg(currentJpeg, lightEdgeTicksOnly = true)
+                }
             }
             return Triple(composite, shapesJson, "")
         }
@@ -1447,32 +1493,73 @@ class ModifyDrawingTool(
         if (activeShapes.isEmpty()) {
             return Triple(null, "", "No active screen drawing found. Call action='restore' first if the drawing expired or was dismissed.")
         }
-        val (screenBytes, capMsg) = visualOverlayManager.withOverlaysTemporarilyHidden {
-            imageCanvasManager.withTemporarilyHidden {
-                if (screenCaptureOverride != null) {
-                    screenCaptureOverride.invoke()
-                } else {
-                    val a11y = JarvisAccessibilityService.instance
-                    if (a11y == null) {
-                        null to "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it to visually inspect or refine screen drawings."
+
+        val fgPkg = JarvisAccessibilityService.currentForegroundPackage
+        val cachedClean = if (!forceRescan) {
+            visualOverlayManager.getCachedCleanScreenJpeg(currentForegroundPkg = fgPkg)
+        } else null
+
+        val screenBytes: ByteArray?
+        val capMsg: String
+        if (cachedClean != null && cachedClean.isNotEmpty()) {
+            screenBytes = cachedClean
+            capMsg = "cached"
+            runCatching { android.util.Log.i("ModifyDrawing", "Reused cached clean screen BG (${cachedClean.size / 1024} KB, fg=$fgPkg)") }
+        } else {
+            val capDim = if (modelTier == ModelTier.FAST) DrawOnScreenTool.FAST_DRAW_VISION_DIMENSION else ImageCanvasEngine.MAX_VISION_DIMENSION
+            val capQuality = if (modelTier == ModelTier.FAST) DrawOnScreenTool.FAST_DRAW_JPEG_QUALITY else ImageCanvasEngine.VISION_JPEG_QUALITY
+            val (freshBytes, msg) = visualOverlayManager.withOverlaysTemporarilyHidden {
+                imageCanvasManager.withTemporarilyHidden {
+                    if (screenCaptureOverride != null) {
+                        screenCaptureOverride.invoke()
                     } else {
-                        prepareScreenForPilot()
-                        delay(120L)
-                        a11y.captureScreenJpeg(maxDimension = 1280, quality = 86)
+                        val a11y = JarvisAccessibilityService.instance
+                        if (a11y == null) {
+                            null to "J.A.R.V.I.S. Phone Pilot (Accessibility Service) is offline. Enable it to visually inspect or refine screen drawings."
+                        } else {
+                            prepareScreenForPilot()
+                            delay(90L)
+                            a11y.captureScreenJpeg(maxDimension = capDim, quality = capQuality)
+                        }
                     }
                 }
+            }
+            screenBytes = freshBytes
+            capMsg = msg
+            if (freshBytes != null && freshBytes.isNotEmpty()) {
+                visualOverlayManager.cacheCleanScreenJpeg(freshBytes, fgPkg)
             }
         }
         if (screenBytes == null || screenBytes.isEmpty()) {
             return Triple(null, "", capMsg)
         }
         val normShapes = activeShapes.map { DrawingStudioHelper.drawShapeToNormalizedCanvasShape(it) }
-        val shapesJson = JSONArray().apply {
-            activeShapes.forEach { put(DrawingStudioHelper.drawShapeToVectorJson(it)) }
-        }.toString()
-        val composite = ImageCanvasEngine.renderShapesPreviewForVerification(screenBytes, normShapes)
-            ?: screenBytes
+        val shapesJson = DrawingStudioHelper.serializeShapesCompactForVision(activeShapes)
+        val composite = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            ImageCanvasEngine.renderShapesPreviewForVerification(screenBytes, normShapes) ?: screenBytes
+        }
         return Triple(composite, shapesJson, "")
+    }
+
+    private fun shouldForceScreenRescan(prompt: String): Boolean {
+        val lower = prompt.lowercase()
+        return lower.contains("re-scan") ||
+            lower.contains("rescan") ||
+            lower.contains("screen changed") ||
+            lower.contains("new screen") ||
+            lower.contains("neu scannen") ||
+            lower.contains("bildschirm hat sich geändert") ||
+            lower.contains("bildschirm hat sich geaendert")
+    }
+
+    private fun isSimpleRefineRequest(prompt: String): Boolean {
+        val lower = prompt.lowercase()
+        if (lower.length > 120) return false
+        val structuralCues = listOf(
+            "redraw", "from scratch", "replace everything", "worksheet", "diagram", "flowchart",
+            "circuit", "blueprint", "portrait", "completely different", "komplett neu"
+        )
+        return structuralCues.none { lower.contains(it) }
     }
 
     private suspend fun refineDrawingWithVision(
@@ -1488,159 +1575,189 @@ class ModifyDrawingTool(
             return ToolExecutionOutput(false, "Gemini API key is required for Vision-guided post-drawing refinement.")
         }
 
-        val (compositeJpeg, currentShapesJson, errMsg) = buildCompositeDrawingJpeg(target, windowId, overlayId)
-        if (compositeJpeg == null || compositeJpeg.isEmpty()) {
-            return ToolExecutionOutput(false, errMsg.ifBlank { "Unable to capture composited drawing preview for refinement." })
-        }
-
         val decision = ModelRouter.route(
             text = prompt,
             settings = settings,
             taskKind = TaskKind.DRAW,
             requestedComplexity = complexity
         )
-        val systemInstruction = """
-            You are J.A.R.V.I.S. Post-Drawing Vision Editor (v6.1).
-            Inspect the attached composite image showing the CURRENT finished drawing overlaid onto the screen/canvas (with light 100..900 edge ticks for 0..1000 coordinate reference) along with the CURRENT shapes JSON.
-            Apply the user's requested refinement using precise surgical patches (or full replacement only if necessary).
-            Return ONLY compact JSON (NO prose, NO markdown fences):
-            - Surgical patches (preferred): {"ok":false,"summary":"brief note","patches":[...]}
-              Supported patch objects:
-              * {"action":"move","shape_id":"<id>|all","dx":0,"dy":-25} or {"action":"move","shape_id":"<id>|all","x":500,"y":300}
-              * {"action":"scale","shape_id":"<id>|all","scale_factor":1.25}
-              * {"action":"restyle","shape_id":"<id>|all","color":"cyan","brush":"neon","stroke_width":6,"opacity":0.9,"rotation":10,"fill":true,"text":"updated"}
-              * {"action":"delete","shape_id":"<id>|all"}
-              * {"action":"add","shape":{"type":"arrow|rect|circle|freehand|text|textbox|callout|polygon|star|bracket|badge_icon|svg_path","id":"...","color":"...",...}}
-            - Full replacement (if geometry must be redrawn from scratch): {"ok":false,"summary":"brief note","replace_all":[...]}
-            - Already matches with no changes needed: {"ok":true,"summary":"brief note"}
-        """.trimIndent()
 
-        val userTask = buildString {
-            appendLine("Refinement request: $prompt")
-            appendLine("Target surface: $target")
-            appendLine("Current shapes JSON (0..1000 space): $currentShapesJson")
-            appendLine("Study the composite image carefully and return ONLY compact JSON patches (or replace_all) that fulfill the request cleanly.")
+        // Instant t=0ms visual "Refining…" status feedback (HyperIsland + overlay chip), always cleared in finally
+        if (target == "image_window") {
+            imageCanvasManager.setStreamingStatus("refining", windowId)
+        } else {
+            visualOverlayManager.setStatusHint(overlayId, "refining")
         }
 
-        val rawResponse = try {
-            if (refineVisionOverride != null) {
-                refineVisionOverride.invoke(decision, compositeJpeg, userTask, systemInstruction)
-            } else {
-                val client = GeminiLlmClient(
-                    apiKey = settings.geminiApiKey,
-                    model = decision.model,
-                    thinkingLevel = ThinkingLevel.LOW.apiValue
-                )
-                client.deepThink(
-                    task = userTask,
-                    imagesJpeg = listOf("Composited finished drawing with 100..900 coordinate edge ticks" to compositeJpeg),
-                    systemInstruction = systemInstruction,
-                    maxOutputTokens = 4096,
-                    temperature = 0.2,
-                    responseMimeType = "application/json"
-                )
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (err: Throwable) {
-            return ToolExecutionOutput(false, "Vision post-drawing refine (${decision.model}) failed: ${err.message ?: "unknown error"}")
-        }
-
-        val critique = DrawingStudioHelper.parseVerificationCritique(rawResponse)
-        if (critique.ok) {
-            val note = critique.notes.ifBlank { "Current drawing already matches the request." }
-            return ToolExecutionOutput(
-                true,
-                "Refinement verified via ${decision.model}: $note",
-                JSONObject()
-                    .put("action", "refine")
-                    .put("target", target)
-                    .put("model_used", decision.model)
-                    .put("tier", decision.tier.name.lowercase())
-                    .put("modified_count", 0)
-                    .put("notes", note)
+        try {
+            val forceRescan = shouldForceScreenRescan(prompt)
+            val (compositeJpeg, currentShapesJson, errMsg) = buildCompositeDrawingJpeg(
+                target = target,
+                windowId = windowId,
+                overlayId = overlayId,
+                modelTier = decision.tier,
+                forceRescan = forceRescan
             )
-        }
+            if (compositeJpeg == null || compositeJpeg.isEmpty()) {
+                return ToolExecutionOutput(false, errMsg.ifBlank { "Unable to capture composited drawing preview for refinement." })
+            }
 
-        val replaceArr = critique.replaceAllArray
-        if (replaceArr != null && replaceArr.length() > 0) {
-            return if (target == "image_window") {
-                val layers = buildList {
-                    for (i in 0 until replaceArr.length()) {
-                        val o = replaceArr.optJSONObject(i) ?: continue
-                        val copy = runCatching { JSONObject(o.toString()) }.getOrNull() ?: continue
-                        if (!copy.has("op")) copy.put("op", "draw")
-                        add(copy)
-                    }
+            val systemInstruction = """
+                You are J.A.R.V.I.S. Post-Drawing Vision Editor (v6.9).
+                Inspect the attached composite image showing the CURRENT finished drawing overlaid onto the screen/canvas (with light 100..900 edge ticks for 0..1000 coordinate reference) along with the CURRENT shapes JSON.
+                PRESERVE all existing shapes unless asked to remove or replace them. Prefer compact group patches when transforming multi-part objects.
+                Return ONLY compact single-line JSON (NO prose, NO markdown fences, integer 0..1000 coords):
+                - Surgical patches (preferred): {"ok":false,"summary":"brief note","patches":[...]}
+                  Supported patch objects (target via "shape_id", "shape_ids":[...], "group":"...", or "shape_id":"all"):
+                  * {"action":"move","group":"top_hat","dx":0,"dy":-25} or {"action":"move","shape_id":"<id>|all","x":500,"y":300}
+                  * {"action":"scale","group":"top_hat","scale_factor":1.25}
+                  * {"action":"rotate","group":"top_hat","angle_deg":12} (positive=clockwise/right, negative=counter-clockwise/left)
+                  * {"action":"restyle","shape_id":"<id>|all","color":"cyan","brush":"neon","stroke_width":6,"opacity":0.9,"rotation":10,"fill":true,"text":"updated"}
+                  * {"action":"delete","group":"mustache"} or {"action":"delete","shape_id":"<id>|all"}
+                  * {"action":"add","shape":{"type":"arrow|rect|circle|freehand|text|textbox|callout|polygon|star|bracket|badge_icon|svg_path","id":"...","group":"...","color":"...",...}}
+                - Full replacement (ONLY if geometry must be redrawn from scratch): {"ok":false,"summary":"brief note","replace_all":[...]}
+                - Already matches with no changes needed: {"ok":true,"summary":"brief note"}
+            """.trimIndent()
+
+            val userTask = buildString {
+                appendLine("Refinement request: $prompt")
+                appendLine("Target surface: $target")
+                appendLine("Current shapes JSON (0..1000 space): $currentShapesJson")
+                appendLine("Return ONLY compact JSON patches (or replace_all) that fulfill the request cleanly while preserving untouched parts.")
+            }
+
+            val refineThinking = when {
+                decision.tier == ModelTier.FAST && isSimpleRefineRequest(prompt) -> ThinkingLevel.MINIMAL.apiValue
+                else -> ThinkingLevel.LOW.apiValue
+            }
+            val refineMaxTokens = if (decision.tier == ModelTier.FAST) 2048 else 4096
+
+            val rawResponse = try {
+                if (refineVisionOverride != null) {
+                    refineVisionOverride.invoke(decision, compositeJpeg, userTask, systemInstruction)
+                } else {
+                    val client = GeminiLlmClient(
+                        apiKey = settings.geminiApiKey,
+                        model = decision.model,
+                        thinkingLevel = refineThinking
+                    )
+                    client.deepThink(
+                        task = userTask,
+                        imagesJpeg = listOf("Composited finished drawing with 100..900 coordinate edge ticks" to compositeJpeg),
+                        systemInstruction = systemInstruction,
+                        maxOutputTokens = refineMaxTokens,
+                        temperature = 0.2,
+                        responseMimeType = "application/json"
+                    )
                 }
-                val res = imageCanvasManager.replaceVectorLayers(layers, defaultBrush, windowId)
-                val data = JSONObject()
-                    .put("action", "refine")
-                    .put("target", "image_window")
-                    .put("model_used", decision.model)
-                    .put("tier", decision.tier.name.lowercase())
-                    .put("replaced_all", true)
-                    .put("shape_ids", JSONArray(res.drawnShapeIds))
-                    .put("notes", critique.notes)
-                res.snapshot?.let { s ->
-                    data.put("window_id", s.windowId)
-                        .put("revision", s.revision)
-                        .put("undo_depth", s.undoDepth)
-                        .put("redo_depth", s.redoDepth)
-                }
-                val noteSuffix = if (critique.notes.isNotBlank()) " (${critique.notes})" else ""
-                ToolExecutionOutput(res.ok, "${res.message}$noteSuffix", data)
-            } else {
-                val parsedShapes = VisualOverlayParser.parseDrawShapes(replaceArr.toString(), defaultBrush)
-                if (parsedShapes.isEmpty()) {
-                    return ToolExecutionOutput(false, "Vision refine returned replace_all with no valid shapes.")
-                }
-                val (count, ids) = visualOverlayManager.replaceDrawShapes(overlayId, parsedShapes)
-                if (count <= 0) {
-                    return ToolExecutionOutput(false, "Unable to replace active screen drawing shapes.")
-                }
-                val idsNote = DrawingStudioHelper.formatShapeIdsSummary(ids)
-                val noteSuffix = if (critique.notes.isNotBlank()) " — ${critique.notes}" else ""
-                ToolExecutionOutput(
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                return ToolExecutionOutput(false, "Vision post-drawing refine (${decision.model}) failed: ${err.message ?: "unknown error"}")
+            }
+
+            val critique = DrawingStudioHelper.parseVerificationCritique(rawResponse)
+            if (critique.ok) {
+                val note = critique.notes.ifBlank { "Current drawing already matches the request." }
+                return ToolExecutionOutput(
                     true,
-                    "Refined screen drawing via ${decision.model} (replaced with $count shape${if (count == 1) "" else "s"}).$idsNote$noteSuffix",
+                    "Refinement verified via ${decision.model}: $note",
                     JSONObject()
                         .put("action", "refine")
-                        .put("target", "screen")
+                        .put("target", target)
+                        .put("model_used", decision.model)
+                        .put("tier", decision.tier.name.lowercase())
+                        .put("modified_count", 0)
+                        .put("notes", note)
+                )
+            }
+
+            val replaceArr = critique.replaceAllArray
+            if (replaceArr != null && replaceArr.length() > 0) {
+                return if (target == "image_window") {
+                    val layers = buildList {
+                        for (i in 0 until replaceArr.length()) {
+                            val o = replaceArr.optJSONObject(i) ?: continue
+                            val copy = runCatching { JSONObject(o.toString()) }.getOrNull() ?: continue
+                            if (!copy.has("op")) copy.put("op", "draw")
+                            add(copy)
+                        }
+                    }
+                    val res = imageCanvasManager.replaceVectorLayers(layers, defaultBrush, windowId)
+                    val data = JSONObject()
+                        .put("action", "refine")
+                        .put("target", "image_window")
                         .put("model_used", decision.model)
                         .put("tier", decision.tier.name.lowercase())
                         .put("replaced_all", true)
-                        .put("modified_count", count)
-                        .put("shape_ids", JSONArray(ids))
-                        .put("undo_depth", visualOverlayManager.undoDepth)
-                        .put("redo_depth", visualOverlayManager.redoDepth)
+                        .put("shape_ids", JSONArray(res.drawnShapeIds))
                         .put("notes", critique.notes)
-                )
+                    res.snapshot?.let { s ->
+                        data.put("window_id", s.windowId)
+                            .put("revision", s.revision)
+                            .put("undo_depth", s.undoDepth)
+                            .put("redo_depth", s.redoDepth)
+                    }
+                    val noteSuffix = if (critique.notes.isNotBlank()) " (${critique.notes})" else ""
+                    ToolExecutionOutput(res.ok, "${res.message}$noteSuffix", data)
+                } else {
+                    val parsedShapes = VisualOverlayParser.parseDrawShapes(replaceArr.toString(), defaultBrush)
+                    if (parsedShapes.isEmpty()) {
+                        return ToolExecutionOutput(false, "Vision refine returned replace_all with no valid shapes.")
+                    }
+                    val (count, ids) = visualOverlayManager.replaceDrawShapes(overlayId, parsedShapes)
+                    if (count <= 0) {
+                        return ToolExecutionOutput(false, "Unable to replace active screen drawing shapes.")
+                    }
+                    val idsNote = DrawingStudioHelper.formatShapeIdsSummary(ids)
+                    val noteSuffix = if (critique.notes.isNotBlank()) " — ${critique.notes}" else ""
+                    ToolExecutionOutput(
+                        true,
+                        "Refined screen drawing via ${decision.model} (replaced with $count shape${if (count == 1) "" else "s"}).$idsNote$noteSuffix",
+                        JSONObject()
+                            .put("action", "refine")
+                            .put("target", "screen")
+                            .put("model_used", decision.model)
+                            .put("tier", decision.tier.name.lowercase())
+                            .put("replaced_all", true)
+                            .put("modified_count", count)
+                            .put("shape_ids", JSONArray(ids))
+                            .put("undo_depth", visualOverlayManager.undoDepth)
+                            .put("redo_depth", visualOverlayManager.redoDepth)
+                            .put("notes", critique.notes)
+                    )
+                }
+            }
+
+            if (critique.patches.isEmpty()) {
+                return ToolExecutionOutput(false, "Vision refine (${decision.model}) did not return actionable drawing patches.")
+            }
+
+            val out = applyPatchesToTarget(
+                target = target,
+                action = "refine",
+                patches = critique.patches,
+                defaultBrush = defaultBrush,
+                windowId = windowId,
+                overlayId = overlayId
+            )
+            val enrichedData = (out.data ?: JSONObject())
+                .put("model_used", decision.model)
+                .put("tier", decision.tier.name.lowercase())
+                .put("patch_count", critique.patches.size)
+                .put("notes", critique.notes)
+            val noteSuffix = if (critique.notes.isNotBlank()) " — ${critique.notes}" else ""
+            return out.copy(
+                message = if (out.success) "${out.message} [via ${decision.model}]$noteSuffix" else out.message,
+                data = enrichedData
+            )
+        } finally {
+            if (target == "image_window") {
+                imageCanvasManager.setStreamingStatus("", windowId)
+            } else {
+                visualOverlayManager.setStatusHint(overlayId, "")
             }
         }
-
-        if (critique.patches.isEmpty()) {
-            return ToolExecutionOutput(false, "Vision refine (${decision.model}) did not return actionable drawing patches.")
-        }
-
-        val out = applyPatchesToTarget(
-            target = target,
-            action = "refine",
-            patches = critique.patches,
-            defaultBrush = defaultBrush,
-            windowId = windowId,
-            overlayId = overlayId
-        )
-        val enrichedData = (out.data ?: JSONObject())
-            .put("model_used", decision.model)
-            .put("tier", decision.tier.name.lowercase())
-            .put("patch_count", critique.patches.size)
-            .put("notes", critique.notes)
-        val noteSuffix = if (critique.notes.isNotBlank()) " — ${critique.notes}" else ""
-        return out.copy(
-            message = if (out.success) "${out.message} [via ${decision.model}]$noteSuffix" else out.message,
-            data = enrichedData
-        )
     }
 
     private suspend fun inspectDrawingWithVision(
@@ -1694,9 +1811,15 @@ class ModifyDrawingTool(
         )
     }
 
-    private fun buildPatchFromArgs(action: String, shapeId: String, args: JSONObject): DrawingShapePatch? {
+    private fun buildPatchFromArgs(
+        action: String,
+        shapeId: String,
+        shapeIds: List<String>,
+        group: String?,
+        args: JSONObject
+    ): DrawingShapePatch? {
         return when (action) {
-            "delete" -> DrawingShapePatch(action = "delete", shapeId = shapeId)
+            "delete" -> DrawingShapePatch(action = "delete", shapeId = shapeId, shapeIds = shapeIds, group = group)
             "move" -> {
                 val dx = DrawingStudioHelper.normalizeDeltaOrCoord(optVisualDouble(args, "dx"))
                 val dy = DrawingStudioHelper.normalizeDeltaOrCoord(optVisualDouble(args, "dy"))
@@ -1706,6 +1829,8 @@ class ModifyDrawingTool(
                 DrawingShapePatch(
                     action = "move",
                     shapeId = shapeId,
+                    shapeIds = shapeIds,
+                    group = group,
                     dx = dx,
                     dy = dy,
                     x = x,
@@ -1720,7 +1845,24 @@ class ModifyDrawingTool(
                 DrawingShapePatch(
                     action = "scale",
                     shapeId = shapeId,
+                    shapeIds = shapeIds,
+                    group = group,
                     scaleFactor = rawFactor.toFloat().coerceIn(0.1f, 5.0f)
+                )
+            }
+            "rotate" -> {
+                val angleDeg = (optVisualDouble(args, "angle_deg")
+                    ?: optVisualDouble(args, "degrees")
+                    ?: optVisualDouble(args, "angle"))?.toFloat()
+                val rotation = optVisualDouble(args, "rotation")?.toFloat()
+                if (angleDeg == null && rotation == null) return null
+                DrawingShapePatch(
+                    action = "rotate",
+                    shapeId = shapeId,
+                    shapeIds = shapeIds,
+                    group = group,
+                    angleDeg = angleDeg,
+                    rotation = rotation
                 )
             }
             "restyle" -> {
@@ -1737,6 +1879,8 @@ class ModifyDrawingTool(
                 DrawingShapePatch(
                     action = "restyle",
                     shapeId = shapeId,
+                    shapeIds = shapeIds,
+                    group = group,
                     color = color,
                     brush = brush,
                     strokeWidth = strokeW,
