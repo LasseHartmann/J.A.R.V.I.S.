@@ -307,6 +307,8 @@ object ToolContextRouter {
             "what's on my", "whats on my", "brightness", "do not disturb", "dnd", "ringer",
             "silent", "vibrate", "wifi", "wi-fi", "bluetooth", "settings", "go back", "go home",
             "screenshot", "installed apps", "which apps", "this page", "this photo", "this image",
+            "gallery", "photos", "album", "picture", "photo", "find a ", "find the ", "find my ", "search for", "lesson", "quiz",
+            "galerie", "fotos", "foto", "bild", "finde ", "suche ", "lektion",
             "bildschirm", "tipp", "klick", "drück", "drueck", "scroll", "wisch", "eingeben",
             "webseite", "zwischenablage", "kopier", "einfüg", "einfueg", "kamera", "schau mal",
             "was ist auf", "helligkeit", "nicht stören", "nicht stoeren", "stumm", "lautlos",

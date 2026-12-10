@@ -574,20 +574,35 @@ class JarvisOrchestrator(
                 return OrchestratorOutcome(reply = reply, traces = traces, replyLanguage = finalLang)
             }
 
+            val allToolSpecs = toolExecutor.allSpecs()
+            val activeRemote = if (isRemoteDirective) null else activeRemoteTargetProvider()
+            val uiDomains = activeUiDomainsProvider().copy(
+                hasRemoteTarget = activeRemote != null,
+                isRemoteDirective = isRemoteDirective
+            )
+            val toolRouting = ToolContextRouter.selectToolsForTurn(
+                userInput = effectiveInput,
+                allSpecs = allToolSpecs,
+                recentHistory = recentHistory,
+                uiState = uiDomains,
+                compactDescriptions = true
+            )
+
             // 2. Escalate to Cloud / Local LLM Agentic Loop via Automatic Multi-Tier ModelRouter:
-            //    - FAST (primary / Hydrogen LOW) for quick everyday commands
+            //    - FAST (primary / Flash-Lite MINIMAL) for quick everyday commands & responsive in-app piloting
             //    - DEEP (Gemini 4 Neon, MEDIUM) for coding, science, planning, complex sketches & projections
             //    - FRONTIER (Gemini 4 Carbon, MEDIUM) for formal proofs, advanced physics/math & deep system design
             //    - Remote mesh directives upgrade off Flash-Lite to Gemini 4 Hydrogen (LOW) for reliable multi-step piloting.
             val routeDecision = ModelRouter.route(effectiveInput, settings, TaskKind.CHAT)
             val currentModelClean = settings.geminiModel.trim()
+            val isFlashLitePrimary = settings.provider == AiProvider.GEMINI &&
+                currentModelClean.contains("flash-lite", ignoreCase = true)
             val escalatedTier = settings.provider == AiProvider.GEMINI &&
                 routeDecision.tier != ModelTier.FAST &&
                 !currentModelClean.equals(routeDecision.model, ignoreCase = true)
             val upgradedRemoteModel = isRemoteDirective &&
                 !escalatedTier &&
-                settings.provider == AiProvider.GEMINI &&
-                currentModelClean.contains("flash-lite", ignoreCase = true)
+                isFlashLitePrimary
             val turnSettings = when {
                 escalatedTier -> settings.copy(
                     geminiModel = routeDecision.model,
@@ -603,8 +618,8 @@ class JarvisOrchestrator(
                 )
                 else -> settings
             }
-            val llmClient = llmClientFactory(turnSettings)
-            if (llmClient == null) {
+            val activeLlmClient = llmClientFactory(turnSettings)
+            if (activeLlmClient == null) {
                 transition(JarvisState.IDLE, "Offline Reflex Core active")
                 val offlineMsg = if (userLang == SpokenLanguage.GERMAN) {
                     "Mein Cloud-Kern ist noch nicht verbunden, ${settings.userTitle}. Direkte Offline-Befehle wie Taschenlampe, Lautstärke, Helligkeit, Apps öffnen, Timer und Wecker funktionieren bereits. Hinterlege einen Gemini-API-Schlüssel in den Einstellungen für volle Intelligenz."
@@ -620,19 +635,6 @@ class JarvisOrchestrator(
                 )
             }
 
-            val allToolSpecs = toolExecutor.allSpecs()
-            val activeRemote = if (isRemoteDirective) null else activeRemoteTargetProvider()
-            val uiDomains = activeUiDomainsProvider().copy(
-                hasRemoteTarget = activeRemote != null,
-                isRemoteDirective = isRemoteDirective
-            )
-            val toolRouting = ToolContextRouter.selectToolsForTurn(
-                userInput = effectiveInput,
-                allSpecs = allToolSpecs,
-                recentHistory = recentHistory,
-                uiState = uiDomains,
-                compactDescriptions = true
-            )
             val toolSpecs = toolRouting.selectedTools
             val systemPrompt = JarvisPersona.buildSystemPrompt(
                 settings = settings,
@@ -702,7 +704,7 @@ class JarvisOrchestrator(
                     toolSpecs
                 }
                 val tagFilter = StreamingLanguageTagFilter()
-                val response = llmClient.completeStreaming(systemPrompt, messages, stepToolSpecs) { delta ->
+                val response = activeLlmClient.completeStreaming(systemPrompt, messages, stepToolSpecs) { delta ->
                     if (!abortFlag.get() && delta.isNotEmpty()) {
                         val cleanDelta = tagFilter.push(delta)
                         if (cleanDelta.isNotEmpty()) {
@@ -1068,6 +1070,39 @@ class JarvisOrchestrator(
         const val PARKED_CONFIRM_TTL_MS = 60_000L
         const val CONFIRMATION_REQUIRED_PREFIX = "CONFIRMATION_REQUIRED [confirm_id="
         private const val DEFAULT_REMOTE_SESSION_KEY = "remote_default"
+
+        private val CHAINED_CLAUSE_MARKERS = listOf(
+            " and ", " then ", " after that ", " und ", " dann ", " danach "
+        )
+
+        private val INTERACTIVE_UI_ACTION_CUES = listOf(
+            "find a ", "find the ", "find my ", "search ", "locate ", "gallery", "photos",
+            "do the ", "complete the ", "finish the ", "lesson", "quiz", "scroll ",
+            "tap ", "click ", "drag ", "pinch ", "zoom ", "select ", "pick ",
+            "galerie", "finde ", "suche ", "lektion", "mach die ", "tipp ", "klick "
+        )
+
+        /**
+         * Determines whether a turn on `gemini-3.5-flash-lite` should upgrade to fast
+         * `gemini-4-hydrogen (LOW)` for reliable multi-step UI navigation and intent comprehension,
+         * while keeping simple 1-step chat/tool turns on `flash-lite`.
+         */
+        fun shouldUpgradeFlashLiteForAgenticTurn(
+            input: String,
+            activeDomains: Set<ToolDomain> = emptySet(),
+            isRemoteDirective: Boolean = false,
+            autoEscalateEnabled: Boolean = true
+        ): Boolean {
+            if (isRemoteDirective) return true
+            if (!autoEscalateEnabled) return false
+            val low = input.trim().lowercase()
+            if (low.isEmpty()) return false
+            if (CHAINED_CLAUSE_MARKERS.any { low.contains(it) }) return true
+            if (ToolDomain.SCREEN_PILOT in activeDomains && INTERACTIVE_UI_ACTION_CUES.any { low.contains(it) }) {
+                return true
+            }
+            return false
+        }
 
         /**
          * Pre-flight complexity check backed by [ModelRouter]: returns true when the turn will

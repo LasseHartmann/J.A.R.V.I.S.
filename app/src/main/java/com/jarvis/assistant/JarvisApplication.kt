@@ -217,7 +217,8 @@ class JarvisAppContainer(context: Context) {
             settingsStore = settingsStore,
             voiceEngine = voiceEngine,
             soundEffects = soundEffects,
-            geminiLiveClient = geminiLiveClient
+            geminiLiveClient = geminiLiveClient,
+            appContext = appContext
         )
         pcLinkClient = JarvisPcLinkClient(
             context = appContext,
@@ -465,7 +466,12 @@ class JarvisAppContainer(context: Context) {
                     .url(GEMINI_PREWARM_URL)
                     .head()
                     .build()
-                sharedGeminiHttpClient.newCall(req).execute().use { /* keep HTTP/2 socket pooled */ }
+                val fastPrewarmClient = sharedGeminiHttpClient.newBuilder()
+                    .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                    .callTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                fastPrewarmClient.newCall(req).execute().use { /* keep socket pooled without blocking real requests */ }
             }
         }
     }

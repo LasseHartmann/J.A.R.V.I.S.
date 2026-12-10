@@ -3,6 +3,7 @@ package com.jarvis.assistant.assist
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -119,9 +120,12 @@ class JarvisTaskCoordinator(
     private val settingsStore: SecureSettingsStore,
     private val voiceEngine: JarvisVoiceEngine,
     private val soundEffects: StarkSoundEffects,
-    private val geminiLiveClient: GeminiLiveClient = GeminiLiveClient()
+    private val geminiLiveClient: GeminiLiveClient = GeminiLiveClient(),
+    private val appContext: Context? = null
 ) {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val wifiLockGuard = Any()
+    private var activeWifiLock: WifiManager.WifiLock? = null
 
     val isLiveVoiceActive: StateFlow<Boolean> = geminiLiveClient.isActive
     val liveRmsLevel: StateFlow<Float> = geminiLiveClient.rmsLevel
@@ -134,6 +138,38 @@ class JarvisTaskCoordinator(
 
     private val _taskActive = MutableStateFlow(false)
     val taskActive: StateFlow<Boolean> = _taskActive.asStateFlow()
+
+    init {
+        appScope.launch {
+            _taskActive.collectLatest { active ->
+                syncActiveWifiLock(active)
+            }
+        }
+    }
+
+    private fun syncActiveWifiLock(active: Boolean) {
+        val ctx = appContext ?: return
+        synchronized(wifiLockGuard) {
+            runCatching {
+                if (active) {
+                    val lock = activeWifiLock ?: run {
+                        val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                            ?: return@runCatching
+                        wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Jarvis:ActiveTaskWifi")
+                            .apply { setReferenceCounted(false) }
+                            .also { activeWifiLock = it }
+                    }
+                    if (!lock.isHeld) {
+                        lock.acquire()
+                    }
+                } else {
+                    activeWifiLock?.let { lock ->
+                        if (lock.isHeld) lock.release()
+                    }
+                }
+            }
+        }
+    }
 
     @Volatile
     var lastSpokenLanguage: SpokenLanguage = SpokenLanguage.ENGLISH

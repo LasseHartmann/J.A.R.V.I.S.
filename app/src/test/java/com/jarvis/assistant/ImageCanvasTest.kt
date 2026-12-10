@@ -482,8 +482,8 @@ class ImageCanvasTest {
         assertTrue(regSrc.contains("CaptureImageWindowTool("))
         assertTrue(regSrc.contains("EditImageWindowTool("))
         assertTrue(regSrc.contains("ControlImageWindowTool("))
-        assertTrue(gradleSrc.contains("\"6.9.0\""))
-        assertTrue(gradleSrc.contains("?: 53"))
+        assertTrue(gradleSrc.contains("\"6.9.1\""))
+        assertTrue(gradleSrc.contains("?: 54"))
 
         // 3. Persona doctrine includes all 3 image canvas tools
         val prompt = JarvisPersona.buildSystemPrompt(

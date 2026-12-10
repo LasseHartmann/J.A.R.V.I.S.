@@ -732,6 +732,17 @@ class JarvisVoiceEngine(
 
                 _isListening.value = false
                 _rmsLevel.value = 0f
+                // Salvage already-captured partial transcript on MIUI/HyperOS timeout/no-match
+                // so a trailing pause never throws away a completed command.
+                val salvagedPartial = _partialTranscript.value.trim()
+                _partialTranscript.value = ""
+                if ((error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH) &&
+                    salvagedPartial.length >= 2
+                ) {
+                    Log.i(TAG, "Salvaging partial transcript on STT error=$error: '$salvagedPartial'")
+                    onFinalResultCallback?.invoke(salvagedPartial)
+                    return
+                }
                 val msg = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected."
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Listening timed out."
@@ -889,11 +900,13 @@ class JarvisVoiceEngine(
     private fun startCancelMonitorAttempt(
         token: Long,
         languageMode: JarvisLanguageMode,
-        preferOnDevice: Boolean
+        preferOnDevice: Boolean,
+        consecutiveQuickFailures: Int = 0
     ) {
         if (!cancelMonitorActive || token != cancelMonitorToken || _isListening.value) return
         val rec = createRecognizerInstance(preferOnDevice) ?: createRecognizerInstance(false) ?: return
         cancelRecognizer = rec
+        val attemptStartMs = System.currentTimeMillis()
 
         rec.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
@@ -925,18 +938,50 @@ class JarvisVoiceEngine(
 
             override fun onResults(results: Bundle?) {
                 if (inspectMatches(results)) return
-                scheduleCancelMonitorRestart(token, languageMode, preferOnDevice)
+                scheduleCancelMonitorRestart(token, languageMode, preferOnDevice, consecutiveQuickFailures = 0)
             }
 
             override fun onError(error: Int) {
                 if (!cancelMonitorActive || token != cancelMonitorToken) return
+                val elapsedMs = System.currentTimeMillis() - attemptStartMs
+                // Android 14+/HyperOS immediately blocks background AudioRecord when no FGS/activity
+                // owns the mic; pause cancel monitor cleanly instead of churning mic sessions every 3s.
+                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    Log.i(TAG, "Pausing background cancel monitor (mic permission/background restriction)")
+                    stopCancelMonitorInternal()
+                    return
+                }
+                val isInstantFail = elapsedMs < 900L && (
+                    error == SpeechRecognizer.ERROR_AUDIO ||
+                        error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                        error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    )
+                val nextQuickFails = if (isInstantFail) consecutiveQuickFailures + 1 else 0
+                if (nextQuickFails >= 3) {
+                    Log.i(TAG, "Pausing background cancel monitor after $nextQuickFails rapid failures (err=$error)")
+                    stopCancelMonitorInternal()
+                    return
+                }
                 // If on-device recognizer isn't available for current locale, fall back once to external recognizer
                 val nextOnDevice = if (preferOnDevice && (error == 12 || error == 13 || error == SpeechRecognizer.ERROR_CLIENT)) {
                     false
                 } else {
                     preferOnDevice
                 }
-                scheduleCancelMonitorRestart(token, languageMode, nextOnDevice, delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 500L else 240L)
+                val backoffMs = when {
+                    nextQuickFails > 0 -> 1_200L * nextQuickFails
+                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 600L
+                    else -> 320L
+                }
+                scheduleCancelMonitorRestart(
+                    token = token,
+                    languageMode = languageMode,
+                    preferOnDevice = nextOnDevice,
+                    delayMs = backoffMs,
+                    consecutiveQuickFailures = nextQuickFails
+                )
             }
         })
 
@@ -951,7 +996,13 @@ class JarvisVoiceEngine(
         runCatching {
             rec.startListening(intent)
         }.onFailure {
-            scheduleCancelMonitorRestart(token, languageMode, preferOnDevice = false, delayMs = 400L)
+            scheduleCancelMonitorRestart(
+                token = token,
+                languageMode = languageMode,
+                preferOnDevice = false,
+                delayMs = 500L,
+                consecutiveQuickFailures = consecutiveQuickFailures + 1
+            )
         }
     }
 
@@ -959,7 +1010,8 @@ class JarvisVoiceEngine(
         token: Long,
         languageMode: JarvisLanguageMode,
         preferOnDevice: Boolean,
-        delayMs: Long = 240L
+        delayMs: Long = 240L,
+        consecutiveQuickFailures: Int = 0
     ) {
         if (!cancelMonitorActive || token != cancelMonitorToken || _isListening.value) return
         val cur = cancelRecognizer
@@ -969,7 +1021,7 @@ class JarvisVoiceEngine(
             runCatching { cur.destroy() }
         }
         val task = Runnable {
-            startCancelMonitorAttempt(token, languageMode, preferOnDevice)
+            startCancelMonitorAttempt(token, languageMode, preferOnDevice, consecutiveQuickFailures)
         }
         cancelRestartRunnable = task
         mainHandler.postDelayed(task, delayMs)
@@ -999,7 +1051,8 @@ class JarvisVoiceEngine(
 
     companion object {
         private const val TAG = "JarvisVoice"
-        const val DEFAULT_STT_COMPLETE_SILENCE_MS = 850L
+        const val DEFAULT_STT_COMPLETE_SILENCE_MS = 1_800L
+        const val DEFAULT_STT_MIN_LENGTH_MS = 2_500L
         private const val EXTRA_ENABLE_LANGUAGE_DETECTION_COMPAT = "android.speech.extra.ENABLE_LANGUAGE_DETECTION"
         private const val EXTRA_LANGUAGE_DETECTION_ALLOWED_COMPAT = "android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES"
         private const val EXTRA_ENABLE_LANGUAGE_SWITCH_COMPAT = "android.speech.extra.ENABLE_LANGUAGE_SWITCH"
@@ -1023,8 +1076,11 @@ class JarvisVoiceEngine(
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                (completeSilenceMs * 3L / 4L).coerceAtLeast(500L)
+                (completeSilenceMs * 4L / 5L).coerceAtLeast(if (completeSilenceMs >= 1_200L) 1_200L else 500L)
             )
+            if (completeSilenceMs >= 1_200L) {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, DEFAULT_STT_MIN_LENGTH_MS)
+            }
 
             when (languageMode) {
                 JarvisLanguageMode.ENGLISH_ONLY -> {

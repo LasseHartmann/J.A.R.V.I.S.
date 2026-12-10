@@ -522,7 +522,7 @@ struct ClipboardWriteTool: JarvisTool {
 struct LookWithCameraTool: JarvisTool {
     let spec = ToolSpec(
         name: "look_with_camera",
-        description: "Captures a photo using the device's rear or front camera AND also inspects any loaded shared screenshot/photo in parallel (include_shared_image=true default) with Gemini 4 Vision — ideal for 'what breed is this cat?', 'what car is this?', or any visual identification.",
+        description: "Captures a photo using the device's rear or front camera AND also inspects any loaded shared screenshot/photo in parallel (include_shared_image=true default) with Gemini 4 Vision — ONLY for visual identification questions ('what breed is this cat?', 'what car is this?', 'what am I holding?'). NEVER call look_with_camera to browse/search apps or open files.",
         riskLevel: .safe,
         params: [
             ToolParamSpec("question", "string", "What to inspect, read, solve, or describe.", required: true),

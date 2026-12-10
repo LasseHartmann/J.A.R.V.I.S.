@@ -359,9 +359,9 @@ class GeminiLiveSession:
         on_tool_call: Callable[[LiveToolCallItem], Awaitable[str]],
         on_state: Callable[[str, str], Awaitable[None]] | None = None,
         on_rms: Callable[[float], None] | None = None,
-        max_duration_sec: float = 12.0,
-        no_speech_timeout_sec: float = 5.0,
-        trailing_silence_sec: float = 0.62,
+        max_duration_sec: float = 18.0,
+        no_speech_timeout_sec: float = 8.0,
+        trailing_silence_sec: float = 1.55,
         min_speech_sec: float = 0.28,
         mic_chunks_override: list[np.ndarray] | None = None,
     ) -> LiveTurnResult:

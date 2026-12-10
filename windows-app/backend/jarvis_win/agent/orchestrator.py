@@ -1134,9 +1134,9 @@ class JarvisOrchestrator:
                 on_tool_call=_handle_live_tool,
                 on_state=_handle_live_state,
                 on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
-                max_duration_sec=12.0,
-                no_speech_timeout_sec=5.2,
-                trailing_silence_sec=0.62,
+                max_duration_sec=18.0,
+                no_speech_timeout_sec=8.0,
+                trailing_silence_sec=1.55,
                 min_speech_sec=0.28,
                 mic_chunks_override=mic_chunks_override,
             )
@@ -1199,9 +1199,9 @@ class JarvisOrchestrator:
                     on_tool_call=_handle_live_tool,
                     on_state=_handle_live_state,
                     on_rms=lambda lvl: self._emit_rms_threadsafe(loop, lvl),
-                    max_duration_sec=12.0,
-                    no_speech_timeout_sec=4.5,
-                    trailing_silence_sec=0.62,
+                    max_duration_sec=18.0,
+                    no_speech_timeout_sec=7.0,
+                    trailing_silence_sec=1.55,
                     min_speech_sec=0.28,
                 )
                 if f_res.no_speech or self._capture_cancel.is_set():

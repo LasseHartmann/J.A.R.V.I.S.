@@ -49,30 +49,31 @@ private suspend fun locateSingleVisualTarget(
     if (settings.geminiApiKey.isBlank()) {
         return null to "Gemini API key is required for visual screen targeting."
     }
-    val (jpeg, capMsg) = service.captureScreenJpeg(maxDimension = 1280, quality = 85)
+    val (jpeg, capMsg) = service.captureScreenJpeg(maxDimension = 960, quality = 76)
     if (jpeg == null || jpeg.isEmpty()) {
         return null to capMsg
     }
     val client = createVisionClient(settings)
     val prompt = """
-        Locate the exact UI element on this smartphone screenshot: "$target".
+        Locate the exact UI element or photo/image thumbnail on this smartphone screenshot: "$target".
         Return ONLY a single compact JSON object with NO markdown fences:
         {"found": true, "box_2d": [120, 100, 180, 900], "x_norm": 500, "y_norm": 150, "label": "short name", "is_sensitive": false}
         Rules:
+        - The target may be a UI button, search icon, text label, OR a specific visual photo/thumbnail inside a Gallery/Photos grid (e.g., a picture of a cat).
         - box_2d is [ymin, xmin, ymax, xmax] normalized from 0 to 1000 (tight bounding box around the target).
         - x_norm / y_norm are the exact center (0..1000) of box_2d.
         - Set is_sensitive=true if the target is a payment, purchase, money transfer, password, or permanent delete button.
-        - If the element is not visible on screen, return {"found": false, "reason": "why"}.
+        - If the element or photo is not visible on screen, return {"found": false, "reason": "why"}.
     """.trimIndent()
     val raw = client.analyzeImage(
         jpegBytes = jpeg,
         prompt = prompt,
-        systemInstruction = "You are a pixel-accurate mobile UI bounding-box locator. Return strictly valid JSON only."
+        systemInstruction = "You are a pixel-accurate mobile UI and photo-thumbnail bounding-box locator. Return strictly valid JSON only."
     )
     val parsed = LocateAndTapTool.parseVisualBox(raw)
         ?: return null to "Could not parse visual coordinates from Vision response: ${raw.take(160)}"
     if (!parsed.found) {
-        return null to "Could not see '$target' on screen (${parsed.reason.ifBlank { "not visible" }})."
+        return null to "Could not see '$target' on the current screen (${parsed.reason.ifBlank { "not visible" }}). Next step: tap the app's Search icon/bar (e.g. locate_and_tap(target='Search icon', type_text='...', submit=true)) or call scroll_screen(direction='down') to reveal more items, then try locate_and_tap again."
     }
     return parsed to ""
 }
@@ -146,9 +147,9 @@ class LocateAndTapTool(
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "locate_and_tap",
-        description = "Visually locates ANY button, search bar, video thumbnail, icon, link, or input box on the current phone screen using Gemini 4 Vision bounding-box grounding, taps it precisely, and can optionally type text and submit in one atomic step! Prefer this whenever tapping visual icons, search bars, videos, or web pages.",
+        description = "Visually find and tap ANY photo/thumbnail ('a picture of a cat' in Gallery), button, search icon, or input on screen (NEVER use look_with_camera); optionally types & submits.",
         params = listOf(
-            ToolParam("target", "string", "Clear description of what to tap (e.g. 'the search bar', 'the first YouTube video', 'Send icon', 'Play button').", required = true),
+            ToolParam("target", "string", "Clear description of what to tap (e.g. 'a picture of a cat', 'Search magnifying glass icon', 'the search bar', 'the first YouTube video', 'Send icon').", required = true),
             ToolParam("type_text", "string", "Optional text to type immediately after tapping (for search bars & text inputs).", required = false),
             ToolParam("submit", "boolean", "If true and type_text is provided, submits/searches right after typing.", required = false),
             ToolParam("long_press", "boolean", "If true, performs a 700ms long press instead of a normal tap.", required = false),

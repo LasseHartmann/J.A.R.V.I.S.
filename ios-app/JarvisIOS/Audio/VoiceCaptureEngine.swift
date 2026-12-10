@@ -253,9 +253,9 @@ final class VoiceCaptureEngine: @unchecked Sendable {
 
     /// Captures a single spoken utterance via VAD and returns 16 kHz mono 16-bit WAV bytes.
     func captureUtteranceWAV(
-        maxDurationSec: Double = 11.0,
-        startTimeoutSec: Double = 4.8,
-        silenceTailSec: Double = 0.78,
+        maxDurationSec: Double = 18.0,
+        startTimeoutSec: Double = 7.5,
+        silenceTailSec: Double = 1.65,
         onRms: @escaping @Sendable (Float) -> Void
     ) async -> Data? {
         stopMonitor()

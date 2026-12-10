@@ -1918,9 +1918,9 @@ final class JarvisOrchestrator: ObservableObject {
         }
 
         guard let wav = await voiceCapture.captureUtteranceWAV(
-            maxDurationSec: 11.0,
-            startTimeoutSec: 5.0,
-            silenceTailSec: 0.78,
+            maxDurationSec: 18.0,
+            startTimeoutSec: 7.5,
+            silenceTailSec: 1.65,
             onRms: { [weak self] lvl in
                 Task { @MainActor [weak self] in self?.rmsLevel = lvl }
             }
@@ -1957,9 +1957,9 @@ final class JarvisOrchestrator: ObservableObject {
                 ? "Listening → \(remote.name)..."
                 : "Follow-up → \(remote.name)..."
             guard let wav = await voiceCapture.captureUtteranceWAV(
-                maxDurationSec: turns == 0 ? 11.0 : 10.0,
-                startTimeoutSec: turns == 0 ? 5.0 : 4.2,
-                silenceTailSec: turns == 0 ? 0.78 : 0.72,
+                maxDurationSec: turns == 0 ? 18.0 : 15.0,
+                startTimeoutSec: turns == 0 ? 7.5 : 6.0,
+                silenceTailSec: turns == 0 ? 1.65 : 1.50,
                 onRms: { [weak self] lvl in
                     Task { @MainActor [weak self] in self?.rmsLevel = lvl }
                 }
@@ -1995,9 +1995,9 @@ final class JarvisOrchestrator: ObservableObject {
             state = .listening
             caption = "Listening for follow-up..."
             guard let followWav = await voiceCapture.captureUtteranceWAV(
-                maxDurationSec: 10.0,
-                startTimeoutSec: 4.2,
-                silenceTailSec: 0.72,
+                maxDurationSec: 15.0,
+                startTimeoutSec: 6.0,
+                silenceTailSec: 1.50,
                 onRms: { [weak self] lvl in
                     Task { @MainActor [weak self] in self?.rmsLevel = lvl }
                 }
@@ -2073,9 +2073,9 @@ final class JarvisOrchestrator: ObservableObject {
             dspEnabled: turnSettings.intercomDspEnabled,
             systemPrompt: livePrompt,
             tools: activeSpecs,
-            maxListenSec: isFollowUp ? 10.0 : 12.0,
-            startTimeoutSec: isFollowUp ? 4.2 : 5.2,
-            silenceTailSec: isFollowUp ? 0.72 : 0.85,
+            maxListenSec: isFollowUp ? 15.0 : 18.0,
+            startTimeoutSec: isFollowUp ? 6.0 : 7.5,
+            silenceTailSec: isFollowUp ? 1.50 : 1.65,
             onStateChange: { [weak self] newState, newCaption in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeTurnToken == turnToken, !self.cancelRequested else { return }

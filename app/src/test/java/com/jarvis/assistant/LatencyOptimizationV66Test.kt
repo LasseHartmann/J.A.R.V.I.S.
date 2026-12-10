@@ -2,6 +2,7 @@ package com.jarvis.assistant
 
 import com.jarvis.assistant.agent.ActiveUiDomains
 import com.jarvis.assistant.agent.ChatMessage
+import com.jarvis.assistant.agent.GeminiLlmClient
 import com.jarvis.assistant.agent.GeminiModel
 import com.jarvis.assistant.agent.JarvisLanguageMode
 import com.jarvis.assistant.agent.JarvisPersona
@@ -239,10 +240,10 @@ class LatencyOptimizationV66Test {
         val setup = compactPayload.getJSONObject("setup")
         val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
         assertFalse(vad.getBoolean("disabled"))
-        assertEquals("END_SENSITIVITY_HIGH", vad.getString("endOfSpeechSensitivity"))
+        assertEquals("END_SENSITIVITY_LOW", vad.getString("endOfSpeechSensitivity"))
         assertEquals(GeminiLiveClient.NATIVE_VAD_SILENCE_DURATION_MS, vad.getInt("silenceDurationMs"))
-        assertEquals(600, GeminiLiveClient.NATIVE_VAD_SILENCE_DURATION_MS)
-        assertEquals(680L, GeminiLiveClient.TRAILING_SILENCE_END_MS)
+        assertEquals(1_400, GeminiLiveClient.NATIVE_VAD_SILENCE_DURATION_MS)
+        assertEquals(1_650L, GeminiLiveClient.TRAILING_SILENCE_END_MS)
 
         assertFalse(verbosePayload.getJSONObject("setup").has("realtimeInputConfig"))
         assertTrue(
@@ -392,12 +393,13 @@ class LatencyOptimizationV66Test {
 
     @Test
     fun sourceWiringAndVersion660Build46AreIntact() {
-        assertEquals(850L, JarvisVoiceEngine.DEFAULT_STT_COMPLETE_SILENCE_MS)
+        assertEquals(1_800L, JarvisVoiceEngine.DEFAULT_STT_COMPLETE_SILENCE_MS)
+        assertEquals(2_500L, JarvisVoiceEngine.DEFAULT_STT_MIN_LENGTH_MS)
         assertEquals(2_500L, JarvisPcLinkClient.OUTBOUND_WS_CONNECT_TIMEOUT_MS)
 
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.9.0\""))
-        assertTrue(gradleSrc.contains("?: 53"))
+        assertTrue(gradleSrc.contains("\"6.9.1\""))
+        assertTrue(gradleSrc.contains("?: 54"))
 
         val appSrc = File("src/main/java/com/jarvis/assistant/JarvisApplication.kt").readText()
         assertTrue(appSrc.contains("sharedGeminiHttpClient"))
@@ -408,7 +410,7 @@ class LatencyOptimizationV66Test {
         val liveSrc = File("src/main/java/com/jarvis/assistant/voice/GeminiLiveClient.kt").readText()
         assertTrue(liveSrc.contains("preConnectQueue"))
         assertTrue(liveSrc.contains("realtimeInputConfig"))
-        assertTrue(liveSrc.contains("END_SENSITIVITY_HIGH"))
+        assertTrue(liveSrc.contains("END_SENSITIVITY_LOW"))
 
         val islandSrc = File("src/main/java/com/jarvis/assistant/assist/JarvisHyperIsland.kt").readText()
         assertTrue(islandSrc.contains("refreshCapabilitiesAsync"))
@@ -421,5 +423,108 @@ class LatencyOptimizationV66Test {
         val coordSrc = File("src/main/java/com/jarvis/assistant/assist/JarvisTaskCoordinator.kt").readText()
         assertTrue(coordSrc.contains("SentenceChunker(firstClauseEarlyFlush = true)"))
         assertTrue(coordSrc.contains("onWakePrewarm"))
+    }
+
+    @Test
+    fun v691InAppCameraGuardAndMultiStepAgenticUpgradePreventGalleryCameraHijack() {
+        assertTrue(
+            com.jarvis.assistant.tools.LookWithCameraTool.shouldSkipCameraForInAppUiRequest(
+                question = "Find a picture of a cat",
+                foregroundPackage = "com.miui.gallery"
+            )
+        )
+        assertTrue(
+            com.jarvis.assistant.tools.LookWithCameraTool.shouldSkipCameraForInAppUiRequest(
+                question = "Find a photo of my dog in my gallery",
+                foregroundPackage = ""
+            )
+        )
+        assertFalse(
+            com.jarvis.assistant.tools.LookWithCameraTool.shouldSkipCameraForInAppUiRequest(
+                question = "What breed is this cat?",
+                foregroundPackage = "com.miui.gallery"
+            )
+        )
+        assertFalse(
+            com.jarvis.assistant.tools.LookWithCameraTool.shouldSkipCameraForInAppUiRequest(
+                question = "Look with the rear camera at what I'm holding",
+                foregroundPackage = "com.miui.gallery"
+            )
+        )
+        assertFalse(
+            com.jarvis.assistant.tools.LookWithCameraTool.shouldSkipCameraForInAppUiRequest(
+                question = "Find a picture of a cat",
+                foregroundPackage = "com.miui.gallery",
+                explicitCameraOnly = true
+            )
+        )
+
+        assertTrue(
+            com.jarvis.assistant.agent.JarvisOrchestrator.shouldUpgradeFlashLiteForAgenticTurn(
+                input = "Open my gallery and find a picture of a cat",
+                activeDomains = setOf(ToolDomain.SCREEN_PILOT)
+            )
+        )
+        assertTrue(
+            com.jarvis.assistant.agent.JarvisOrchestrator.shouldUpgradeFlashLiteForAgenticTurn(
+                input = "Do the lesson",
+                activeDomains = setOf(ToolDomain.SCREEN_PILOT)
+            )
+        )
+        assertFalse(
+            com.jarvis.assistant.agent.JarvisOrchestrator.shouldUpgradeFlashLiteForAgenticTurn(
+                input = "What is the weather in Berlin?",
+                activeDomains = emptySet()
+            )
+        )
+
+        val routed = ToolContextRouter.detectDomains("Open my gallery and find a picture of a cat")
+        assertTrue(ToolDomain.SCREEN_PILOT in routed)
+
+        // Ensure 180-char schema compaction preserves the Gallery/camera guardrails intact
+        val lookSpec = com.jarvis.assistant.tools.LookWithCameraTool(
+            context = null,
+            settingsProvider = { JarvisSettings() }
+        ).spec
+        val compactedLook = ToolContextRouter.compactToolSpec(lookSpec)
+        assertTrue(
+            "Compacted look_with_camera description should retain Gallery/Photos prohibition: ${compactedLook.description}",
+            compactedLook.description.contains("NEVER use for Gallery/Photos", ignoreCase = true)
+        )
+        val locateSpec = com.jarvis.assistant.tools.LocateAndTapTool(
+            settingsProvider = { JarvisSettings() }
+        ).spec
+        val compactedLocate = ToolContextRouter.compactToolSpec(locateSpec)
+        assertTrue(
+            "Compacted locate_and_tap description should retain look_with_camera prohibition: ${compactedLocate.description}",
+            compactedLocate.description.contains("NEVER use look_with_camera", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun v691GzipPostCompressionAndStreamingTimeoutTiersWorkCleanly() {
+        val largePayload = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"" + "cat ".repeat(800) + "\"}]}]}"
+        val gemUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse&key=test"
+        val gzReq = GeminiLlmClient.buildJsonPostRequest(gemUrl, largePayload, acceptEventStream = true)
+        assertEquals("gzip", gzReq.header("Content-Encoding"))
+        assertEquals("text/event-stream", gzReq.header("Accept"))
+        val sink = okio.Buffer()
+        gzReq.body!!.writeTo(sink)
+        val wireBytes = sink.readByteArray()
+        assertTrue("Gzip should shrink repetitive 3.2KB JSON substantially (was ${wireBytes.size}B)", wireBytes.size < 400)
+        val inflated = java.util.zip.GZIPInputStream(wireBytes.inputStream()).bufferedReader().readText()
+        assertEquals(largePayload, inflated)
+
+        // Small payloads or non-Google hosts stay uncompressed
+        val smallReq = GeminiLlmClient.buildJsonPostRequest(gemUrl, "{\"hi\":1}")
+        assertNull(smallReq.header("Content-Encoding"))
+        val thirdPartyReq = GeminiLlmClient.buildJsonPostRequest("https://api.example.com/v1/chat", largePayload)
+        assertNull(thirdPartyReq.header("Content-Encoding"))
+
+        // Streaming timeout tiers match model speed classes
+        assertEquals(18L, GeminiLlmClient.streamingReadTimeoutSecForModel("gemini-3.5-flash-lite"))
+        assertEquals(24L, GeminiLlmClient.streamingReadTimeoutSecForModel("gemini-4-hydrogen"))
+        assertEquals(35L, GeminiLlmClient.streamingReadTimeoutSecForModel("gemini-4-neon"))
+        assertEquals(35L, GeminiLlmClient.streamingReadTimeoutSecForModel("gemini-4-carbon"))
     }
 }

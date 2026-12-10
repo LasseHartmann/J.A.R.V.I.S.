@@ -196,9 +196,11 @@ class PcLookWithCameraTool(JarvisTool):
         name="pc_look_with_camera",
         description=(
             "Captures a photo from connected Windows camera(s) AND ALSO scans the desktop screen(s) in parallel "
-            "(include_screen=true default) with Gemini 4 Vision — ideal for 'what breed is this cat?', 'what car is this?', "
-            "'what is this?', or any real-world/on-screen visual identification. Set include_screen=false for camera-only. "
-            "Pass camera='all' to inspect all connected PC cameras at once."
+            "(include_screen=true default) with Gemini 4 Vision — ONLY for visual identification questions where the subject "
+            "may be in front of the webcam OR on screen ('what breed is this cat?', 'what car is this?', 'what am I holding?'). "
+            "NEVER call pc_look_with_camera to search apps, browse Photos/Gallery, find files to open, or click UI elements — "
+            "use pc_locate_and_click, pc_search_files, or screen-only pc_analyze_screen_vision instead. "
+            "Set include_screen=false for camera-only; pass camera='all' to inspect all connected PC cameras at once."
         ),
         risk_level=RiskLevel.SAFE,
         params=[

@@ -28,7 +28,7 @@ class AnalyzeScreenVisionTool(
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "analyze_screen_vision",
-        description = "Capture a visual screenshot of the current phone screen (and optionally scan the rear camera in parallel when include_camera=true) and inspect with Gemini 4 Vision. Use for photos, images, maps, charts, videos, translations, QR codes, visual identification, or locating unlabeled icon buttons.",
+        description = "SCREEN-ONLY visual inspection (never opens camera unless include_camera=true). Captures the current phone screen and analyzes it with Gemini 4 Vision. Use for inspecting Gallery/Photos grids, app screens, images, maps, charts, lessons, translations, or QR codes.",
         params = listOf(
             ToolParam(
                 "question",
@@ -146,13 +146,13 @@ class LookWithCameraTool(
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "look_with_camera",
-        description = "Scan BOTH the rear camera AND the live phone screen in parallel (include_screen=true default) with Gemini 4 Vision — ideal for 'what breed is this cat?', 'what car is this?', 'what is this?', or any real-world/on-screen identification. Set include_screen=false only when the user asks strictly for the camera alone.",
+        description = "REAR CAMERA + screen vision ONLY for visual identification ('what breed is this cat?', 'what car is this?') — NEVER use for Gallery/Photos or finding/opening items on screen.",
         params = listOf(
-            ToolParam("question", "string", "What to look for, identify, read, or translate across the camera and/or screen.", required = true),
+            ToolParam("question", "string", "Visual identification question about a real-world or ambiguous camera/screen subject.", required = true),
             ToolParam(
                 "include_screen",
                 "boolean",
-                "When true (default), ALSO captures the live phone screen in parallel so subjects shown on screen (photos, videos, articles) are identified just as seamlessly as real-world objects in front of the rear camera. Set false for rear-camera-only.",
+                "When true (default), ALSO captures the live phone screen in parallel so subjects shown on screen are identified seamlessly alongside the rear camera. Set false for rear-camera-only.",
                 required = false
             )
         ),
@@ -167,18 +167,27 @@ class LookWithCameraTool(
             return ToolExecutionOutput(false, "Gemini API key is required for visual analysis.")
         }
 
+        val fgPkg = JarvisAccessibilityService.currentForegroundPackage
+        val skipCameraForInApp = shouldSkipCameraForInAppUiRequest(
+            question = question,
+            foregroundPackage = fgPkg,
+            explicitCameraOnly = !includeScreen
+        )
+
         val t0 = System.currentTimeMillis()
         val (camRes, screenRes) = coroutineScope {
-            val camJob = async {
-                if (cameraCaptureOverride != null) {
-                    cameraCaptureOverride.invoke()
-                } else if (context != null) {
-                    CameraPeekHelper.captureRearCameraJpeg(context)
-                } else {
-                    null to "Rear camera unavailable."
+            val camJob = if (!skipCameraForInApp) {
+                async {
+                    if (cameraCaptureOverride != null) {
+                        cameraCaptureOverride.invoke()
+                    } else if (context != null) {
+                        CameraPeekHelper.captureRearCameraJpeg(context)
+                    } else {
+                        null to "Rear camera unavailable."
+                    }
                 }
-            }
-            val screenJob = if (includeScreen) {
+            } else null
+            val screenJob = if (includeScreen || skipCameraForInApp) {
                 async {
                     if (screenCaptureOverride != null) {
                         screenCaptureOverride.invoke()
@@ -194,7 +203,7 @@ class LookWithCameraTool(
                 }
             } else null
 
-            camJob.await() to screenJob?.await()
+            (camJob?.await() ?: (null to "")) to screenJob?.await()
         }
         val captureMs = System.currentTimeMillis() - t0
 
@@ -206,7 +215,7 @@ class LookWithCameraTool(
             sources.add("screen")
         }
         val camBytes = camRes.first
-        if (camBytes != null && camBytes.isNotEmpty()) {
+        if (!skipCameraForInApp && camBytes != null && camBytes.isNotEmpty()) {
             images.add("Rear Camera" to camBytes)
             sources.add("camera")
         }
@@ -238,14 +247,68 @@ class LookWithCameraTool(
             client.analyzeImages(images, prompt, sysPrompt)
         }
         val totalMs = System.currentTimeMillis() - t0
-        Log.i("VisionBench", "look_with_camera ok sources=$sources captureMs=$captureMs totalMs=$totalMs")
+        Log.i("VisionBench", "look_with_camera ok sources=$sources skippedCam=$skipCameraForInApp captureMs=$captureMs totalMs=$totalMs")
+        val finalMsg = if (skipCameraForInApp) {
+            "$answer\n\n[NOTE: Rear camera was skipped because this is an on-screen/in-app search request. To actually open or tap a matching photo/item on screen, call locate_and_tap(target='...'), or use the app's Search icon/bar or scroll_screen(direction='down').]"
+        } else {
+            answer
+        }
         return ToolExecutionOutput(
             success = true,
-            message = answer,
+            message = finalMsg,
             data = JSONObject()
                 .put("sources_scanned", JSONArray(sources))
+                .put("camera_skipped_in_app", skipCameraForInApp)
                 .put("capture_ms", captureMs)
                 .put("total_ms", totalMs)
         )
+    }
+
+    companion object {
+        private val GALLERY_PACKAGES = setOf(
+            "com.miui.gallery",
+            "com.google.android.apps.photos",
+            "com.sec.android.gallery3d",
+            "com.android.gallery3d",
+            "com.oneplus.gallery",
+            "com.coloros.gallery3d",
+            "com.vivo.gallery"
+        )
+
+        private val EXPLICIT_CAMERA_CUES = listOf(
+            "camera", "kamera", "rear camera", "front camera", "holding", "in my hand",
+            "in front of me", "vor mir", "real world", "room", "desk", "around me"
+        )
+
+        private val IN_APP_UI_FIND_CUES = listOf(
+            "find a picture", "find a photo", "find the picture", "find the photo",
+            "find picture", "find photo", "find an image", "find the image",
+            "open a picture", "open a photo", "open the photo", "open the picture",
+            "in gallery", "in my gallery", "in the gallery", "in photos", "in my photos",
+            "search gallery", "search photos", "tap the ", "click the ", "scroll to ",
+            "bild finden", "foto finden", "such ein foto", "such ein bild",
+            "suche nach einem foto", "in der galerie", "in meiner galerie"
+        )
+
+        fun shouldSkipCameraForInAppUiRequest(
+            question: String,
+            foregroundPackage: String = "",
+            explicitCameraOnly: Boolean = false
+        ): Boolean {
+            if (explicitCameraOnly) return false
+            val q = question.trim().lowercase()
+            if (q.isEmpty()) return false
+            if (EXPLICIT_CAMERA_CUES.any { q.contains(it) }) return false
+            if (IN_APP_UI_FIND_CUES.any { q.contains(it) }) return true
+            val pkg = foregroundPackage.trim().lowercase()
+            if (pkg in GALLERY_PACKAGES) {
+                val isFindOrBrowse = q.startsWith("find ") || q.startsWith("locate ") ||
+                    q.startsWith("search ") || q.startsWith("open ") || q.startsWith("show ") ||
+                    q.startsWith("finde ") || q.startsWith("suche ") ||
+                    q.contains("find a ") || q.contains("find the ") || q.contains("select ")
+                if (isFindOrBrowse) return true
+            }
+            return false
+        }
     }
 }

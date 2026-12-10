@@ -78,7 +78,7 @@ data class LiveSessionConfig(
     val systemPrompt: String,
     val tools: List<ToolSpec>,
     val intercomDspEnabled: Boolean = true,
-    val idleNoSpeechTimeoutMs: Long = 9_000L
+    val idleNoSpeechTimeoutMs: Long = 12_000L
 ) {
     companion object {
         val DEFAULT_LIVE_MODELS: List<String> = GeminiLiveClient.DEFAULT_LIVE_MODELS
@@ -920,8 +920,8 @@ class GeminiLiveClient(
         const val OUTPUT_DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
         const val MAX_LIVE_TOOLS = 53
-        const val TRAILING_SILENCE_END_MS = 680L
-        const val NATIVE_VAD_SILENCE_DURATION_MS = 600
+        const val TRAILING_SILENCE_END_MS = 1_650L
+        const val NATIVE_VAD_SILENCE_DURATION_MS = 1_400
         private const val HANDSHAKE_TIMEOUT_MS = 2_800L
 
         /**
@@ -940,7 +940,7 @@ class GeminiLiveClient(
         }
         private const val SPEECH_RMS_THRESHOLD = 0.025f
         private const val MAX_PRECONNECT_FRAMES = 150 // ~6 s of 40 ms PCM16 pre-capture buffer
-        private const val POST_SPEECH_RESPONSE_TIMEOUT_MS = 7_500L
+        private const val POST_SPEECH_RESPONSE_TIMEOUT_MS = 10_000L
         private const val MIN_FALLBACK_PCM_BYTES = 6_400 // ~200 ms @ 16 kHz mono 16-bit
         private const val MAX_FALLBACK_PCM_BYTES = 640_000 // ~20 s cap
 
@@ -1010,6 +1010,7 @@ class GeminiLiveClient(
         val CURATED_LIVE_TOOL_NAMES: List<String> get() = CURATED_LIVE_TOOL_PRIORITY
 
         fun defaultLiveHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .dns(com.jarvis.assistant.agent.GeminiLlmClient.preferIpv4Dns)
             .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // Required for persistent OkHttp WebSockets
@@ -1107,7 +1108,7 @@ class GeminiLiveClient(
                         "automaticActivityDetection",
                         JSONObject()
                             .put("disabled", false)
-                            .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                            .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
                             .put("silenceDurationMs", NATIVE_VAD_SILENCE_DURATION_MS)
                     )
                 )

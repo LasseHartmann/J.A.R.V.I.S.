@@ -56,10 +56,10 @@ def _make_ctx(tmp_path: Path, vision_reply: str = "") -> ToolContext:
 
 
 def test_v680_version_and_package_json() -> None:
-    assert __version__ == "6.9.0"
+    assert __version__ == "6.9.1"
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.9.0"
+    assert pkg["version"] == "6.9.1"
 
 
 @pytest.mark.asyncio

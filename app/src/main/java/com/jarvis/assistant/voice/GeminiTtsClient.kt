@@ -51,6 +51,11 @@ class GeminiTtsClient(
         }
 
         val startMs = System.currentTimeMillis()
+        val effectiveTtsClient = httpClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
+            .build()
 
         for (model in orderedModels) {
             currentCoroutineContext().ensureActive()
@@ -67,8 +72,12 @@ class GeminiTtsClient(
             var lastUsage: ExtractedTokenUsage? = null
 
             val succeeded = runCatching {
-                val call = httpClient.newCall(req)
-                call.execute().use { resp ->
+                val call = effectiveTtsClient.newCall(req)
+                val cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { call.cancel() }
+                }
+                try {
+                    call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         Log.w(TAG, "TTS stream HTTP ${resp.code} on $model")
                         return@use false
@@ -107,7 +116,10 @@ class GeminiTtsClient(
                             cachedTokens = u.cachedTokens
                         )
                     }
-                    emittedAny
+                        emittedAny
+                    }
+                } finally {
+                    cancelHandle?.dispose()
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err

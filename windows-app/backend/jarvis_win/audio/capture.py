@@ -38,9 +38,9 @@ def pcm16_to_wav_bytes(pcm16: np.ndarray, sample_rate: int = SAMPLE_RATE_HZ) -> 
 def capture_utterance_wav(
     cancel_event: threading.Event | None = None,
     on_rms: Callable[[float], None] | None = None,
-    max_duration_sec: float = 12.0,
-    no_speech_timeout_sec: float = 5.0,
-    trailing_silence_sec: float = 0.72,
+    max_duration_sec: float = 18.0,
+    no_speech_timeout_sec: float = 8.0,
+    trailing_silence_sec: float = 1.65,
     min_speech_sec: float = 0.32,
 ) -> bytes | None:
     """
