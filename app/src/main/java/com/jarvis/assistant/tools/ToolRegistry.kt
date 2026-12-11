@@ -197,6 +197,15 @@ class ToolRegistry(
             GoogleTasksTool(googleWorkspaceClientProvider),
             GoogleContactsTool(googleWorkspaceClientProvider),
             GoogleKeepTool(context, store, googleWorkspaceClientProvider, settingsProvider),
+            // One-Shot Snap & File (Visual Capture -> Structured Extraction -> Calendar/Sheets/Tasks/Docs/Notes, v6.10.0)
+            SnapAndFileTool(
+                context = context,
+                store = store,
+                notesManager = resolvedNotesManager,
+                googleWorkspaceClientProvider = googleWorkspaceClientProvider,
+                settingsProvider = settingsProvider,
+                prepareScreenForPilot = prepareScreenForPilot
+            ),
             // Spotify Web API (PKCE Playback, Connect & Library, v6.7.0+)
             SpotifyControlTool(
                 context = context,

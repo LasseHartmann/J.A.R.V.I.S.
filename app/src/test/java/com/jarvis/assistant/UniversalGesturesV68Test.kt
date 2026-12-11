@@ -424,8 +424,8 @@ class UniversalGesturesV68Test {
 
     @Test
     fun geminiLiveClientCuratesDragAndDropAndTouchGestureWithin53Cap() {
-        assertEquals(53, GeminiLiveClient.MAX_LIVE_TOOLS)
-        assertEquals(53, GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.size)
+        assertEquals(54, GeminiLiveClient.MAX_LIVE_TOOLS)
+        assertEquals(54, GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.size)
 
         val scrollIdx = GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.indexOf("scroll_screen")
         assertTrue(scrollIdx >= 0)
@@ -435,7 +435,7 @@ class UniversalGesturesV68Test {
         val allSpecs = GeminiLiveClient.CURATED_LIVE_TOOL_PRIORITY.map { ToolSpec(it, "Tool $it") } +
             (1..20).map { ToolSpec("extra_$it", "Extra $it") }
         val selected = GeminiLiveClient.selectLiveTools(allSpecs).map { it.name }
-        assertEquals(53, selected.size)
+        assertEquals(54, selected.size)
         assertTrue("drag_and_drop" in selected)
         assertTrue("touch_gesture" in selected)
 
@@ -448,8 +448,8 @@ class UniversalGesturesV68Test {
             .filterNot { it in optionalEleven }
             .map { ToolSpec(it, "Tool $it") }
         val selectedDisconnected = GeminiLiveClient.selectLiveTools(disconnectedSpecs)
-        assertTrue(selectedDisconnected.size <= 42)
-        assertEquals(42, selectedDisconnected.size)
+        assertTrue(selectedDisconnected.size <= 43)
+        assertEquals(43, selectedDisconnected.size)
         assertTrue(selectedDisconnected.any { it.name == "drag_and_drop" })
         assertTrue(selectedDisconnected.any { it.name == "touch_gesture" })
     }
@@ -520,8 +520,8 @@ class UniversalGesturesV68Test {
 
         // Wiring & version 6.8.3 / build 52
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.9.2\""))
-        assertTrue(gradleSrc.contains("?: 55"))
+        assertTrue(gradleSrc.contains("\"6.10.0\""))
+        assertTrue(gradleSrc.contains("?: 56"))
 
         val regSrc = File("src/main/java/com/jarvis/assistant/tools/ToolRegistry.kt").readText()
         assertTrue(regSrc.contains("DragAndDropTool(settingsProvider, prepareScreenForPilot)"))

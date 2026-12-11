@@ -90,6 +90,7 @@ object ToolContextRouter {
             "wait_briefly",
             "analyze_screen_vision",
             "look_with_camera",
+            "snap_and_file",
             "open_url",
             "web_search",
             "fetch_webpage",
@@ -124,6 +125,7 @@ object ToolContextRouter {
         ToolDomain.SMART_NOTES to setOf(
             "take_note",
             "manage_notes",
+            "snap_and_file",
             "clipboard",
             "analyze_screen_vision",
             "look_with_camera"
@@ -146,6 +148,7 @@ object ToolContextRouter {
         ToolDomain.CALENDAR_REMINDERS to setOf(
             "get_calendar_events",
             "create_calendar_event",
+            "snap_and_file",
             "schedule_reminder",
             "list_reminders",
             "cancel_reminder",
@@ -190,7 +193,8 @@ object ToolContextRouter {
             "google_slides",
             "google_tasks",
             "google_contacts",
-            "google_keep"
+            "google_keep",
+            "snap_and_file"
         ),
         ToolDomain.SPOTIFY to setOf(
             "spotify_control",
@@ -290,7 +294,10 @@ object ToolContextRouter {
             "google tasks", "google task", "task list", "my tasks", "tasks", "task",
             "aufgabenliste", "meine aufgaben", "aufgabe", "aufgaben",
             "google contacts", "google kontakte", "google keep", "in keep", "to keep", "zu keep",
-            "auf keep", "keep note", "keep notes", "keep-notiz", "keep", "workspace"
+            "auf keep", "keep note", "keep notes", "keep-notiz", "keep", "workspace",
+            "snap and file", "snap & file", "receipt", "quittung", "kassenbon", "beleg", "rechnung",
+            "invoice", "expense", "expenses", "ausgaben", "flyer", "timetable", "stundenplan",
+            "fahrplan", "log this", "file this", "eintragen", "ablegen", "einscannen", "abfotografieren"
         ),
         ToolDomain.SPOTIFY to listOf(
             "spotify", "playlist", "playlists", "queue", "warteschlange", "liked songs",

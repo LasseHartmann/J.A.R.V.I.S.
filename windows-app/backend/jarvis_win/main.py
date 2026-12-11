@@ -64,6 +64,7 @@ from .tools.google_workspace import (
 )
 from .tools.image_canvas import ImageCanvasManager, image_canvas_tools, parse_operations_payload
 from .tools.notes import NotesManager, notes_tools
+from .tools.snap_and_file import SnapAndFileTool
 from .tools.oauth_loopback import OAuthFlowManager
 from .tools.phone_relay import (
     get_active_browser_url_sync,
@@ -435,6 +436,7 @@ class JarvisRuntime:
         self.registry.register_many(web_app_tools(self.web_app_manager))
         self.registry.register_many(notes_tools(self.notes_manager))
         self.registry.register_many(google_workspace_tools(self.google_client, self.drive_notes_sync))
+        self.registry.register(SnapAndFileTool(self.google_client, self.notes_manager))
         self.registry.register_many(spotify_tools(self.spotify_client))
 
         self.phone_hub = PhoneLinkHub(

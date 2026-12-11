@@ -1494,7 +1494,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // Curated Gemini Live tool list includes v5.3.0 parity tools and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
         XCTAssertTrue(curatedNames.contains("mesh_handoff_media"))
         XCTAssertTrue(curatedNames.contains("mesh_remote_tool"))
         XCTAssertTrue(curatedNames.contains("mesh_list_remote_tools"))
@@ -1891,7 +1891,7 @@ final class JarvisIOSTests: XCTestCase {
         // Curated Gemini Live tool list includes end_conversation and respects <= 32 cap
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
         XCTAssertTrue(curatedNames.contains("end_conversation"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -2518,7 +2518,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
         XCTAssertFalse(curatedNames.contains("show_visual_overlay"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
 
         var allSpecs: [ToolSpec] = curatedNames.map { (name: String) -> ToolSpec in
             ToolSpec(name: name, description: "Tool \(name)", riskLevel: .safe, params: [])
@@ -2979,7 +2979,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("project_on_screen"))
         XCTAssertTrue(curatedNames.contains("dismiss_visual_overlay"))
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
 
         let curatedSpecs = GeminiLiveClient.curateToolsForLive(registry.activeSpecs())
         XCTAssertLessThanOrEqual(curatedSpecs.count, GeminiLiveClient.curatedLiveToolNames.count)
@@ -3894,7 +3894,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "control_image_window"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
         XCTAssertTrue(curatedNames.contains("capture_image_window"))
         XCTAssertTrue(curatedNames.contains("edit_image_window"))
         XCTAssertTrue(curatedNames.contains("control_image_window"))
@@ -4328,7 +4328,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "modify_drawing"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
         XCTAssertTrue(curatedNames.contains("modify_drawing"))
         XCTAssertTrue(curatedNames.contains("draw_on_screen"))
         XCTAssertTrue(curatedNames.contains("edit_image_window"))
@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4766,7 +4766,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "modify_drawing"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
         XCTAssertTrue(curatedNames.contains("open_web_app_window"))
         XCTAssertTrue(curatedNames.contains("control_web_app_window"))
         XCTAssertTrue(curatedNames.contains("modify_drawing"))
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5183,7 +5183,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertNotNil(registry.tool(named: "manage_notes"))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertLessThanOrEqual(curatedNames.count, 44)
+        XCTAssertLessThanOrEqual(curatedNames.count, 45)
         XCTAssertTrue(curatedNames.contains("take_note"))
         XCTAssertTrue(curatedNames.contains("manage_notes"))
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5338,7 +5338,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5690,7 +5690,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
@@ -5971,7 +5971,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(onPrompt.contains("spotify_library"))
 
         let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
     }
@@ -5995,8 +5995,8 @@ final class JarvisIOSTests: XCTestCase {
 
         // 1. All 11 Google Workspace & Spotify tools are present in curatedLiveToolNames (44 total)
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertEqual(curatedNames.count, 44)
-        XCTAssertEqual(Set(curatedNames).count, 44, "Duplicate tool names found in curatedLiveToolNames")
+        XCTAssertEqual(curatedNames.count, 45)
+        XCTAssertEqual(Set(curatedNames).count, 45, "Duplicate tool names found in curatedLiveToolNames")
         for toolName in elevenTools {
             XCTAssertTrue(curatedNames.contains(toolName), "Missing \(toolName) in curatedLiveToolNames")
         }
@@ -6201,7 +6201,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver 6.7.1 checks
         let devRec = MeshDeviceRecord(deviceId: "d671", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.1"))
     }
@@ -6670,8 +6670,8 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(allTools.contains(where: { $0.spec.name == "perform_gesture" }))
 
         let curatedNames = GeminiLiveClient.curatedLiveToolNames
-        XCTAssertEqual(curatedNames.count, 44)
-        XCTAssertEqual(Set(curatedNames).count, 44, "Duplicate tool names found in curatedLiveToolNames")
+        XCTAssertEqual(curatedNames.count, 45)
+        XCTAssertEqual(Set(curatedNames).count, 45, "Duplicate tool names found in curatedLiveToolNames")
         XCTAssertTrue(curatedNames.contains("perform_gesture"))
 
         let prompt = JarvisPersona.buildSystemPrompt(
@@ -6686,9 +6686,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(prompt.contains("sandbox"))
 
         let devRec = MeshDeviceRecord(deviceId: "d680", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.2")
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.2", currentVersion: "6.8.3"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.2", currentVersion: "6.9.2"))
+        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.10.0", currentVersion: "6.8.3"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.10.0", currentVersion: "6.10.0"))
     }
 
     func testV681LiveEmptyTurnAndFastDrawHydrogenRouting() {
@@ -7134,5 +7134,62 @@ final class JarvisIOSTests: XCTestCase {
         ]
         let best = SpotifyClient.selectBestTrackItem(from: tracks, query: "White Wedding part 1")
         XCTAssertEqual(best?["uri"] as? String, "spotify:track:ww_pt1")
+    }
+
+    func testV610SnapAndFileCapturePlanParsingHeaderAlignmentAndRegistry() {
+        // 1. Capture plan resolution
+        let pSharedAuto = SnapAndFileTool.resolveCapturePlan(source: "auto", instruction: "log this receipt", hasSharedImage: true)
+        XCTAssertTrue(pSharedAuto.captureSharedScreen && pSharedAuto.captureCamera && !pSharedAuto.useClipboard)
+
+        let pNoSharedAuto = SnapAndFileTool.resolveCapturePlan(source: "auto", instruction: "log this receipt", hasSharedImage: false)
+        XCTAssertTrue(!pNoSharedAuto.captureSharedScreen && pNoSharedAuto.captureCamera)
+
+        let pScreenCue = SnapAndFileTool.resolveCapturePlan(source: "auto", instruction: "add this webpage on screen to tasks", hasSharedImage: true)
+        XCTAssertTrue(pScreenCue.captureSharedScreen && !pScreenCue.captureCamera)
+
+        let pClip = SnapAndFileTool.resolveCapturePlan(source: "clipboard", instruction: "", hasSharedImage: false)
+        XCTAssertTrue(pClip.useClipboard)
+
+        // 2. Fenced JSON parsing & auto destination classification
+        let fenced = """
+        ```json
+        {
+          "detected_type": "receipt_expense",
+          "destination": "sheets",
+          "summary_title": "Cafe Receipt",
+          "sheet_rows": [
+            {"date": "2026-12-11", "merchant": "Cafe Central", "category": "Coffee", "amount": "4.90", "currency": "EUR", "notes": "Flat white"}
+          ]
+        }
+        ```
+        """
+        let parsed = SnapAndFileTool.parseExtractionJson(fenced)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(SnapAndFileTool.resolveDestination(requestedDestination: "auto", extracted: parsed!), "sheets")
+        XCTAssertEqual(SnapAndFileTool.resolveDestination(requestedDestination: "note", extracted: parsed!), "note")
+        XCTAssertEqual(parsed?.sheetRows.first?.merchant, "Cafe Central")
+
+        // 3. EN & DE semantic header alignment
+        let row = SnapSheetRow(date: "2026-12-11", merchant: "Cafe Central", category: "Coffee", amount: "4.90", currency: "EUR", notes: "Flat white", customRow: [])
+        XCTAssertEqual(
+            SnapAndFileTool.alignRowToExistingHeaders(["Datum", "Geschäft", "Betrag", "Kategorie"], row: row),
+            ["2026-12-11", "Cafe Central", "4.90", "Coffee"]
+        )
+        XCTAssertEqual(
+            SnapAndFileTool.alignRowToExistingHeaders(["Store", "Total", "Currency"], row: row),
+            ["Cafe Central", "4.90", "EUR"]
+        )
+
+        // 4. Live curation, ToolSpec & persona wiring
+        XCTAssertEqual(GeminiLiveClient.curatedLiveToolNames.count, 45)
+        XCTAssertTrue(GeminiLiveClient.curatedLiveToolNames.contains("snap_and_file"))
+        XCTAssertEqual(SnapAndFileTool().spec.name, "snap_and_file")
+        let prompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: []
+        )
+        XCTAssertTrue(prompt.contains("snap_and_file"))
     }
 }

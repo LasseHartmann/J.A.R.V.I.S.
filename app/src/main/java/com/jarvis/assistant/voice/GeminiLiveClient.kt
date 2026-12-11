@@ -919,7 +919,7 @@ class GeminiLiveClient(
         const val MIC_SAMPLE_RATE_HZ = 16_000
         const val OUTPUT_DEFAULT_SAMPLE_RATE_HZ = 24_000
         const val MIC_CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz
-        const val MAX_LIVE_TOOLS = 53
+        const val MAX_LIVE_TOOLS = 54
         const val TRAILING_SILENCE_END_MS = 1_650L
         const val NATIVE_VAD_SILENCE_DURATION_MS = 1_400
         private const val HANDSHAKE_TIMEOUT_MS = 2_800L
@@ -1003,6 +1003,7 @@ class GeminiLiveClient(
             "google_tasks",
             "google_contacts",
             "google_keep",
+            "snap_and_file",
             "spotify_control",
             "spotify_library"
         )

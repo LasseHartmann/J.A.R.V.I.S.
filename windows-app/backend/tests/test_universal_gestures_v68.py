@@ -56,10 +56,10 @@ def _make_ctx(tmp_path: Path, vision_reply: str = "") -> ToolContext:
 
 
 def test_v680_version_and_package_json() -> None:
-    assert __version__ == "6.9.2"
+    assert __version__ == "6.10.0"
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.9.2"
+    assert pkg["version"] == "6.10.0"
 
 
 @pytest.mark.asyncio
@@ -702,8 +702,8 @@ async def test_v680_window_control_multi_monitor_snaps_and_move_resize(
 
 
 def test_v680_gemini_live_curation_tool_registration_and_persona(tmp_path: Path) -> None:
-    assert MAX_LIVE_TOOLS == 56
-    assert len(CURATED_LIVE_TOOL_NAMES) == 56
+    assert MAX_LIVE_TOOLS == 57
+    assert len(CURATED_LIVE_TOOL_NAMES) == 57
 
     expected_movement_tools = (
         "pc_locate_and_click",

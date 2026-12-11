@@ -521,7 +521,7 @@ final class OnDemandBootstrapHost: @unchecked Sendable {
                     lanUrls: lanUrls,
                     vpnUrls: vpnUrls,
                     online: true,
-                    appVersion: (joinerBundle["app_version"] as? String) ?? "6.9.2",
+                    appVersion: (joinerBundle["app_version"] as? String) ?? "6.10.0",
                     lastSeenMs: nowMs,
                     updatedAtMs: nowMs,
                     revoked: false

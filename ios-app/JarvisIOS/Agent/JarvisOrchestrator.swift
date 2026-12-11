@@ -504,6 +504,7 @@ final class JarvisOrchestrator: ObservableObject {
             GoogleTasksTool(),
             GoogleContactsTool(),
             GoogleKeepTool(),
+            SnapAndFileTool(),
             SpotifyControlTool(),
             SpotifyLibraryTool(),
             MeshListDevicesTool(),

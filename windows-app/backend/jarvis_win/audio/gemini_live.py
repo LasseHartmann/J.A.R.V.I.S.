@@ -48,8 +48,8 @@ DEFAULT_LIVE_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 
-# Curated core + desktop screen pilot (mouse/drag/touch/window movement) + over-screen visual overlays + universal mesh RPC + Tier 2 deep_think_specialist + Google Workspace & Spotify tools (<= 56 tools; Google/Spotify filtered out automatically when disconnected)
-MAX_LIVE_TOOLS = 56
+# Curated core + desktop screen pilot (mouse/drag/touch/window movement) + over-screen visual overlays + universal mesh RPC + Tier 2 deep_think_specialist + Google Workspace, Snap & File & Spotify tools (<= 57 tools; Google/Spotify filtered out automatically when disconnected)
+MAX_LIVE_TOOLS = 57
 
 CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "end_conversation",
@@ -106,6 +106,7 @@ CURATED_LIVE_TOOL_NAMES: tuple[str, ...] = (
     "google_tasks",
     "google_contacts",
     "google_keep",
+    "snap_and_file",
     "spotify_control",
     "spotify_library",
 )
