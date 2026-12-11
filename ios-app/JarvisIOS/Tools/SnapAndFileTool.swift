@@ -192,7 +192,7 @@ struct SnapAndFileTool: JarvisTool {
                     let loc = ev.location.isEmpty ? "" : " at \(ev.location)"
                     labels.append("'\(ev.summary)' (\(ev.startIso)\(loc))")
                 } else {
-                    lastErr = out.output
+                    lastErr = out.message
                 }
             }
             if !labels.isEmpty {
@@ -342,7 +342,7 @@ struct SnapAndFileTool: JarvisTool {
                 if !t.notes.isEmpty { a["notes"] = t.notes }
                 if !t.dueIso.isEmpty { a["due_iso"] = t.dueIso }
                 let out = await tasksTool.execute(args: a, ctx: ctx)
-                if out.success { titles.append(t.title) } else { lastErr = out.output }
+                if out.success { titles.append(t.title) } else { lastErr = out.message }
             }
             if !titles.isEmpty {
                 return .ok(titles.count == 1
