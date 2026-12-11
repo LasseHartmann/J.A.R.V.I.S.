@@ -407,6 +407,15 @@ struct PlayMusicTool: JarvisTool {
         let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return .fail("Missing music query.") }
         let app = ((args["app"] as? String) ?? "spotify").lowercased()
+        let settings = ctx.settingsProvider()
+        let spotifyConnected = !settings.spotifyClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !ctx.keychain.getSecret(.spotifyRefreshToken).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if app == "spotify" && spotifyConnected {
+            let res = await SpotifyControlTool().execute(args: ["action": "play", "query": query], ctx: ctx)
+            if res.success {
+                return res
+            }
+        }
         let (nativeUrl, webUrl) = Self.resolveUrls(app: app, query: query)
         let opened = await MainActor.run { () -> Bool in
             if let native = nativeUrl, UIApplication.shared.canOpenURL(native) {

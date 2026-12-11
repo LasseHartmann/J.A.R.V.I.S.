@@ -3,9 +3,16 @@ package com.jarvis.assistant.tools
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.device.InstalledAppsRepository
+import com.jarvis.assistant.integrations.SpotifyApiResult
 import com.jarvis.assistant.integrations.SpotifyClient
+import com.jarvis.assistant.integrations.SpotifyDevice
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -13,9 +20,27 @@ import org.json.JSONObject
 // 1. SPOTIFY PLAYBACK & CONNECT CONTROL (`spotify_control`)
 // =============================================================================
 
+internal data class SpotifyWakePlayResult(
+    val success: Boolean,
+    val device: SpotifyDevice? = null,
+    val wokeLocalApp: Boolean = false,
+    val premiumRequired: Boolean = false,
+    val noActiveDevice: Boolean = false,
+    val remoteDeviceNotFound: Boolean = false,
+    val availableDevices: List<SpotifyDevice> = emptyList(),
+    val error: String = ""
+)
+
 class SpotifyControlTool(
     private val context: Context?,
-    private val clientProvider: () -> SpotifyClient
+    private val clientProvider: () -> SpotifyClient,
+    private val prepareScreenForPilot: suspend () -> Unit = {},
+    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() },
+    private val launchLocalSpotifyApp: () -> Boolean = { defaultLaunchLocalSpotifyApp(context) },
+    private val isSpotifyAppInstalled: () -> Boolean = { defaultIsSpotifyAppInstalled(context) },
+    private val localNameHintsProvider: () -> List<String> = { defaultLocalNameHints(context, settingsProvider()) },
+    private val expectedDeviceTypesProvider: () -> List<String> = { defaultExpectedDeviceTypes(context) },
+    private val delayFn: suspend (Long) -> Unit = { delay(it) }
 ) : JarvisTool {
 
     override val spec = ToolSpec(
@@ -105,8 +130,23 @@ class SpotifyControlTool(
 
             "transfer" -> {
                 if (deviceArg.isBlank()) return ToolExecutionOutput(false, "Provide target 'device' name for transfer.")
-                val (matched, all) = client.resolveDevice(deviceArg)
+                val localHints = localNameHintsProvider()
+                val expectedTypes = expectedDeviceTypesProvider()
+                val matched = if (SpotifyClient.isLocalDeviceQuery(deviceArg, localHints, platform = "android")) {
+                    ensureLocalDeviceAwake(
+                        client = client,
+                        localNameHints = localHints,
+                        expectedTypes = expectedTypes,
+                        isSpotifyAppInstalled = isSpotifyAppInstalled,
+                        prepareScreenForPilot = prepareScreenForPilot,
+                        launchLocalSpotifyApp = launchLocalSpotifyApp,
+                        delayFn = delayFn
+                    ).first
+                } else {
+                    client.resolveDevice(deviceArg).first
+                }
                 if (matched == null) {
+                    val all = runCatching { client.getDevices().value.orEmpty() }.getOrDefault(emptyList())
                     val avail = all.joinToString(", ") { it.name }.ifBlank { "none" }
                     return ToolExecutionOutput(false, "No Spotify Connect device matched '$deviceArg'. Available: $avail.")
                 }
@@ -131,26 +171,45 @@ class SpotifyControlTool(
                         return ToolExecutionOutput(false, "Could not find '$query' on Spotify.")
                     }
                 }
-                val (targetDevice, _) = if (deviceArg.isNotBlank()) client.resolveDevice(deviceArg) else (null to emptyList())
-                val deviceId = targetDevice?.id.orEmpty()
-                val res = when {
-                    targetUri.startsWith("spotify:track:") || targetUri.startsWith("spotify:episode:") ->
-                        client.play(uris = listOf(targetUri), deviceId = deviceId)
-                    targetUri.isNotBlank() ->
-                        client.play(contextUri = targetUri, deviceId = deviceId)
-                    else ->
-                        client.play(deviceId = deviceId)
-                }
-                if (!res.success) {
+                val wakeRes = playWithLocalAppWake(
+                    client = client,
+                    targetUri = targetUri,
+                    deviceQuery = deviceArg,
+                    localNameHints = localNameHintsProvider(),
+                    expectedTypes = expectedDeviceTypesProvider(),
+                    isSpotifyAppInstalled = isSpotifyAppInstalled,
+                    prepareScreenForPilot = prepareScreenForPilot,
+                    launchLocalSpotifyApp = launchLocalSpotifyApp,
+                    delayFn = delayFn
+                )
+                if (!wakeRes.success) {
+                    if (wakeRes.remoteDeviceNotFound) {
+                        val avail = wakeRes.availableDevices.joinToString(", ") { it.name }.ifBlank { "none" }
+                        return ToolExecutionOutput(
+                            false,
+                            "No Spotify Connect device matched '$deviceArg'. Available: $avail."
+                        )
+                    }
+                    val fallbackUri = targetUri.ifBlank {
+                        if (query.isNotBlank()) "spotify:search:${SpotifyClient.enc(query)}" else null
+                    }
                     return handlePlaybackFailure(
-                        premiumRequired = res.premiumRequired || res.noActiveDevice,
-                        apiError = res.error,
-                        fallbackUri = targetUri.ifBlank { if (query.isNotBlank()) "spotify:search:${Uri.encode(query)}" else null }
+                        premiumRequired = wakeRes.premiumRequired || wakeRes.noActiveDevice,
+                        apiError = wakeRes.error.ifBlank { "Unable to start Spotify playback." },
+                        fallbackUri = fallbackUri
                     )
                 }
-                val devSuffix = targetDevice?.name?.let { " on $it" }.orEmpty()
+                val devSuffix = wakeRes.device?.name?.let { " on $it" }.orEmpty()
                 val msg = if (resolvedLabel.isNotBlank()) "Playing $resolvedLabel on Spotify$devSuffix." else "Resumed Spotify playback$devSuffix."
-                ToolExecutionOutput(true, msg, JSONObject().put("uri", targetUri).put("label", resolvedLabel).put("device", targetDevice?.name.orEmpty()))
+                ToolExecutionOutput(
+                    true,
+                    msg,
+                    JSONObject()
+                        .put("uri", targetUri)
+                        .put("label", resolvedLabel)
+                        .put("device", wakeRes.device?.name.orEmpty())
+                        .put("woke_local_app", wakeRes.wokeLocalApp)
+                )
             }
 
             "pause" -> {
@@ -244,6 +303,277 @@ class SpotifyControlTool(
     }
 
     companion object {
+        private const val TAG = "SpotifyControlTool"
+        internal const val PKG_SPOTIFY = "com.spotify.music"
+        private const val WAKE_INITIAL_DELAY_MS = 800L
+        private const val WAKE_POLL_INTERVAL_MS = 450L
+        private const val WAKE_MAX_POLLS = 12
+        private const val POST_WAKE_RETRY_DELAY_MS = 450L
+
+        internal fun defaultIsSpotifyAppInstalled(context: Context?): Boolean {
+            if (context == null) return false
+            return runCatching {
+                context.packageManager.getPackageInfo(PKG_SPOTIFY, 0)
+                true
+            }.getOrDefault(false)
+        }
+
+        internal fun defaultLaunchLocalSpotifyApp(context: Context?): Boolean {
+            if (context == null) return false
+            return runCatching {
+                val launch = context.packageManager.getLaunchIntentForPackage(PKG_SPOTIFY)
+                    ?: Intent(Intent.ACTION_VIEW, Uri.parse("spotify:")).setPackage(PKG_SPOTIFY)
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                InstalledAppsRepository.startActivityWithBalFallback(context, launch)
+            }.getOrDefault(false)
+        }
+
+        internal fun defaultLocalNameHints(context: Context?, settings: JarvisSettings): List<String> {
+            val hints = LinkedHashSet<String>()
+            if (context != null) {
+                runCatching {
+                    Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+                }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }?.let { hints.add(it) }
+            }
+            runCatching { Build.MODEL }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }?.let { hints.add(it) }
+            runCatching { Build.DEVICE }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }?.let { hints.add(it) }
+            settings.effectiveDeviceName().trim()
+                .takeIf { it.isNotBlank() && !it.equals("Android Device", ignoreCase = true) }
+                ?.let { hints.add(it) }
+            return hints.toList()
+        }
+
+        internal fun defaultExpectedDeviceTypes(context: Context?): List<String> {
+            val isTablet = runCatching {
+                (context?.resources?.configuration?.smallestScreenWidthDp ?: 0) >= 600
+            }.getOrDefault(false)
+            return if (isTablet) listOf("Tablet", "Smartphone") else listOf("Smartphone", "Tablet")
+        }
+
+        private suspend fun sendPlayUri(
+            client: SpotifyClient,
+            targetUri: String,
+            deviceId: String
+        ): SpotifyApiResult<JSONObject> = when {
+            targetUri.startsWith("spotify:track:") || targetUri.startsWith("spotify:episode:") ->
+                client.play(uris = listOf(targetUri), deviceId = deviceId)
+            targetUri.isNotBlank() ->
+                client.play(contextUri = targetUri, deviceId = deviceId)
+            else ->
+                client.play(deviceId = deviceId)
+        }
+
+        /**
+         * Ensures THIS local Android device is visible in Spotify Connect, launching the Spotify
+         * app and polling `/v1/me/player/devices` if it is currently closed/asleep.
+         */
+        internal suspend fun ensureLocalDeviceAwake(
+            client: SpotifyClient,
+            localNameHints: List<String>,
+            expectedTypes: List<String> = listOf("Smartphone", "Tablet"),
+            isSpotifyAppInstalled: () -> Boolean,
+            prepareScreenForPilot: suspend () -> Unit,
+            launchLocalSpotifyApp: () -> Boolean,
+            delayFn: suspend (Long) -> Unit = { delay(it) },
+            forceWake: Boolean = false
+        ): Pair<SpotifyDevice?, Boolean> {
+            if (!forceWake) {
+                val existing = runCatching { client.getDevices().value.orEmpty() }.getOrDefault(emptyList())
+                SpotifyClient.findLocalDevice(existing, localNameHints, expectedTypes)?.let { return it to false }
+            }
+            if (!isSpotifyAppInstalled()) return null to false
+
+            runCatching { prepareScreenForPilot() }
+            val launched = runCatching { launchLocalSpotifyApp() }.getOrDefault(false)
+            if (!launched) return null to false
+
+            for (attempt in 0 until WAKE_MAX_POLLS) {
+                delayFn(if (attempt == 0) WAKE_INITIAL_DELAY_MS else WAKE_POLL_INTERVAL_MS)
+                val polled = runCatching { client.getDevices().value.orEmpty() }.getOrDefault(emptyList())
+                val found = SpotifyClient.findLocalDevice(polled, localNameHints, expectedTypes)
+                if (found != null) {
+                    return found to true
+                }
+            }
+            return null to true
+        }
+
+        /**
+         * Local-first Spotify Connect playback helper shared by `play_music` and `spotify_control`:
+         * - Explicit remote device (e.g. "FireTV", "PC", "Echo Show"): targets that remote device directly.
+         * - Local device (blank or "this phone" / local device name): NEVER silently hijacks an idle
+         *   remote TV/FireTV/Speaker! Uses this phone if already awake in Connect, or launches the local
+         *   Spotify app, waits briefly for Connect registration, and starts playback on this phone.
+         */
+        internal suspend fun playWithLocalAppWake(
+            client: SpotifyClient,
+            targetUri: String,
+            deviceQuery: String = "",
+            localNameHints: List<String> = emptyList(),
+            expectedTypes: List<String> = listOf("Smartphone", "Tablet"),
+            isSpotifyAppInstalled: () -> Boolean = { false },
+            prepareScreenForPilot: suspend () -> Unit = {},
+            launchLocalSpotifyApp: () -> Boolean = { false },
+            delayFn: suspend (Long) -> Unit = { delay(it) }
+        ): SpotifyWakePlayResult {
+            val isLocalRequest = SpotifyClient.isLocalDeviceQuery(deviceQuery, localNameHints, platform = "android")
+            val devicesRes = runCatching { client.getDevices() }.getOrNull()
+            val devices = devicesRes?.value.orEmpty()
+
+            // 1. Explicit remote device request (e.g. "FireTV", "PC", "Echo Show")
+            if (!isLocalRequest) {
+                val matched = SpotifyClient.matchDevice(devices, deviceQuery)
+                if (matched == null) {
+                    return SpotifyWakePlayResult(
+                        success = false,
+                        remoteDeviceNotFound = true,
+                        availableDevices = devices,
+                        error = "No Spotify Connect device matched '$deviceQuery'."
+                    )
+                }
+                val res = sendPlayUri(client, targetUri, matched.id)
+                return SpotifyWakePlayResult(
+                    success = res.success,
+                    device = matched,
+                    premiumRequired = res.premiumRequired,
+                    noActiveDevice = res.noActiveDevice,
+                    availableDevices = devices,
+                    error = res.error
+                )
+            }
+
+            // 2. Local device already awake in Spotify Connect -> instant zero-switch playback
+            val existingLocal = SpotifyClient.findLocalDevice(devices, localNameHints, expectedTypes)
+            if (existingLocal != null) {
+                val res = sendPlayUri(client, targetUri, existingLocal.id)
+                if (res.success || res.premiumRequired) {
+                    return SpotifyWakePlayResult(
+                        success = res.success,
+                        device = existingLocal,
+                        wokeLocalApp = false,
+                        premiumRequired = res.premiumRequired,
+                        noActiveDevice = res.noActiveDevice,
+                        availableDevices = devices,
+                        error = res.error
+                    )
+                }
+                // Stale background Connect session (404 / 502 / 503): fall through to wake local app!
+                if (!res.noActiveDevice && res.httpCode !in setOf(404, 502, 503)) {
+                    return SpotifyWakePlayResult(
+                        success = false,
+                        device = existingLocal,
+                        wokeLocalApp = false,
+                        availableDevices = devices,
+                        error = res.error
+                    )
+                }
+            }
+
+            // 3. Plain resume ("resume Spotify" with no query/uri and no explicit device):
+            //    if another device is currently active, resume it directly instead of stealing playback.
+            if (targetUri.isBlank() && deviceQuery.isBlank() && existingLocal == null) {
+                val activeRemote = devices.firstOrNull { it.isActive }
+                if (activeRemote != null) {
+                    val res = sendPlayUri(client, "", activeRemote.id)
+                    if (res.success || res.premiumRequired) {
+                        return SpotifyWakePlayResult(
+                            success = res.success,
+                            device = activeRemote,
+                            wokeLocalApp = false,
+                            premiumRequired = res.premiumRequired,
+                            noActiveDevice = res.noActiveDevice,
+                            availableDevices = devices,
+                            error = res.error
+                        )
+                    }
+                }
+            }
+
+            // 4. Local Spotify app is closed/asleep (or Connect socket went stale): launch Spotify,
+            //    poll until THIS phone registers in Connect, then send PUT /v1/me/player/play?device_id=<phone>.
+            val (wokeDev, didLaunch) = ensureLocalDeviceAwake(
+                client = client,
+                localNameHints = localNameHints,
+                expectedTypes = expectedTypes,
+                isSpotifyAppInstalled = isSpotifyAppInstalled,
+                prepareScreenForPilot = prepareScreenForPilot,
+                launchLocalSpotifyApp = launchLocalSpotifyApp,
+                delayFn = delayFn,
+                forceWake = true
+            )
+            if (wokeDev != null) {
+                var playRes = sendPlayUri(client, targetUri, wokeDev.id)
+                if (!playRes.success && !playRes.premiumRequired &&
+                    (playRes.noActiveDevice || playRes.httpCode in setOf(404, 502, 503))
+                ) {
+                    delayFn(POST_WAKE_RETRY_DELAY_MS)
+                    runCatching { client.transferPlayback(wokeDev.id, play = false) }
+                    delayFn(250L)
+                    playRes = sendPlayUri(client, targetUri, wokeDev.id)
+                }
+                runCatching {
+                    Log.i(TAG, "Spotify local-wake play on '${wokeDev.name}' (${wokeDev.type}): success=${playRes.success} http=${playRes.httpCode}")
+                }
+                return SpotifyWakePlayResult(
+                    success = playRes.success,
+                    device = wokeDev,
+                    wokeLocalApp = didLaunch,
+                    premiumRequired = playRes.premiumRequired,
+                    noActiveDevice = playRes.noActiveDevice,
+                    availableDevices = devices,
+                    error = playRes.error
+                )
+            }
+
+            // Local device did not register (or Spotify app isn't installed): NEVER hijack an idle FireTV/TV!
+            return SpotifyWakePlayResult(
+                success = false,
+                wokeLocalApp = didLaunch,
+                noActiveDevice = true,
+                availableDevices = devices,
+                error = if (didLaunch) {
+                    "Opened Spotify on this device, but Spotify Connect did not register it in time."
+                } else {
+                    "No active local Spotify Connect device found on this device."
+                }
+            )
+        }
+
+        internal fun selectBestTrackItem(items: JSONArray?, query: String): JSONObject? {
+            if (items == null || items.length() == 0) return null
+            val firstValid = (0 until items.length()).firstNotNullOfOrNull { idx ->
+                items.optJSONObject(idx)?.takeIf { it.optString("uri").trim().isNotBlank() }
+            } ?: return null
+
+            val qLow = query.lowercase()
+            val partMatch = Regex("\\b(?:part|pt\\.?)\\s*(\\d+)\\b").find(qLow)
+            if (partMatch != null) {
+                val num = partMatch.groupValues[1]
+                val partRegex = Regex("\\b(?:part|pt\\.?)\\s*${Regex.escape(num)}\\b", RegexOption.IGNORE_CASE)
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    val uri = item.optString("uri").trim()
+                    val name = item.optString("name").trim()
+                    if (uri.isNotBlank() && partRegex.containsMatchIn(name)) {
+                        return item
+                    }
+                }
+            }
+            for (qualifier in listOf("remix", "acoustic", "live", "instrumental")) {
+                if (Regex("\\b$qualifier\\b").containsMatchIn(qLow)) {
+                    for (i in 0 until items.length()) {
+                        val item = items.optJSONObject(i) ?: continue
+                        val uri = item.optString("uri").trim()
+                        val name = item.optString("name").trim().lowercase()
+                        if (uri.isNotBlank() && name.contains(qualifier)) {
+                            return item
+                        }
+                    }
+                }
+            }
+            return firstValid
+        }
+
         internal suspend fun findBestSpotifyUri(client: SpotifyClient, query: String): Pair<String, String>? {
             val qLow = query.lowercase()
             val wantsPlaylist = qLow.contains("playlist") || qLow.contains("mix")
@@ -261,11 +591,11 @@ class SpotifyControlTool(
                 wantsArtist -> "artist,track"
                 else -> "track,playlist,album,artist"
             }
-            val searchRes = client.search(cleanQuery, types = types, limit = 3)
+            val searchRes = client.search(cleanQuery, types = types, limit = 5)
             val root = searchRes.value ?: return null
 
             fun pickTrack(): Pair<String, String>? {
-                val t = root.optJSONObject("tracks")?.optJSONArray("items")?.optJSONObject(0) ?: return null
+                val t = selectBestTrackItem(root.optJSONObject("tracks")?.optJSONArray("items"), cleanQuery) ?: return null
                 val uri = t.optString("uri").trim()
                 if (uri.isBlank()) return null
                 return uri to "'${t.optString("name")}' by ${formatArtists(t.optJSONArray("artists"))}"

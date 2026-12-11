@@ -12,6 +12,7 @@ import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
+import com.jarvis.assistant.agent.JarvisSettings
 import com.jarvis.assistant.agent.RiskLevel
 import com.jarvis.assistant.device.InstalledAppsRepository
 import com.jarvis.assistant.integrations.SpotifyClient
@@ -152,7 +153,8 @@ class SendWhatsAppTool(
 class PlayMusicTool(
     private val context: Context,
     private val prepareScreenForPilot: suspend () -> Unit = {},
-    private val spotifyClientProvider: () -> SpotifyClient? = { null }
+    private val spotifyClientProvider: () -> SpotifyClient? = { null },
+    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() }
 ) : JarvisTool {
     override val spec = ToolSpec(
         name = "play_music",
@@ -183,41 +185,51 @@ class PlayMusicTool(
         val targetDevice = args.optString("device", "").trim()
 
         // Fast-path: when Spotify Web API is connected and Spotify is requested (or auto default),
-        // play directly via Web API without UI scraping, falling back transparently on Free tier / no active device.
+        // play directly via Web API — waking the local Spotify app first when playing locally and
+        // the phone isn't registered in Connect yet (never hijacking an idle remote FireTV/TV/speaker).
         val spotifyClient = spotifyClientProvider()
         val useSpotifyApi = spotifyClient != null && spotifyClient.isConnected() &&
             (appChoice == "spotify" || (appChoice == "auto" && (hasPkg(PKG_SPOTIFY) || targetDevice.isNotBlank())))
+        var alreadyPreparedScreen = false
         if (useSpotifyApi) {
             val found = runCatching { SpotifyControlTool.findBestSpotifyUri(spotifyClient, query) }.getOrNull()
             if (found != null) {
                 val (uri, label) = found
-                val (matchedDevice, _) = runCatching { spotifyClient.resolveDevice(targetDevice) }.getOrDefault(null to emptyList())
-                val deviceId = matchedDevice?.id.orEmpty()
-                if (targetDevice.isBlank() || matchedDevice != null) {
-                    val playRes = when {
-                        uri.startsWith("spotify:track:") || uri.startsWith("spotify:episode:") ->
-                            spotifyClient.play(uris = listOf(uri), deviceId = deviceId)
-                        else ->
-                            spotifyClient.play(contextUri = uri, deviceId = deviceId)
-                    }
-                    if (playRes.success) {
-                        val devSuffix = matchedDevice?.name?.let { " on $it" }.orEmpty()
-                        return ToolExecutionOutput(
-                            true,
-                            "Playing $label on Spotify$devSuffix.",
-                            JSONObject()
-                                .put("source", "spotify_web_api")
-                                .put("uri", uri)
-                                .put("label", label)
-                                .put("device", matchedDevice?.name.orEmpty())
-                        )
-                    }
-                    // If PREMIUM_REQUIRED or NO_ACTIVE_DEVICE, fall through transparently to native intent + Accessibility
+                val wakeRes = runCatching {
+                    SpotifyControlTool.playWithLocalAppWake(
+                        client = spotifyClient,
+                        targetUri = uri,
+                        deviceQuery = targetDevice,
+                        localNameHints = SpotifyControlTool.defaultLocalNameHints(context, settingsProvider()),
+                        expectedTypes = SpotifyControlTool.defaultExpectedDeviceTypes(context),
+                        isSpotifyAppInstalled = { hasPkg(PKG_SPOTIFY) },
+                        prepareScreenForPilot = {
+                            alreadyPreparedScreen = true
+                            prepareScreenForPilot()
+                        },
+                        launchLocalSpotifyApp = { SpotifyControlTool.defaultLaunchLocalSpotifyApp(context) }
+                    )
+                }.getOrNull()
+                if (wakeRes != null && wakeRes.success) {
+                    val devSuffix = wakeRes.device?.name?.let { " on $it" }.orEmpty()
+                    return ToolExecutionOutput(
+                        true,
+                        "Playing $label on Spotify$devSuffix.",
+                        JSONObject()
+                            .put("source", "spotify_web_api")
+                            .put("uri", uri)
+                            .put("label", label)
+                            .put("device", wakeRes.device?.name.orEmpty())
+                            .put("woke_local_app", wakeRes.wokeLocalApp)
+                    )
                 }
+                // If PREMIUM_REQUIRED or local device didn't register in time, fall through cleanly to native intent + Accessibility
             }
         }
 
-        prepareScreenForPilot()
+        if (!alreadyPreparedScreen) {
+            prepareScreenForPilot()
+        }
 
         val targetPkg = when (appChoice) {
             "spotify" -> PKG_SPOTIFY
@@ -495,7 +507,8 @@ class PlayMusicTool(
 class SwitchSpotifyDeviceTool(
     private val context: Context,
     private val prepareScreenForPilot: suspend () -> Unit = {},
-    private val spotifyClientProvider: () -> SpotifyClient? = { null }
+    private val spotifyClientProvider: () -> SpotifyClient? = { null },
+    private val settingsProvider: () -> JarvisSettings = { JarvisSettings() }
 ) : JarvisTool {
 
     override val spec = ToolSpec(
@@ -526,7 +539,11 @@ class SwitchSpotifyDeviceTool(
         if (spotifyClient != null && spotifyClient.isConnected()) {
             val devicesRes = runCatching { spotifyClient.getDevices() }.getOrNull()
             val apiDevices = devicesRes?.value.orEmpty()
-            if (devicesRes?.success == true && apiDevices.isNotEmpty()) {
+            val localHints = SpotifyControlTool.defaultLocalNameHints(context, settingsProvider())
+            val expectedTypes = SpotifyControlTool.defaultExpectedDeviceTypes(context)
+            val wantsLocal = requestedDevice.isNotBlank() &&
+                SpotifyClient.isLocalDeviceQuery(requestedDevice, localHints, platform = "android")
+            if (devicesRes?.success == true && (apiDevices.isNotEmpty() || wantsLocal)) {
                 val deviceNames = apiDevices.joinToString(", ") { it.name }
                 if (requestedDevice.isBlank() || requestedDevice.equals("list", ignoreCase = true)) {
                     return ToolExecutionOutput(
@@ -535,7 +552,21 @@ class SwitchSpotifyDeviceTool(
                         JSONObject().put("source", "spotify_web_api").put("available_devices", deviceNames)
                     )
                 }
-                val matched = SpotifyClient.matchDevice(apiDevices, requestedDevice)
+                val matched = if (wantsLocal) {
+                    SpotifyClient.findLocalDevice(apiDevices, localHints, expectedTypes)
+                        ?: runCatching {
+                            SpotifyControlTool.ensureLocalDeviceAwake(
+                                client = spotifyClient,
+                                localNameHints = localHints,
+                                expectedTypes = expectedTypes,
+                                isSpotifyAppInstalled = { SpotifyControlTool.defaultIsSpotifyAppInstalled(context) },
+                                prepareScreenForPilot = prepareScreenForPilot,
+                                launchLocalSpotifyApp = { SpotifyControlTool.defaultLaunchLocalSpotifyApp(context) }
+                            ).first
+                        }.getOrNull()
+                } else {
+                    SpotifyClient.matchDevice(apiDevices, requestedDevice)
+                }
                 if (matched != null) {
                     val xfer = spotifyClient.transferPlayback(matched.id, play = true)
                     if (xfer.success) {

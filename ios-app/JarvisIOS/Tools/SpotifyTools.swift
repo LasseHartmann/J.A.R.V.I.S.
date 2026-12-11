@@ -20,6 +20,34 @@ enum SpotifyApiError: LocalizedError, Sendable {
     }
 }
 
+struct SpotifyConnectDevice: Sendable, Equatable {
+    let id: String
+    let name: String
+    let type: String
+    let isActive: Bool
+    let volumePercent: Int?
+}
+
+@MainActor
+private final class SpotifyWakeBackgroundTask {
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        taskId = UIApplication.shared.beginBackgroundTask(withName: "jarvis.spotify.wake") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard taskId != .invalid else { return }
+        let id = taskId
+        taskId = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+}
+
 /// Swift 6 `actor`-isolated Spotify Web API client with PKCE refresh-token rotation persistence,
 /// in-memory access-token caching, automatic single-retry on HTTP 401, and `403 PREMIUM_REQUIRED` fallback.
 actor SpotifyClient {
@@ -169,6 +197,163 @@ actor SpotifyClient {
             return "\(reasonNote) Opened in Spotify Web Player."
         }
         return reasonNote
+    }
+
+    @MainActor
+    static func wakeLocalSpotifyApp() async -> Bool {
+        guard let url = URL(string: "spotify:"), UIApplication.shared.canOpenURL(url) else {
+            return false
+        }
+        return await UIApplication.shared.open(url)
+    }
+
+    nonisolated static func isLocalDeviceQuery(
+        _ query: String,
+        localNameHints: [String] = []
+    ) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return true }
+
+        let localPhrases = [
+            "this device", "my device", "here", "hier", "local",
+            "dieses gerät", "dieses geraet", "auf diesem gerät", "auf diesem geraet",
+            "this phone", "my phone", "this iphone", "my iphone",
+            "this ipad", "my ipad", "this tablet", "my tablet",
+            "dieses handy", "mein handy", "dieses smartphone", "mein smartphone"
+        ]
+        if localPhrases.contains(where: { q == $0 || q.contains($0) }) {
+            return true
+        }
+        let exactSingle: Set<String> = ["phone", "handy", "smartphone", "mobile", "iphone", "ipad", "tablet"]
+        if exactSingle.contains(q) {
+            return true
+        }
+        let generic: Set<String> = ["iphone", "ipad", "ios", "device", "apple device", "smartphone", "tablet"]
+        let cleanHints = localNameHints
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { $0.count >= 3 && !generic.contains($0) }
+        return cleanHints.contains(where: { hint in
+            q == hint || (q.count >= 3 && (hint.contains(q) || q.contains(hint)))
+        })
+    }
+
+    nonisolated static func findLocalDevice(
+        in devices: [SpotifyConnectDevice],
+        localNameHints: [String] = [],
+        expectedTypes: [String] = ["Smartphone", "Tablet"]
+    ) -> SpotifyConnectDevice? {
+        guard !devices.isEmpty else { return nil }
+        let generic: Set<String> = ["iphone", "ipad", "ios", "device", "apple device", "smartphone", "tablet", "phone"]
+        let cleanHints = localNameHints
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { $0.count >= 3 && !generic.contains($0) }
+        let expectedSet = Set(expectedTypes.map { $0.lowercased() })
+
+        // 1. Exact case-insensitive name match
+        for hint in cleanHints {
+            if let exact = devices.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == hint }) {
+                return exact
+            }
+        }
+        // 2. Substring match restricted to matching local device types
+        for hint in cleanHints {
+            if let partial = devices.first(where: { d in
+                let dName = d.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return expectedSet.contains(d.type.lowercased())
+                    && dName.count >= 3
+                    && (dName.contains(hint) || hint.contains(dName))
+            }) {
+                return partial
+            }
+        }
+        // 3. Active device of expected local type
+        for t in expectedTypes {
+            if let active = devices.first(where: { $0.isActive && $0.type.caseInsensitiveCompare(t) == .orderedSame }) {
+                return active
+            }
+        }
+        // 4. Any awake device of expected local type (never TV / CastVideo / Speaker / Computer)
+        for t in expectedTypes {
+            if let anyLocal = devices.first(where: { $0.type.caseInsensitiveCompare(t) == .orderedSame }) {
+                return anyLocal
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func matchDevice(
+        in devices: [SpotifyConnectDevice],
+        query: String
+    ) -> SpotifyConnectDevice? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty, !devices.isEmpty else { return nil }
+        if let exactId = devices.first(where: { $0.id.lowercased() == q }) { return exactId }
+        if let exact = devices.first(where: { $0.name.lowercased() == q }) { return exact }
+        if let partial = devices.first(where: { $0.name.lowercased().contains(q) || q.contains($0.name.lowercased()) }) {
+            return partial
+        }
+        let phoneAliases = ["this phone", "my phone", "phone", "handy", "smartphone", "mobile", "iphone"]
+        if phoneAliases.contains(where: { q.contains($0) }) {
+            if let d = devices.first(where: { $0.type.caseInsensitiveCompare("Smartphone") == .orderedSame }) { return d }
+        }
+        let tabletAliases = ["tablet", "ipad"]
+        if tabletAliases.contains(where: { q.contains($0) }) {
+            if let d = devices.first(where: { $0.type.caseInsensitiveCompare("Tablet") == .orderedSame }) { return d }
+        }
+        let pcAliases = ["pc", "computer", "desktop", "windows", "laptop", "rechner", "mac"]
+        if pcAliases.contains(where: { alias in
+            q == alias || q.range(of: "(^|\\b)\(NSRegularExpression.escapedPattern(for: alias))(\\b|$)", options: .regularExpression) != nil
+        }) {
+            if let d = devices.first(where: { $0.type.caseInsensitiveCompare("Computer") == .orderedSame }) { return d }
+        }
+        let speakerAliases = ["speaker", "echo", "alexa", "sonos", "lautsprecher"]
+        if speakerAliases.contains(where: { q.contains($0) }) {
+            if let d = devices.first(where: { $0.type.caseInsensitiveCompare("Speaker") == .orderedSame }) { return d }
+        }
+        let tvAliases = ["tv", "television", "fernseher", "firetv", "fire tv", "chromecast"]
+        if tvAliases.contains(where: { q.contains($0) }) {
+            if let d = devices.first(where: {
+                $0.type.caseInsensitiveCompare("TV") == .orderedSame
+                    || $0.type.caseInsensitiveCompare("CastVideo") == .orderedSame
+            }) {
+                return d
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func selectBestTrackItem(
+        from items: [[String: Any]],
+        query: String
+    ) -> [String: Any]? {
+        guard !items.isEmpty else { return nil }
+        let qLow = query.lowercased()
+        if let regex = try? NSRegularExpression(pattern: "\\b(?:part|pt\\.?)\\s*(\\d+)\\b", options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: qLow, range: NSRange(qLow.startIndex..., in: qLow)),
+           let numRange = Range(match.range(at: 1), in: qLow) {
+            let num = NSRegularExpression.escapedPattern(for: String(qLow[numRange]))
+            if let nameRegex = try? NSRegularExpression(pattern: "\\b(?:part|pt\\.?)\\s*\(num)\\b", options: [.caseInsensitive]) {
+                for item in items {
+                    guard let uri = item["uri"] as? String, !uri.isEmpty,
+                          let name = item["name"] as? String else { continue }
+                    if nameRegex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil {
+                        return item
+                    }
+                }
+            }
+        }
+        for qualifier in ["remix", "acoustic", "live", "instrumental"] {
+            if qLow.range(of: "\\b\(qualifier)\\b", options: .regularExpression) != nil {
+                for item in items {
+                    guard let uri = item["uri"] as? String, !uri.isEmpty,
+                          let name = (item["name"] as? String)?.lowercased() else { continue }
+                    if name.contains(qualifier) {
+                        return item
+                    }
+                }
+            }
+        }
+        return items.first(where: { (($0["uri"] as? String) ?? "").isEmpty == false }) ?? items.first
     }
 
     static func extractTrackId(_ raw: String) -> String {
@@ -566,7 +751,6 @@ struct SpotifyControlTool: JarvisTool {
                     }
                 }
 
-                let targetDeviceId = try await resolveDeviceId(args: args, client: client, keychain: ctx.keychain, settings: settings)
                 var bodyDict: [String: Any] = [:]
                 if !uri.isEmpty {
                     if uri.hasPrefix("spotify:track:") || uri.hasPrefix("spotify:episode:") {
@@ -576,13 +760,81 @@ struct SpotifyControlTool: JarvisTool {
                     }
                 }
                 let bodyData: Data? = bodyDict.isEmpty ? nil : try JSONSerialization.data(withJSONObject: bodyDict)
+
+                let explicitId = GoogleToolsHelper.str(args, "device_id")
+                let wantedName = GoogleToolsHelper.str(args, "device_name")
+                let rawDeviceQuery = explicitId.isEmpty ? wantedName : explicitId
+                let (localHints, expectedTypes) = await localDeviceIdentity(settings: settings)
+                let wantsLocal = explicitId.isEmpty && SpotifyClient.isLocalDeviceQuery(wantedName, localNameHints: localHints)
+
+                let devices = (try? await fetchDevices(client: client, keychain: ctx.keychain, settings: settings)) ?? []
+                var targetDevice: SpotifyConnectDevice? = nil
+                var targetDeviceId = explicitId
+                var wokeLocalApp = false
+
+                if !wantsLocal {
+                    if targetDeviceId.isEmpty {
+                        targetDevice = SpotifyClient.matchDevice(in: devices, query: rawDeviceQuery)
+                        targetDeviceId = targetDevice?.id ?? ""
+                        if targetDeviceId.isEmpty {
+                            let avail = devices.map(\.name).joined(separator: ", ")
+                            return .fail("No Spotify Connect device matched '\(rawDeviceQuery)'. Available: \(avail.isEmpty ? "none" : avail).")
+                        }
+                    }
+                } else {
+                    targetDevice = SpotifyClient.findLocalDevice(in: devices, localNameHints: localHints, expectedTypes: expectedTypes)
+                    if let local = targetDevice {
+                        targetDeviceId = local.id
+                    } else if uri.isEmpty && query.isEmpty && wantedName.isEmpty,
+                              let active = devices.first(where: { $0.isActive }) {
+                        targetDevice = active
+                        targetDeviceId = active.id
+                    } else {
+                        // Local Spotify app is closed/asleep: wake it inside a short background task,
+                        // poll Connect briefly for this iPhone/iPad, and never hijack an idle TV/FireTV!
+                        let (wokeDev, launched) = await wakeAndPollLocalDevice(
+                            client: client,
+                            keychain: ctx.keychain,
+                            settings: settings,
+                            localHints: localHints,
+                            expectedTypes: expectedTypes
+                        )
+                        wokeLocalApp = launched
+                        if let wokeDev {
+                            targetDevice = wokeDev
+                            targetDeviceId = wokeDev.id
+                        } else {
+                            let msg = await SpotifyClient.openSpotifyFallback(
+                                uri: uri.isEmpty ? nil : uri,
+                                query: query.isEmpty ? nil : query,
+                                reasonNote: "No active local Spotify Connect device was awake on this device."
+                            )
+                            return .ok(msg)
+                        }
+                    }
+                }
+
                 let devParam = targetDeviceId.isEmpty ? "" : "?device_id=\(GoogleToolsHelper.urlQueryEncode(targetDeviceId))"
                 var resp = try await client.send(method: "PUT", urlString: "\(SpotifyClient.apiBase)/me/player/play\(devParam)", body: bodyData, contentType: bodyData == nil ? nil : "application/json", keychain: ctx.keychain, settings: settings)
 
-                if SpotifyClient.isNoActiveDevice(resp) && targetDeviceId.isEmpty {
-                    let devs = try await fetchDevices(client: client, keychain: ctx.keychain, settings: settings)
-                    if let firstDev = devs.first {
-                        let retryParam = "?device_id=\(GoogleToolsHelper.urlQueryEncode(firstDev.id))"
+                if wantsLocal && !SpotifyClient.isPremiumRequired(resp) && (SpotifyClient.isNoActiveDevice(resp) || resp.status == 502 || resp.status == 503) {
+                    if !wokeLocalApp {
+                        let (wokeDev, launched) = await wakeAndPollLocalDevice(
+                            client: client,
+                            keychain: ctx.keychain,
+                            settings: settings,
+                            localHints: localHints,
+                            expectedTypes: expectedTypes
+                        )
+                        wokeLocalApp = launched
+                        if let wokeDev {
+                            targetDevice = wokeDev
+                            targetDeviceId = wokeDev.id
+                        }
+                    }
+                    if !targetDeviceId.isEmpty {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        let retryParam = "?device_id=\(GoogleToolsHelper.urlQueryEncode(targetDeviceId))"
                         resp = try await client.send(method: "PUT", urlString: "\(SpotifyClient.apiBase)/me/player/play\(retryParam)", body: bodyData, contentType: bodyData == nil ? nil : "application/json", keychain: ctx.keychain, settings: settings)
                     }
                 }
@@ -606,10 +858,11 @@ struct SpotifyControlTool: JarvisTool {
                 guard (200...299).contains(resp.status) || resp.status == 204 else {
                     return .fail("Spotify play failed: \(resp.spotifyErrorInfo().message)")
                 }
+                let devSuffix = targetDevice.map { " on \($0.name)" } ?? ""
                 if !resolvedLabel.isEmpty {
-                    return .ok("Playing \(resolvedLabel) on Spotify.")
+                    return .ok("Playing \(resolvedLabel) on Spotify\(devSuffix).")
                 }
-                return .ok(uri.isEmpty ? "Resumed Spotify playback." : "Playing \(uri) on Spotify.")
+                return .ok(uri.isEmpty ? "Resumed Spotify playback\(devSuffix)." : "Playing \(uri) on Spotify\(devSuffix).")
 
             case "pause":
                 let devId = try await resolveDeviceId(args: args, client: client, keychain: ctx.keychain, settings: settings)
@@ -724,7 +977,22 @@ struct SpotifyControlTool: JarvisTool {
                 return .ok("Queued \(label.isEmpty ? uri : label) on Spotify.")
 
             case "transfer":
-                let targetId = try await resolveDeviceId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                let explicitId = GoogleToolsHelper.str(args, "device_id")
+                let wantedName = GoogleToolsHelper.str(args, "device_name")
+                var targetId = try await resolveDeviceId(args: args, client: client, keychain: ctx.keychain, settings: settings)
+                if targetId.isEmpty && explicitId.isEmpty && !wantedName.isEmpty {
+                    let (localHints, expectedTypes) = await localDeviceIdentity(settings: settings)
+                    if SpotifyClient.isLocalDeviceQuery(wantedName, localNameHints: localHints) {
+                        let (wokeDev, _) = await wakeAndPollLocalDevice(
+                            client: client,
+                            keychain: ctx.keychain,
+                            settings: settings,
+                            localHints: localHints,
+                            expectedTypes: expectedTypes
+                        )
+                        targetId = wokeDev?.id ?? ""
+                    }
+                }
                 guard !targetId.isEmpty else {
                     return .fail("Specify 'device_name' or 'device_id' matching an active Spotify Connect device. Run action='devices' to list them.")
                 }
@@ -748,31 +1016,61 @@ struct SpotifyControlTool: JarvisTool {
         }
     }
 
-    private struct ConnectDevice: Sendable {
-        let id: String
-        let name: String
-        let type: String
-        let isActive: Bool
-        let volumePercent: Int?
+    private func localDeviceIdentity(settings: JarvisSettings) async -> (hints: [String], expectedTypes: [String]) {
+        await MainActor.run {
+            let sysName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let custom = settings.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hints = [sysName, custom].filter { !$0.isEmpty }
+            let types = UIDevice.current.userInterfaceIdiom == .pad
+                ? ["Tablet", "Smartphone"]
+                : ["Smartphone", "Tablet"]
+            return (hints, types)
+        }
+    }
+
+    private func wakeAndPollLocalDevice(
+        client: SpotifyClient,
+        keychain: KeychainStore,
+        settings: JarvisSettings,
+        localHints: [String],
+        expectedTypes: [String]
+    ) async -> (SpotifyConnectDevice?, Bool) {
+        let bgTask = await MainActor.run { SpotifyWakeBackgroundTask() }
+        let launched = await SpotifyClient.wakeLocalSpotifyApp()
+        guard launched else {
+            await MainActor.run { bgTask.end() }
+            return (nil, false)
+        }
+        for attempt in 0..<8 {
+            let waitNs: UInt64 = attempt == 0 ? 800_000_000 : 450_000_000
+            try? await Task.sleep(nanoseconds: waitNs)
+            if let polled = try? await fetchDevices(client: client, keychain: keychain, settings: settings),
+               let found = SpotifyClient.findLocalDevice(in: polled, localNameHints: localHints, expectedTypes: expectedTypes) {
+                await MainActor.run { bgTask.end() }
+                return (found, true)
+            }
+        }
+        await MainActor.run { bgTask.end() }
+        return (nil, true)
     }
 
     private func fetchDevices(
         client: SpotifyClient,
         keychain: KeychainStore,
         settings: JarvisSettings
-    ) async throws -> [ConnectDevice] {
+    ) async throws -> [SpotifyConnectDevice] {
         let resp = try await client.send(method: "GET", urlString: "\(SpotifyClient.apiBase)/me/player/devices", body: nil, contentType: nil, keychain: keychain, settings: settings)
         guard (200...299).contains(resp.status) else {
             throw SpotifyApiError.apiError(resp.status, resp.spotifyErrorInfo().message)
         }
         let arr = (resp.jsonDict()?["devices"] as? [[String: Any]]) ?? []
-        return arr.compactMap { d -> ConnectDevice? in
+        return arr.compactMap { d -> SpotifyConnectDevice? in
             guard let id = d["id"] as? String, !id.isEmpty else { return nil }
             let name = (d["name"] as? String) ?? id
             let type = (d["type"] as? String) ?? "Device"
             let active = (d["is_active"] as? Bool) ?? false
             let vol = d["volume_percent"] as? Int
-            return ConnectDevice(id: id, name: name, type: type, isActive: active, volumePercent: vol)
+            return SpotifyConnectDevice(id: id, name: name, type: type, isActive: active, volumePercent: vol)
         }
     }
 
@@ -784,16 +1082,10 @@ struct SpotifyControlTool: JarvisTool {
     ) async throws -> String {
         let explicitId = GoogleToolsHelper.str(args, "device_id")
         if !explicitId.isEmpty { return explicitId }
-        let wantedName = GoogleToolsHelper.str(args, "device_name").lowercased()
+        let wantedName = GoogleToolsHelper.str(args, "device_name")
         guard !wantedName.isEmpty else { return "" }
         let devices = try await fetchDevices(client: client, keychain: keychain, settings: settings)
-        if let exact = devices.first(where: { $0.name.lowercased() == wantedName }) {
-            return exact.id
-        }
-        if let partial = devices.first(where: { $0.name.lowercased().contains(wantedName) || wantedName.contains($0.name.lowercased()) }) {
-            return partial.id
-        }
-        return ""
+        return SpotifyClient.matchDevice(in: devices, query: wantedName)?.id ?? ""
     }
 
     private func searchTopPlayable(
@@ -805,7 +1097,7 @@ struct SpotifyControlTool: JarvisTool {
         let low = query.lowercased()
         let preferPlaylist = low.contains("playlist")
         let preferAlbum = low.contains("album")
-        let url = "\(SpotifyClient.apiBase)/search?q=\(GoogleToolsHelper.urlQueryEncode(query))&type=track,playlist,album&limit=3"
+        let url = "\(SpotifyClient.apiBase)/search?q=\(GoogleToolsHelper.urlQueryEncode(query))&type=track,playlist,album&limit=5"
         let resp = try await client.send(method: "GET", urlString: url, body: nil, contentType: nil, keychain: keychain, settings: settings)
         guard (200...299).contains(resp.status), let root = resp.jsonDict() else { return nil }
 
@@ -822,10 +1114,10 @@ struct SpotifyControlTool: JarvisTool {
             return (uri, "album '\((first["name"] as? String) ?? query)'")
         }
         if let items = ((root["tracks"] as? [String: Any])?["items"] as? [[String: Any]]),
-           let first = items.first,
-           let uri = first["uri"] as? String {
-            let name = (first["name"] as? String) ?? query
-            let artists = ((first["artists"] as? [[String: Any]]) ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
+           let best = SpotifyClient.selectBestTrackItem(from: items, query: query),
+           let uri = best["uri"] as? String {
+            let name = (best["name"] as? String) ?? query
+            let artists = ((best["artists"] as? [[String: Any]]) ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
             return (uri, "'\(name)'\(artists.isEmpty ? "" : " by \(artists)")")
         }
         return nil

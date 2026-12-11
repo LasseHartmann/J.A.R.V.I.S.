@@ -513,15 +513,107 @@ class SpotifyClient(
             )
         }
 
+        fun isLocalDeviceQuery(
+            deviceQuery: String,
+            localNameHints: List<String> = emptyList(),
+            platform: String = "android"
+        ): Boolean {
+            val q = deviceQuery.trim().lowercase()
+            if (q.isBlank()) return true
+
+            val commonLocalAliases = listOf(
+                "this device", "my device", "here", "hier", "local",
+                "dieses gerät", "dieses geraet", "auf diesem gerät", "auf diesem geraet"
+            )
+            if (commonLocalAliases.any { q == it || q.contains(it) }) return true
+
+            val platformAliases = when (platform.lowercase()) {
+                "windows", "pc", "desktop" -> listOf(
+                    "this pc", "my pc", "this computer", "my computer", "desktop",
+                    "dieser pc", "dieser rechner", "mein pc", "mein rechner"
+                )
+                else -> listOf(
+                    "this phone", "my phone", "this smartphone", "my smartphone",
+                    "this tablet", "my tablet", "dieses handy", "mein handy",
+                    "dieses smartphone", "mein smartphone", "dieses telefon"
+                )
+            }
+            if (platformAliases.any { q == it || q.contains(it) }) return true
+
+            val exactSingleAliases = when (platform.lowercase()) {
+                "windows", "pc", "desktop" -> setOf("pc", "computer", "windows", "laptop", "rechner")
+                else -> setOf("phone", "handy", "smartphone", "mobile", "tablet")
+            }
+            if (q in exactSingleAliases) return true
+
+            val genericNames = setOf("android device", "android", "device", "windows", "pc", "iphone", "ipad")
+            val cleanHints = localNameHints
+                .map { it.trim().lowercase() }
+                .filter { it.length >= 3 && it !in genericNames }
+            if (cleanHints.any { hint -> q == hint || (q.length >= 3 && (hint.contains(q) || q.contains(hint))) }) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * Selects THIS local device from Spotify Connect's `/v1/me/player/devices` list without
+         * ever falling back to unrelated remote TVs, FireTVs, Cast receivers, or smart speakers.
+         */
+        fun findLocalDevice(
+            devices: List<SpotifyDevice>,
+            localNameHints: List<String> = emptyList(),
+            expectedTypes: List<String> = listOf("Smartphone", "Tablet")
+        ): SpotifyDevice? {
+            if (devices.isEmpty()) return null
+            val genericNames = setOf("android device", "android", "device", "smartphone", "tablet", "phone")
+            val cleanHints = localNameHints
+                .map { it.trim().lowercase() }
+                .filter { it.length >= 3 && it !in genericNames }
+                .distinct()
+            val expectedSet = expectedTypes.map { it.lowercase() }.toSet()
+
+            // 1. Exact case-insensitive match against this device's known names (Settings.Global.DEVICE_NAME / Build.MODEL / Jarvis name)
+            for (hint in cleanHints) {
+                devices.firstOrNull { it.name.trim().lowercase() == hint }?.let { return it }
+            }
+
+            // 2. Partial name match restricted to matching local device types (e.g. Smartphone / Tablet)
+            for (hint in cleanHints) {
+                devices.firstOrNull { d ->
+                    val dName = d.name.trim().lowercase()
+                    d.type.lowercase() in expectedSet &&
+                        dName.length >= 3 &&
+                        (dName.contains(hint) || hint.contains(dName))
+                }?.let { return it }
+            }
+
+            // 3. Active device of the expected local type (preferring exact priority order in expectedTypes)
+            for (t in expectedTypes) {
+                devices.firstOrNull { it.isActive && it.type.equals(t, ignoreCase = true) }?.let { return it }
+            }
+
+            // 4. Any awake Connect device of the expected local type (never TV / CastVideo / Speaker / Computer on phone)
+            for (t in expectedTypes) {
+                devices.firstOrNull { it.type.equals(t, ignoreCase = true) }?.let { return it }
+            }
+
+            return null
+        }
+
         fun matchDevice(devices: List<SpotifyDevice>, query: String): SpotifyDevice? {
             val q = query.trim().lowercase()
             if (q.isBlank()) return null
             devices.firstOrNull { it.name.equals(q, ignoreCase = true) }?.let { return it }
             devices.firstOrNull { it.name.lowercase().contains(q) || q.contains(it.name.lowercase()) }?.let { return it }
 
-            val phoneAliases = listOf("this phone", "phone", "handy", "smartphone", "mobile", "dieses gerät", "dieses smartphone")
+            val phoneAliases = listOf("this phone", "my phone", "phone", "handy", "smartphone", "mobile", "dieses gerät", "dieses smartphone", "dieses handy")
             if (phoneAliases.any { q.contains(it) }) {
                 devices.firstOrNull { it.type.equals("Smartphone", ignoreCase = true) }?.let { return it }
+            }
+            val tabletAliases = listOf("tablet", "ipad")
+            if (tabletAliases.any { q.contains(it) }) {
+                devices.firstOrNull { it.type.equals("Tablet", ignoreCase = true) }?.let { return it }
             }
             val pcAliases = listOf("pc", "computer", "desktop", "windows", "laptop", "rechner", "mac")
             if (pcAliases.any { Regex("(^|\\b)${Regex.escape(it)}(\\b|$)").containsMatchIn(q) }) {

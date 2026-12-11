@@ -718,7 +718,7 @@ struct SettingsSheetView: View {
     }
 
     private var appVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.9.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.9.2"
     }
 
     private var googleWorkspaceSection: some View {
@@ -1553,7 +1553,7 @@ struct AboutJarvisSheetView: View {
     private var accent: Color { orchestrator.settings.hudTheme.primaryColor }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.9.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.9.2"
     }
 
     private var appBuild: String {

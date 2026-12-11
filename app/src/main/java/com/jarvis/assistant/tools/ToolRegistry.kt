@@ -110,12 +110,14 @@ class ToolRegistry(
             PlayMusicTool(
                 context = context,
                 prepareScreenForPilot = prepareScreenForPilot,
-                spotifyClientProvider = { if (settingsProvider().isSpotifyConnected()) spotifyClientProvider() else null }
+                spotifyClientProvider = { if (settingsProvider().isSpotifyConnected()) spotifyClientProvider() else null },
+                settingsProvider = settingsProvider
             ),
             SwitchSpotifyDeviceTool(
                 context = context,
                 prepareScreenForPilot = prepareScreenForPilot,
-                spotifyClientProvider = { if (settingsProvider().isSpotifyConnected()) spotifyClientProvider() else null }
+                spotifyClientProvider = { if (settingsProvider().isSpotifyConnected()) spotifyClientProvider() else null },
+                settingsProvider = settingsProvider
             ),
             OpenUrlTool(context, prepareScreenForPilot),
             WebSearchTool(context, prepareScreenForPilot),
@@ -195,8 +197,13 @@ class ToolRegistry(
             GoogleTasksTool(googleWorkspaceClientProvider),
             GoogleContactsTool(googleWorkspaceClientProvider),
             GoogleKeepTool(context, store, googleWorkspaceClientProvider, settingsProvider),
-            // Spotify Web API (PKCE Playback, Connect & Library, v6.7.0)
-            SpotifyControlTool(context, spotifyClientProvider),
+            // Spotify Web API (PKCE Playback, Connect & Library, v6.7.0+)
+            SpotifyControlTool(
+                context = context,
+                clientProvider = spotifyClientProvider,
+                prepareScreenForPilot = prepareScreenForPilot,
+                settingsProvider = settingsProvider
+            ),
             SpotifyLibraryTool(spotifyClientProvider)
         )
         tools = list.associateBy { it.spec.name }

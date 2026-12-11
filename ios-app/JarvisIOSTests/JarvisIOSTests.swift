@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5338,7 +5338,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5690,7 +5690,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
@@ -5971,7 +5971,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(onPrompt.contains("spotify_library"))
 
         let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
     }
@@ -6201,7 +6201,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver 6.7.1 checks
         let devRec = MeshDeviceRecord(deviceId: "d671", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.1"))
     }
@@ -6686,9 +6686,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(prompt.contains("sandbox"))
 
         let devRec = MeshDeviceRecord(deviceId: "d680", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.9.1")
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.1", currentVersion: "6.8.3"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.1", currentVersion: "6.9.1"))
+        XCTAssertEqual(devRec.appVersion, "6.9.2")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.2", currentVersion: "6.8.3"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.9.2", currentVersion: "6.9.2"))
     }
 
     func testV681LiveEmptyTurnAndFastDrawHydrogenRouting() {
@@ -7102,5 +7102,37 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertEqual(expiredSummary, "")
         let expiredEdit = await modifyTool.execute(args: ["action": "rotate", "group": "top_hat", "angle_deg": 10], ctx: ctx)
         XCTAssertFalse(expiredEdit.success)
+    }
+
+    func testV692SpotifyLocalDeviceSelectionNeverHijacksIdleFireTvAndMatchesPartQualifier() {
+        let fireTv = SpotifyConnectDevice(id: "firetv_1", name: "Amazon FireTV Cube Gen 2", type: "CastVideo", isActive: false, volumePercent: 100)
+        let speaker = SpotifyConnectDevice(id: "echo_1", name: "Living Room Echo", type: "Speaker", isActive: false, volumePercent: 50)
+        let ipad = SpotifyConnectDevice(id: "ipad_1", name: "Stark iPad Pro", type: "Tablet", isActive: false, volumePercent: 70)
+
+        // When only idle remote devices exist, findLocalDevice MUST return nil (never hijack FireTV!)
+        XCTAssertNil(SpotifyClient.findLocalDevice(in: [fireTv, speaker], localNameHints: ["Stark iPad Pro"], expectedTypes: ["Tablet", "Smartphone"]))
+        XCTAssertEqual(
+            SpotifyClient.findLocalDevice(in: [fireTv, speaker, ipad], localNameHints: ["Stark iPad Pro"], expectedTypes: ["Tablet", "Smartphone"])?.id,
+            "ipad_1"
+        )
+
+        // Local vs explicit remote device query classification
+        XCTAssertTrue(SpotifyClient.isLocalDeviceQuery("", localNameHints: ["Stark iPad Pro"]))
+        XCTAssertTrue(SpotifyClient.isLocalDeviceQuery("this ipad", localNameHints: ["Stark iPad Pro"]))
+        XCTAssertTrue(SpotifyClient.isLocalDeviceQuery("Stark iPad Pro", localNameHints: ["Stark iPad Pro"]))
+        XCTAssertFalse(SpotifyClient.isLocalDeviceQuery("FireTV", localNameHints: ["Stark iPad Pro"]))
+        XCTAssertFalse(SpotifyClient.isLocalDeviceQuery("Amazon FireTV Cube Gen 2", localNameHints: ["Stark iPad Pro"]))
+
+        // Explicit remote matchDevice still matches FireTV & speakers cleanly
+        XCTAssertEqual(SpotifyClient.matchDevice(in: [fireTv, speaker, ipad], query: "FireTV")?.id, "firetv_1")
+        XCTAssertEqual(SpotifyClient.matchDevice(in: [fireTv, speaker, ipad], query: "echo")?.id, "echo_1")
+
+        // Part-qualifier track selection picks "White Wedding - Pt. 1" over plain "White Wedding"
+        let tracks: [[String: Any]] = [
+            ["name": "White Wedding", "uri": "spotify:track:ww_plain"],
+            ["name": "White Wedding - Pt. 1", "uri": "spotify:track:ww_pt1"]
+        ]
+        let best = SpotifyClient.selectBestTrackItem(from: tracks, query: "White Wedding part 1")
+        XCTAssertEqual(best?["uri"] as? String, "spotify:track:ww_pt1")
     }
 }

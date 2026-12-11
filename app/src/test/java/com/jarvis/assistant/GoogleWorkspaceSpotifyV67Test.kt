@@ -24,6 +24,7 @@ import com.jarvis.assistant.tools.GoogleDocsTool
 import com.jarvis.assistant.tools.GoogleKeepTool
 import com.jarvis.assistant.tools.GoogleSheetsTool
 import com.jarvis.assistant.tools.KeepExportOutcome
+import com.jarvis.assistant.tools.SpotifyControlTool
 import com.jarvis.assistant.tools.SpotifyLibraryTool
 import com.jarvis.assistant.tools.ToolSpec
 import com.jarvis.assistant.voice.GeminiLiveClient
@@ -611,8 +612,8 @@ class GoogleWorkspaceSpotifyV67Test {
     @Test
     fun version671Build48ManifestAndIntegrationWiringAreIntact() {
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.9.1\""))
-        assertTrue(gradleSrc.contains("?: 54"))
+        assertTrue(gradleSrc.contains("\"6.9.2\""))
+        assertTrue(gradleSrc.contains("?: 55"))
 
         val manifestSrc = File("src/main/AndroidManifest.xml").readText()
         assertTrue(manifestSrc.contains("android:scheme=\"jarvis\""))
@@ -889,6 +890,111 @@ class GoogleWorkspaceSpotifyV67Test {
         val listRes = docsTool.execute(JSONObject().put("action", "list"))
         assertTrue(listRes.success)
         assertTrue(listRes.message.contains("Project Notes"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. v6.9.2 Spotify Local-First Connect Wake & Part-Qualifier Track Selection
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun spotifyLocalPlaybackWakesClosedLocalAppInsteadOfHijackingIdleFireTvAndPreservesRemoteTarget() = runTest {
+        // 1. Pure device helpers: never select idle FireTV/TV/Speaker when looking for local phone
+        val onlyFireTv = listOf(
+            SpotifyDevice("firetv_1", "Amazon FireTV Cube Gen 2", "CastVideo", isActive = false, volumePercent = 100),
+            SpotifyDevice("echo_1", "Living Room Echo", "Speaker", isActive = false, volumePercent = 40)
+        )
+        assertEquals(null, SpotifyClient.findLocalDevice(onlyFireTv, listOf("Xiaomi 15T Pro", "2506BPN68G")))
+        assertTrue(SpotifyClient.isLocalDeviceQuery("", listOf("Xiaomi 15T Pro")))
+        assertTrue(SpotifyClient.isLocalDeviceQuery("this phone", listOf("Xiaomi 15T Pro")))
+        assertTrue(SpotifyClient.isLocalDeviceQuery("Xiaomi 15T Pro", listOf("Xiaomi 15T Pro")))
+        assertFalse(SpotifyClient.isLocalDeviceQuery("Amazon FireTV Cube Gen 2", listOf("Xiaomi 15T Pro")))
+        assertFalse(SpotifyClient.isLocalDeviceQuery("FireTV", listOf("Xiaomi 15T Pro")))
+
+        val withPhone = onlyFireTv + SpotifyDevice("phone_1", "Xiaomi 15T Pro", "Smartphone", isActive = false, volumePercent = 80)
+        assertEquals("phone_1", SpotifyClient.findLocalDevice(withPhone, listOf("Xiaomi 15T Pro", "2506BPN68G"))?.id)
+
+        // 2. End-to-end SpotifyControlTool(action="play"):
+        //    Initially only Amazon FireTV Cube Gen 2 is in Connect (phone Spotify is closed).
+        //    Tool MUST launch local Spotify app, poll Connect until phone appears, select "White Wedding - Pt. 1",
+        //    and play on `phone_1` — NEVER sending playback to `firetv_1`!
+        var appLaunched = false
+        var devicePollCount = 0
+        val playTargets = mutableListOf<String>()
+        val mockHttp = buildMockHttpClient { req ->
+            val pathWithQuery = req.url.encodedPath + (req.url.encodedQuery?.let { "?$it" } ?: "")
+            when {
+                req.method == "GET" && pathWithQuery.startsWith("/v1/search") -> 200 to """
+                    {"tracks":{"items":[
+                      {"name":"White Wedding","uri":"spotify:track:ww_plain","artists":[{"name":"Billy Idol"}]},
+                      {"name":"White Wedding - Pt. 1","uri":"spotify:track:ww_pt1","artists":[{"name":"Billy Idol"}]}
+                    ]}}
+                """.trimIndent()
+                req.method == "GET" && pathWithQuery == "/v1/me/player/devices" -> {
+                    devicePollCount++
+                    val json = if (appLaunched && devicePollCount >= 3) {
+                        """{"devices":[
+                          {"id":"firetv_1","name":"Amazon FireTV Cube Gen 2","type":"CastVideo","is_active":false,"volume_percent":100},
+                          {"id":"phone_1","name":"Xiaomi 15T Pro","type":"Smartphone","is_active":false,"volume_percent":75}
+                        ]}"""
+                    } else {
+                        """{"devices":[
+                          {"id":"firetv_1","name":"Amazon FireTV Cube Gen 2","type":"CastVideo","is_active":false,"volume_percent":100}
+                        ]}"""
+                    }
+                    200 to json
+                }
+                req.method == "PUT" && pathWithQuery.startsWith("/v1/me/player/play") -> {
+                    playTargets.add(pathWithQuery)
+                    204 to ""
+                }
+                else -> 404 to """{"error":{"status":404,"message":"unexpected $pathWithQuery"}}"""
+            }
+        }
+
+        val settings = JarvisSettings(spotifyClientId = "sp_cid", spotifyRefreshToken = "sp_rtok")
+        val client = SpotifyClient(settingsProvider = { settings }, httpClient = mockHttp).apply {
+            primeAccessToken("sp_access", 3600, "sp_rtok")
+        }
+        var preparedCount = 0
+        var launchCount = 0
+        val ctrl = SpotifyControlTool(
+            context = null,
+            clientProvider = { client },
+            prepareScreenForPilot = { preparedCount++ },
+            settingsProvider = { settings },
+            launchLocalSpotifyApp = {
+                launchCount++
+                appLaunched = true
+                true
+            },
+            isSpotifyAppInstalled = { true },
+            localNameHintsProvider = { listOf("Xiaomi 15T Pro", "2506BPN68G") },
+            expectedDeviceTypesProvider = { listOf("Smartphone", "Tablet") },
+            delayFn = { /* instant in unit test */ }
+        )
+
+        val localRes = ctrl.execute(JSONObject().put("action", "play").put("query", "White Wedding part 1"))
+        assertTrue("Expected local wake playback to succeed: ${localRes.message}", localRes.success)
+        assertEquals(1, preparedCount)
+        assertEquals(1, launchCount)
+        assertTrue(localRes.message.contains("White Wedding - Pt. 1"))
+        assertTrue(localRes.message.contains("Xiaomi 15T Pro"))
+        assertEquals(true, localRes.data?.optBoolean("woke_local_app"))
+        assertEquals("spotify:track:ww_pt1", localRes.data?.optString("uri"))
+        assertEquals(listOf("/v1/me/player/play?device_id=phone_1"), playTargets)
+
+        // 3. Explicit remote device request ("FireTV") targets FireTV directly WITHOUT launching local Spotify!
+        playTargets.clear()
+        val remoteRes = ctrl.execute(
+            JSONObject()
+                .put("action", "play")
+                .put("query", "White Wedding part 1")
+                .put("device", "FireTV")
+        )
+        assertTrue(remoteRes.success)
+        assertEquals(1, launchCount) // unchanged — did NOT launch local Spotify
+        assertTrue(remoteRes.message.contains("Amazon FireTV Cube Gen 2"))
+        assertEquals(listOf("/v1/me/player/play?device_id=firetv_1"), playTargets)
     }
 
     private fun buildMockHttpClient(handler: (okhttp3.Request) -> Pair<Int, String>): OkHttpClient =

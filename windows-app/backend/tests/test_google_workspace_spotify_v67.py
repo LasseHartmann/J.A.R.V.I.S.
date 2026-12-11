@@ -72,6 +72,8 @@ from jarvis_win.tools.spotify import (
     SpotifyClient,
     SpotifyControlTool,
     SpotifyLibraryTool,
+    find_local_computer_device,
+    is_local_pc_device_hint,
     spotify_tools,
     spotify_uri_to_web_url,
 )
@@ -92,13 +94,13 @@ EXPECTED_V67_GLOBAL_KEYS = (
 
 
 def test_version_671_and_package_json() -> None:
-    assert __version__ == "6.9.1"
-    assert APP_BUILD == 54
-    assert BUILD_NUMBER == 54
+    assert __version__ == "6.9.2"
+    assert APP_BUILD == 55
+    assert BUILD_NUMBER == 55
 
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg["version"] == "6.9.1"
+    assert pkg["version"] == "6.9.2"
 
 
 def test_settings_dpapi_secrets_and_global_config_keys(tmp_path: Path) -> None:
@@ -1373,3 +1375,110 @@ async def test_v671_health_checks_and_integrations_test_endpoint(tmp_path: Path)
             assert "14/15 live checks passed" in body["summary"]
             assert len(body["checks"]) == 15
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_v692_spotify_local_pc_wake_never_hijacks_idle_firetv_and_honors_explicit_remote(tmp_path: Path) -> None:
+    only_firetv = [
+        {"id": "firetv_1", "name": "Amazon FireTV Cube Gen 2", "type": "CastVideo", "is_active": False},
+        {"id": "echo_1", "name": "Kitchen Echo", "type": "Speaker", "is_active": False},
+    ]
+    assert find_local_computer_device(only_firetv, ["STUDIO-PC"]) is None
+    assert is_local_pc_device_hint("", ["STUDIO-PC"]) is True
+    assert is_local_pc_device_hint("this pc", ["STUDIO-PC"]) is True
+    assert is_local_pc_device_hint("STUDIO-PC", ["STUDIO-PC"]) is True
+    assert is_local_pc_device_hint("FireTV", ["STUDIO-PC"]) is False
+    assert is_local_pc_device_hint("my phone", ["STUDIO-PC"]) is False
+
+    store = SettingsStore(tmp_path / "sp_v692.json")
+    store.update(
+        {
+            "spotify_client_id": "sp-cid-wake",
+            "spotify_refresh_token": "sp-ref-wake",
+            "spotify_account_name": "PremiumUser",
+            "spotify_product_tier": "premium",
+        }
+    )
+    ctx = ToolContext(settings_store=store, db=None, gemini_factory=lambda: None, phone_hub=None)
+
+    launched = False
+    launch_count = 0
+    poll_count = 0
+    play_urls: list[str] = []
+
+    def _wake_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        url = str(request.url)
+        if url == "https://accounts.spotify.com/api/token":
+            return httpx.Response(200, json={"access_token": "sp-tok-wake", "expires_in": 3600})
+        if request.method == "GET" and url.startswith("https://api.spotify.com/v1/search"):
+            return httpx.Response(
+                200,
+                json={
+                    "tracks": {
+                        "items": [
+                            {
+                                "id": "ww_plain",
+                                "name": "White Wedding",
+                                "uri": "spotify:track:ww_plain",
+                                "artists": [{"name": "Billy Idol"}],
+                                "external_urls": {"spotify": "https://open.spotify.com/track/ww_plain"},
+                            },
+                            {
+                                "id": "ww_pt1",
+                                "name": "White Wedding - Pt. 1",
+                                "uri": "spotify:track:ww_pt1",
+                                "artists": [{"name": "Billy Idol"}],
+                                "external_urls": {"spotify": "https://open.spotify.com/track/ww_pt1"},
+                            },
+                        ]
+                    }
+                },
+            )
+        if request.method == "GET" and url == "https://api.spotify.com/v1/me/player/devices":
+            poll_count += 1
+            devs = list(only_firetv)
+            if launched and poll_count >= 3:
+                devs.append({"id": "pc_1", "name": "STUDIO-PC", "type": "Computer", "is_active": False})
+            return httpx.Response(200, json={"devices": devs})
+        if request.method == "PUT" and url.startswith("https://api.spotify.com/v1/me/player/play"):
+            play_urls.append(url)
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    def _fake_launch() -> bool:
+        nonlocal launched, launch_count
+        launch_count += 1
+        launched = True
+        return True
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_wake_handler)) as mock_http:
+        sp = SpotifyClient(store, http_client=mock_http)
+        ctrl = SpotifyControlTool(
+            sp,
+            open_url_fn=lambda _u: True,
+            launch_app_fn=_fake_launch,
+            sleep_fn=_no_sleep,
+            local_name_hints_fn=lambda: ["STUDIO-PC"],
+        )
+
+        # 1. Local play wakes closed PC Spotify app, picks "White Wedding - Pt. 1", plays on pc_1 (NEVER firetv_1!)
+        r_local = await ctrl.execute({"action": "play", "query": "White Wedding part 1"}, ctx)
+        assert r_local.success is True
+        assert launch_count == 1
+        assert "White Wedding - Pt. 1" in r_local.output
+        assert "STUDIO-PC" in r_local.output
+        assert r_local.data and r_local.data.get("device_id") == "pc_1"
+        assert r_local.data.get("woke_local_app") is True
+        assert play_urls == ["https://api.spotify.com/v1/me/player/play?device_id=pc_1"]
+
+        # 2. Explicit remote target ("FireTV") plays directly on firetv_1 without re-launching local PC Spotify
+        play_urls.clear()
+        r_remote = await ctrl.execute({"action": "play", "query": "White Wedding part 1", "device_id": "FireTV"}, ctx)
+        assert r_remote.success is True
+        assert launch_count == 1
+        assert "Amazon FireTV Cube Gen 2" in r_remote.output
+        assert play_urls == ["https://api.spotify.com/v1/me/player/play?device_id=firetv_1"]

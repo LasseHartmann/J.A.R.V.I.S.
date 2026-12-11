@@ -11,9 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
 import time
 import urllib.parse
 import webbrowser
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -62,6 +69,220 @@ def _open_spotify_fallback_url(url: str) -> bool:
         return bool(webbrowser.open(url, new=2))
     except Exception:
         return False
+
+
+_GENERIC_PC_NAMES = frozenset({"windows", "pc", "desktop", "computer", "jarvis", "jarvis pc", "device"})
+
+_COMMON_LOCAL_DEVICE_ALIASES = (
+    "this device",
+    "my device",
+    "here",
+    "hier",
+    "local",
+    "dieses gerät",
+    "dieses geraet",
+    "auf diesem gerät",
+    "auf diesem geraet",
+)
+
+_WINDOWS_LOCAL_PHRASES = (
+    "this pc",
+    "my pc",
+    "this computer",
+    "my computer",
+    "this desktop",
+    "dieser pc",
+    "dieser rechner",
+    "mein pc",
+    "mein rechner",
+)
+
+_WINDOWS_LOCAL_EXACT = frozenset({"pc", "computer", "desktop", "windows", "laptop", "rechner"})
+
+
+def default_local_pc_name_hints(settings: Any = None) -> list[str]:
+    hints: list[str] = []
+    seen: set[str] = set()
+    for raw in (
+        socket.gethostname() if hasattr(socket, "gethostname") else "",
+        os.environ.get("COMPUTERNAME", ""),
+        getattr(settings, "device_name", "") if settings is not None else "",
+    ):
+        val = str(raw or "").strip()
+        low = val.lower()
+        if val and low not in seen:
+            seen.add(low)
+            hints.append(val)
+    return hints
+
+
+def is_local_pc_device_hint(
+    device_hint: str | None,
+    local_name_hints: list[str] | None = None,
+) -> bool:
+    q = str(device_hint or "").strip().lower()
+    if not q:
+        return True
+    if any(q == alias or alias in q for alias in _COMMON_LOCAL_DEVICE_ALIASES):
+        return True
+    if any(q == alias or alias in q for alias in _WINDOWS_LOCAL_PHRASES):
+        return True
+    if q in _WINDOWS_LOCAL_EXACT:
+        return True
+    clean_hints = [
+        str(h or "").strip().lower()
+        for h in (local_name_hints or [])
+        if len(str(h or "").strip()) >= 3 and str(h or "").strip().lower() not in _GENERIC_PC_NAMES
+    ]
+    return any(q == h or (len(q) >= 3 and (h in q or q in h)) for h in clean_hints)
+
+
+def find_local_computer_device(
+    devices: list[dict[str, Any]],
+    local_name_hints: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Selects THIS local Windows PC from Spotify Connect `/me/player/devices` without ever
+    falling back to unrelated remote TVs, FireTVs, Cast receivers, smart speakers, or phones.
+    """
+    if not devices:
+        return None
+    clean_hints = [
+        str(h or "").strip().lower()
+        for h in (local_name_hints or [])
+        if len(str(h or "").strip()) >= 3 and str(h or "").strip().lower() not in _GENERIC_PC_NAMES
+    ]
+
+    # 1. Exact case-insensitive name match against hostname / device_name
+    for hint in clean_hints:
+        for d in devices:
+            if str(d.get("name") or "").strip().lower() == hint and str(d.get("id") or "").strip():
+                return d
+
+    # 2. Substring name match restricted to Computer devices
+    for hint in clean_hints:
+        for d in devices:
+            if str(d.get("type") or "").strip().lower() != "computer":
+                continue
+            name = str(d.get("name") or "").strip().lower()
+            if len(name) >= 3 and (hint in name or name in hint) and str(d.get("id") or "").strip():
+                return d
+
+    # 3. Active Computer device
+    for d in devices:
+        if (
+            str(d.get("type") or "").strip().lower() == "computer"
+            and bool(d.get("is_active"))
+            and str(d.get("id") or "").strip()
+        ):
+            return d
+
+    # 4. Any awake Computer device (never TV / CastVideo / Speaker / Smartphone)
+    for d in devices:
+        if str(d.get("type") or "").strip().lower() == "computer" and str(d.get("id") or "").strip():
+            return d
+
+    return None
+
+
+def match_connect_device(devices: list[dict[str, Any]], hint: str) -> dict[str, Any] | None:
+    q = str(hint or "").strip().lower()
+    if not q or not devices:
+        return None
+    for d in devices:
+        if str(d.get("id") or "").strip().lower() == q:
+            return d
+    for d in devices:
+        if str(d.get("name") or "").strip().lower() == q:
+            return d
+    for d in devices:
+        name = str(d.get("name") or "").strip().lower()
+        if name and (q in name or name in q):
+            return d
+
+    if any(k in q for k in ("phone", "handy", "smartphone", "mobile", "iphone")):
+        for d in devices:
+            if str(d.get("type") or "").strip().lower() == "smartphone":
+                return d
+    if any(k in q for k in ("tablet", "ipad")):
+        for d in devices:
+            if str(d.get("type") or "").strip().lower() == "tablet":
+                return d
+    if any(re.search(rf"(^|\b){re.escape(k)}(\b|$)", q) for k in ("pc", "computer", "desktop", "windows", "laptop", "rechner", "mac")):
+        for d in devices:
+            if str(d.get("type") or "").strip().lower() == "computer":
+                return d
+    if any(k in q for k in ("speaker", "echo", "alexa", "sonos", "lautsprecher")):
+        for d in devices:
+            if str(d.get("type") or "").strip().lower() == "speaker":
+                return d
+    if any(k in q for k in ("tv", "television", "fernseher", "firetv", "fire tv", "chromecast")):
+        for d in devices:
+            if str(d.get("type") or "").strip().lower() in ("tv", "castvideo"):
+                return d
+    return None
+
+
+def _select_best_track_item(items: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
+    if not items:
+        return None
+    q_low = str(query or "").lower()
+    part_match = re.search(r"\b(?:part|pt\.?)\s*(\d+)\b", q_low)
+    if part_match:
+        num = re.escape(part_match.group(1))
+        part_re = re.compile(rf"\b(?:part|pt\.?)\s*{num}\b", re.IGNORECASE)
+        for it in items:
+            if it.get("uri") and part_re.search(str(it.get("name") or "")):
+                return it
+    for qualifier in ("remix", "acoustic", "live", "instrumental"):
+        if re.search(rf"\b{qualifier}\b", q_low):
+            for it in items:
+                if it.get("uri") and qualifier in str(it.get("name") or "").lower():
+                    return it
+    return items[0]
+
+
+def _launch_local_spotify_desktop() -> bool:
+    """Launches the local Spotify desktop app on Windows so it registers with Spotify Connect."""
+    candidates: list[Path] = []
+    appdata = os.environ.get("APPDATA", "")
+    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    if appdata:
+        candidates.append(Path(appdata) / "Spotify" / "Spotify.exe")
+    if local_appdata:
+        candidates.append(Path(local_appdata) / "Microsoft" / "WindowsApps" / "Spotify.exe")
+    which_exe = shutil.which("spotify")
+    if which_exe:
+        candidates.append(Path(which_exe))
+
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                subprocess.Popen(
+                    [str(cand)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                return True
+        except Exception as exc:
+            log.debug("Failed launching Spotify candidate %s: %s", cand, exc)
+
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "spotify"):
+                pass
+            os.startfile("spotify:")  # type: ignore[attr-defined]
+            return True
+        except Exception:
+            return False
+    return False
 
 
 def _extract_spotify_error(resp: httpx.Response) -> tuple[str, str]:
@@ -290,20 +511,15 @@ class SpotifyClient:
                 await client.aclose()
 
     async def resolve_device_id(self, device_hint: str | None) -> tuple[str | None, str]:
-        """Resolves a Spotify Connect device ID or case-insensitive device name."""
+        """Resolves a Spotify Connect device ID, name, or type alias."""
         hint = str(device_hint or "").strip()
         if not hint:
             return None, ""
         data = await self.request("GET", "/me/player/devices")
         devices = data.get("devices") or []
-        for d in devices:
-            if str(d.get("id") or "") == hint:
-                return hint, str(d.get("name") or hint)
-        low = hint.lower()
-        for d in devices:
-            name = str(d.get("name") or "")
-            if low == name.lower() or low in name.lower():
-                return str(d.get("id") or ""), name
+        matched = match_connect_device(devices, hint)
+        if matched is not None:
+            return str(matched.get("id") or ""), str(matched.get("name") or hint)
         return hint, hint
 
     async def search_first_item(
@@ -312,12 +528,12 @@ class SpotifyClient:
         st = (search_type or "track").strip().lower()
         if st not in ("track", "album", "artist", "playlist"):
             st = "track"
-        data = await self.request("GET", "/search", params={"q": query, "type": st, "limit": 3})
+        data = await self.request("GET", "/search", params={"q": query, "type": st, "limit": 5})
         bucket = data.get(f"{st}s") or {}
         items = [it for it in (bucket.get("items") or []) if isinstance(it, dict)]
         if not items:
             return None
-        first = items[0]
+        first = (_select_best_track_item(items, query) if st == "track" else items[0]) or items[0]
         uri = str(first.get("uri") or "")
         ext_url = str((first.get("external_urls") or {}).get("spotify") or "") or spotify_uri_to_web_url(uri)
         title = str(first.get("name") or query)
@@ -610,9 +826,41 @@ class SpotifyControlTool(JarvisTool):
         client: SpotifyClient,
         *,
         open_url_fn: Callable[[str], bool] | None = None,
+        launch_app_fn: Callable[[], bool] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        local_name_hints_fn: Callable[[], list[str]] | None = None,
     ) -> None:
         self._client = client
         self._open_url = open_url_fn or _open_spotify_fallback_url
+        self._launch_app = launch_app_fn or _launch_local_spotify_desktop
+        self._sleep = sleep_fn or asyncio.sleep
+        self._local_name_hints_fn = local_name_hints_fn
+
+    def _get_local_hints(self, ctx: ToolContext) -> list[str]:
+        if self._local_name_hints_fn is not None:
+            return list(self._local_name_hints_fn())
+        settings = getattr(ctx.settings_store, "current", None) if ctx.settings_store is not None else None
+        return default_local_pc_name_hints(settings)
+
+    async def _wake_local_pc_device(
+        self,
+        local_hints: list[str],
+        *,
+        max_polls: int = 10,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        launched = await asyncio.to_thread(self._launch_app)
+        if not launched:
+            return None, False
+        for attempt in range(max_polls):
+            await self._sleep(0.8 if attempt == 0 else 0.45)
+            try:
+                polled = await self._client.request("GET", "/me/player/devices")
+                found = find_local_computer_device(polled.get("devices") or [], local_hints)
+                if found is not None:
+                    return found, True
+            except SpotifyError:
+                continue
+        return None, True
 
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         act = str(args.get("action") or "").strip().lower()
@@ -656,6 +904,7 @@ class SpotifyControlTool(JarvisTool):
                 query = str(args.get("query") or "").strip()
                 uri = str(args.get("uri") or "").strip()
                 search_type = str(args.get("search_type") or "track").strip().lower() or "track"
+                raw_device_hint = str(args.get("device_id") or "").strip()
                 resolved_item: dict[str, Any] | None = None
                 if not uri and query:
                     resolved_item = await self._client.search_first_item(query, search_type)
@@ -663,8 +912,6 @@ class SpotifyControlTool(JarvisTool):
                         return ToolResult.fail(f"No Spotify {search_type} found matching '{query}'.")
                     uri = resolved_item["uri"]
 
-                dev_id, dev_name = await self._client.resolve_device_id(args.get("device_id"))
-                params = {"device_id": dev_id} if dev_id else None
                 body: dict[str, Any] | None = None
                 if uri:
                     if ":track:" in uri or ":episode:" in uri:
@@ -672,22 +919,116 @@ class SpotifyControlTool(JarvisTool):
                     else:
                         body = {"context_uri": uri}
 
+                fallback_url = (
+                    resolved_item["url"]
+                    if resolved_item
+                    else (spotify_uri_to_web_url(uri) if uri else SPOTIFY_WEB_URL)
+                )
+                label = resolved_item["title"] if resolved_item else (uri or "current playback")
+                local_hints = self._get_local_hints(ctx)
+                wants_local = is_local_pc_device_hint(raw_device_hint, local_hints)
+
+                # Inspect Connect devices when available so local playback prefers THIS PC (waking
+                # Spotify Desktop if closed) instead of failing or hijacking an idle TV/FireTV/speaker.
+                devices_available = False
+                devices: list[dict[str, Any]] = []
                 try:
-                    await self._client.request("PUT", "/me/player/play", params=params, json_body=body)
-                    label = resolved_item["title"] if resolved_item else (uri or "current playback")
+                    dev_data = await self._client.request("GET", "/me/player/devices")
+                    devices = [d for d in (dev_data.get("devices") or []) if isinstance(d, dict)]
+                    devices_available = True
+                except SpotifyError:
+                    devices_available = False
+
+                dev_id: str | None = None
+                dev_name: str = ""
+                woke_local_app = False
+
+                if devices_available:
+                    if not wants_local:
+                        matched = match_connect_device(devices, raw_device_hint)
+                        if matched is not None:
+                            dev_id = str(matched.get("id") or "")
+                            dev_name = str(matched.get("name") or raw_device_hint)
+                        else:
+                            avail = ", ".join(str(d.get("name") or "") for d in devices if d.get("name")) or "none"
+                            return ToolResult.fail(
+                                f"No Spotify Connect device matched '{raw_device_hint}'. Available: {avail}."
+                            )
+                    else:
+                        local_dev = find_local_computer_device(devices, local_hints)
+                        if local_dev is not None:
+                            dev_id = str(local_dev.get("id") or "")
+                            dev_name = str(local_dev.get("name") or "")
+                        elif not uri and not query and not raw_device_hint:
+                            active_dev = next((d for d in devices if d.get("is_active") and d.get("id")), None)
+                            if active_dev is not None:
+                                dev_id = str(active_dev.get("id") or "")
+                                dev_name = str(active_dev.get("name") or "")
+                        if not dev_id:
+                            woke_dev, woke_local_app = await self._wake_local_pc_device(local_hints)
+                            if woke_dev is not None:
+                                dev_id = str(woke_dev.get("id") or "")
+                                dev_name = str(woke_dev.get("name") or "")
+                            else:
+                                # Never hijack an idle remote FireTV/TV/speaker: open Spotify directly on this PC.
+                                opened = await asyncio.to_thread(self._open_url, fallback_url)
+                                if opened:
+                                    return ToolResult.ok(
+                                        f"Opened {label} in Spotify on this PC (Spotify Connect did not detect this PC as active yet).",
+                                        data={
+                                            "local_fallback": True,
+                                            "woke_local_app": woke_local_app,
+                                            "url": fallback_url,
+                                            "uri": uri,
+                                            "opened": True,
+                                        },
+                                    )
+                                return ToolResult.fail(
+                                    "Could not wake a local Spotify Connect device on this PC. Open Spotify on your PC and try again."
+                                )
+                elif raw_device_hint and not wants_local:
+                    dev_id, dev_name = raw_device_hint, raw_device_hint
+
+                async def _attempt_play(target_id: str | None) -> None:
+                    p = {"device_id": target_id} if target_id else None
+                    await self._client.request("PUT", "/me/player/play", params=p, json_body=body)
+
+                try:
+                    try:
+                        await _attempt_play(dev_id)
+                    except SpotifyError as first_exc:
+                        if isinstance(first_exc, SpotifyPremiumRequiredError):
+                            raise
+                        if wants_local and first_exc.status_code in (404, 502, 503):
+                            if not woke_local_app:
+                                woke_dev, woke_local_app = await self._wake_local_pc_device(local_hints)
+                                if woke_dev is not None:
+                                    dev_id = str(woke_dev.get("id") or "")
+                                    dev_name = str(woke_dev.get("name") or "")
+                            if dev_id:
+                                await self._sleep(0.45)
+                                try:
+                                    await self._client.request(
+                                        "PUT",
+                                        "/me/player",
+                                        json_body={"device_ids": [dev_id], "play": False},
+                                    )
+                                except SpotifyError:
+                                    pass
+                                await self._sleep(0.25)
+                                await _attempt_play(dev_id)
+                            else:
+                                raise
+                        else:
+                            raise
+
                     where = f" on {dev_name}" if dev_name else ""
                     return ToolResult.ok(
                         f"Playing {label} on Spotify{where}.",
-                        data={"uri": uri, "device_id": dev_id},
+                        data={"uri": uri, "device_id": dev_id, "device": dev_name, "woke_local_app": woke_local_app},
                     )
                 except SpotifyPremiumRequiredError:
-                    fallback_url = (
-                        resolved_item["url"]
-                        if resolved_item
-                        else (spotify_uri_to_web_url(uri) if uri else SPOTIFY_WEB_URL)
-                    )
                     opened = await asyncio.to_thread(self._open_url, fallback_url)
-                    label = resolved_item["title"] if resolved_item else (uri or "Spotify")
                     return ToolResult.ok(
                         f"Spotify Web API playback control requires Premium — opened {label} directly at {fallback_url} for your Free account.",
                         data={"premium_fallback": True, "url": fallback_url, "uri": uri, "opened": opened},
@@ -801,7 +1142,22 @@ class SpotifyControlTool(JarvisTool):
                 dev_hint = str(args.get("device_id") or "").strip()
                 if not dev_hint:
                     return ToolResult.fail("Provide device_id or device name for transfer.")
-                dev_id, dev_name = await self._client.resolve_device_id(dev_hint)
+                local_hints = self._get_local_hints(ctx)
+                dev_id: str | None = None
+                dev_name: str = ""
+                if is_local_pc_device_hint(dev_hint, local_hints):
+                    try:
+                        dev_data = await self._client.request("GET", "/me/player/devices")
+                        local_dev = find_local_computer_device(dev_data.get("devices") or [], local_hints)
+                    except SpotifyError:
+                        local_dev = None
+                    if local_dev is None:
+                        local_dev, _ = await self._wake_local_pc_device(local_hints)
+                    if local_dev is not None:
+                        dev_id = str(local_dev.get("id") or "")
+                        dev_name = str(local_dev.get("name") or dev_hint)
+                else:
+                    dev_id, dev_name = await self._client.resolve_device_id(dev_hint)
                 if not dev_id:
                     return ToolResult.fail(f"Could not find Spotify Connect device '{dev_hint}'.")
                 try:

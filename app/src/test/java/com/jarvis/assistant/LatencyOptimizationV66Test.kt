@@ -398,8 +398,8 @@ class LatencyOptimizationV66Test {
         assertEquals(2_500L, JarvisPcLinkClient.OUTBOUND_WS_CONNECT_TIMEOUT_MS)
 
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.9.1\""))
-        assertTrue(gradleSrc.contains("?: 54"))
+        assertTrue(gradleSrc.contains("\"6.9.2\""))
+        assertTrue(gradleSrc.contains("?: 55"))
 
         val appSrc = File("src/main/java/com/jarvis/assistant/JarvisApplication.kt").readText()
         assertTrue(appSrc.contains("sharedGeminiHttpClient"))
