@@ -49,7 +49,7 @@ private suspend fun locateSingleVisualTarget(
     if (settings.geminiApiKey.isBlank()) {
         return null to "Gemini API key is required for visual screen targeting."
     }
-    val (jpeg, capMsg) = service.captureScreenJpeg(maxDimension = 960, quality = 76)
+    val (jpeg, capMsg) = service.captureScreenJpeg(maxDimension = 768, quality = 70)
     if (jpeg == null || jpeg.isEmpty()) {
         return null to capMsg
     }
@@ -202,7 +202,20 @@ class LocateAndTapTool(
 
         var typedNote = ""
         if (textToType.isNotEmpty()) {
+            // Wait up to ~900ms for animated search pages (e.g. Flutter MIUI Gallery) to mount an editable field
             delay(260L)
+            var foundEditable = false
+            for (poll in 0..4) {
+                val snap = service.captureScreenSnapshot()
+                if (snap?.nodes?.any { it.editable } == true) {
+                    foundEditable = true
+                    break
+                }
+                if (poll < 4) delay(160L)
+            }
+            if (!foundEditable) {
+                delay(180L)
+            }
             val (tOk, tMsg) = service.typeText(nodeId = null, text = textToType, submit = submit)
             typedNote = if (tOk) " $tMsg" else " (Typing failed: $tMsg)"
         }

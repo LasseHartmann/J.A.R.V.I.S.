@@ -41,6 +41,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -139,16 +141,33 @@ class JarvisTaskCoordinator(
     private val _taskActive = MutableStateFlow(false)
     val taskActive: StateFlow<Boolean> = _taskActive.asStateFlow()
 
+    @Volatile
+    var lastSpokenLanguage: SpokenLanguage = SpokenLanguage.ENGLISH
+        private set
+
+    private val _overlayVisible = MutableStateFlow(false)
+    val overlayVisible: StateFlow<Boolean> = _overlayVisible.asStateFlow()
+
+    private val _headlessSpeechActive = MutableStateFlow(false)
+    val headlessSpeechActive: StateFlow<Boolean> = _headlessSpeechActive.asStateFlow()
+
     init {
         appScope.launch {
-            _taskActive.collectLatest { active ->
-                syncActiveWifiLock(active)
+            combine(_taskActive, _headlessSpeechActive, voiceEngine.isSpeaking) { active, headless, speaking ->
+                active || headless || speaking
+            }.distinctUntilChanged().collectLatest { keepElevated ->
+                syncActiveWifiLock(keepElevated)
             }
         }
     }
 
     private fun syncActiveWifiLock(active: Boolean) {
         val ctx = appContext ?: return
+        if (active) {
+            com.jarvis.assistant.services.JarvisActiveTaskService.start(ctx)
+        } else {
+            com.jarvis.assistant.services.JarvisActiveTaskService.stop(ctx)
+        }
         synchronized(wifiLockGuard) {
             runCatching {
                 if (active) {
@@ -170,16 +189,6 @@ class JarvisTaskCoordinator(
             }
         }
     }
-
-    @Volatile
-    var lastSpokenLanguage: SpokenLanguage = SpokenLanguage.ENGLISH
-        private set
-
-    private val _overlayVisible = MutableStateFlow(false)
-    val overlayVisible: StateFlow<Boolean> = _overlayVisible.asStateFlow()
-
-    private val _headlessSpeechActive = MutableStateFlow(false)
-    val headlessSpeechActive: StateFlow<Boolean> = _headlessSpeechActive.asStateFlow()
 
     private val _liveVoiceState = MutableStateFlow(JarvisState.IDLE)
     val liveVoiceState: StateFlow<JarvisState> = _liveVoiceState.asStateFlow()

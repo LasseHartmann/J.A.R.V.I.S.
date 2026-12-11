@@ -526,5 +526,10 @@ class LatencyOptimizationV66Test {
         assertEquals(24L, GeminiLlmClient.streamingReadTimeoutSecForModel("gemini-4-hydrogen"))
         assertEquals(35L, GeminiLlmClient.streamingReadTimeoutSecForModel("gemini-4-neon"))
         assertEquals(35L, GeminiLlmClient.streamingReadTimeoutSecForModel("gemini-4-carbon"))
+
+        // Active-task shortService FGS is wired to keep OEM network priority elevated during piloting
+        val manifestSrc = File("src/main/AndroidManifest.xml").readText()
+        assertTrue(manifestSrc.contains("JarvisActiveTaskService"))
+        assertTrue(manifestSrc.contains("shortService"))
     }
 }

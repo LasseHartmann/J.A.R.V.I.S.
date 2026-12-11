@@ -213,6 +213,12 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
+        <!-- Short-Lived Active Task Foreground Service (prevents OEM background network throttling during screen piloting) -->
+        <service
+            android:name=".services.JarvisActiveTaskService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+
         <receiver
             android:name=".services.JarvisBootReceiver"
             android:exported="true">

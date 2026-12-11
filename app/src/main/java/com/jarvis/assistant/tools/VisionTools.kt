@@ -167,7 +167,9 @@ class LookWithCameraTool(
             return ToolExecutionOutput(false, "Gemini API key is required for visual analysis.")
         }
 
-        val fgPkg = JarvisAccessibilityService.currentForegroundPackage
+        val fgPkg = JarvisAccessibilityService.instance?.resolveLiveForegroundPackage()
+            .orEmpty()
+            .ifBlank { JarvisAccessibilityService.currentForegroundPackage }
         val skipCameraForInApp = shouldSkipCameraForInAppUiRequest(
             question = question,
             foregroundPackage = fgPkg,

@@ -679,13 +679,26 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (targetNode == null) {
             targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         }
-        if (targetNode == null) {
-            targetNode = findFirstEditableNode(root)
-            if (targetNode != null && tapPoint == null) {
-                val r = Rect()
-                targetNode.getBoundsInScreen(r)
-                if (r.width() > 4 && r.height() > 4) {
-                    tapPoint = r.centerX().toFloat() to r.centerY().toFloat()
+        if (targetNode == null || !targetNode.isEditable) {
+            var editable = findFirstEditableNode(root)
+            // Flutter/animated search overlays (e.g. MIUI Gallery) can take ~300-600ms to mount EditText
+            if (editable == null) {
+                for (attempt in 0..2) {
+                    delay(180L)
+                    root = findTargetApplicationRoot() ?: root
+                    editable = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                        ?: findFirstEditableNode(root)
+                    if (editable != null) break
+                }
+            }
+            if (editable != null) {
+                targetNode = editable
+                if (tapPoint == null) {
+                    val r = Rect()
+                    editable.getBoundsInScreen(r)
+                    if (r.width() > 4 && r.height() > 4) {
+                        tapPoint = r.centerX().toFloat() to r.centerY().toFloat()
+                    }
                 }
             }
         }

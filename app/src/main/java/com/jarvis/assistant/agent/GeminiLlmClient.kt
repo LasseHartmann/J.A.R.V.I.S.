@@ -11,6 +11,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.ConnectionSpec
 import okhttp3.Dns
 import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
@@ -29,6 +30,7 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -52,15 +54,17 @@ class GeminiLlmClient(
     private suspend inline fun <T> executeCancellable(
         request: Request,
         readTimeoutSec: Long? = null,
+        clientOverride: OkHttpClient? = null,
         block: (Response) -> T
     ): T {
-        val effectiveClient = if (readTimeoutSec != null && httpClient === sharedDefaultHttpClient) {
-            httpClient.newBuilder()
+        val baseClient = clientOverride ?: httpClient
+        val effectiveClient = if (readTimeoutSec != null && (baseClient === sharedDefaultHttpClient || baseClient === visionFreshHttpClient)) {
+            baseClient.newBuilder()
                 .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
                 .callTimeout(readTimeoutSec + 15L, TimeUnit.SECONDS)
                 .build()
         } else {
-            httpClient
+            baseClient
         }
         val call = effectiveClient.newCall(request)
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
@@ -92,18 +96,41 @@ class GeminiLlmClient(
     ): LlmResponse = withContext(Dispatchers.IO) {
         val cleanModel = model.trim().removePrefix("models/").ifBlank { AiProvider.GEMINI.defaultModel }
         val url = "${baseUrl.trimEnd('/')}/models/$cleanModel:generateContent?key=${apiKey.trim()}"
-        val payload = buildRequestBody(systemPrompt, messages, tools)
-        val request = buildJsonPostRequest(url, payload.toString())
+        val payloadStr = buildRequestBody(systemPrompt, messages, tools).toString()
+        val readTimeoutSec = streamingReadTimeoutSecForModel(cleanModel)
 
-        executeCancellable(request) { response ->
-            val bodyStr = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${response.code}" }
-                throw IOException("Gemini API error (${response.code}): $errMsg")
+        for (attempt in 0..1) {
+            val request = buildJsonPostRequest(url, payloadStr)
+            var shouldRetry = false
+            val res = try {
+                executeCancellable(request, readTimeoutSec = readTimeoutSec) { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        if (attempt == 0 && (response.code == 503 || response.code == 502 || response.code == 429)) {
+                            Log.w(TAG, "LLM complete transient HTTP ${response.code} on $cleanModel; retrying once")
+                            shouldRetry = true
+                            return@executeCancellable null
+                        }
+                        val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${response.code}" }
+                        throw IOException("Gemini API error (${response.code}): $errMsg")
+                    }
+                    TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
+                    parseResponseBody(bodyStr)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (attempt == 0 && (err is SocketTimeoutException || err is InterruptedIOException || err is EOFException)) {
+                    Log.w(TAG, "LLM complete transient ${err::class.java.simpleName} on $cleanModel; retrying once on clean socket")
+                    shouldRetry = true
+                    null
+                } else {
+                    throw err
+                }
             }
-            TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
-            parseResponseBody(bodyStr)
+            if (!shouldRetry && res != null) return@withContext res
         }
+        LlmResponse(text = "No response returned by Gemini.")
     }
 
     override suspend fun completeStreaming(
@@ -288,20 +315,48 @@ class GeminiLlmClient(
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put("generationConfig", genConfig)
 
-        val req = Request.Builder()
-            .url(url)
-            .post(root.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val payloadStr = root.toString()
+        val visionReadTimeoutSec = streamingReadTimeoutSecForModel(cleanModel)
+        val startMs = System.currentTimeMillis()
+        Log.i(TAG, "Vision start model=$cleanModel imgs=${imagesJpeg.size} raw=${payloadStr.length}B")
 
-        executeCancellable(req) { resp ->
-            val bodyStr = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
-                throw IOException("Gemini Vision error (${resp.code}): $errMsg")
+        val visionClient = if (httpClient === sharedDefaultHttpClient) visionFreshHttpClient else httpClient
+
+        for (attempt in 0..1) {
+            val req = buildJsonPostRequest(url, payloadStr)
+            var shouldRetry = false
+            val res = try {
+                executeCancellable(req, readTimeoutSec = visionReadTimeoutSec, clientOverride = visionClient) { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        if (attempt == 0 && (resp.code == 503 || resp.code == 502 || resp.code == 429)) {
+                            Log.w(TAG, "Vision transient HTTP ${resp.code} on $cleanModel; retrying once")
+                            shouldRetry = true
+                            return@executeCancellable null
+                        }
+                        val errMsg = extractErrorMessage(bodyStr).ifBlank { "HTTP ${resp.code}" }
+                        throw IOException("Gemini Vision error (${resp.code}): $errMsg")
+                    }
+                    TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
+                    val out = parseResponseBody(bodyStr).text.ifBlank { "No visual details returned." }
+                    Log.i(TAG, "Vision done in ${System.currentTimeMillis() - startMs}ms model=$cleanModel chars=${out.length}")
+                    out
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Log.w(TAG, "Vision error (attempt=$attempt) on $cleanModel: ${err::class.java.simpleName}: ${err.message}")
+                if (attempt == 0 && (err is SocketTimeoutException || err is InterruptedIOException || err is EOFException || err is SocketException)) {
+                    Log.w(TAG, "Vision transient ${err::class.java.simpleName} on $cleanModel; retrying once on clean socket")
+                    shouldRetry = true
+                    null
+                } else {
+                    throw err
+                }
             }
-            TokenUsageTracker.emitFromGeminiResponse(cleanModel, bodyStr, baseUrl)
-            parseResponseBody(bodyStr).text.ifBlank { "No visual details returned." }
+            if (!shouldRetry && res != null) return@withContext res
         }
+        "No visual details returned."
     }
 
     /**
@@ -1453,11 +1508,20 @@ class GeminiLlmClient(
             }
         }
 
+        /**
+         * Modern TLS (1.3 + 1.2) + cleartext (LAN mesh peers) spec preserving HTTP/2 ALPN and 1-RTT TLS 1.3.
+         */
+        internal val fastMobileConnectionSpecs: List<ConnectionSpec> = listOf(
+            ConnectionSpec.MODERN_TLS,
+            ConnectionSpec.CLEARTEXT
+        )
+
         private val sharedDefaultHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .dns(preferIpv4Dns)
+                .connectionSpecs(fastMobileConnectionSpecs)
                 .eventListenerFactory(createDiagnosticEventListenerFactory())
-                .protocols(listOf(Protocol.HTTP_1_1))
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .connectionPool(ConnectionPool(8, 90, TimeUnit.SECONDS))
                 .pingInterval(HTTP2_PING_INTERVAL_SEC, TimeUnit.SECONDS)
                 .connectTimeout(5, TimeUnit.SECONDS)
@@ -1465,6 +1529,17 @@ class GeminiLlmClient(
                 .callTimeout(DEFAULT_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        /**
+         * Dedicated Vision upload client over HTTP/2 with its own short-lived pool so large
+         * multimodal image POSTs never compete with or poison the primary text/LLM HTTP/2 pool.
+         */
+        private val visionFreshHttpClient: OkHttpClient by lazy {
+            sharedDefaultHttpClient.newBuilder()
+                .connectionPool(ConnectionPool(2, 15, TimeUnit.SECONDS))
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .build()
         }
 

@@ -1011,6 +1011,7 @@ class GeminiLiveClient(
 
         fun defaultLiveHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .dns(com.jarvis.assistant.agent.GeminiLlmClient.preferIpv4Dns)
+            .connectionSpecs(com.jarvis.assistant.agent.GeminiLlmClient.fastMobileConnectionSpecs)
             .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // Required for persistent OkHttp WebSockets
