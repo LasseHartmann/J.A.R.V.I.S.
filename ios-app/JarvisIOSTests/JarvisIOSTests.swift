@@ -6031,7 +6031,7 @@ final class JarvisIOSTests: XCTestCase {
 
         let connectedLive = GeminiLiveClient.selectLiveTools(registry.activeSpecs())
         let connectedNames = Set(connectedLive.map(\.name))
-        XCTAssertEqual(connectedLive.count, 44)
+        XCTAssertEqual(connectedLive.count, 45)
         for toolName in elevenTools {
             XCTAssertTrue(connectedNames.contains(toolName), "selectLiveTools dropped \(toolName)")
         }
@@ -6045,7 +6045,7 @@ final class JarvisIOSTests: XCTestCase {
         let setup = try XCTUnwrap(payload["setup"] as? [String: Any])
         let toolsArr = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(toolsArr.first?["functionDeclarations"] as? [[String: Any]])
-        XCTAssertEqual(decls.count, 44)
+        XCTAssertEqual(decls.count, 45)
         let declNames = Set(decls.compactMap { $0["name"] as? String })
         for toolName in elevenTools {
             XCTAssertTrue(declNames.contains(toolName), "Live setup payload missing \(toolName)")
