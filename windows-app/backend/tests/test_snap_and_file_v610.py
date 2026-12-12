@@ -222,9 +222,9 @@ async def test_snap_and_file_end_to_end_workspace_and_offline_fallback(tmp_path:
 
 
 def test_snap_and_file_wiring_live_curation_and_v610_version(tmp_path: Path) -> None:
-    assert __version__ == "6.10.0"
-    assert APP_BUILD == 56
-    assert BUILD_NUMBER == 56
+    assert __version__ == "6.11.0"
+    assert APP_BUILD == 57
+    assert BUILD_NUMBER == 57
     assert MAX_LIVE_TOOLS == 57
     assert len(CURATED_LIVE_TOOL_NAMES) == 57
     assert "snap_and_file" in CURATED_LIVE_TOOL_NAMES

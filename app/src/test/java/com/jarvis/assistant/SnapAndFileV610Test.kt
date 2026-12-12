@@ -279,8 +279,8 @@ class SnapAndFileV610Test {
 
         // Version 6.10.0 / build 56
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("\"6.10.0\""))
-        assertTrue(gradleSrc.contains("?: 56"))
+        assertTrue(gradleSrc.contains("\"6.11.0\""))
+        assertTrue(gradleSrc.contains("?: 57"))
     }
 
     private fun buildMockHttpClient(handler: (okhttp3.Request) -> Pair<Int, String>): OkHttpClient =

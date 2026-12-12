@@ -693,7 +693,10 @@ class JarvisOrchestrator(
                 if (isRemoteDirective && step > 1) {
                     onRemoteStepProgress?.invoke(step, maxSteps, "thinking", "Thinking ($step/$maxSteps)")
                 }
-                val stepToolSpecs = if (step >= 2 && ToolDomain.SCREEN_PILOT !in toolRouting.activeDomains) {
+                val stepToolSpecs = if (step >= 2 &&
+                    ToolDomain.SCREEN_PILOT !in toolRouting.activeDomains &&
+                    shouldExpandScreenPilotForFollowUpStep(traces)
+                ) {
                     val pilotNames = ToolContextRouter.DOMAIN_TOOLS[ToolDomain.SCREEN_PILOT].orEmpty()
                     val existingNames = toolSpecs.mapTo(HashSet()) { it.name }
                     val extraPilot = allToolSpecs
@@ -1081,6 +1084,34 @@ class JarvisOrchestrator(
             "tap ", "click ", "drag ", "pinch ", "zoom ", "select ", "pick ",
             "galerie", "finde ", "suche ", "lektion", "mach die ", "tipp ", "klick "
         )
+
+        private val UI_FOLLOWUP_TRIGGER_TOOLS = setOf(
+            "open_app", "open_url", "send_whatsapp", "read_screen", "locate_and_tap",
+            "analyze_screen_vision", "tap_element", "type_text", "scroll_screen",
+            "drag_and_drop", "touch_gesture", "global_action"
+        )
+
+        private val UI_FOLLOWUP_ERROR_HINTS = listOf(
+            "tap ", "click ", "on screen", "open the app", "ui ", "button", "accessibility"
+        )
+
+        /**
+         * Determines whether Step 2+ of an agentic turn actually needs all 22 `SCREEN_PILOT` UI-pilot
+         * tools injected. Non-UI tool chains (Spotify, Google Workspace, Snap & File, Notes, Weather,
+         * Smart Home) stay lean (~15 KB instead of ~28 KB) on their final confirmation step!
+         */
+        fun shouldExpandScreenPilotForFollowUpStep(traces: List<ToolExecutionTrace>): Boolean {
+            if (traces.isEmpty()) return false
+            return traces.any { trace ->
+                if (trace.toolName in UI_FOLLOWUP_TRIGGER_TOOLS) return@any true
+                if (trace.output.contains("CURRENT SCREEN", ignoreCase = true)) return@any true
+                if (!trace.success) {
+                    val lowOut = trace.output.lowercase()
+                    if (UI_FOLLOWUP_ERROR_HINTS.any { lowOut.contains(it) }) return@any true
+                }
+                false
+            }
+        }
 
         /**
          * Determines whether a turn on `gemini-3.5-flash-lite` should upgrade to fast

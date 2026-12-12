@@ -167,7 +167,7 @@ class SnapAndFileTool(
                                 null to "Accessibility screen capture offline"
                             } else {
                                 prepareScreenForPilot()
-                                a11y.captureScreenJpeg(maxDimension = 1280, quality = 82)
+                                a11y.captureScreenJpeg(maxDimension = 1080, quality = 76)
                             }
                         }
                     }
@@ -177,7 +177,7 @@ class SnapAndFileTool(
                         if (cameraCaptureOverride != null) {
                             cameraCaptureOverride.invoke(cameraLens)
                         } else if (context != null) {
-                            CameraPeekHelper.captureCameraJpeg(context, lens = cameraLens, maxDimension = 1280)
+                            CameraPeekHelper.captureCameraJpeg(context, lens = cameraLens, maxDimension = 1080)
                         } else {
                             null to "Camera unavailable"
                         }

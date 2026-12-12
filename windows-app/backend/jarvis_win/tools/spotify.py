@@ -10,6 +10,8 @@ J.A.R.V.I.S. Windows v6.7.0 — Spotify Web API Integration (PKCE, Zero Client S
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
+import json
 import logging
 import os
 import re
@@ -595,26 +597,71 @@ class SpotifyClient:
     async def add_tracks_to_playlist(
         self, playlist_id: str, uris: list[str] | str
     ) -> dict[str, Any]:
-        """Adds tracks via 2026 POST /v1/playlists/{id}/items with 404/405 fallback to /tracks."""
+        """Adds tracks via 2026 POST /v1/playlists/{id}/items (chunked by 100) with 404/405 fallback to /tracks."""
         q_pid = urllib.parse.quote(str(playlist_id or "").strip(), safe="")
         raw_list = [uris] if isinstance(uris, str) else list(uris or [])
-        norm_uris = [u for u in (_normalize_spotify_track_uri(x) for x in raw_list) if u]
+        seen: set[str] = set()
+        norm_uris: list[str] = []
+        for x in raw_list:
+            u = _normalize_spotify_track_uri(x)
+            if u and u not in seen:
+                seen.add(u)
+                norm_uris.append(u)
         if not norm_uris:
             raise SpotifyError("No valid Spotify track URIs provided.")
-        try:
-            return await self.request(
-                "POST",
-                f"/playlists/{q_pid}/items",
-                json_body={"uris": norm_uris},
-            )
-        except SpotifyError as exc:
-            if exc.status_code not in (404, 405):
-                raise
-            return await self.request(
-                "POST",
-                f"/playlists/{q_pid}/tracks",
-                json_body={"uris": norm_uris},
-            )
+        last: dict[str, Any] = {}
+        for i in range(0, len(norm_uris), 100):
+            chunk = norm_uris[i : i + 100]
+            try:
+                last = await self.request(
+                    "POST",
+                    f"/playlists/{q_pid}/items",
+                    json_body={"uris": chunk},
+                )
+            except SpotifyError as exc:
+                if exc.status_code not in (404, 405):
+                    raise
+                last = await self.request(
+                    "POST",
+                    f"/playlists/{q_pid}/tracks",
+                    json_body={"uris": chunk},
+                )
+        return last
+
+    async def remove_tracks_from_playlist(
+        self, playlist_id: str, uris: list[str] | str
+    ) -> dict[str, Any]:
+        """Removes tracks via 2026 DELETE /v1/playlists/{id}/items (chunked by 100) with 400/404/405 fallback to /tracks."""
+        q_pid = urllib.parse.quote(str(playlist_id or "").strip(), safe="")
+        raw_list = [uris] if isinstance(uris, str) else list(uris or [])
+        seen: set[str] = set()
+        norm_uris: list[str] = []
+        for x in raw_list:
+            u = _normalize_spotify_track_uri(x)
+            if u and u not in seen:
+                seen.add(u)
+                norm_uris.append(u)
+        if not norm_uris:
+            raise SpotifyError("No valid Spotify track URIs provided to remove.")
+        last: dict[str, Any] = {}
+        for i in range(0, len(norm_uris), 100):
+            chunk = norm_uris[i : i + 100]
+            uri_objs = [{"uri": u} for u in chunk]
+            try:
+                last = await self.request(
+                    "DELETE",
+                    f"/playlists/{q_pid}/items",
+                    json_body={"items": uri_objs},
+                )
+            except SpotifyError as exc:
+                if exc.status_code not in (400, 404, 405):
+                    raise
+                last = await self.request(
+                    "DELETE",
+                    f"/playlists/{q_pid}/tracks",
+                    json_body={"tracks": uri_objs},
+                )
+        return last
 
     async def save_tracks(self, track_ids_or_uris: list[str] | str) -> dict[str, Any]:
         """Saves tracks via 2026 PUT /v1/me/library?uris=spotify:track:... with 400/404/405 fallback to PUT /v1/me/tracks."""
@@ -1177,27 +1224,373 @@ class SpotifyControlTool(JarvisTool):
             return ToolResult.fail(f"Spotify playback error: {exc}")
 
 
+# =============================================================================
+# AI PLAYLIST PLANNER & PARALLEL TRACK RESOLVER HELPERS (v6.11.0)
+# =============================================================================
+
+DEFAULT_PLAYLIST_TRACK_COUNT = 15
+MIN_PLAYLIST_TRACK_COUNT = 5
+MAX_PLAYLIST_TRACK_COUNT = 40
+MAX_PARALLEL_SEARCH_CONCURRENCY = 5
+
+_UNWANTED_COVER_MARKERS: tuple[str, ...] = (
+    "karaoke", "tribute", "instrumental", "lullaby", "ringtone", "8-bit",
+    "8 bit", "chipmunk", "sped up", "slowed", "reverb", "cover version",
+    "originally performed by", "made famous by", "piano version", "music box",
+)
+
+PLAYLIST_PLANNER_SYSTEM_PROMPT = (
+    "You are J.A.R.V.I.S., an expert music curator and DJ designing cohesive, real Spotify playlists. "
+    "Recommend ONLY real, widely available songs on Spotify with exact official track titles and primary artist names. "
+    "Never invent fake tracks, never repeat songs, respect pacing/energy arc, and return ONLY valid raw JSON with zero markdown."
+)
+
+
+@dataclass
+class PlannedPlaylistTrack:
+    title: str
+    artist: str = ""
+    reason: str = ""
+    uri: str = ""
+
+
+@dataclass
+class PlaylistPlan:
+    title: str
+    description: str = ""
+    vibe_summary: str = ""
+    energy_arc: str = ""
+    tracks: list[PlannedPlaylistTrack] = field(default_factory=list)
+
+
+@dataclass
+class ResolvedPlaylistTrack:
+    uri: str
+    name: str
+    artists: str
+    requested_title: str = ""
+    requested_artist: str = ""
+    reason: str = ""
+
+
+def _normalize_match_text(s: str) -> str:
+    low = str(s or "").lower()
+    low = re.sub(r"\([^)]*(remaster|feat|ft\.|deluxe|radio edit|version|mono|stereo)[^)]*\)", " ", low)
+    low = re.sub(r"[^\w\s]+", " ", low)
+    return re.sub(r"\s+", " ", low).strip()
+
+
+def _strip_json_fences(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s.startswith("```"):
+        nl = s.find("\n")
+        if nl >= 0:
+            s = s[nl + 1 :]
+        end = s.rfind("```")
+        if end >= 0:
+            s = s[:end]
+        s = s.strip()
+    if not s.startswith(("{", "[")):
+        fo, lo = s.find("{"), s.rfind("}")
+        fa, la = s.find("["), s.rfind("]")
+        if fo >= 0 and lo > fo and (fa < 0 or fo < fa):
+            s = s[fo : lo + 1]
+        elif fa >= 0 and la > fa:
+            s = s[fa : la + 1]
+    return s.strip()
+
+
+def _parse_track_line(raw: str) -> PlannedPlaylistTrack | None:
+    clean = re.sub(r"^\d+[.)]\s*", "", str(raw or "").strip().lstrip("-•").strip()).strip()
+    if not clean:
+        return None
+    if clean.startswith("spotify:track:"):
+        return PlannedPlaylistTrack(title="", artist="", uri=clean)
+    dash = re.split(r"\s+[—–-]\s+", clean, maxsplit=1)
+    if len(dash) == 2:
+        return PlannedPlaylistTrack(title=dash[1].strip(), artist=dash[0].strip())
+    m_by = re.search(r"\s+by\s+", clean, flags=re.IGNORECASE)
+    if m_by:
+        t = clean[: m_by.start()].strip()
+        a = clean[m_by.end() :].strip()
+        if t:
+            return PlannedPlaylistTrack(title=t, artist=a)
+    return PlannedPlaylistTrack(title=clean, artist="")
+
+
+def build_taste_context_summary(
+    top_tracks: dict[str, Any] | None,
+    top_artists: dict[str, Any] | None,
+    recently_played: dict[str, Any] | None,
+) -> str:
+    artists: list[str] = []
+    for a in ((top_artists or {}).get("items") or [])[:10]:
+        if isinstance(a, dict) and str(a.get("name") or "").strip():
+            artists.append(str(a["name"]).strip())
+    tracks: list[str] = []
+    for t in ((top_tracks or {}).get("items") or [])[:12]:
+        if isinstance(t, dict) and str(t.get("name") or "").strip():
+            arts = ", ".join(str(x.get("name") or "") for x in (t.get("artists") or []) if isinstance(x, dict) and x.get("name"))
+            tracks.append(f"{t['name']} — {arts}" if arts else str(t["name"]))
+    recent: list[str] = []
+    for row in ((recently_played or {}).get("items") or [])[:8]:
+        t = row.get("track") if isinstance(row, dict) else None
+        if isinstance(t, dict) and str(t.get("name") or "").strip():
+            arts = ", ".join(str(x.get("name") or "") for x in (t.get("artists") or []) if isinstance(x, dict) and x.get("name"))
+            recent.append(f"{t['name']} — {arts}" if arts else str(t["name"]))
+    lines: list[str] = []
+    if artists:
+        lines.append("User's favorite Spotify artists: " + ", ".join(dict.fromkeys(artists)))
+    if tracks:
+        lines.append("User's top Spotify tracks: " + "; ".join(dict.fromkeys(tracks)))
+    if recent:
+        lines.append("Recently played: " + "; ".join(dict.fromkeys(recent)))
+    return "\n".join(lines).strip()
+
+
+def build_playlist_planner_prompt(
+    brief: str,
+    *,
+    requested_name: str = "",
+    track_count: int = DEFAULT_PLAYLIST_TRACK_COUNT,
+    energy_arc: str = "",
+    taste_summary: str = "",
+) -> str:
+    lines = [f"Design a cohesive Spotify playlist for this request: {brief}"]
+    if requested_name:
+        lines.append(f"Requested playlist title: {requested_name}")
+    lines.append(f"Target track count: {track_count} songs.")
+    if energy_arc:
+        lines.append(f"Energy / pacing arc: {energy_arc}.")
+    if taste_summary:
+        lines.extend(
+            [
+                "",
+                "USER SPOTIFY TASTE PROFILE (blend subtly where it fits the brief; always prioritize the user's explicit genre/era/mood request):",
+                taste_summary,
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "Return ONLY a single raw JSON object with this exact shape:",
+            json.dumps(
+                {
+                    "title": "Short evocative playlist title",
+                    "description": "Crisp 1-sentence Spotify description (max 160 chars)",
+                    "vibe_summary": "Concise pacing/mood arc note (1 sentence)",
+                    "energy_arc": "steady|build_up|cooldown|wave",
+                    "tracks": [{"title": "Exact Song Title", "artist": "Primary Artist", "reason": "3-8 word fit note"}],
+                },
+                indent=2,
+            ),
+            "Rules:",
+            f"- Return exactly {track_count} distinct real tracks widely available on Spotify.",
+            "- Limit any single artist to at most 2 tracks unless the user requested a single-artist playlist.",
+            "- Sequence the tracks thoughtfully from opener to closer.",
+        ]
+    )
+    return "\n".join(lines).strip()
+
+
+def parse_playlist_plan_json(raw: str, fallback_name: str = "") -> PlaylistPlan | None:
+    cleaned = _strip_json_fences(raw)
+    if not cleaned:
+        return None
+    try:
+        obj = json.loads(cleaned)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    title = str(obj.get("title") or obj.get("name") or fallback_name or "J.A.R.V.I.S. Curated Mix").strip()
+    description = str(obj.get("description") or "").strip()[:280]
+    vibe_summary = str(obj.get("vibe_summary") or "").strip()
+    energy_arc = str(obj.get("energy_arc") or "").strip()
+    raw_tracks = obj.get("tracks") or obj.get("songs") or []
+    if not isinstance(raw_tracks, list):
+        return None
+    seen: set[str] = set()
+    tracks: list[PlannedPlaylistTrack] = []
+    for entry in raw_tracks:
+        parsed: PlannedPlaylistTrack | None = None
+        if isinstance(entry, dict):
+            t = str(entry.get("title") or entry.get("name") or "").strip()
+            a = str(entry.get("artist") or entry.get("artists") or "").strip()
+            r = str(entry.get("reason") or "").strip()
+            u = str(entry.get("uri") or "").strip()
+            if t or u:
+                parsed = PlannedPlaylistTrack(title=t, artist=a, reason=r, uri=u)
+        elif isinstance(entry, str):
+            parsed = _parse_track_line(entry)
+        if parsed is None:
+            continue
+        key = f"{_normalize_match_text(parsed.title)}|{_normalize_match_text(parsed.artist)}"
+        if key != "|" and key not in seen:
+            seen.add(key)
+            tracks.append(parsed)
+    if not tracks:
+        return None
+    return PlaylistPlan(
+        title=title,
+        description=description,
+        vibe_summary=vibe_summary,
+        energy_arc=energy_arc,
+        tracks=tracks,
+    )
+
+
+def parse_tracks_input(
+    tracks_json: str = "",
+    track_uris: str = "",
+    single_uri: str = "",
+    single_query: str = "",
+) -> list[PlannedPlaylistTrack]:
+    out: list[PlannedPlaylistTrack] = []
+    cleaned = _strip_json_fences(tracks_json)
+    if cleaned:
+        parsed_json: Any = None
+        try:
+            parsed_json = json.loads(cleaned)
+        except Exception:
+            parsed_json = None
+        if isinstance(parsed_json, dict):
+            parsed_json = parsed_json.get("tracks") or parsed_json.get("songs") or parsed_json.get("uris")
+        if isinstance(parsed_json, list):
+            for entry in parsed_json:
+                if isinstance(entry, dict):
+                    t = str(entry.get("title") or entry.get("name") or "").strip()
+                    a = str(entry.get("artist") or entry.get("artists") or "").strip()
+                    r = str(entry.get("reason") or "").strip()
+                    u = str(entry.get("uri") or "").strip()
+                    if t or u:
+                        out.append(PlannedPlaylistTrack(title=t, artist=a, reason=r, uri=u))
+                elif isinstance(entry, str):
+                    p = _parse_track_line(entry)
+                    if p:
+                        out.append(p)
+        else:
+            for line in re.split(r"[\n;]+", cleaned):
+                p = _parse_track_line(line)
+                if p:
+                    out.append(p)
+    if track_uris and str(track_uris).strip():
+        for tok in re.split(r"[,;\n\s]+", str(track_uris).strip()):
+            c = tok.strip()
+            if c:
+                out.append(PlannedPlaylistTrack(title="", artist="", uri=_normalize_spotify_track_uri(c)))
+    if not out:
+        su = str(single_uri or "").strip()
+        if su:
+            out.append(PlannedPlaylistTrack(title="", artist="", uri=_normalize_spotify_track_uri(su)))
+        elif str(single_query or "").strip():
+            p = _parse_track_line(str(single_query))
+            if p:
+                out.append(p)
+    return out
+
+
+def score_track_candidate(item: dict[str, Any], expected_title: str, expected_artist: str) -> int:
+    item_name = str(item.get("name") or "").strip()
+    artist_list = [str(a.get("name") or "").strip() for a in (item.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+    norm_name = _normalize_match_text(item_name)
+    norm_artists = _normalize_match_text(", ".join(artist_list))
+    norm_exp_title = _normalize_match_text(expected_title)
+    norm_exp_artist = _normalize_match_text(expected_artist)
+
+    score = 0
+    if norm_exp_title:
+        if norm_name == norm_exp_title:
+            score += 55
+        elif norm_name.startswith(norm_exp_title) or norm_exp_title.startswith(norm_name):
+            score += 35
+        elif norm_exp_title in norm_name or norm_name in norm_exp_title:
+            score += 24
+        else:
+            exp_w = {w for w in norm_exp_title.split() if len(w) >= 2}
+            item_w = {w for w in norm_name.split() if len(w) >= 2}
+            if exp_w:
+                score += int((len(exp_w & item_w) * 24) / len(exp_w))
+
+    if norm_exp_artist:
+        norm_artist_names = [_normalize_match_text(a) for a in artist_list if a]
+        if any(a == norm_exp_artist for a in norm_artist_names):
+            score += 50
+        elif any(norm_exp_artist in a or a in norm_exp_artist for a in norm_artist_names) or norm_exp_artist in norm_artists:
+            score += 35
+        else:
+            exp_w = {w for w in norm_exp_artist.split() if len(w) >= 2}
+            item_w = {w for w in norm_artists.split() if len(w) >= 2}
+            overlap = len(exp_w & item_w)
+            score += int((overlap * 22) / len(exp_w)) if overlap and exp_w else -20
+
+    combined_exp = f"{norm_exp_title} {norm_exp_artist}"
+    combined_item = f"{norm_name} {norm_artists}"
+    for marker in _UNWANTED_COVER_MARKERS:
+        if marker in combined_item and marker not in combined_exp:
+            score -= 45
+            break
+
+    pop = max(0, min(100, int(item.get("popularity") or 0)))
+    score += pop // 10
+    return score
+
+
+def select_best_planned_track_candidate(
+    items: list[dict[str, Any]], expected_title: str, expected_artist: str
+) -> dict[str, Any] | None:
+    best: dict[str, Any] | None = None
+    best_score = -10_000
+    for item in items:
+        if not isinstance(item, dict) or not str(item.get("uri") or "").strip():
+            continue
+        sc = score_track_candidate(item, expected_title, expected_artist)
+        if sc > best_score:
+            best_score = sc
+            best = item
+    return best
+
+
+def deduplicate_resolved_tracks(tracks: list[ResolvedPlaylistTrack]) -> list[ResolvedPlaylistTrack]:
+    seen_uris: set[str] = set()
+    seen_keys: set[str] = set()
+    out: list[ResolvedPlaylistTrack] = []
+    for t in tracks:
+        if not t.uri or t.uri in seen_uris:
+            continue
+        seen_uris.add(t.uri)
+        primary_artist = t.artists.split(",")[0].strip() if t.artists else ""
+        key = f"{_normalize_match_text(t.name)}|{_normalize_match_text(primary_artist)}"
+        if key != "|" and key in seen_keys:
+            continue
+        seen_keys.add(key)
+        out.append(t)
+    return out
+
+
 class SpotifyLibraryTool(JarvisTool):
     spec = ToolSpec(
         name="spotify_library",
         description=(
-            "Search Spotify catalog and manage playlists & library (works on both Free and Premium accounts): "
-            "search, playlists, playlist_tracks, create_playlist, add_to_playlist, like_current, save_track, "
-            "liked_songs, recently_played, top_tracks, or top_artists."
+            "Search Spotify, plan & create AI-curated playlists from a brief + taste profile, "
+            "batch add/remove tracks, like songs, and browse playlists/liked/recent/top music."
         ),
         risk_level=RiskLevel.SAFE,
         params=[
             ToolParam(
                 "action",
                 "string",
-                "Spotify library/search action.",
+                "Spotify library or playlist-planner action.",
                 required=True,
                 enum=[
+                    "plan_playlist",
+                    "create_curated_playlist",
                     "search",
                     "playlists",
                     "playlist_tracks",
                     "create_playlist",
                     "add_to_playlist",
+                    "remove_from_playlist",
                     "like_current",
                     "save_track",
                     "liked_songs",
@@ -1206,20 +1599,320 @@ class SpotifyLibraryTool(JarvisTool):
                     "top_artists",
                 ],
             ),
-            ToolParam("query", "string", "Search query (or track lookup for save_track/add_to_playlist)."),
+            ToolParam("prompt", "string", "Playlist brief: mood, genres, eras, activity, or seed artists (for plan_playlist / create_curated_playlist)."),
+            ToolParam("query", "string", "Search query, playlist brief fallback, or track lookup."),
             ToolParam("search_type", "string", "Comma-separated types for search: track, artist, album, playlist (default track)."),
-            ToolParam("playlist_id", "string", "Playlist ID or playlist name for playlist_tracks / add_to_playlist."),
-            ToolParam("name", "string", "Playlist name (for create_playlist, or to resolve playlist by name for playlist_tracks / add_to_playlist)."),
-            ToolParam("description", "string", "Optional playlist description for create_playlist."),
+            ToolParam("playlist_id", "string", "Playlist ID or name for playlist_tracks / add_to_playlist / remove_from_playlist."),
+            ToolParam("name", "string", "Playlist title for plan/create, or natural title lookup for playlist_tracks/add/remove."),
+            ToolParam("description", "string", "Optional playlist description."),
+            ToolParam("tracks_json", "string", "Optional JSON array of tracks ({title, artist} or 'Artist - Track' or Spotify URIs) for batch create/add/remove."),
+            ToolParam("track_uris", "string", "Optional comma-separated Spotify track URIs for batch add/remove."),
+            ToolParam("track_uri", "string", "Single track URI or ID for save_track / add_to_playlist / remove_from_playlist."),
+            ToolParam("track_count", "integer", "Target song count for plan_playlist / create_curated_playlist (5-40, default 15)."),
+            ToolParam("use_taste_profile", "boolean", "Personalize planned playlists with Spotify top tracks/artists & recent plays (default true)."),
+            ToolParam("energy_arc", "string", "Optional pacing arc for planned playlists.", enum=["steady", "build_up", "cooldown", "wave"]),
+            ToolParam("auto_play", "boolean", "Immediately start playing the created playlist (default false)."),
             ToolParam("public", "boolean", "Whether a newly created playlist is public (default false)."),
-            ToolParam("track_uri", "string", "Track URI or track ID for save_track / add_to_playlist."),
+            ToolParam("device", "string", "Optional Spotify Connect device name when auto_play=true."),
             ToolParam("time_range", "string", "Time range for top_tracks/top_artists: short_term, medium_term, long_term."),
             ToolParam("limit", "integer", "Max items to return (default 10, max 50)."),
         ],
     )
 
-    def __init__(self, client: SpotifyClient) -> None:
+    def __init__(
+        self,
+        client: SpotifyClient,
+        *,
+        open_url_fn: Callable[[str], bool] | None = None,
+        planner_fn: Callable[[str, str], Awaitable[str]] | None = None,
+        play_playlist_fn: Callable[[str, str, ToolContext], Awaitable[ToolResult]] | None = None,
+    ) -> None:
         self._client = client
+        self._open_url = open_url_fn
+        self._planner_fn = planner_fn
+        self._play_playlist_fn = play_playlist_fn
+
+    async def _fetch_taste_context(self) -> str:
+        async def _safe_get(path: str, params: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                return await self._client.request("GET", path, params=params)
+            except Exception:
+                return None
+
+        top_tracks, top_artists, recent = await asyncio.gather(
+            _safe_get("/me/top/tracks", {"time_range": "medium_term", "limit": 15}),
+            _safe_get("/me/top/artists", {"time_range": "medium_term", "limit": 12}),
+            _safe_get("/me/player/recently-played", {"limit": 12}),
+        )
+        return build_taste_context_summary(top_tracks, top_artists, recent)
+
+    async def _generate_plan(
+        self,
+        ctx: ToolContext,
+        *,
+        brief: str,
+        requested_name: str,
+        track_count: int,
+        use_taste_profile: bool,
+        energy_arc: str,
+    ) -> tuple[PlaylistPlan | None, bool, str]:
+        taste_block = await self._fetch_taste_context() if use_taste_profile else ""
+        taste_used = bool(taste_block)
+        prompt = build_playlist_planner_prompt(
+            brief,
+            requested_name=requested_name,
+            track_count=track_count,
+            energy_arc=energy_arc,
+            taste_summary=taste_block,
+        )
+        try:
+            if self._planner_fn is not None:
+                raw_json = await self._planner_fn(prompt, PLAYLIST_PLANNER_SYSTEM_PROMPT)
+            else:
+                gemini = ctx.gemini_factory()
+                if gemini is None:
+                    return None, taste_used, "Gemini API key is required to plan AI playlists."
+                raw_json = await gemini.analyze_images(
+                    [],
+                    prompt,
+                    system_instruction=PLAYLIST_PLANNER_SYSTEM_PROMPT,
+                    max_output_tokens=2048,
+                    response_mime_type="application/json",
+                )
+        except Exception as exc:
+            return None, taste_used, f"Playlist planning failed: {exc}"
+
+        plan = parse_playlist_plan_json(raw_json, fallback_name=requested_name or brief[:48])
+        if plan is None or not plan.tracks:
+            return None, taste_used, "Playlist planner returned an unreadable response."
+        plan.tracks = plan.tracks[:track_count]
+        return plan, taste_used, ""
+
+    async def _resolve_single_track(self, cand: PlannedPlaylistTrack) -> ResolvedPlaylistTrack | None:
+        title = cand.title.strip()
+        artist = cand.artist.strip()
+        if not title and not artist:
+            return None
+        primary_q = " ".join(x for x in (title, artist) if x)
+        best: dict[str, Any] | None = None
+        try:
+            data = await self._client.request("GET", "/search", params={"q": primary_q, "type": "track", "limit": 5})
+            items = [it for it in ((data.get("tracks") or {}).get("items") or []) if isinstance(it, dict)]
+            best = select_best_planned_track_candidate(items, title, artist)
+        except Exception:
+            best = None
+        if best is None and title and artist:
+            try:
+                data = await self._client.request("GET", "/search", params={"q": title, "type": "track", "limit": 5})
+                items = [it for it in ((data.get("tracks") or {}).get("items") or []) if isinstance(it, dict)]
+                best = select_best_planned_track_candidate(items, title, artist)
+            except Exception:
+                best = None
+        if best is None:
+            return None
+        uri = str(best.get("uri") or "").strip()
+        if not uri:
+            return None
+        artists_str = ", ".join(
+            str(a.get("name") or "") for a in (best.get("artists") or []) if isinstance(a, dict) and a.get("name")
+        )
+        return ResolvedPlaylistTrack(
+            uri=uri,
+            name=str(best.get("name") or title).strip(),
+            artists=artists_str or artist or "Unknown Artist",
+            requested_title=title,
+            requested_artist=artist,
+            reason=cand.reason,
+        )
+
+    async def _resolve_tracks_parallel(
+        self, candidates: list[PlannedPlaylistTrack], concurrency: int = MAX_PARALLEL_SEARCH_CONCURRENCY
+    ) -> tuple[list[ResolvedPlaylistTrack], list[PlannedPlaylistTrack]]:
+        sem = asyncio.Semaphore(max(1, min(8, concurrency)))
+
+        async def _worker(idx: int, cand: PlannedPlaylistTrack) -> tuple[int, ResolvedPlaylistTrack | None]:
+            if cand.uri and cand.uri.strip():
+                return idx, ResolvedPlaylistTrack(
+                    uri=_normalize_spotify_track_uri(cand.uri),
+                    name=cand.title,
+                    artists=cand.artist,
+                    requested_title=cand.title,
+                    requested_artist=cand.artist,
+                    reason=cand.reason,
+                )
+            async with sem:
+                return idx, await self._resolve_single_track(cand)
+
+        results = await asyncio.gather(*(_worker(i, c) for i, c in enumerate(candidates)))
+        results.sort(key=lambda pair: pair[0])
+        resolved: list[ResolvedPlaylistTrack] = []
+        missed: list[PlannedPlaylistTrack] = []
+        for idx, res in results:
+            if res is not None:
+                resolved.append(res)
+            else:
+                missed.append(candidates[idx])
+        return deduplicate_resolved_tracks(resolved), missed
+
+    async def _execute_plan_playlist(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        t0 = time.monotonic()
+        brief = str(args.get("prompt") or args.get("query") or args.get("name") or "").strip()
+        if not brief:
+            return ToolResult.fail("Provide a 'prompt' (mood, genre, activity, or seed artists) to plan a playlist.")
+        req_name = str(args.get("name") or "").strip()
+        count = max(MIN_PLAYLIST_TRACK_COUNT, min(MAX_PLAYLIST_TRACK_COUNT, int(args.get("track_count") or DEFAULT_PLAYLIST_TRACK_COUNT)))
+        use_taste = bool(args.get("use_taste_profile", True))
+        energy_arc = str(args.get("energy_arc") or "").strip().lower()
+
+        plan, taste_used, err = await self._generate_plan(
+            ctx,
+            brief=brief,
+            requested_name=req_name,
+            track_count=count,
+            use_taste_profile=use_taste,
+            energy_arc=energy_arc,
+        )
+        if plan is None or not plan.tracks:
+            return ToolResult.fail(err or f"Could not plan a playlist for '{brief}'.")
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        compact_tracks = [{"title": t.title, "artist": t.artist} for t in plan.tracks]
+        compact_tracks_json = json.dumps(compact_tracks, ensure_ascii=False)
+        lines = [f"Planned Spotify playlist: '{plan.title}' ({len(plan.tracks)} tracks)"]
+        if plan.description:
+            lines.append(f"Description: {plan.description}")
+        if plan.vibe_summary:
+            lines.append(f"Vibe / Arc: {plan.vibe_summary}")
+        if taste_used:
+            lines.append("Personalized with your Spotify listening profile.")
+        lines.append("")
+        for idx, t in enumerate(plan.tracks, start=1):
+            artist_part = f" — {t.artist}" if t.artist else ""
+            reason_part = f" ({t.reason})" if t.reason else ""
+            lines.append(f"{idx}. {t.title}{artist_part}{reason_part}")
+        lines.append("")
+        lines.append(f"READY_TO_CREATE_TRACKS_JSON: {compact_tracks_json}")
+        lines.append("Ask the user for tweaks, or call spotify_library(action='create_curated_playlist', name=..., description=..., tracks_json=...) to create it on Spotify.")
+
+        return ToolResult.ok(
+            "\n".join(lines),
+            data={
+                "title": plan.title,
+                "description": plan.description,
+                "vibe_summary": plan.vibe_summary,
+                "energy_arc": plan.energy_arc,
+                "taste_profile_used": taste_used,
+                "track_count": len(plan.tracks),
+                "tracks": [{"title": t.title, "artist": t.artist, "reason": t.reason} for t in plan.tracks],
+                "tracks_json": compact_tracks_json,
+                "elapsed_ms": elapsed_ms,
+            },
+        )
+
+    async def _execute_create_curated_playlist(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        t0 = time.monotonic()
+        explicit = parse_tracks_input(
+            tracks_json=str(args.get("tracks_json") or ""),
+            track_uris=str(args.get("track_uris") or ""),
+            single_uri=str(args.get("track_uri") or ""),
+        )
+        brief = str(args.get("prompt") or args.get("query") or "").strip()
+        req_name = str(args.get("name") or "").strip()
+        req_desc = str(args.get("description") or "").strip()
+        count = max(MIN_PLAYLIST_TRACK_COUNT, min(MAX_PLAYLIST_TRACK_COUNT, int(args.get("track_count") or DEFAULT_PLAYLIST_TRACK_COUNT)))
+        use_taste = bool(args.get("use_taste_profile", True))
+        energy_arc = str(args.get("energy_arc") or "").strip().lower()
+        is_public = bool(args.get("public", args.get("is_public", False)))
+        auto_play = bool(args.get("auto_play", False))
+        device_hint = str(args.get("device") or "").strip()
+
+        plan_ms = 0
+        taste_used = False
+        if explicit:
+            candidates = explicit[:MAX_PLAYLIST_TRACK_COUNT]
+            final_title = req_name or (brief[:60] if brief else "J.A.R.V.I.S. Curated Mix")
+            final_desc = req_desc or (f"Curated by J.A.R.V.I.S. — {brief}"[:280] if brief else "Curated by J.A.R.V.I.S.")
+        else:
+            plan_brief = brief or req_name
+            if not plan_brief:
+                return ToolResult.fail("Provide either 'prompt' (mood/theme brief) or 'tracks_json' to create a curated playlist.")
+            tp = time.monotonic()
+            plan, taste_used, err = await self._generate_plan(
+                ctx,
+                brief=plan_brief,
+                requested_name=req_name,
+                track_count=count,
+                use_taste_profile=use_taste,
+                energy_arc=energy_arc,
+            )
+            plan_ms = int((time.monotonic() - tp) * 1000)
+            if plan is None or not plan.tracks:
+                return ToolResult.fail(err or f"Could not design tracks for '{plan_brief}'.")
+            candidates = plan.tracks
+            final_title = req_name or plan.title or "J.A.R.V.I.S. Curated Mix"
+            final_desc = req_desc or plan.description or "Curated by J.A.R.V.I.S."
+
+        tr = time.monotonic()
+        resolved, missed = await self._resolve_tracks_parallel(candidates)
+        resolve_ms = int((time.monotonic() - tr) * 1000)
+        if not resolved:
+            return ToolResult.fail(f"Could not resolve any planned tracks on Spotify for '{final_title}'.")
+
+        tc = time.monotonic()
+        created = await self._client.create_playlist(final_title, description=final_desc, public=is_public)
+        pid = str(created.get("id") or "").strip()
+        puri = str(created.get("uri") or "").strip() or (f"spotify:playlist:{pid}" if pid else "")
+        purl = str((created.get("external_urls") or {}).get("spotify") or "") or (spotify_uri_to_web_url(puri) if puri else "")
+        await self._client.add_tracks_to_playlist(pid, [t.uri for t in resolved])
+        create_ms = int((time.monotonic() - tc) * 1000)
+
+        auto_played = False
+        auto_play_note = ""
+        if auto_play and puri:
+            if self._play_playlist_fn is not None:
+                play_res = await self._play_playlist_fn(puri, device_hint, ctx)
+            else:
+                ctrl = SpotifyControlTool(self._client, open_url_fn=self._open_url)
+                play_args: dict[str, Any] = {"action": "play", "uri": puri}
+                if device_hint:
+                    play_args["device"] = device_hint
+                play_res = await ctrl.execute(play_args, ctx)
+            auto_played = bool(play_res.success)
+            auto_play_note = play_res.output if play_res.success else f"Playback note: {play_res.output}"
+
+        total_ms = int((time.monotonic() - t0) * 1000)
+        lines = [f"Created Spotify playlist '{final_title}' with {len(resolved)} tracks (id={pid}, uri={puri})."]
+        if purl:
+            lines.append(f"URL: {purl}")
+        if missed:
+            lines.append(f"Skipped {len(missed)} unmatched suggestion(s).")
+        for idx, t in enumerate(resolved[:8], start=1):
+            lines.append(f"{idx}. {t.name} — {t.artists}")
+        if len(resolved) > 8:
+            lines.append(f"...and {len(resolved) - 8} more track(s).")
+        if auto_play_note:
+            lines.append(auto_play_note)
+
+        return ToolResult.ok(
+            "\n".join(lines),
+            data={
+                "playlist_id": pid,
+                "playlist_uri": puri,
+                "playlist_url": purl,
+                "title": final_title,
+                "description": final_desc,
+                "track_count": len(resolved),
+                "requested_count": len(candidates),
+                "missed_count": len(missed),
+                "taste_profile_used": taste_used,
+                "auto_played": auto_played,
+                "tracks": [{"uri": t.uri, "name": t.name, "artists": t.artists} for t in resolved],
+                "plan_ms": plan_ms,
+                "resolve_ms": resolve_ms,
+                "create_ms": create_ms,
+                "total_ms": total_ms,
+            },
+        )
 
     async def _resolve_playlist_id(self, hint: str) -> tuple[str, str]:
         clean = str(hint or "").strip()
@@ -1253,6 +1946,12 @@ class SpotifyLibraryTool(JarvisTool):
         act = str(args.get("action") or "").strip().lower()
         lim = max(1, min(50, int(args.get("limit") or 10)))
         try:
+            if act == "plan_playlist":
+                return await self._execute_plan_playlist(args, ctx)
+
+            if act == "create_curated_playlist":
+                return await self._execute_create_curated_playlist(args, ctx)
+
             if act == "search":
                 q = str(args.get("query") or "").strip()
                 if not q:
@@ -1320,29 +2019,83 @@ class SpotifyLibraryTool(JarvisTool):
                 if not pid_hint:
                     return ToolResult.fail("Missing playlist_id or playlist name for add_to_playlist.")
                 pid, pname = await self._resolve_playlist_id(pid_hint)
-                track_uri = str(args.get("track_uri") or "").strip()
-                query = str(args.get("query") or "").strip()
-                label = track_uri
-                if not track_uri and query:
-                    found = await self._client.search_first_item(query, "track")
-                    if found is None:
-                        return ToolResult.fail(f"No Spotify track found matching '{query}'.")
-                    track_uri = found["uri"]
-                    label = found["title"]
-                if not track_uri:
+                candidates = parse_tracks_input(
+                    tracks_json=str(args.get("tracks_json") or ""),
+                    track_uris=str(args.get("track_uris") or ""),
+                    single_uri=str(args.get("track_uri") or ""),
+                    single_query=str(args.get("query") or ""),
+                )
+                if not candidates:
                     cur = await self._client.request("GET", "/me/player/currently-playing")
                     item = cur.get("item") if isinstance(cur, dict) else None
                     if isinstance(item, dict) and item.get("uri"):
-                        track_uri = str(item["uri"])
-                        label = str(item.get("name") or track_uri)
-                if not track_uri:
-                    return ToolResult.fail("Provide track_uri or query (or have a track playing) to add to a playlist.")
-                track_uri = _normalize_spotify_track_uri(track_uri)
-                await self._client.add_tracks_to_playlist(pid, [track_uri])
+                        candidates = [PlannedPlaylistTrack(title=str(item.get("name") or ""), artist="", uri=str(item["uri"]))]
+                if not candidates:
+                    return ToolResult.fail("Provide track_uri, track_uris, tracks_json, or query (or have a track playing) to add to a playlist.")
+                resolved, missed = await self._resolve_tracks_parallel(candidates)
+                if not resolved:
+                    return ToolResult.fail("No Spotify tracks matched your request to add.")
+                uris = [t.uri for t in resolved]
+                await self._client.add_tracks_to_playlist(pid, uris)
+                if len(resolved) == 1:
+                    t0_item = resolved[0]
+                    label = f"'{t0_item.name}' by {t0_item.artists}" if t0_item.name else t0_item.uri
+                    msg = f"Added {label} to Spotify playlist '{pname}'."
+                else:
+                    missed_note = f" ({len(missed)} unmatched)" if missed else ""
+                    msg = f"Added {len(resolved)} tracks to Spotify playlist '{pname}'{missed_note}."
                 return ToolResult.ok(
-                    f"Added {label} to Spotify playlist '{pname}'.",
-                    data={"playlist_id": pid, "uri": track_uri},
+                    msg,
+                    data={"playlist_id": pid, "uri": uris[0], "uris": uris, "added_count": len(resolved)},
                 )
+
+            if act == "remove_from_playlist":
+                pid_hint = str(args.get("playlist_id") or args.get("name") or "").strip()
+                if not pid_hint:
+                    return ToolResult.fail("Missing playlist_id or playlist name for remove_from_playlist.")
+                pid, pname = await self._resolve_playlist_id(pid_hint)
+                candidates = parse_tracks_input(
+                    tracks_json=str(args.get("tracks_json") or ""),
+                    track_uris=str(args.get("track_uris") or ""),
+                    single_uri=str(args.get("track_uri") or ""),
+                    single_query=str(args.get("query") or ""),
+                )
+                if not candidates:
+                    return ToolResult.fail("Provide track_uri, track_uris, tracks_json, or query to remove from playlist.")
+                try:
+                    existing_tracks = await self._client.get_playlist_tracks(pid, limit=50)
+                except Exception:
+                    existing_tracks = []
+                uris_to_remove: list[str] = []
+                seen_rm: set[str] = set()
+                unresolved: list[PlannedPlaylistTrack] = []
+                for cand in candidates:
+                    if cand.uri and cand.uri.strip():
+                        u = _normalize_spotify_track_uri(cand.uri)
+                        if u and u not in seen_rm:
+                            seen_rm.add(u)
+                            uris_to_remove.append(u)
+                        continue
+                    best_existing = select_best_planned_track_candidate(existing_tracks, cand.title, cand.artist)
+                    if best_existing and score_track_candidate(best_existing, cand.title, cand.artist) > 25:
+                        u = str(best_existing.get("uri") or "").strip()
+                        if u and u not in seen_rm:
+                            seen_rm.add(u)
+                            uris_to_remove.append(u)
+                    else:
+                        unresolved.append(cand)
+                if unresolved:
+                    resolved_u, _ = await self._resolve_tracks_parallel(unresolved)
+                    for r in resolved_u:
+                        if r.uri not in seen_rm:
+                            seen_rm.add(r.uri)
+                            uris_to_remove.append(r.uri)
+                if not uris_to_remove:
+                    return ToolResult.fail(f"Could not match requested track(s) in playlist '{pname}'.")
+                await self._client.remove_tracks_from_playlist(pid, uris_to_remove)
+                cnt = len(uris_to_remove)
+                msg = f"Removed 1 track from Spotify playlist '{pname}'." if cnt == 1 else f"Removed {cnt} tracks from Spotify playlist '{pname}'."
+                return ToolResult.ok(msg, data={"playlist_id": pid, "removed_count": cnt, "uris": uris_to_remove})
 
             if act == "like_current":
                 cur = await self._client.request("GET", "/me/player/currently-playing")
@@ -1431,5 +2184,5 @@ def spotify_tools(
     """Returns both Spotify tools ready to register in ToolRegistry."""
     return [
         SpotifyControlTool(client, open_url_fn=open_url_fn),
-        SpotifyLibraryTool(client),
+        SpotifyLibraryTool(client, open_url_fn=open_url_fn),
     ]

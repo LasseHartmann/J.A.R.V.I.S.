@@ -213,7 +213,12 @@ class ToolRegistry(
                 prepareScreenForPilot = prepareScreenForPilot,
                 settingsProvider = settingsProvider
             ),
-            SpotifyLibraryTool(spotifyClientProvider)
+            SpotifyLibraryTool(
+                clientProvider = spotifyClientProvider,
+                settingsProvider = settingsProvider,
+                context = context,
+                prepareScreenForPilot = prepareScreenForPilot
+            )
         )
         tools = list.associateBy { it.spec.name }
     }

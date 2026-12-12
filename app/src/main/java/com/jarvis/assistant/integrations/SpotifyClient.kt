@@ -339,13 +339,49 @@ class SpotifyClient(
     }
 
     suspend fun addTracksToPlaylist(playlistId: String, uris: List<String>): SpotifyApiResult<JSONObject> {
-        val encId = enc(playlistId.trim())
-        val body = JSONObject().put("uris", JSONArray(uris))
-        val primary = executeJson("POST", "/v1/playlists/$encId/items", body)
-        if (primary.success || primary.httpCode !in setOf(404, 405)) {
-            return primary
+        val cleanUris = uris.mapNotNull { normalizeTrackUri(it) }.distinct()
+        if (cleanUris.isEmpty()) {
+            return SpotifyApiResult(false, error = "No valid Spotify track URIs provided.")
         }
-        return executeJson("POST", "/v1/playlists/$encId/tracks", body)
+        val encId = enc(playlistId.trim())
+        var lastResult: SpotifyApiResult<JSONObject> = SpotifyApiResult(true, JSONObject())
+        for (chunk in cleanUris.chunked(100)) {
+            val body = JSONObject().put("uris", JSONArray(chunk))
+            val primary = executeJson("POST", "/v1/playlists/$encId/items", body)
+            val chunkRes = if (primary.success || primary.httpCode !in setOf(404, 405)) {
+                primary
+            } else {
+                executeJson("POST", "/v1/playlists/$encId/tracks", body)
+            }
+            if (!chunkRes.success) return chunkRes
+            lastResult = chunkRes
+        }
+        return lastResult
+    }
+
+    suspend fun removeTracksFromPlaylist(playlistId: String, uris: List<String>): SpotifyApiResult<JSONObject> {
+        val cleanUris = uris.mapNotNull { normalizeTrackUri(it) }.distinct()
+        if (cleanUris.isEmpty()) {
+            return SpotifyApiResult(false, error = "No valid Spotify track URIs provided to remove.")
+        }
+        val encId = enc(playlistId.trim())
+        var lastResult: SpotifyApiResult<JSONObject> = SpotifyApiResult(true, JSONObject())
+        for (chunk in cleanUris.chunked(100)) {
+            val uriObjects = JSONArray().apply {
+                chunk.forEach { put(JSONObject().put("uri", it)) }
+            }
+            val primaryBody = JSONObject().put("items", uriObjects)
+            val primary = executeJson("DELETE", "/v1/playlists/$encId/items", primaryBody)
+            val chunkRes = if (primary.success || primary.httpCode !in setOf(400, 404, 405)) {
+                primary
+            } else {
+                val legacyBody = JSONObject().put("tracks", uriObjects)
+                executeJson("DELETE", "/v1/playlists/$encId/tracks", legacyBody)
+            }
+            if (!chunkRes.success) return chunkRes
+            lastResult = chunkRes
+        }
+        return lastResult
     }
 
     suspend fun saveTracks(trackIds: List<String>): SpotifyApiResult<JSONObject> {

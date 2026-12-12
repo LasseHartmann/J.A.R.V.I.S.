@@ -22,6 +22,46 @@ struct ToolSpec: Sendable {
     let riskLevel: RiskLevel
     let params: [ToolParamSpec]
 
+    /// Compacts verbose multi-sentence tool and parameter descriptions while preserving every
+    /// tool name, risk level, parameter type, required flag, and enum value verbatim.
+    func compacted(maxToolDesc: Int = 180, maxParamDesc: Int = 90) -> ToolSpec {
+        ToolSpec(
+            name: name,
+            description: Self.trimSchemaText(description, maxChars: maxToolDesc),
+            riskLevel: riskLevel,
+            params: params.map { p in
+                ToolParamSpec(
+                    p.name,
+                    p.type,
+                    Self.trimSchemaText(p.description, maxChars: maxParamDesc),
+                    required: p.required,
+                    enumValues: p.enumValues
+                )
+            }
+        )
+    }
+
+    private static func trimSchemaText(_ text: String, maxChars: Int) -> String {
+        let collapsed = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard collapsed.count > maxChars else { return collapsed }
+        if let dotRange = collapsed.range(of: ". ") {
+            let prefixLen = collapsed.distance(from: collapsed.startIndex, to: dotRange.lowerBound)
+            if prefixLen >= 20 && prefixLen < maxChars - 1 {
+                return String(collapsed[...dotRange.lowerBound])
+            }
+        }
+        let hardIdx = collapsed.index(collapsed.startIndex, offsetBy: max(1, maxChars - 1))
+        var cut = String(collapsed[..<hardIdx])
+        if let lastSpace = cut.lastIndex(of: " "),
+           cut.distance(from: cut.startIndex, to: lastSpace) > maxChars / 2 {
+            cut = String(cut[..<lastSpace])
+        }
+        return cut.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-")) + "…"
+    }
+
     func toGeminiDeclaration() -> [String: Any] {
         var props: [String: Any] = [:]
         var req: [String] = []
@@ -693,7 +733,8 @@ final class GeminiClient: @unchecked Sendable {
     func analyzeImages(
         images: [(label: String, jpegData: Data)],
         prompt: String,
-        systemInstruction: String? = nil
+        systemInstruction: String? = nil,
+        responseMimeType: String? = nil
     ) async throws -> String {
         guard !apiKey.isEmpty else {
             return "Gemini API key is required for Vision analysis."
@@ -712,12 +753,17 @@ final class GeminiClient: @unchecked Sendable {
         }
         parts.append(["text": prompt])
 
+        var genCfg = buildGenerationConfig(temperature: 0.25, maxOutputTokens: 2048)
+        if let mime = responseMimeType, !mime.isEmpty {
+            genCfg["responseMimeType"] = mime
+        }
+
         var payload: [String: Any] = [
             "contents": [[
                 "role": "user",
                 "parts": parts
             ]],
-            "generationConfig": buildGenerationConfig(temperature: 0.25, maxOutputTokens: 2048)
+            "generationConfig": genCfg
         ]
         if let sys = systemInstruction {
             payload["systemInstruction"] = ["parts": [["text": sys]]]

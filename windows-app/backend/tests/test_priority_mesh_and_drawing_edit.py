@@ -154,7 +154,7 @@ def _register_peer(
             "per_device_settings": {},
             "battery_pct": 85,
             "charging": False,
-            "app_version": "6.10.0",
+            "app_version": "6.11.0",
             "last_seen_ms": ts,
             "updated_at_ms": ts,
             "revoked": 0,
@@ -186,7 +186,7 @@ def _register_peer(
 
 @pytest.mark.asyncio
 async def test_priority_devices_config_normalization_and_crdt_roundtrip(tmp_path: Path) -> None:
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
     assert "priority_devices" in GLOBAL_CONFIG_KEYS
 
     # Normalization strips invalid categories and blank values, handles dict & JSON string

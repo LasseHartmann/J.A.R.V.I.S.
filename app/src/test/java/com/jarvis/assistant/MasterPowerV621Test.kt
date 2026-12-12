@@ -152,7 +152,7 @@ class MasterPowerV621Test {
         assertTrue(mainActSrc.contains("onSetJarvisEnabled = viewModel::setJarvisEnabled"))
 
         // 5. Version 6.8.3 / build 52
-        assertTrue(gradleSrc.contains("\"6.10.0\""))
-        assertTrue(gradleSrc.contains("?: 56"))
+        assertTrue(gradleSrc.contains("\"6.11.0\""))
+        assertTrue(gradleSrc.contains("?: 57"))
     }
 }

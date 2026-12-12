@@ -686,9 +686,13 @@ def build_system_prompt(
         ),
         *(
             [
-                "16. Spotify Integration (Connected): Use `spotify_control` (now_playing/play/pause/next/previous/queue/volume/shuffle/repeat/devices/transfer) "
-                "for Spotify playback and Spotify Connect device switching (automatically opens open.spotify.com on Free accounts when Web API playback control requires Premium), "
-                "and `spotify_library` (search/playlists/playlist_tracks/create_playlist/add_to_playlist/like_current/save_track/liked_songs/recently_played/top_tracks/top_artists) for music discovery and playlist management."
+                "16. Spotify Integration & AI Playlist Curator (Connected): Use `spotify_control` (now_playing/play/pause/next/previous/queue/volume/shuffle/repeat/devices/transfer) "
+                "for Spotify playback and Connect device switching (automatically opens open.spotify.com on Free accounts when playback control requires Premium), "
+                "and `spotify_library` for intelligent playlist curation & library control. "
+                "PLAYLIST PLANNING vs. CREATION: When the user asks to plan, draft, or suggest a playlist ('plan a workout playlist', 'suggest 10 synthwave songs for a playlist'), "
+                "call `spotify_library(action='plan_playlist', prompt=..., track_count?, energy_arc?, use_taste_profile=true)` and present the tracklist for feedback; once approved or adjusted, pass `tracks_json` into `spotify_library(action='create_curated_playlist', name=..., tracks_json=..., auto_play?)`. "
+                "When the user directly asks to create/make/build a playlist ('create a 15-song night driving playlist and play it'), call `spotify_library(action='create_curated_playlist', prompt=..., name?, track_count?, auto_play=true if asked to play)` in ONE call! "
+                "Also supports batch `add_to_playlist` (tracks_json/track_uris), `remove_from_playlist`, `search`, `playlists`, `playlist_tracks`, `like_current`, `save_track`, `liked_songs`, `recently_played`, `top_tracks`, and `top_artists`."
             ]
             if settings.is_spotify_connected()
             else []

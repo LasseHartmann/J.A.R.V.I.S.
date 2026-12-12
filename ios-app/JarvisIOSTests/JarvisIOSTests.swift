@@ -4350,7 +4350,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("2-pass"))
 
         let devRec = MeshDeviceRecord(deviceId: "d1", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.0.0", currentVersion: "5.9.0"))
     }
 
@@ -4794,7 +4794,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("action='restore'"))
 
         let devRec = MeshDeviceRecord(deviceId: "d61", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.1.0", currentVersion: "6.0.0"))
     }
 
@@ -5207,7 +5207,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(personaPrompt.contains("remember_fact"))
 
         let devRec = MeshDeviceRecord(deviceId: "d62", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.1.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.0", currentVersion: "6.2.0"))
     }
@@ -5338,7 +5338,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver & MeshDeviceRecord default appVersion 6.7.0
         let devRec = MeshDeviceRecord(deviceId: "d621", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.2.1", currentVersion: "6.2.1"))
     }
@@ -5690,7 +5690,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 5. Version semver & MeshDeviceRecord default
         let devRec = MeshDeviceRecord(deviceId: "d630", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.2.1"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.3.0", currentVersion: "6.3.0"))
     }
@@ -5971,7 +5971,7 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(onPrompt.contains("spotify_library"))
 
         let devRec = MeshDeviceRecord(deviceId: "d670", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.3.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.0", currentVersion: "6.7.0"))
     }
@@ -6201,7 +6201,7 @@ final class JarvisIOSTests: XCTestCase {
 
         // 4. Semver 6.7.1 checks
         let devRec = MeshDeviceRecord(deviceId: "d671", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
         XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.0"))
         XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.7.1", currentVersion: "6.7.1"))
     }
@@ -6686,9 +6686,9 @@ final class JarvisIOSTests: XCTestCase {
         XCTAssertTrue(prompt.contains("sandbox"))
 
         let devRec = MeshDeviceRecord(deviceId: "d680", displayName: "Tablet", deviceType: .tablet, platform: "ipados")
-        XCTAssertEqual(devRec.appVersion, "6.10.0")
-        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.10.0", currentVersion: "6.8.3"))
-        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.10.0", currentVersion: "6.10.0"))
+        XCTAssertEqual(devRec.appVersion, "6.11.0")
+        XCTAssertTrue(JarvisUpdateChecker.isNewer(remoteTag: "v6.11.0", currentVersion: "6.8.3"))
+        XCTAssertFalse(JarvisUpdateChecker.isNewer(remoteTag: "v6.11.0", currentVersion: "6.11.0"))
     }
 
     func testV681LiveEmptyTurnAndFastDrawHydrogenRouting() {
@@ -7191,5 +7191,113 @@ final class JarvisIOSTests: XCTestCase {
             protocols: []
         )
         XCTAssertTrue(prompt.contains("snap_and_file"))
+    }
+
+    func testV611PlaylistPlannerAndPerfCompaction() {
+        // 1. Fenced playlist plan JSON parsing + dedup
+        let rawPlan = """
+        ```json
+        {
+          "title": "Neon Autobahn",
+          "description": "Late-night synthwave drive.",
+          "vibe_summary": "Steady cruise with retro hooks.",
+          "energy_arc": "wave",
+          "tracks": [
+            {"title": "Nightcall", "artist": "Kavinsky", "reason": "Iconic opener"},
+            {"title": "Sunset", "artist": "The Midnight", "reason": "Warm sax lift"},
+            {"title": "Nightcall (2010 Remaster)", "artist": "Kavinsky", "reason": "Duplicate"},
+            "Gunship - Tech Noir"
+          ]
+        }
+        ```
+        """
+        let plan = SpotifyLibraryTool.parsePlaylistPlanJson(rawPlan)
+        XCTAssertNotNil(plan)
+        XCTAssertEqual(plan?.title, "Neon Autobahn")
+        XCTAssertEqual(plan?.tracks.count, 3)
+        XCTAssertEqual(plan?.tracks[2].artist, "Gunship")
+        XCTAssertEqual(plan?.tracks[2].title, "Tech Noir")
+
+        // 2. Candidate scoring rejects karaoke knockoffs in favor of original track
+        let karaoke: [String: Any] = [
+            "uri": "spotify:track:k1",
+            "name": "Nightcall (Karaoke Version)",
+            "popularity": 40,
+            "artists": [["name": "Karaoke Hits"]]
+        ]
+        let original: [String: Any] = [
+            "uri": "spotify:track:o1",
+            "name": "Nightcall",
+            "popularity": 84,
+            "artists": [["name": "Kavinsky"]]
+        ]
+        let picked = SpotifyLibraryTool.selectBestPlannedTrackCandidate([karaoke, original], expectedTitle: "Nightcall", expectedArtist: "Kavinsky")
+        XCTAssertEqual(picked?["uri"] as? String, "spotify:track:o1")
+        XCTAssertGreaterThan(
+            SpotifyLibraryTool.scoreTrackCandidate(original, expectedTitle: "Nightcall", expectedArtist: "Kavinsky"),
+            SpotifyLibraryTool.scoreTrackCandidate(karaoke, expectedTitle: "Nightcall", expectedArtist: "Kavinsky") + 50
+        )
+
+        // 3. Deduplication & multi-format batch input parsing
+        let deduped = SpotifyLibraryTool.deduplicateResolvedTracks([
+            SpotifyResolvedTrack(uri: "spotify:track:1", name: "Nightcall", artists: "Kavinsky", requestedTitle: "", requestedArtist: "", reason: ""),
+            SpotifyResolvedTrack(uri: "spotify:track:1", name: "Nightcall", artists: "Kavinsky", requestedTitle: "", requestedArtist: "", reason: ""),
+            SpotifyResolvedTrack(uri: "spotify:track:2", name: "Nightcall (Remastered)", artists: "Kavinsky", requestedTitle: "", requestedArtist: "", reason: ""),
+            SpotifyResolvedTrack(uri: "spotify:track:3", name: "Sunset", artists: "The Midnight", requestedTitle: "", requestedArtist: "", reason: "")
+        ])
+        XCTAssertEqual(deduped.map { $0.uri }, ["spotify:track:1", "spotify:track:3"])
+
+        let batch = SpotifyLibraryTool.parseTracksInput(
+            tracksJson: "[{\"title\":\"Sunset\",\"artist\":\"The Midnight\"},\"Daft Punk - Voyager\"]",
+            trackUris: "spotify:track:u99"
+        )
+        XCTAssertEqual(batch.count, 3)
+        XCTAssertEqual(batch[1].artist, "Daft Punk")
+        XCTAssertEqual(batch[2].uri, "spotify:track:u99")
+
+        // 4. SpotifyLibraryTool spec has new actions (+0 new Live tools) & persona guidance
+        let libSpec = SpotifyLibraryTool().spec
+        let actionEnums = libSpec.params.first(where: { $0.name == "action" })?.enumValues ?? []
+        XCTAssertTrue(actionEnums.contains("plan_playlist"))
+        XCTAssertTrue(actionEnums.contains("create_curated_playlist"))
+        XCTAssertTrue(actionEnums.contains("remove_from_playlist"))
+        XCTAssertEqual(GeminiLiveClient.curatedLiveToolNames.count, 45)
+        XCTAssertTrue(GeminiLiveClient.curatedLiveToolNames.contains("spotify_library"))
+
+        let spPrompt = JarvisPersona.buildSystemPrompt(
+            settings: JarvisSettings(),
+            deviceContext: "Device: Apple Tablet",
+            memories: [],
+            protocols: [],
+            spotifyConnected: true
+        )
+        XCTAssertTrue(spPrompt.contains("plan_playlist"))
+        XCTAssertTrue(spPrompt.contains("create_curated_playlist"))
+
+        // 5. ToolSpec.compacted() shrinks verbose schema bytes while preserving enums, types & required flags
+        let verboseSpec = ToolSpec(
+            name: "verbose_tool",
+            description: "Executes an operation cleanly. This extra verbose secondary sentence adds unnecessary prompt bloat across every single REST and Live turn.",
+            riskLevel: .safe,
+            params: [
+                ToolParamSpec(
+                    "mode",
+                    "string",
+                    "Long multi-sentence parameter explanation covering every possible fallback and optional edge case in extreme detail.",
+                    required: true,
+                    enumValues: ["auto", "fast", "deep"]
+                )
+            ]
+        )
+        let compact = verboseSpec.compacted(maxToolDesc: 80, maxParamDesc: 50)
+        XCTAssertLessThanOrEqual(compact.description.count, 82)
+        XCTAssertLessThanOrEqual(compact.params[0].description.count, 52)
+        XCTAssertEqual(compact.params[0].enumValues, ["auto", "fast", "deep"])
+        XCTAssertTrue(compact.params[0].required)
+        XCTAssertEqual(compact.params[0].type, "string")
+
+        // 6. Version 6.11.0
+        let rec = MeshDeviceRecord(deviceId: "d611", displayName: "iPad", deviceType: .tablet, platform: "ipados")
+        XCTAssertEqual(rec.appVersion, "6.11.0")
     }
 }

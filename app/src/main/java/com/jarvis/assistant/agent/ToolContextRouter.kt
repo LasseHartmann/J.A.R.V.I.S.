@@ -287,14 +287,14 @@ object ToolContextRouter {
             "my mail", "meine mail", "meine mails", "mail an", "send mail", "check mail",
             "calendar", "kalender", "google calendar", "google kalender",
             "google drive", "my drive", "in drive", "on drive", "auf drive", "drive file",
-            "drive folder", "drive notes", "drive", "sync notes", "notizen synchronisieren", "notizen sync",
+            "drive folder", "drive notes", "sync notes", "notizen synchronisieren", "notizen sync",
             "google doc", "google docs", "docs", "my doc", "a doc", "document", "dokument",
             "google sheet", "google sheets", "sheet", "sheets", "spreadsheet", "tabelle",
             "tabellenkalkulation", "google slides", "slides", "slide", "presentation", "präsentation", "praesentation",
             "google tasks", "google task", "task list", "my tasks", "tasks", "task",
             "aufgabenliste", "meine aufgaben", "aufgabe", "aufgaben",
             "google contacts", "google kontakte", "google keep", "in keep", "to keep", "zu keep",
-            "auf keep", "keep note", "keep notes", "keep-notiz", "keep", "workspace",
+            "auf keep", "keep note", "keep notes", "keep-notiz", "workspace",
             "snap and file", "snap & file", "receipt", "quittung", "kassenbon", "beleg", "rechnung",
             "invoice", "expense", "expenses", "ausgaben", "flyer", "timetable", "stundenplan",
             "fahrplan", "log this", "file this", "eintragen", "ablegen", "einscannen", "abfotografieren"
@@ -305,7 +305,11 @@ object ToolContextRouter {
             "now playing", "what's playing", "whats playing", "what song", "was läuft", "was laeuft",
             "welcher song", "welches lied", "top tracks", "top artists", "recently played",
             "zuletzt gehört", "zuletzt gehoert", "album", "artist", "künstler", "kuenstler",
-            "song", "track", "music", "musik"
+            "song", "track", "music", "musik", "mixtape", "curate", "tracklist", "track list",
+            "workout mix", "chill mix", "study music", "driving music", "party mix", "road trip",
+            "soundtrack", "lofi", "lo-fi", "synthwave", "bpm", "genre", "genres",
+            "plan a playlist", "create a playlist", "make a playlist", "build a playlist",
+            "erstelle eine playlist", "mach eine playlist", "plane eine playlist"
         ),
         ToolDomain.SCREEN_PILOT to listOf(
             "screen", "tap", "click", "press", "scroll", "swipe", "type ", "enter ", "button",
@@ -314,7 +318,8 @@ object ToolContextRouter {
             "what's on my", "whats on my", "brightness", "do not disturb", "dnd", "ringer",
             "silent", "vibrate", "wifi", "wi-fi", "bluetooth", "settings", "go back", "go home",
             "screenshot", "installed apps", "which apps", "this page", "this photo", "this image",
-            "gallery", "photos", "album", "picture", "photo", "find a ", "find the ", "find my ", "search for", "lesson", "quiz",
+            "gallery", "photos", "photo album", "gallery album", "fotoalbum", "picture", "photo",
+            "find a ", "find the ", "find my ", "search for", "lesson", "quiz",
             "galerie", "fotos", "foto", "bild", "finde ", "suche ", "lektion",
             "bildschirm", "tipp", "klick", "drück", "drueck", "scroll", "wisch", "eingeben",
             "webseite", "zwischenablage", "kopier", "einfüg", "einfueg", "kamera", "schau mal",
@@ -329,16 +334,26 @@ object ToolContextRouter {
         )
     )
 
+    private val snapAndFileCues = listOf(
+        "snap and file", "snap & file", "receipt", "quittung", "kassenbon", "beleg",
+        "invoice", "flyer", "timetable", "stundenplan", "log this", "file this"
+    )
+
+    private val explicitUiPilotVerbs = listOf(
+        "tap", "click", "press", "scroll", "swipe", "drag", "drop", "pinch", "zoom",
+        "type ", "open ", "tipp", "klick", "wisch", "zieh", "öffne", "oeffne", "go back", "go home"
+    )
+
     private val workspaceScreenCues = listOf(
         "this", "screen", "highlighted", "selected", "das", "hier", "bildschirm", "markiert"
     )
 
     private val followUpCues = listOf(
         "it", "that", "this", "undo", "redo", "bigger", "smaller", "move", "resize",
-        "tilt", "rotate", "recolor", "refine",
+        "tilt", "rotate", "recolor", "refine", "swap", "replace",
         "change", "edit", "delete", "remove", "close", "save", "pin", "unpin", "restore",
         "es", "das", "dies", "größer", "groesser", "kleiner", "verschieb", "dreh", "färb", "faerb",
-        "änder", "aender",
+        "änder", "aender", "tausche", "ersetze",
         "lösch", "loesch", "schließ", "schliess", "speicher", "rückgängig", "rueckgaengig"
     )
 
@@ -380,15 +395,24 @@ object ToolContextRouter {
         }
 
         // 2. Direct keyword matching on current utterance
+        val directMatched = LinkedHashSet<ToolDomain>()
+        val isPureSnapAndFile = snapAndFileCues.any { lower.contains(it) } &&
+            explicitUiPilotVerbs.none { lower.contains(it) }
         for ((domain, keywords) in domainKeywords) {
+            // snap_and_file captures screen & camera internally — skip dragging all 22 UI-clicking
+            // SCREEN_PILOT tools unless the user also asked for an explicit UI action verb!
+            if (domain == ToolDomain.SCREEN_PILOT && isPureSnapAndFile) continue
             if (keywords.any { kw -> lower.contains(kw) }) {
                 matched.add(domain)
+                directMatched.add(domain)
             }
         }
 
         // 2b. When GOOGLE_WORKSPACE is matched and the utterance references on-screen/highlighted content,
-        //     also include SCREEN_PILOT so analyze_screen_vision / read_screen / clipboard are immediately available.
-        if (ToolDomain.GOOGLE_WORKSPACE in matched &&
+        //     also include SCREEN_PILOT so analyze_screen_vision / read_screen / clipboard are immediately available
+        //     (skipped for pure snap_and_file turns which capture screen/camera directly).
+        if (!isPureSnapAndFile &&
+            ToolDomain.GOOGLE_WORKSPACE in matched &&
             workspaceScreenCues.any { cue -> containsWorkspaceScreenCue(lower, cue) }
         ) {
             matched.add(ToolDomain.SCREEN_PILOT)
@@ -397,13 +421,18 @@ object ToolContextRouter {
         // 2c. Demonstrative visual-identification questions ("What breed is this cat?", "What car is this?",
         //     "What is this?", "Who is this?", "Welche Rasse ist diese Katze?", "Was ist das?")
         //     always include SCREEN_PILOT so BOTH look_with_camera(include_screen=true) and analyze_screen_vision are available!
-        if (ToolDomain.SCREEN_PILOT !in matched && isVisualIdentificationQuestion(lower)) {
+        if (ToolDomain.SCREEN_PILOT !in matched && !isPureSnapAndFile && isVisualIdentificationQuestion(lower)) {
             matched.add(ToolDomain.SCREEN_PILOT)
         }
 
-        // 3. Follow-up continuity: if the user refers to "it"/"that"/"bigger"/"close" etc.,
-        //    inspect the last 2 turns to preserve the domain they were just working in.
-        if (recentHistory.isNotEmpty() && followUpCues.any { cue -> containsWordOrPrefix(lower, cue) }) {
+        // 3. Follow-up continuity: ONLY inherit domains from recentHistory when the current utterance
+        //    is a pure anaphoric/refinement follow-up (no new direct domain matched, e.g. "close it please",
+        //    "create it", "make it bigger", "undo"), preventing unrelated domains from 2 turns ago from
+        //    bloating fresh explicit requests!
+        if (recentHistory.isNotEmpty() &&
+            directMatched.isEmpty() &&
+            followUpCues.any { cue -> containsWordOrPrefix(lower, cue) }
+        ) {
             val recentBlob = recentHistory.takeLast(2).joinToString(" ") { it.content.lowercase(Locale.ROOT) }
             for ((domain, keywords) in domainKeywords) {
                 if (keywords.any { kw -> recentBlob.contains(kw) }) {

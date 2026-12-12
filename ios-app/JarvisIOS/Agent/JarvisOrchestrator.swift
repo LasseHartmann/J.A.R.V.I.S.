@@ -2060,7 +2060,7 @@ final class JarvisOrchestrator: ObservableObject {
         let turnSettings = settings
         let turnClient = buildGeminiClient()
         let ctx = buildToolRuntimeContext(turnSettings: turnSettings, turnClient: turnClient, isLiveVoice: true)
-        let activeSpecs = registry.activeSpecs()
+        let activeSpecs = registry.activeSpecs().map { $0.compacted() }
         let linkRef = pcLink!
 
         let liveVoiceLang: SpokenLanguage = turnSettings.languageMode == .germanOnly ? .german : .english
@@ -2639,7 +2639,7 @@ final class JarvisOrchestrator: ObservableObject {
             spotifyConnected: registry.isSpotifyConnected,
             activeDrawingContext: activeDrawingCtx
         )
-        let specs = registry.activeSpecs()
+        let specs = registry.activeSpecs().map { $0.compacted() }
         let turnSettings = settings
         let modelOverride = (audioWav == nil)
             ? Self.resolvedTurnModelOverride(text: effectiveText, settings: turnSettings, isRemoteDirective: isRemoteDirective)

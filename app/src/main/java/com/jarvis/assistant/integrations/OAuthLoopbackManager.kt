@@ -679,11 +679,20 @@ class OAuthLoopbackManager(
         private val secureRandom = SecureRandom()
         private val base64UrlEncoder = Base64.getUrlEncoder().withoutPadding()
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .build()
+        private val sharedOAuthHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns(com.jarvis.assistant.agent.GeminiLlmClient.preferIpv4Dns)
+                .connectionSpecs(com.jarvis.assistant.agent.GeminiLlmClient.fastMobileConnectionSpecs)
+                .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+                .connectionPool(okhttp3.ConnectionPool(8, 2, TimeUnit.MINUTES))
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        fun defaultHttpClient(): OkHttpClient = sharedOAuthHttpClient
 
         fun generateCodeVerifier(): String {
             val bytes = ByteArray(64)

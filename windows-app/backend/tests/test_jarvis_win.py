@@ -1899,11 +1899,11 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
     from jarvis_win import __version__
     from jarvis_win.main import is_newer_version
 
-    assert __version__ == "6.10.0"
-    assert is_newer_version("6.11.0", "6.10.0") is True
-    assert is_newer_version("7.0.0", "6.10.0") is True
-    assert is_newer_version("6.10.0", "6.10.0") is False
-    assert is_newer_version("6.8.3", "6.10.0") is False
+    assert __version__ == "6.11.0"
+    assert is_newer_version("6.12.0", "6.11.0") is True
+    assert is_newer_version("7.0.0", "6.11.0") is True
+    assert is_newer_version("6.11.0", "6.11.0") is False
+    assert is_newer_version("6.8.3", "6.11.0") is False
 
     store = SettingsStore(tmp_path / "about_settings.json")
     assert store.current.hotkey_enabled is False
@@ -1931,8 +1931,8 @@ def test_about_endpoint_update_semver_and_global_config_sync(tmp_path: Path) -> 
         body = r.json()
         assert body["name"] == "J.A.R.V.I.S."
         assert body["acronym"] == "Just A Really Versatile Intelligent System"
-        assert body["version"] == "6.10.0"
-        assert body["build"] == 56
+        assert body["version"] == "6.11.0"
+        assert body["build"] == 57
         assert body["repo_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S."
         assert body["releases_url"] == "https://github.com/LasseHartmann/J.A.R.V.I.S./releases"
         assert body["platform"] == "windows"
@@ -5728,7 +5728,7 @@ async def test_v590_image_canvas_manager_tools_vision_and_rest(
         image_canvas_tools,
     )
 
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
 
     def _make_jpeg(rgb: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
         buf = io.BytesIO()
@@ -6653,7 +6653,7 @@ async def test_v600_phase5_rest_endpoints_persona_and_version(
     from jarvis_win.tools import image_canvas as ic_mod
     from jarvis_win.tools import visual_overlay as vo_mod
 
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
 
     store = SettingsStore(tmp_path / "v600_p5_settings.json")
     store.update({"tts_enabled": False, "sound_effects_enabled": False})
@@ -7015,7 +7015,7 @@ async def test_v610_web_app_presets_sanitization_tools_and_rest(tmp_path: Path) 
         wrap_sandboxed_web_app_html,
     )
 
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
 
     # 1) All 10 built-in presets + aliases + config injection + CSP
     assert len(WEB_APP_PRESET_CATALOG) == 10
@@ -7240,7 +7240,7 @@ async def test_v620_smart_notes_db_crdt_mirror_and_undo(tmp_path: Path) -> None:
     from jarvis_win.config import GLOBAL_CONFIG_KEYS
     from jarvis_win.tools.notes import MAX_NOTE_UNDO_STEPS, NotesManager
 
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
     assert MAX_NOTE_UNDO_STEPS == 20
     assert "notes_auto_show_window" in GLOBAL_CONFIG_KEYS
     assert "notes_mirror_dir" not in GLOBAL_CONFIG_KEYS
@@ -7429,7 +7429,7 @@ async def test_v620_smart_notes_tools_capture_adapt_rest_and_live(
     from jarvis_win.tools.base import ToolContext
     from jarvis_win.tools.notes import NotesManager, notes_tools
 
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
 
     store = SettingsStore(tmp_path / "v620_tools_settings.json")
     store.update({"gemini_api_key": "test-key-v620", "tts_enabled": False, "sound_effects_enabled": False})
@@ -7721,12 +7721,12 @@ async def test_v621_master_power_zero_idle_polling_and_electron_anti_cheat_safet
     from jarvis_win.config import GLOBAL_CONFIG_KEYS
     from jarvis_win import main as main_mod
 
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
     assert "jarvis_enabled" not in GLOBAL_CONFIG_KEYS
 
     pkg_path = Path(__file__).resolve().parents[2] / "ui" / "package.json"
     pkg_json = json.loads(pkg_path.read_text(encoding="utf-8"))
-    assert pkg_json["version"] == "6.10.0"
+    assert pkg_json["version"] == "6.11.0"
 
     cfg_path = tmp_path / "v621_power_settings.json"
     store = SettingsStore(cfg_path)
@@ -7996,7 +7996,7 @@ def test_v630_incremental_shape_stream_extractor_and_pil_grid() -> None:
         overlay_calibration_grid_pil,
     )
 
-    assert __version__ == "6.10.0" and APP_BUILD == 56 and BUILD_NUMBER == 56
+    assert __version__ == "6.11.0" and APP_BUILD == 57 and BUILD_NUMBER == 57
 
     # 1) Early monitor_number & title extraction BEFORE first shape arrives + escaped quotes + nested points/dict
     ext = IncrementalShapeStreamExtractor()
